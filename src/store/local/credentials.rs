@@ -56,13 +56,11 @@ impl LocalCredentialStore {
     pub fn clear(&self) -> io::Result<()> {
         with_write_tx(&self.db, |tx| {
             let mut table = tx.open_table(T_CRED).map_err(into_io)?;
-            let mut iter = table.iter().map_err(into_io)?;
             let mut peers = Vec::<[u8; 16]>::new();
-            while let Some(Ok((key, _))) = iter.next() {
+            for row in table.iter().map_err(into_io)? {
+                let (key, _) = row.map_err(into_io)?;
                 peers.push(key.value());
             }
-
-            drop(iter);
 
             for peer in peers {
                 let _ = table.remove(peer).map_err(into_io)?;

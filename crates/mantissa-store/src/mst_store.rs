@@ -624,7 +624,9 @@ where
         C::snapshot_reg_at_version(reg, self.current_root_schema_version())
     }
 
-    /// Rebuilds an ephemeral MST from durable storage for the requested semantic version.
+    /// Builds a replacement MST from durable rows for startup recovery and schema changes.
+    ///
+    /// Read errors must abort the rebuild so a partial scan cannot replace the current tree.
     fn build_tree_from_disk_at_version(
         &self,
         root_schema_version: u32,
@@ -638,8 +640,8 @@ where
         // startup recovery is deterministic regardless of table iteration order.
         let mut actives: Vec<(C::Key, C::Snapshot)> = {
             let mut out = Vec::new();
-            let mut it = values.iter().map_err(into_err)?;
-            while let Some(Ok((k_guard, v_guard))) = it.next() {
+            for row in values.iter().map_err(into_err)? {
+                let (k_guard, v_guard) = row.map_err(into_err)?;
                 let key = Self::decode_key(k_guard.value())?;
                 let reg = Self::decode_reg(v_guard.value())?;
                 out.push((key, C::snapshot_reg_at_version(&reg, root_schema_version)));
@@ -653,8 +655,8 @@ where
         // timestamp is kept out of roots because it is node-local GC state.
         let mut tomb_list: Tombstones<C::Key> = {
             let mut out = Vec::new();
-            let mut it = tombs.iter().map_err(into_err)?;
-            while let Some(Ok((k_guard, tomb_guard))) = it.next() {
+            for row in tombs.iter().map_err(into_err)? {
+                let (k_guard, tomb_guard) = row.map_err(into_err)?;
                 out.push((
                     Self::decode_key(k_guard.value())?,
                     Self::decode_tombstone(tomb_guard.value())?,
@@ -1699,7 +1701,9 @@ where
         Ok((actives, tombs))
     }
 
-    /// Populate caller-provided buffers with all durable snapshots and tombstones so hot loops can reuse allocations.
+    /// Loads durable snapshots and tombstones into reusable buffers for store scans.
+    ///
+    /// Callers must discard the buffered rows on error because the scan may be incomplete.
     pub fn load_all_into(
         &self,
         actives: &mut Vec<(C::Key, C::Snapshot)>,
@@ -1713,8 +1717,8 @@ where
         let tomb_table = r.open_table(T::tombs()).map_err(into_err)?;
 
         {
-            let mut it = values.iter().map_err(into_err)?;
-            while let Some(Ok((k, v))) = it.next() {
+            for row in values.iter().map_err(into_err)? {
+                let (k, v) = row.map_err(into_err)?;
                 let key = Self::decode_key(k.value())?;
                 let reg = Self::decode_reg(v.value())?;
                 actives.push((
@@ -1725,8 +1729,8 @@ where
         }
 
         {
-            let mut it = tomb_table.iter().map_err(into_err)?;
-            while let Some(Ok((k, tombstone))) = it.next() {
+            for row in tomb_table.iter().map_err(into_err)? {
+                let (k, tombstone) = row.map_err(into_err)?;
                 tombs.push((
                     Self::decode_key(k.value())?,
                     Self::decode_tombstone(tombstone.value())?,
@@ -1756,8 +1760,8 @@ where
         let tomb_table = r.open_table(T::tombs()).map_err(into_err)?;
 
         {
-            let mut it = values.iter().map_err(into_err)?;
-            while let Some(Ok((k, v))) = it.next() {
+            for row in values.iter().map_err(into_err)? {
+                let (k, v) = row.map_err(into_err)?;
                 let key = Self::decode_key(k.value())?;
                 let reg = Self::decode_reg(v.value())?;
                 actives.push((key, reg));
@@ -1765,8 +1769,8 @@ where
         }
 
         {
-            let mut it = tomb_table.iter().map_err(into_err)?;
-            while let Some(Ok((k, tombstone))) = it.next() {
+            for row in tomb_table.iter().map_err(into_err)? {
+                let (k, tombstone) = row.map_err(into_err)?;
                 tombs.push((
                     Self::decode_key(k.value())?,
                     Self::decode_tombstone(tombstone.value())?,
@@ -1777,15 +1781,17 @@ where
         Ok(())
     }
 
-    /// Visit all snapshots using a single read transaction without building a Vec.
+    /// Visits durable snapshots without allocating a collection for maintenance callers.
+    ///
+    /// A read error stops the scan and is returned after any earlier callbacks have run.
     pub fn for_each_snapshot<F>(&self, mut f: F) -> crate::Result<()>
     where
         F: FnMut(C::Key, C::Snapshot),
     {
         let r = self.db.begin_read().map_err(into_err)?;
         let values = r.open_table(T::values()).map_err(into_err)?;
-        let mut it = values.iter().map_err(into_err)?;
-        while let Some(Ok((k, v))) = it.next() {
+        for row in values.iter().map_err(into_err)? {
+            let (k, v) = row.map_err(into_err)?;
             let key = Self::decode_key(k.value())?;
             let reg = Self::decode_reg(v.value())?;
             f(
@@ -1793,6 +1799,7 @@ where
                 C::snapshot_reg_at_version(&reg, self.current_root_schema_version()),
             );
         }
+
         Ok(())
     }
 
@@ -1807,13 +1814,14 @@ where
     {
         let r = self.db.begin_read().map_err(into_err)?;
         let tombs = r.open_table(T::tombs()).map_err(into_err)?;
-        let mut it = tombs.iter().map_err(into_err)?;
-        while let Some(Ok((k, tombstone))) = it.next() {
+        for row in tombs.iter().map_err(into_err)? {
+            let (k, tombstone) = row.map_err(into_err)?;
             f(
                 Self::decode_key(k.value())?,
                 Self::decode_tombstone(tombstone.value())?,
             );
         }
+
         Ok(())
     }
 
@@ -1890,9 +1898,9 @@ where
         Ok(out)
     }
 
-    /// Optimized delta export for requested ranges:
-    /// For each requested [start,end], include all values/tombstones whose raw-key bytes
-    /// are within that inclusive range.
+    /// Loads durable rows in requested MST ranges so anti-entropy can send complete deltas.
+    ///
+    /// Overlapping inclusive ranges are deduplicated by encoded key.
     pub fn export_page_ranges_delta(
         &self,
         want: &[PageDigestRange],
@@ -1909,8 +1917,8 @@ where
             let start = range.start.as_slice();
             let end = range.end.as_slice();
 
-            let mut values_iter = values.range(start..=end).map_err(into_err)?;
-            while let Some(Ok((key_guard, value_guard))) = values_iter.next() {
+            for row in values.range(start..=end).map_err(into_err)? {
+                let (key_guard, value_guard) = row.map_err(into_err)?;
                 let key_bytes = key_guard.value();
                 if !seen_regs.insert(key_bytes.to_vec()) {
                     continue;
@@ -1921,8 +1929,8 @@ where
                 ));
             }
 
-            let mut tombstones_iter = tombstones.range(start..=end).map_err(into_err)?;
-            while let Some(Ok((key_guard, tombstone_guard))) = tombstones_iter.next() {
+            for row in tombstones.range(start..=end).map_err(into_err)? {
+                let (key_guard, tombstone_guard) = row.map_err(into_err)?;
                 let key_bytes = key_guard.value();
                 if !seen_tombs.insert(key_bytes.to_vec()) {
                     continue;
@@ -1965,7 +1973,7 @@ where
             .collect())
     }
 
-    /// Recomputes row digests from durable state for a non-current root schema version.
+    /// Recomputes row digests from disk when sync requests a different root schema version.
     fn row_digests_from_disk(
         &self,
         want: &[PageDigestRange],
@@ -1982,8 +1990,8 @@ where
             let start = range.start.as_slice();
             let end = range.end.as_slice();
 
-            let mut values_iter = values.range(start..=end).map_err(into_err)?;
-            while let Some(Ok((key_guard, value_guard))) = values_iter.next() {
+            for row in values.range(start..=end).map_err(into_err)? {
+                let (key_guard, value_guard) = row.map_err(into_err)?;
                 let key = key_guard.value();
                 if !seen.insert(key.to_vec()) {
                     continue;
@@ -1996,8 +2004,8 @@ where
                 });
             }
 
-            let mut tombstones_iter = tombstones.range(start..=end).map_err(into_err)?;
-            while let Some(Ok((key_guard, tombstone_guard))) = tombstones_iter.next() {
+            for row in tombstones.range(start..=end).map_err(into_err)? {
+                let (key_guard, tombstone_guard) = row.map_err(into_err)?;
                 let key = key_guard.value();
                 if !seen.insert(key.to_vec()) {
                     continue;
@@ -2078,8 +2086,8 @@ where
 
             // Registers in [start, end]
             {
-                let mut it = values.range(start..=end).map_err(into_err)?;
-                while let Some(Ok((k_g, v_g))) = it.next() {
+                for row in values.range(start..=end).map_err(into_err)? {
+                    let (k_g, v_g) = row.map_err(into_err)?;
                     let k_bytes = k_g.value();
                     if !seen_regs.insert(k_bytes.to_vec()) {
                         continue;
@@ -2099,8 +2107,8 @@ where
             // complete TombstoneRecord. The observed-time index is deliberately
             // local-only and is never streamed to peers.
             {
-                let mut it = tombstones.range(start..=end).map_err(into_err)?;
-                while let Some(Ok((k_g, tombstone_g))) = it.next() {
+                for row in tombstones.range(start..=end).map_err(into_err)? {
+                    let (k_g, tombstone_g) = row.map_err(into_err)?;
                     let k_bytes = k_g.value();
                     if !seen_tombs.insert(k_bytes.to_vec()) {
                         continue;
@@ -2421,9 +2429,49 @@ mod tests {
     use crate::hash::XXHash128;
     use crate::mvreg::{MvReg, MvRegEntry, MvRegSnapshot, VectorClock};
     use crate::uuid_key::UuidKey;
+    use redb::{StorageBackend, backends::InMemoryBackend};
     use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
     use tempfile::TempDir;
     use uuid::Uuid;
+
+    /// Injects backend read errors after a store scan has already visited some rows.
+    #[derive(Debug)]
+    struct FailingReadBackend {
+        inner: InMemoryBackend,
+        fail_reads: Arc<AtomicBool>,
+    }
+
+    impl StorageBackend for FailingReadBackend {
+        /// Preserves the backing length while failures are limited to reads.
+        fn len(&self) -> io::Result<u64> {
+            self.inner.len()
+        }
+
+        /// Returns the injected read error once the scan callback enables failures.
+        fn read(&self, offset: u64, out: &mut [u8]) -> io::Result<()> {
+            if self.fail_reads.load(Ordering::Relaxed) {
+                return Err(io::Error::other("injected storage read failure"));
+            }
+
+            self.inner.read(offset, out)
+        }
+
+        /// Allows fixture setup to resize the backing database.
+        fn set_len(&self, len: u64) -> io::Result<()> {
+            self.inner.set_len(len)
+        }
+
+        /// Keeps fixture commits successful so only read errors are under test.
+        fn sync_data(&self) -> io::Result<()> {
+            self.inner.sync_data()
+        }
+
+        /// Writes fixture rows without injecting failures.
+        fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+            self.inner.write(offset, data)
+        }
+    }
 
     // Use the production hasher from the crate for tests
 
@@ -2696,6 +2744,38 @@ mod tests {
             )))
         })?;
         Ok((value, &bytes[end..]))
+    }
+
+    /// Returns read errors even when a snapshot visitor has already processed earlier rows.
+    #[tokio::test]
+    async fn snapshot_scan_propagates_storage_read_errors() {
+        let fail_reads = Arc::new(AtomicBool::new(false));
+        let db = redb::Database::builder()
+            .set_cache_size(0)
+            .create_with_backend(FailingReadBackend {
+                inner: InMemoryBackend::new(),
+                fail_reads: fail_reads.clone(),
+            })
+            .unwrap();
+        let store: CrdtMstStore<Adapter, XXHash128, TestTables> =
+            CrdtMstStore::open(Arc::new(db), actor(1)).unwrap();
+
+        // Large rows require further page reads after the first callback enables failures.
+        let entries = (1..=32u8).map(|n| (key(n), "v".repeat(4096)));
+        store.upsert_many(entries).await.unwrap();
+
+        let mut visited = 0;
+        let result = store.for_each_snapshot(|_, _| {
+            visited += 1;
+            fail_reads.store(true, Ordering::Relaxed);
+        });
+
+        assert!(
+            visited > 0 && visited < 32,
+            "scan must fail after yielding some rows"
+        );
+        let error = result.expect_err("partial scan must return the backend read failure");
+        assert!(error.to_string().contains("injected storage read failure"));
     }
 
     #[tokio::test]
