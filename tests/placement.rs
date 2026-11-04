@@ -1884,6 +1884,7 @@ async fn reserve_all_local_scheduler_slots(node: &TestNode) {
         .scheduler
         .snapshot()
         .await
+        .expect("read scheduler snapshot")
         .expect("local scheduler snapshot");
     assert!(
         !snapshot.slots.is_empty(),

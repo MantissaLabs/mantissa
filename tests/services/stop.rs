@@ -102,6 +102,7 @@ local_test!(services_stop_drains_stale_tasks_and_slots, {
         .scheduler
         .snapshot()
         .await
+        .expect("read scheduler snapshot")
         .expect("scheduler snapshot should be present");
     if !stale.slot_ids.is_empty() {
         let intents: Vec<SlotReservationRequest> = stale

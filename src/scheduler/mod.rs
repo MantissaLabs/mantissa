@@ -138,19 +138,19 @@ impl Scheduler {
         registry.upsert(digest).await
     }
 
-    /// Returns initialized capacity only after recovered reservations have been reloaded.
-    pub async fn snapshot(&self) -> Option<SchedulerSnapshot> {
+    /// Returns recovered reservations, keeping storage failures distinct from an uninitialized scheduler.
+    pub async fn snapshot(&self) -> Result<Option<SchedulerSnapshot>, SchedulerError> {
         if self.cached_database_generation.load(Ordering::Acquire)
             != self.store.database_generation()
-            && let Err(error) = self.lock_recovered_state().await
         {
-            warn!(target: "scheduler", %error, "scheduler snapshot waits for state database recovery");
-            return None;
+            let _state_guard = self.lock_recovered_state().await?;
         }
-        self.state
+
+        Ok(self
+            .state
             .load_full()
             .as_ref()
-            .map(|state| state.snapshot.clone())
+            .map(|state| state.snapshot.clone()))
     }
 
     /// Keeps normal updates concurrent while recovery exclusively reloads durable reservations.
@@ -228,8 +228,12 @@ impl Scheduler {
     /// already-initialized scheduler so the initial capacity digest is visible to
     /// the local planner and to remote peers before any placements are attempted.
     pub async fn publish_current_digest(&self) {
-        if let Some(snapshot) = self.snapshot().await {
-            self.publish_digest_from_snapshot(&snapshot).await;
+        match self.snapshot().await {
+            Ok(Some(snapshot)) => self.publish_digest_from_snapshot(&snapshot).await,
+            Ok(None) => {}
+            Err(error) => {
+                warn!(target: "scheduler", %error, "scheduler digest publication waits for readable reservations");
+            }
         }
     }
 }

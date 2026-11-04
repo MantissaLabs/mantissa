@@ -201,6 +201,7 @@ impl SchedulerInput {
         let final_snapshot = scheduler
             .snapshot()
             .await
+            .expect("read scheduler snapshot")
             .expect("initialized scheduler should keep a snapshot");
         assert_snapshot_invariants(&final_snapshot);
     }
@@ -488,6 +489,7 @@ where
     let before = scheduler
         .snapshot()
         .await
+        .expect("read scheduler snapshot")
         .expect("initialized scheduler should expose a snapshot");
     assert_snapshot_invariants(&before);
 
@@ -496,6 +498,7 @@ where
             let after = scheduler
                 .snapshot()
                 .await
+                .expect("read scheduler snapshot")
                 .expect("initialized scheduler should expose a snapshot after mutation");
             assert_snapshot_invariants(&after);
             if after == before {
@@ -512,6 +515,7 @@ where
             let after = scheduler
                 .snapshot()
                 .await
+                .expect("read scheduler snapshot")
                 .expect("initialized scheduler should expose a snapshot after failure");
             assert_eq!(after, before, "failed scheduler mutations must be atomic");
             Err(())

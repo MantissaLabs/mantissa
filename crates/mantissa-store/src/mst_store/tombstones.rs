@@ -339,7 +339,9 @@ where
     /// Applies a sequence-only deletion using the local actor, preserving newer tombstones.
     pub async fn apply_tombstone(&self, k: &C::Key, ts: u64) -> io::Result<()> {
         let _write_guard = self.write_lock.lock().await;
-        self.ensure_mst_matches_storage().await?;
+        self.recover_database().await?;
+        let mst_was_current = self.mst_matches_storage();
+
         // This scalar helper is kept for local/test callers that only have a
         // tombstone sequence. Sync delta application uses TombstoneRecord directly
         // so it can preserve the remote origin actor.
@@ -417,9 +419,11 @@ where
         }
         self.commit_store_write(w, true)?;
 
-        let mut t = self.mst.write().await;
-        t.upsert(k.clone(), &Self::deleted_entry(&next_tombstone));
-        self.record_indexed_changes();
+        if mst_was_current {
+            let mut t = self.mst.write().await;
+            t.upsert(k.clone(), &Self::deleted_entry(&next_tombstone));
+            self.record_indexed_changes();
+        }
         Ok(())
     }
 }

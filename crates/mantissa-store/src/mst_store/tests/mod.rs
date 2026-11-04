@@ -1,5 +1,6 @@
 //! Shared stores, adapters, and fault injection for the store regression tests.
 
+mod deletion_recovery;
 mod delta_application;
 mod garbage_collection;
 mod range_sync;

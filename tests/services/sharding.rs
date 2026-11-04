@@ -139,7 +139,14 @@ fn static_tcp_host_port(host_port: u16) -> WorkloadPortBinding {
 async fn wait_for_any_reserved_slot(cluster: &[TestNode], timeout: Duration) -> bool {
     wait_until(timeout, Duration::from_millis(100), || async {
         for node in cluster {
-            let Some(snapshot) = node.node.controllers.scheduler.snapshot().await else {
+            let Some(snapshot) = node
+                .node
+                .controllers
+                .scheduler
+                .snapshot()
+                .await
+                .expect("read scheduler snapshot")
+            else {
                 continue;
             };
             if snapshot

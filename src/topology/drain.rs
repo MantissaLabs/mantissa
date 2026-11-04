@@ -351,7 +351,12 @@ impl Topology {
         include_details: bool,
     ) -> Result<SchedulerSummary, capnp::Error> {
         if node_id == self.local.node.id {
-            let snapshot = self.deps.scheduler.snapshot().await;
+            let snapshot = self
+                .deps
+                .scheduler
+                .snapshot()
+                .await
+                .map_err(|error| capnp::Error::failed(error.to_string()))?;
             let node_name = self
                 .local
                 .node

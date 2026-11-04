@@ -2801,7 +2801,7 @@ async fn reconcile_pending_task_reserves_assigned_slots_before_launch() {
         .await
         .expect("reconcile pending task");
 
-    let snapshot = scheduler.snapshot().await.expect("snapshot");
+    let snapshot = scheduler.snapshot().await.unwrap().expect("snapshot");
     let slot = snapshot
         .slots
         .iter()
@@ -2862,7 +2862,7 @@ async fn pending_group_workload_rows_are_not_adopted() {
         1,
         "pending group rows should remain visible in the full debug view"
     );
-    let snapshot = scheduler.snapshot().await.expect("snapshot");
+    let snapshot = scheduler.snapshot().await.unwrap().expect("snapshot");
     assert!(
         matches!(snapshot.slots[0].state, SlotState::Free),
         "pending group reconcile should not reserve scheduler slots"
@@ -2929,7 +2929,7 @@ async fn expired_pending_group_workload_rows_are_aborted_and_removed() {
             .is_empty(),
         "expired pending group rows should be removed"
     );
-    let snapshot = scheduler.snapshot().await.expect("snapshot");
+    let snapshot = scheduler.snapshot().await.unwrap().expect("snapshot");
     assert!(
         snapshot
             .slots
@@ -2995,7 +2995,7 @@ async fn committed_group_workload_rows_become_adoptable() {
         .expect("committed group row should start");
 
     assert_eq!(mock_cm.created.lock().await.len(), 1);
-    let snapshot = scheduler.snapshot().await.expect("snapshot");
+    let snapshot = scheduler.snapshot().await.unwrap().expect("snapshot");
     let slot = snapshot
         .slots
         .iter()
@@ -3043,7 +3043,7 @@ async fn committed_group_reconcile_reacquires_free_slots_with_group_id() {
         .expect("committed group row should repair its reservation and start");
 
     assert_eq!(mock_cm.created.lock().await.len(), 1);
-    let snapshot = scheduler.snapshot().await.expect("snapshot");
+    let snapshot = scheduler.snapshot().await.unwrap().expect("snapshot");
     let slot = snapshot
         .slots
         .iter()
@@ -3085,7 +3085,7 @@ async fn group_committed_without_admission_record_is_not_adopted() {
         mock_cm.created.lock().await.is_empty(),
         "grouped rows without a durable commit decision must not start"
     );
-    let snapshot = scheduler.snapshot().await.expect("snapshot");
+    let snapshot = scheduler.snapshot().await.unwrap().expect("snapshot");
     assert!(
         snapshot
             .slots
@@ -3233,7 +3233,7 @@ async fn expired_preparing_admission_group_aborts_member_and_releases_lease() {
         .expect("load admission group")
         .expect("admission group retained");
     assert_eq!(record.phase, WorkloadAdmissionGroupPhase::AbortDecided);
-    let snapshot = scheduler.snapshot().await.expect("snapshot");
+    let snapshot = scheduler.snapshot().await.unwrap().expect("snapshot");
     assert!(
         snapshot
             .slots
@@ -3306,7 +3306,7 @@ async fn abort_decision_removes_committed_member_and_releases_reservation() {
         manager.load_spec(task_id).await.is_err(),
         "abort decision should remove the committed member row"
     );
-    let snapshot = scheduler.snapshot().await.expect("snapshot");
+    let snapshot = scheduler.snapshot().await.unwrap().expect("snapshot");
     assert!(
         snapshot
             .slots
@@ -3392,7 +3392,7 @@ async fn reconcile_uses_latest_persisted_slot_assignment() {
 
     assert_eq!(mock_cm.created.lock().await.len(), 0);
 
-    let snapshot = scheduler.snapshot().await.expect("snapshot");
+    let snapshot = scheduler.snapshot().await.unwrap().expect("snapshot");
     let slot = snapshot
         .slots
         .iter()
@@ -4137,7 +4137,11 @@ async fn reconcile_running_task_marks_exited_when_container_exits_without_restar
     );
 
     let slot_id = *spec.slot_ids.first().expect("task slot assignment");
-    let snapshot = scheduler.snapshot().await.expect("scheduler snapshot");
+    let snapshot = scheduler
+        .snapshot()
+        .await
+        .unwrap()
+        .expect("scheduler snapshot");
     let slot = snapshot
         .slots
         .iter()
@@ -4853,6 +4857,7 @@ async fn reconcile_local_slot_reservations_releases_stale_local_slots() {
     let before = scheduler
         .snapshot()
         .await
+        .unwrap()
         .expect("snapshot before stale reserve");
     scheduler
         .reserve_slots(
@@ -4870,6 +4875,7 @@ async fn reconcile_local_slot_reservations_releases_stale_local_slots() {
     let snapshot_with_stale = scheduler
         .snapshot()
         .await
+        .unwrap()
         .expect("snapshot with stale slot");
     let local_reserved_before = snapshot_with_stale
         .slots
@@ -4894,6 +4900,7 @@ async fn reconcile_local_slot_reservations_releases_stale_local_slots() {
     let after = scheduler
         .snapshot()
         .await
+        .unwrap()
         .expect("snapshot after reconcile");
     let local_reserved_after = after
         .slots
@@ -5004,7 +5011,7 @@ async fn reconcile_local_slot_reservations_demotes_conflicting_local_task_claims
         );
     }
 
-    let snapshot = scheduler.snapshot().await.expect("snapshot");
+    let snapshot = scheduler.snapshot().await.unwrap().expect("snapshot");
     let state = snapshot
         .slots
         .iter()
@@ -5520,7 +5527,11 @@ async fn reconcile_requested_stop_removes_instance_less_stopping_task() {
         manager.load_spec(spec.id).await.is_err(),
         "instance-less stopping task should be removed by explicit stop cleanup"
     );
-    let snapshot = scheduler.snapshot().await.expect("scheduler snapshot");
+    let snapshot = scheduler
+        .snapshot()
+        .await
+        .unwrap()
+        .expect("scheduler snapshot");
     let slot = snapshot
         .slots
         .iter()
@@ -6031,7 +6042,12 @@ async fn start_tasks_batch_respects_existing_reservations() {
     let task_id = Uuid::new_v4();
     scheduler
         .reserve_slots(
-            scheduler.snapshot().await.expect("snapshot").version,
+            scheduler
+                .snapshot()
+                .await
+                .unwrap()
+                .expect("snapshot")
+                .version,
             vec![SlotReservationRequest {
                 slot_id: slot_spec.slot_id,
                 owner: manager.local_node_id,
@@ -6121,7 +6137,7 @@ async fn start_workloads_gang_insufficient_capacity_admits_zero_workloads() {
             .is_empty(),
         "failed gang admission must not persist runnable workload rows"
     );
-    let snapshot = scheduler.snapshot().await.expect("snapshot");
+    let snapshot = scheduler.snapshot().await.unwrap().expect("snapshot");
     assert!(
         snapshot
             .slots
@@ -6183,7 +6199,7 @@ async fn start_workloads_gang_runtime_failure_after_commit_cleans_local_reservat
         mock_cm.created.lock().await.is_empty(),
         "failed runtime create should not leave a created instance"
     );
-    let snapshot = scheduler.snapshot().await.expect("snapshot");
+    let snapshot = scheduler.snapshot().await.unwrap().expect("snapshot");
     assert!(
         snapshot
             .slots
@@ -6246,7 +6262,7 @@ async fn rollback_committed_gang_group_releases_local_reservation_and_rows() {
         .rollback_committed_gang_group(group_id, &HashMap::new(), &[], std::slice::from_ref(&spec))
         .await;
 
-    let snapshot = scheduler.snapshot().await.expect("snapshot");
+    let snapshot = scheduler.snapshot().await.unwrap().expect("snapshot");
     assert!(
         snapshot
             .slots
@@ -6895,7 +6911,7 @@ async fn start_tasks_batch_is_atomic_on_capacity_failure() {
     let created_after = mock_cm.created.lock().await.len();
     assert_eq!(created_before, created_after);
 
-    let snapshot = scheduler.snapshot().await.expect("snapshot");
+    let snapshot = scheduler.snapshot().await.unwrap().expect("snapshot");
     let reserved = snapshot
         .slots
         .iter()
@@ -11000,7 +11016,11 @@ async fn workload_start_retryable_includes_capacity_shortage_for_controllers() {
         )])
         .await
         .expect("init slots");
-    let snapshot = scheduler.snapshot().await.expect("scheduler snapshot");
+    let snapshot = scheduler
+        .snapshot()
+        .await
+        .unwrap()
+        .expect("scheduler snapshot");
     scheduler
         .reserve_slots(
             snapshot.version,
@@ -11066,7 +11086,11 @@ async fn workload_start_service_requeue_excludes_capacity_shortage() {
         )])
         .await
         .expect("init slots");
-    let snapshot = scheduler.snapshot().await.expect("scheduler snapshot");
+    let snapshot = scheduler
+        .snapshot()
+        .await
+        .unwrap()
+        .expect("scheduler snapshot");
     scheduler
         .reserve_slots(
             snapshot.version,
@@ -12026,6 +12050,7 @@ async fn daemon_shutdown_quiesces_tasks_and_preserves_durable_demand() {
         .scheduler
         .snapshot()
         .await
+        .unwrap()
         .expect("read scheduler after quiescence");
     let reserved = scheduler
         .slots
@@ -12482,7 +12507,11 @@ async fn replicated_mount_failure_returns_one_blocked_task_and_keeps_its_slots_f
     let blocked = manager.load_spec(task_id).await.expect("load blocked task");
     assert_eq!(blocked.state, WorkloadPhase::VolumeUnavailable);
     assert_eq!(blocked.slot_ids, vec![slot_id]);
-    let snapshot = scheduler.snapshot().await.expect("scheduler snapshot");
+    let snapshot = scheduler
+        .snapshot()
+        .await
+        .unwrap()
+        .expect("scheduler snapshot");
     let saved_slot = snapshot
         .slots
         .iter()

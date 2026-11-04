@@ -176,9 +176,13 @@ where
     }
 
     /// Deletes a value and records a monotonic tombstone so the deletion reaches peers.
+    ///
+    /// A stale tree is repaired by indexed reads so cleanup can remove unreadable registers first.
     pub async fn remove(&self, k: &C::Key) -> crate::Result<u64> {
         let _write_guard = self.write_lock.lock().await;
-        self.ensure_mst_matches_storage().await?;
+        self.recover_database().await?;
+        let mst_was_current = self.mst_matches_storage();
+
         // Delete operations are idempotent per key. Re-removing an already deleted
         // key must keep the original tombstone metadata so peers do not observe a
         // fresh delete generation every time a caller retries.
@@ -211,9 +215,11 @@ where
             }
             self.commit_store_write(w, true)?;
 
-            let mut t = self.mst.write().await;
-            t.upsert(k.clone(), &Self::deleted_entry(&tombstone));
-            self.record_indexed_changes();
+            if mst_was_current {
+                let mut t = self.mst.write().await;
+                t.upsert(k.clone(), &Self::deleted_entry(&tombstone));
+                self.record_indexed_changes();
+            }
             return Ok(tombstone.sequence);
         }
 
@@ -265,19 +271,23 @@ where
         }
         self.commit_store_write(w, true)?;
 
-        let mut t = self.mst.write().await;
-        t.upsert(k.clone(), &Self::deleted_entry(&tombstone));
-        self.record_indexed_changes();
+        // A partial tree cannot be made current by updating only the deleted key.
+        // Keep it invalid so indexed reads rebuild from the surviving durable rows.
+        if mst_was_current {
+            let mut t = self.mst.write().await;
+            t.upsert(k.clone(), &Self::deleted_entry(&tombstone));
+            self.record_indexed_changes();
+        }
         Ok(sequence)
     }
 
-    /// Purge a key locally without writing a tombstone so remote replicas can repopulate it.
+    /// Forgets a key locally without publishing a deletion, allowing peers to restore its value.
     ///
-    /// This is intended for recovery/testing scenarios where a local store is missing entries
-    /// and should accept the next sync payload, not for user-facing delete operations.
+    /// Tree reconstruction is deferred until its next indexed read. Cleanup can therefore
+    /// remove several damaged rows before attempting to decode all surviving records.
     pub async fn purge_local(&self, k: &C::Key) -> crate::Result<()> {
         let _write_guard = self.write_lock.lock().await;
-        self.ensure_mst_matches_storage().await?;
+        self.recover_database().await?;
         let w = self.begin_write()?;
         {
             let mut values = w.open_table(T::values()).map_err(into_store_error)?;
@@ -309,8 +319,6 @@ where
             let _ = tombs.remove(kb.as_slice()).map_err(into_store_error)?;
         }
         self.commit_store_write(w, true)?;
-
-        self.replace_mst_from_storage().await?;
         Ok(())
     }
 }

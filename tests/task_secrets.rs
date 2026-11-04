@@ -1744,6 +1744,7 @@ async fn check_remote_registry_auth_readiness(
         .scheduler
         .snapshot()
         .await
+        .expect("read scheduler snapshot")
         .expect("target scheduler snapshot");
     assert!(
         snapshot

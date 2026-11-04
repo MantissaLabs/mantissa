@@ -1719,7 +1719,14 @@ pub(crate) async fn wait_for_reserved_slots(
     timeout: Duration,
 ) -> bool {
     wait_until(timeout, Duration::from_millis(100), || async {
-        if let Some(snapshot) = node.node.controllers.scheduler.snapshot().await {
+        if let Some(snapshot) = node
+            .node
+            .controllers
+            .scheduler
+            .snapshot()
+            .await
+            .expect("read scheduler snapshot")
+        {
             let reserved = snapshot
                 .slots
                 .iter()
@@ -1904,6 +1911,7 @@ pub(crate) async fn reserve_all_scheduler_slots(node: &TestNode, owner: Uuid) {
         .scheduler
         .snapshot()
         .await
+        .expect("read scheduler snapshot")
         .expect("scheduler snapshot should be present");
     let intents: Vec<SlotReservationRequest> = snapshot
         .slots

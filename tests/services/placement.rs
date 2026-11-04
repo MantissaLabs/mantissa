@@ -183,6 +183,7 @@ local_test!(
                     .scheduler
                     .snapshot()
                     .await
+                    .expect("read scheduler snapshot")
                     .expect("scheduler snapshot should exist");
 
                 let reserved_slots = snapshot

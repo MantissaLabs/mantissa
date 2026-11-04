@@ -49,10 +49,14 @@ async fn failed_cleanup_rebuild_blocks_stale_roots_and_recovers() {
             _ => unreachable!(),
         };
 
-        assert!(
-            result.is_err(),
-            "{operation} must report the failed rebuild"
-        );
+        if operation == "purge" {
+            assert!(result.is_ok(), "local purge must defer tree reconstruction");
+        } else {
+            assert!(
+                result.is_err(),
+                "{operation} must report the failed rebuild"
+            );
+        }
         assert!(store.change_clock() > clock_before);
         assert!(!store.exists(&key(1)).unwrap());
         assert!(!store.has_tombstone(&key(1)).unwrap());

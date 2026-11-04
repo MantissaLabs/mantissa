@@ -31,7 +31,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 /// Overrides applied to the shared bootstrap pipeline.
 ///
@@ -252,7 +252,7 @@ async fn finish_boot(server: &Server, components: &RuntimeComponents) -> Bootstr
     }
 
     match components.controllers.scheduler.snapshot().await {
-        Some(snapshot) => {
+        Ok(Some(snapshot)) => {
             info!(
                 target: "scheduler",
                 slots = snapshot.slots.len(),
@@ -260,8 +260,11 @@ async fn finish_boot(server: &Server, components: &RuntimeComponents) -> Bootstr
                 "scheduler initialised"
             );
         }
-        None => {
+        Ok(None) => {
             info!(target: "scheduler", "scheduler has no slots configured");
+        }
+        Err(error) => {
+            warn!(target: "scheduler", %error, "scheduler initial state is temporarily unavailable");
         }
     }
     Ok(())

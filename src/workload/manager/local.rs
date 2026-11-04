@@ -499,7 +499,7 @@ impl WorkloadManager {
             .core
             .scheduler
             .snapshot()
-            .await
+            .await?
             .ok_or_else(|| anyhow!("scheduler snapshot unavailable while validating GPUs"))?;
         let known: HashSet<&str> = snapshot
             .gpu_devices

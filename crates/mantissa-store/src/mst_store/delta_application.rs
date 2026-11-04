@@ -175,17 +175,24 @@ where
         Ok(())
     }
 
-    /// Apply one streamed delta chunk and update the in-memory MST incrementally.
-    /// This avoids a full rebuild at the end of the stream when chunks are small.
+    /// Commits a delta and updates a complete tree incrementally, deferring repair of a stale tree.
+    ///
+    /// Incoming deletions must be able to remove damaged rows that would block a full rebuild.
+    /// Indexed reads reconstruct a stale tree after these durable repairs have committed.
     pub async fn apply_delta_chunk_update_mst(
         &self,
         regs: Registers<C::Key, C::Reg>,
         tombs: Tombstones<C::Key>,
     ) -> io::Result<()> {
         let _write_guard = self.write_lock.lock().await;
-        self.ensure_mst_matches_storage().await?;
+        self.recover_database().await?;
+        let mst_was_current = self.mst_matches_storage();
 
         let ((merged_regs, merged_tombs), _) = self.merge_and_commit_delta(regs, tombs)?;
+
+        if !mst_was_current {
+            return Ok(());
+        }
 
         // Tombstones must win if a chunk contains both a register and a deletion for one key.
         {

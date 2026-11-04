@@ -144,9 +144,9 @@ async fn delta_apply_session_commit_rebuilds_once() {
     assert_eq!(src.root_hex().await.unwrap(), dst.root_hex().await.unwrap());
 }
 
-/// An empty MST over populated Redb state should rebuild before duplicate chunks arrive.
+/// Duplicate chunks must preserve every durable row when the destination tree needs rebuilding.
 #[tokio::test]
-async fn apply_delta_chunk_update_mst_rebuilds_before_multiple_duplicate_chunks() {
+async fn duplicate_delta_chunks_preserve_rows_in_a_stale_tree() {
     let (_dir, db) = temp_db();
     let src: CrdtMstStore<Adapter, XXHash128, TestTables> =
         CrdtMstStore::open(db.clone(), actor(1)).unwrap();

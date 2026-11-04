@@ -1403,7 +1403,7 @@ impl WorkloadManager {
             .core
             .scheduler
             .snapshot()
-            .await
+            .await?
             .ok_or(SchedulingError::SnapshotMissing)?;
 
         let local_version = snapshot.version;

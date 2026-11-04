@@ -110,9 +110,12 @@ async fn make_scheduler_with_database(
     Scheduler::new(scheduler_store, registry, actor).expect("scheduler init")
 }
 
-/// An update admitted before a fault must not overwrite reservations recovered afterward.
-#[tokio::test]
-async fn in_flight_update_cannot_overwrite_recovered_reservations() {
+/// Builds a scheduler on a shared database that can fail one commit on demand.
+async fn scheduler_with_commit_faults() -> (
+    Scheduler,
+    Arc<mantissa_store::database::Database>,
+    Arc<std::sync::atomic::AtomicBool>,
+) {
     use redb::{StorageBackend, backends::InMemoryBackend};
     use std::io;
     use std::sync::atomic::AtomicBool;
@@ -124,17 +127,17 @@ async fn in_flight_update_cannot_overwrite_recovered_reservations() {
     }
 
     impl StorageBackend for CommitFailureBackend {
-        /// Preserves the same fixture bytes across recovery attempts.
+        /// Reports the shared database size when Redb reopens after a failed commit.
         fn len(&self) -> io::Result<u64> {
             self.bytes.len()
         }
 
-        /// Allows Redb to resolve the complete outcome of the uncertain commit.
+        /// Lets Redb inspect persisted bytes to resolve a failed commit during recovery.
         fn read(&self, offset: u64, out: &mut [u8]) -> io::Result<()> {
             self.bytes.read(offset, out)
         }
 
-        /// Allows ordinary scheduler table creation during setup.
+        /// Lets Redb grow the same backing database during setup and recovery.
         fn set_len(&self, len: u64) -> io::Result<()> {
             self.bytes.set_len(len)
         }
@@ -169,8 +172,16 @@ async fn in_flight_update_cannot_overwrite_recovered_reservations() {
         )
         .unwrap(),
     );
-    let actor = Uuid::new_v4();
-    let scheduler = make_scheduler_with_database(database.clone(), actor).await;
+    let scheduler = make_scheduler_with_database(database.clone(), Uuid::new_v4()).await;
+
+    (scheduler, database, fail_sync)
+}
+
+/// An update admitted before a fault must not overwrite reservations recovered afterward.
+#[tokio::test]
+async fn in_flight_update_cannot_overwrite_recovered_reservations() {
+    let (scheduler, database, fail_sync) = scheduler_with_commit_faults().await;
+    let actor = scheduler.store_key.to_uuid();
     let original = scheduler
         .init_slots([SlotSpec {
             slot_id: 1,
@@ -205,7 +216,67 @@ async fn in_flight_update_cannot_overwrite_recovered_reservations() {
         .unwrap();
     assert_eq!(durable.as_slice().last(), Some(&committed));
     drop(pending_update_guard);
-    assert_eq!(scheduler.snapshot().await, Some(committed));
+    assert_eq!(scheduler.snapshot().await.unwrap(), Some(committed));
+}
+
+/// Unavailable reservations must fail summary RPCs and remain readable after recovery.
+#[tokio::test]
+async fn scheduler_summary_preserves_recovery_errors_and_reservations() {
+    use mantissa_protocol::scheduling::scheduler as scheduler_rpc;
+    use std::rc::Rc;
+
+    let (scheduler, database, fail_sync) = scheduler_with_commit_faults().await;
+    let scheduler = Rc::new(scheduler);
+    let actor = scheduler.store_key.to_uuid();
+    let initial = scheduler
+        .init_slots([SlotSpec::new(1, SlotCapacity::new(1_000, 1024, 0))])
+        .await
+        .unwrap();
+    let reserved = scheduler
+        .reserve_slots(
+            initial.version,
+            vec![SlotReservationRequest {
+                slot_id: 1,
+                owner: actor,
+                task_id: None,
+                group_id: None,
+            }],
+        )
+        .await
+        .unwrap();
+    let service = crate::scheduler::service::SchedulerService::new(
+        scheduler.clone(),
+        actor,
+        "node-a".to_string(),
+        None,
+    );
+    let client: scheduler_rpc::Client = capnp_rpc::new_client(service);
+
+    // Keep recovery pending after the fault so this read cannot hide the missing error.
+    let active_reader = database.begin_read().unwrap();
+    fail_sync.store(true, Ordering::Release);
+    assert!(
+        scheduler
+            .store
+            .upsert(&scheduler.store_key, reserved.clone())
+            .await
+            .is_err()
+    );
+
+    let mut request = client.summary_request();
+    request.get().init_request().set_include_details(true);
+    assert!(request.send().promise.await.is_err());
+    assert!(scheduler.snapshot().await.is_err());
+
+    drop(active_reader);
+    database.recover().await.unwrap();
+
+    let mut request = client.summary_request();
+    request.get().init_request().set_include_details(true);
+    let response = request.send().promise.await.unwrap();
+    let summary = response.get().unwrap().get_summary().unwrap();
+    assert_eq!(summary.get_reserved_slots(), 1);
+    assert_eq!(summary.get_version(), reserved.version);
 }
 
 /// Builds one scheduler snapshot that exercises free, leased, and reserved resources.
@@ -522,7 +593,7 @@ async fn init_slots_sets_free_state() {
     assert_eq!(snapshot.slots[0].capacity.cpu_millis, 500);
     assert_eq!(snapshot.slots[0].capacity.memory_bytes, 512 * 1024 * 1024);
 
-    let Some(current) = scheduler.snapshot().await else {
+    let Some(current) = scheduler.snapshot().await.unwrap() else {
         panic!("missing snapshot");
     };
     assert_eq!(current.version, 0);
@@ -620,7 +691,7 @@ async fn reserve_slots_conflict_returns_error() {
         other => panic!("unexpected error: {other:?}"),
     }
 
-    let current = scheduler.snapshot().await.unwrap();
+    let current = scheduler.snapshot().await.unwrap().unwrap();
     assert_eq!(current.version, 1);
     assert!(matches!(current.slots[0].state, SlotState::Reserved(_)));
 }
@@ -754,7 +825,7 @@ async fn prepare_task_leases_prepares_exact_bindings() {
     assert_eq!(prepared.leases[1].task_id, task_b);
     assert_eq!(prepared.leases[1].slot_ids, vec![2]);
 
-    let snapshot = scheduler.snapshot().await.unwrap();
+    let snapshot = scheduler.snapshot().await.unwrap().unwrap();
     assert_eq!(snapshot.version, 1);
     assert!(
         snapshot
@@ -804,7 +875,7 @@ async fn prepare_task_leases_is_atomic_on_failure() {
         other => panic!("unexpected error: {other:?}"),
     }
 
-    let snapshot = scheduler.snapshot().await.unwrap();
+    let snapshot = scheduler.snapshot().await.unwrap().unwrap();
     assert_eq!(snapshot.version, 0);
     assert!(
         snapshot
@@ -868,7 +939,7 @@ async fn prepare_task_leases_returns_gpu_bindings() {
         vec!["gpu-a".to_string(), "gpu-b".to_string()]
     );
 
-    let snapshot = scheduler.snapshot().await.unwrap();
+    let snapshot = scheduler.snapshot().await.unwrap().unwrap();
     assert!(
         snapshot
             .gpu_devices
@@ -906,7 +977,7 @@ async fn prepare_task_leases_rejects_missing_resource_request() {
         matches!(err, SchedulerError::InsufficientResources { .. }),
         "unexpected error: {err:?}"
     );
-    let snapshot = scheduler.snapshot().await.unwrap();
+    let snapshot = scheduler.snapshot().await.unwrap().unwrap();
     assert!(
         snapshot
             .slots
@@ -1083,7 +1154,7 @@ async fn prepare_task_lease_group_consumes_capacity() {
         .await
         .unwrap();
 
-    let snapshot = scheduler.snapshot().await.unwrap();
+    let snapshot = scheduler.snapshot().await.unwrap().unwrap();
     assert_eq!(snapshot.version, 1);
     assert!(snapshot.slots.iter().all(|slot| matches!(
         &slot.state,
@@ -1539,7 +1610,7 @@ async fn commit_task_lease_group_rejects_partial_group() {
         other => panic!("unexpected error: {other:?}"),
     }
 
-    let snapshot = scheduler.snapshot().await.unwrap();
+    let snapshot = scheduler.snapshot().await.unwrap().unwrap();
     assert_eq!(snapshot.version, 1);
     assert!(snapshot.slots.iter().all(|slot| matches!(
         &slot.state,
@@ -1595,7 +1666,7 @@ async fn reap_expired_leases_releases_prepared_group() {
         .collect::<std::collections::BTreeSet<_>>();
     assert_eq!(expired, expected);
 
-    let snapshot = scheduler.snapshot().await.unwrap();
+    let snapshot = scheduler.snapshot().await.unwrap().unwrap();
     assert_eq!(snapshot.version, 2);
     assert!(
         snapshot
@@ -1641,7 +1712,7 @@ async fn reap_expired_leases_keeps_committed_group_reservations() {
     let expired = scheduler.reap_expired_leases().await.unwrap();
     assert!(expired.is_empty());
 
-    let snapshot = scheduler.snapshot().await.unwrap();
+    let snapshot = scheduler.snapshot().await.unwrap().unwrap();
     assert_eq!(snapshot.version, 2);
     assert!(matches!(
         &snapshot.slots[0].state,
@@ -1686,7 +1757,7 @@ async fn reap_expired_leases_releases_stale_capacity() {
     let expired = scheduler.reap_expired_leases().await.unwrap();
     assert_eq!(expired, vec![lease.lease_id]);
 
-    let snapshot = scheduler.snapshot().await.unwrap();
+    let snapshot = scheduler.snapshot().await.unwrap().unwrap();
     assert_eq!(snapshot.version, 2);
     assert!(
         snapshot

@@ -406,7 +406,7 @@ impl WorkloadManager {
         const MAX_ATTEMPTS: usize = 10;
 
         for _ in 0..MAX_ATTEMPTS {
-            let snapshot = match self.core.scheduler.snapshot().await {
+            let snapshot = match self.core.scheduler.snapshot().await? {
                 Some(s) => s,
                 None => return Err(anyhow::anyhow!("scheduler snapshot unavailable")),
             };
@@ -534,12 +534,16 @@ impl WorkloadManager {
 
         for _ in 0..MAX_ATTEMPTS {
             let expected_version = match self.core.scheduler.snapshot().await {
-                Some(snapshot) => snapshot.version,
-                None => {
+                Ok(Some(snapshot)) => snapshot.version,
+                Ok(None) => {
                     warn!(
                         target: "task",
-                        "failed to release local resources; scheduler snapshot unavailable"
+                        "local resource release waits for scheduler initialization"
                     );
+                    return;
+                }
+                Err(error) => {
+                    warn!(target: "task", %error, "local resource release waits for readable scheduler reservations");
                     return;
                 }
             };

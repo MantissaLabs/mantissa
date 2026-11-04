@@ -232,7 +232,7 @@ async fn verify_reservations_after_commit_failure(
     let scheduler = &node.controllers.scheduler;
     let before = scheduler
         .snapshot()
-        .await
+        .await?
         .ok_or_else(|| anyhow::anyhow!("scheduler is not initialized"))?;
     let slot_id = before
         .slots
@@ -279,7 +279,7 @@ async fn verify_reservations_after_commit_failure(
     );
     let recovered = scheduler
         .snapshot()
-        .await
+        .await?
         .ok_or_else(|| anyhow::anyhow!("scheduler did not recover"))?;
     anyhow::ensure!(
         recovered == durable,

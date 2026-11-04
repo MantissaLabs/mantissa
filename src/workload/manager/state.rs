@@ -745,7 +745,7 @@ impl WorkloadManager {
             .core
             .scheduler
             .snapshot()
-            .await
+            .await?
             .ok_or_else(|| anyhow!("scheduler snapshot unavailable"))?;
 
         let mut fully_committed = true;
@@ -898,7 +898,7 @@ impl WorkloadManager {
                 .core
                 .scheduler
                 .snapshot()
-                .await
+                .await?
                 .ok_or_else(|| anyhow!("scheduler snapshot unavailable"))?;
 
             let mut requests = Vec::new();
@@ -1857,8 +1857,12 @@ impl WorkloadManager {
 
         for _ in 0..MAX_ATTEMPTS {
             let snapshot = match self.core.scheduler.snapshot().await {
-                Some(snapshot) => snapshot,
-                None => return,
+                Ok(Some(snapshot)) => snapshot,
+                Ok(None) => return,
+                Err(error) => {
+                    warn!(target: "task", %error, "orphaned slot cleanup waits for readable scheduler reservations");
+                    return;
+                }
             };
 
             let reserved: Vec<SlotId> = snapshot
@@ -4277,7 +4281,7 @@ impl WorkloadManager {
 
         let mut attempt = 0usize;
         loop {
-            let snapshot = match self.core.scheduler.snapshot().await {
+            let snapshot = match self.core.scheduler.snapshot().await? {
                 Some(snapshot) => snapshot,
                 None => return Ok(()),
             };

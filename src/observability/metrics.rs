@@ -522,10 +522,12 @@ impl MetricsSampler {
 
     /// Samples cheap gauges from in-memory runtime state.
     async fn sample_runtime(&self) {
-        if let Some(snapshot) = self.inputs.scheduler.snapshot().await {
-            record_scheduler_snapshot(&snapshot);
-        } else {
-            record_scheduler_empty();
+        match self.inputs.scheduler.snapshot().await {
+            Ok(Some(snapshot)) => record_scheduler_snapshot(&snapshot),
+            Ok(None) => record_scheduler_empty(),
+            Err(error) => {
+                warn!(target: "metrics", %error, "scheduler metrics wait for readable reservations");
+            }
         }
 
         record_nodeport_status(self.inputs.nodeport.status().await);

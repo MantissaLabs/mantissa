@@ -272,7 +272,7 @@ impl Scheduler {
         node: &crate::node::Node,
         runtime_config: crate::config::RuntimeSchedulerConfig,
     ) -> Result<SchedulerSnapshot, SchedulerError> {
-        if let Some(snapshot) = self.snapshot().await {
+        if let Some(snapshot) = self.snapshot().await? {
             if snapshot.gpu_devices.is_empty() {
                 let gpu_specs = Self::derive_gpu_specs(node);
                 if !gpu_specs.is_empty()

@@ -55,6 +55,7 @@ async fn reserve_free_scheduler_slots(node: &TestNode, owner: Uuid) -> usize {
         .scheduler
         .snapshot()
         .await
+        .expect("read scheduler snapshot")
         .expect("scheduler snapshot should exist");
     let intents = snapshot
         .slots
@@ -197,7 +198,14 @@ async fn wait_for_service_detail_containing(
 async fn group_slot_reservations(cluster: &[TestNode]) -> Vec<(Uuid, u64, Uuid)> {
     let mut reservations = Vec::new();
     for node in cluster {
-        let Some(snapshot) = node.node.controllers.scheduler.snapshot().await else {
+        let Some(snapshot) = node
+            .node
+            .controllers
+            .scheduler
+            .snapshot()
+            .await
+            .expect("read scheduler snapshot")
+        else {
             continue;
         };
         for slot in &snapshot.slots {
@@ -241,7 +249,14 @@ async fn wait_for_gang_reservations_on_assigned_nodes(
         let mut reservations_match = true;
         let mut observed = Vec::new();
         for node in cluster {
-            let Some(snapshot) = node.node.controllers.scheduler.snapshot().await else {
+            let Some(snapshot) = node
+                .node
+                .controllers
+                .scheduler
+                .snapshot()
+                .await
+                .expect("read scheduler snapshot")
+            else {
                 reservations_match = false;
                 observed.push(format!("node {} snapshot unavailable", node.id()));
                 break;
@@ -580,7 +595,14 @@ async fn prepare_crash_scenario_group_member(
 
 /// Returns true once no scheduler slot on the node references the admission group.
 async fn scheduler_group_released(node: &TestNode, group_id: Uuid) -> bool {
-    let Some(snapshot) = node.node.controllers.scheduler.snapshot().await else {
+    let Some(snapshot) = node
+        .node
+        .controllers
+        .scheduler
+        .snapshot()
+        .await
+        .expect("read scheduler snapshot")
+    else {
         return false;
     };
 
@@ -593,7 +615,14 @@ async fn scheduler_group_released(node: &TestNode, group_id: Uuid) -> bool {
 
 /// Returns true once one scheduler slot carries the expected committed group reservation.
 async fn scheduler_group_reserved_for_task(node: &TestNode, group_id: Uuid, task_id: Uuid) -> bool {
-    let Some(snapshot) = node.node.controllers.scheduler.snapshot().await else {
+    let Some(snapshot) = node
+        .node
+        .controllers
+        .scheduler
+        .snapshot()
+        .await
+        .expect("read scheduler snapshot")
+    else {
         return false;
     };
 
@@ -1554,6 +1583,7 @@ local_test!(
             .scheduler
             .snapshot()
             .await
+            .expect("read scheduler snapshot")
             .expect("remote scheduler snapshot should exist")
             .slots
             .len();
@@ -1612,6 +1642,7 @@ local_test!(
             .scheduler
             .snapshot()
             .await
+            .expect("read scheduler snapshot")
             .expect("remote scheduler snapshot should exist");
         assert!(
             remote_snapshot.slots.iter().all(|slot| {

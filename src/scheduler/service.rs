@@ -93,30 +93,36 @@ impl SchedulerService {
         }
     }
 
-    /// Returns the current digest for structured prepare rejections.
-    async fn current_prepare_rejection_digest(&self) -> SchedulerDigestValue {
-        match self.scheduler.snapshot().await {
+    /// Builds rejection feedback only when the scheduler can establish its current reservations.
+    async fn current_prepare_rejection_digest(&self) -> Result<SchedulerDigestValue, capnp::Error> {
+        let snapshot = self
+            .scheduler
+            .snapshot()
+            .await
+            .map_err(|error| capnp::Error::failed(error.to_string()))?;
+
+        Ok(match snapshot {
             Some(snapshot) => SchedulerDigestValue::from_snapshot(self.node_id, &snapshot),
             None => self.empty_prepare_rejection_digest(),
-        }
+        })
     }
 
-    /// Realizes all required local networks before allowing target-side lease preparation.
-    async fn ensure_network_admission(
+    /// Returns a rejection digest when required networks cannot be realized before lease preparation.
+    async fn network_admission_rejection(
         &self,
         networks: &[Uuid],
-    ) -> Result<(), SchedulerDigestValue> {
+    ) -> Result<Option<SchedulerDigestValue>, capnp::Error> {
         const NETWORK_ADMISSION_TIMEOUT: Duration = Duration::from_secs(65);
 
         let Some(controller) = &self.network_controller else {
-            return Ok(());
+            return Ok(None);
         };
 
         let mut network_ids = networks.to_vec();
         network_ids.sort_unstable();
         network_ids.dedup();
         if network_ids.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
 
         match timeout(
@@ -125,34 +131,34 @@ impl SchedulerService {
         )
         .await
         {
-            Ok(Ok(())) => Ok(()),
+            Ok(Ok(())) => Ok(None),
             Ok(Err(err)) => {
                 warn!(
                     target: "scheduler",
                     "network admission failed before lease prepare: {err:#}"
                 );
-                Err(self.current_prepare_rejection_digest().await)
+                Ok(Some(self.current_prepare_rejection_digest().await?))
             }
             Err(_) => {
                 warn!(
                     target: "scheduler",
                     "network admission timed out before lease prepare"
                 );
-                Err(self.current_prepare_rejection_digest().await)
+                Ok(Some(self.current_prepare_rejection_digest().await?))
             }
         }
     }
 
-    /// Verifies dependency backends are visible through target-local discovery before prepare.
-    async fn ensure_dependency_admission(
+    /// Returns a rejection digest when dependency backends remain unavailable before lease preparation.
+    async fn dependency_admission_rejection(
         &self,
         requirements: &[NetworkServiceDependencyRequirement],
-    ) -> Result<(), SchedulerDigestValue> {
+    ) -> Result<Option<SchedulerDigestValue>, capnp::Error> {
         const DEPENDENCY_ADMISSION_TIMEOUT: Duration = Duration::from_secs(30);
         const DEPENDENCY_ADMISSION_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
         if requirements.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
 
         let Some(controller) = &self.network_controller else {
@@ -160,7 +166,7 @@ impl SchedulerService {
                 target: "scheduler",
                 "dependency admission failed before lease prepare: network controller unavailable"
             );
-            return Err(self.current_prepare_rejection_digest().await);
+            return Ok(Some(self.current_prepare_rejection_digest().await?));
         };
 
         let mut seen = HashSet::new();
@@ -177,7 +183,7 @@ impl SchedulerService {
                 .service_dependencies_ready(&unique_requirements)
                 .await
             {
-                Ok(true) => return Ok(()),
+                Ok(true) => return Ok(None),
                 Ok(false) if Instant::now() < deadline => {
                     sleep(DEPENDENCY_ADMISSION_POLL_INTERVAL).await;
                 }
@@ -186,14 +192,14 @@ impl SchedulerService {
                         target: "scheduler",
                         "dependency admission failed before lease prepare: service discovery has no routable dependency backends"
                     );
-                    return Err(self.current_prepare_rejection_digest().await);
+                    return Ok(Some(self.current_prepare_rejection_digest().await?));
                 }
                 Err(err) => {
                     warn!(
                         target: "scheduler",
                         "dependency admission failed before lease prepare: {err}"
                     );
-                    return Err(self.current_prepare_rejection_digest().await);
+                    return Ok(Some(self.current_prepare_rejection_digest().await?));
                 }
             }
         }
@@ -285,6 +291,7 @@ impl SchedulerService {
 }
 
 impl scheduler::Server for SchedulerService {
+    /// Reports reservation counts only when the scheduler can read its recovered state.
     async fn summary(
         self: Rc<Self>,
         params: scheduler::SummaryParams,
@@ -311,7 +318,11 @@ impl scheduler::Server for SchedulerService {
                 .fetch_remote_summary(peer_id, include_details)
                 .await?
         } else {
-            let snapshot = self.scheduler.snapshot().await;
+            let snapshot = self
+                .scheduler
+                .snapshot()
+                .await
+                .map_err(|error| capnp::Error::failed(error.to_string()))?;
             SchedulerSummary::from_snapshot(
                 node_id,
                 &self.node_name,
@@ -353,7 +364,7 @@ impl scheduler::Server for SchedulerService {
         }
 
         let mut response = results.get().init_response();
-        if let Err(digest) = self.ensure_network_admission(&required_networks).await {
+        if let Some(digest) = self.network_admission_rejection(&required_networks).await? {
             Self::write_prepare_rejection(
                 scheduling::PrepareLeasesRejectionReason::NetworkUnavailable,
                 &digest,
@@ -361,9 +372,9 @@ impl scheduler::Server for SchedulerService {
             );
             return Ok(());
         }
-        if let Err(digest) = self
-            .ensure_dependency_admission(&dependency_requirements)
-            .await
+        if let Some(digest) = self
+            .dependency_admission_rejection(&dependency_requirements)
+            .await?
         {
             Self::write_prepare_rejection(
                 scheduling::PrepareLeasesRejectionReason::NetworkUnavailable,
@@ -444,7 +455,7 @@ impl scheduler::Server for SchedulerService {
         }
 
         let mut response = results.get().init_response();
-        if let Err(digest) = self.ensure_network_admission(&required_networks).await {
+        if let Some(digest) = self.network_admission_rejection(&required_networks).await? {
             Self::write_prepare_rejection(
                 scheduling::PrepareLeasesRejectionReason::NetworkUnavailable,
                 &digest,
@@ -452,9 +463,9 @@ impl scheduler::Server for SchedulerService {
             );
             return Ok(());
         }
-        if let Err(digest) = self
-            .ensure_dependency_admission(&dependency_requirements)
-            .await
+        if let Some(digest) = self
+            .dependency_admission_rejection(&dependency_requirements)
+            .await?
         {
             Self::write_prepare_rejection(
                 scheduling::PrepareLeasesRejectionReason::NetworkUnavailable,
@@ -751,7 +762,7 @@ mod tests {
         }
         commit.send().promise.await.expect("call commitLeaseGroup");
 
-        let snapshot = scheduler.snapshot().await.expect("snapshot");
+        let snapshot = scheduler.snapshot().await.unwrap().expect("snapshot");
         match &snapshot.slots[0].state {
             SlotState::Reserved(reservation) => {
                 assert_eq!(reservation.task_id, Some(task_id));
