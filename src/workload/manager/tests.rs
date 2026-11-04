@@ -8265,6 +8265,390 @@ async fn retiring_unavailable_service_workload_removes_remote_attachments() {
     }
 }
 
+/// Keeps service cleanup tests on temporary stores and the mock runtime without starting a node.
+struct RetiredServiceAttachmentFixture {
+    manager: WorkloadManager,
+    controller: crate::services::ServiceController,
+    attachment_store: crate::store::replicated::networks::NetworkAttachmentStore,
+    task: WorkloadSpec,
+    service: ServiceSpecValue,
+    attachment: NetworkAttachmentValue,
+    forwarding_events: mpsc::UnboundedReceiver<ForwardingEvent>,
+    _directory: tempfile::TempDir,
+}
+
+impl RetiredServiceAttachmentFixture {
+    /// Shares the workload manager's dependencies with an unstarted service controller.
+    async fn new(state: WorkloadPhase) -> Self {
+        use crate::network::controller::{NetworkController, NetworkControllerInit};
+        use crate::services::ServiceReconcileTrigger;
+        use crate::services::{
+            ServiceController, ServiceControllerConfig, ServiceControllerTiming,
+        };
+        use crate::workload::network_prerequisites::WorkloadNetworkPrerequisites;
+
+        let (event_tx, forwarding_events) = mpsc::unbounded_channel();
+        let (mut manager, _, _, _) = setup_manager_with_forwarding(Some(event_tx), None).await;
+        let (database, directory) = temp_db("retired-service-attachments");
+        let node_id = manager.local_node_id;
+        let attachment_store = open_network_attachment_store(database.clone(), node_id).unwrap();
+        let network_registry = NetworkRegistry::new(
+            open_network_spec_store(database.clone(), node_id).unwrap(),
+            open_network_peer_store(database.clone(), node_id).unwrap(),
+            attachment_store.clone(),
+        );
+        manager.networking.network_registry = network_registry.clone();
+        let ingress_pools = crate::ingress::registry::IngressPoolRegistry::new(
+            crate::store::replicated::ingress::open_ingress_pool_store(database, node_id).unwrap(),
+        );
+        let network_controller = NetworkController::new(NetworkControllerInit {
+            registry: network_registry.clone(),
+            cluster_registry: manager.core.registry.clone(),
+            ingress_pools,
+            workload_store: manager.core.store.clone(),
+            service_registry: manager.core.service_registry.clone(),
+            node_id,
+            node_name: manager.local_node_name.clone(),
+            gossip_tx: manager.core.tx.clone(),
+            forwarding_events: None,
+            attachment_sync_notify: None,
+            network_demand_sync_notify: None,
+            reconcile_drift_interval: None,
+            attachment_refresh_interval: None,
+        })
+        .unwrap();
+        let controller = ServiceController::new(ServiceControllerConfig {
+            registry: manager.core.service_registry.clone(),
+            workload_manager: manager.clone(),
+            cluster_registry: manager.core.registry.clone(),
+            network_registry: network_registry.clone(),
+            network_controller: None,
+            network_prerequisites: WorkloadNetworkPrerequisites::new(
+                network_registry,
+                network_controller,
+                manager.core.registry.clone(),
+                manager.core.tx.clone(),
+            ),
+            volume_registry: manager.volumes.volume_registry.clone(),
+            gossip_tx: manager.core.tx.clone(),
+            gossip_rx: manager.core.rx.clone(),
+            local_node_id: node_id,
+            health_monitor: manager.core.registry.health_monitor(),
+            reconcile_trigger: ServiceReconcileTrigger::new(),
+            timing: ServiceControllerTiming::production()
+                .with_cleanup_min_age(ChronoDuration::zero()),
+        });
+
+        let network_id = Uuid::new_v4();
+        let mut task = test_task_spec(&manager, "retired-service-task");
+        task.state = state;
+        task.node_id = Uuid::new_v4();
+        task.networks = vec![network_id];
+        task.owner = Some(WorkloadOwner::ServiceReplica(WorkloadServiceMetadata::new(
+            "svc", "backend", 1,
+        )));
+        manager.persist_spec(&task).await.unwrap();
+        let service = ServiceSpecValue::new(
+            Uuid::new_v4(),
+            "svc",
+            "svc",
+            vec![networked_service_template("backend", network_id)],
+            vec![Uuid::new_v4()],
+        );
+        let attachment = NetworkAttachmentValue::new(NetworkAttachmentDraft {
+            id: crate::network::types::compute_network_attachment_id(task.id, network_id),
+            task_id: task.id,
+            node_id: task.node_id,
+            instance_id: "retired-instance".to_string(),
+            network_id,
+            task_updated_at: Some(task.updated_at.clone()),
+            requested_ip: None,
+            assigned_ip: Some("10.77.0.2".to_string()),
+            mac: Some("02:11:22:33:44:55".to_string()),
+            state: NetworkAttachmentState::Ready,
+            error: None,
+            traffic_published: true,
+            service_name: Some("svc".to_string()),
+            template_name: Some("backend".to_string()),
+        });
+        manager
+            .networking
+            .network_registry
+            .upsert_attachment(attachment)
+            .await
+            .unwrap();
+        let attachment = manager
+            .networking
+            .network_registry
+            .list_attachments_for_task(task.id)
+            .unwrap()
+            .remove(0);
+
+        Self {
+            manager,
+            controller,
+            attachment_store,
+            task,
+            service,
+            attachment,
+            forwarding_events,
+            _directory: directory,
+        }
+    }
+
+    /// Runs one ordinary cleanup pass while the original runtime owner remains down.
+    async fn reconcile(&self) {
+        self.controller
+            .reconcile_extra_tasks_from_store(
+                &self.service,
+                &[self.manager.local_node_id],
+                &HashMap::from([(self.task.node_id, mantissa_health::Status::Down)]),
+            )
+            .await
+            .unwrap();
+    }
+
+    /// Checks that attachment withdrawal wakes discovery and remote forwarding reconciliation.
+    fn expect_forwarding_refresh(&mut self) {
+        assert!(matches!(
+            self.forwarding_events.try_recv().unwrap(),
+            ForwardingEvent::TrafficPublicationChanged { network_id } if network_id == self.attachment.network_id
+        ));
+    }
+}
+
+/// Replayed attachment deltas must be removed again after workload retirement has converged.
+#[tokio::test]
+async fn retired_service_attachment_replayed_by_sync_is_cleaned_again() {
+    let mut fixture = RetiredServiceAttachmentFixture::new(WorkloadPhase::Running).await;
+    let key = UuidKey::from(fixture.attachment.id);
+    let delayed = fixture.attachment_store.get_reg(&key).unwrap().unwrap();
+    let mut replacement = fixture.task.clone();
+    replacement.id = fixture.service.replica_ids[0];
+    replacement.node_id = fixture.manager.local_node_id;
+    fixture.manager.persist_spec(&replacement).await.unwrap();
+    let mut current_attachment = fixture.attachment.clone();
+    current_attachment.id = crate::network::types::compute_network_attachment_id(
+        replacement.id,
+        current_attachment.network_id,
+    );
+    current_attachment.task_id = replacement.id;
+    current_attachment.node_id = replacement.node_id;
+    current_attachment.instance_id = "replacement-instance".to_string();
+    current_attachment.assigned_ip = Some("10.77.0.3".to_string());
+    current_attachment.mac = Some("02:22:33:44:55:66".to_string());
+    fixture
+        .manager
+        .networking
+        .network_registry
+        .upsert_attachment(current_attachment.clone())
+        .await
+        .unwrap();
+    let current_attachment = fixture
+        .manager
+        .networking
+        .network_registry
+        .list_attachments_for_task(replacement.id)
+        .unwrap()
+        .remove(0);
+
+    fixture.reconcile().await;
+    fixture.expect_forwarding_refresh();
+    let retired = fixture
+        .manager
+        .inspect_workload(fixture.task.id)
+        .await
+        .unwrap();
+    assert_eq!(retired.state, WorkloadPhase::Stopped);
+    let workload_clock = fixture.manager.core.store.change_clock();
+
+    for _ in 0..3 {
+        fixture
+            .attachment_store
+            .apply_delta_chunk_update_mst(vec![(key, delayed.clone())], Vec::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            fixture
+                .manager
+                .networking
+                .network_registry
+                .list_attachments(None)
+                .unwrap()
+                .len(),
+            2
+        );
+
+        fixture.reconcile().await;
+
+        assert_eq!(
+            fixture
+                .manager
+                .networking
+                .network_registry
+                .list_attachments(None)
+                .unwrap(),
+            vec![current_attachment.clone()]
+        );
+        assert_eq!(fixture.manager.core.store.change_clock(), workload_clock);
+        fixture.expect_forwarding_refresh();
+    }
+
+    fixture.reconcile().await;
+    assert!(fixture.forwarding_events.try_recv().is_err());
+}
+
+/// Terminal state may arrive before attachment cleanup or survive a cancelled retirement pass.
+#[tokio::test]
+async fn retired_service_attachment_cleanup_preserves_terminal_workload_state() {
+    for state in [
+        WorkloadPhase::Stopping,
+        WorkloadPhase::Stopped,
+        WorkloadPhase::Failed,
+        WorkloadPhase::Exited(0),
+    ] {
+        let mut fixture = RetiredServiceAttachmentFixture::new(state.clone()).await;
+        fixture.task.owner = Some(WorkloadOwner::ServiceReplica(
+            WorkloadServiceMetadata::new("svc", "backend", 1).with_handoff(Uuid::new_v4()),
+        ));
+        fixture.manager.persist_spec(&fixture.task).await.unwrap();
+        let workload_clock = fixture.manager.core.store.change_clock();
+
+        fixture.reconcile().await;
+
+        assert!(
+            fixture
+                .manager
+                .networking
+                .network_registry
+                .list_attachments(None)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            fixture
+                .manager
+                .inspect_workload(fixture.task.id)
+                .await
+                .unwrap()
+                .state,
+            state
+        );
+        assert_eq!(fixture.manager.core.store.change_clock(), workload_clock);
+        fixture.expect_forwarding_refresh();
+    }
+}
+
+/// Delayed service state and uncertain peer health must keep legitimate attachments intact.
+#[tokio::test]
+async fn retired_service_attachment_cleanup_respects_assignment_and_ownership() {
+    for case in [
+        "desired",
+        "alive",
+        "suspect",
+        "unknown",
+        "future-generation",
+        "other-cleanup-owner",
+        "local-owner",
+    ] {
+        let mut fixture = RetiredServiceAttachmentFixture::new(WorkloadPhase::Stopped).await;
+        let mut eligible_nodes = vec![fixture.manager.local_node_id];
+        let mut health = HashMap::from([(fixture.task.node_id, mantissa_health::Status::Down)]);
+        match case {
+            "desired" => fixture.service.set_replica_ids(vec![fixture.task.id]),
+            "alive" => {
+                health.insert(fixture.task.node_id, mantissa_health::Status::Alive);
+            }
+            "suspect" => {
+                health.insert(fixture.task.node_id, mantissa_health::Status::Suspect);
+            }
+            "unknown" => health.clear(),
+            "future-generation" => {
+                fixture.task.owner = Some(WorkloadOwner::ServiceReplica(
+                    WorkloadServiceMetadata::new("svc", "backend", 1).with_service_epoch(1),
+                ));
+                fixture.manager.persist_spec(&fixture.task).await.unwrap();
+            }
+            "other-cleanup-owner" => eligible_nodes = vec![Uuid::new_v4()],
+            "local-owner" => {
+                fixture.task.node_id = fixture.manager.local_node_id;
+                fixture.manager.persist_spec(&fixture.task).await.unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let workload_clock = fixture.manager.core.store.change_clock();
+
+        fixture
+            .controller
+            .reconcile_extra_tasks_from_store(&fixture.service, &eligible_nodes, &health)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            fixture
+                .manager
+                .networking
+                .network_registry
+                .list_attachments(None)
+                .unwrap(),
+            vec![fixture.attachment.clone()],
+            "{case}"
+        );
+        assert_eq!(
+            fixture.manager.core.store.change_clock(),
+            workload_clock,
+            "{case}"
+        );
+    }
+}
+
+/// A valid attachment for a current task must still propagate after its earlier row was removed.
+#[tokio::test]
+async fn retired_service_attachment_cleanup_allows_current_task_reattachment() {
+    use mantissa_store::adapter::RegAdapter;
+
+    let mut fixture = RetiredServiceAttachmentFixture::new(WorkloadPhase::Running).await;
+    fixture.service.set_replica_ids(vec![fixture.task.id]);
+    fixture
+        .attachment_store
+        .remove(&UuidKey::from(fixture.attachment.id))
+        .await
+        .unwrap();
+    let mut recreated = fixture.attachment.clone();
+    recreated.instance_id = "new-runtime-instance".to_string();
+    let register = crate::store::replicated::networks::NetworkAttachmentRegAdapter::upsert_reg(
+        None,
+        &fixture.task.node_id,
+        recreated.clone(),
+    );
+
+    fixture
+        .attachment_store
+        .apply_delta_chunk_update_mst(vec![(UuidKey::from(recreated.id), register)], Vec::new())
+        .await
+        .unwrap();
+    fixture.reconcile().await;
+
+    assert_eq!(
+        fixture
+            .manager
+            .networking
+            .network_registry
+            .list_attachments(None)
+            .unwrap(),
+        vec![recreated]
+    );
+    assert_eq!(
+        fixture
+            .manager
+            .inspect_workload(fixture.task.id)
+            .await
+            .unwrap()
+            .state,
+        WorkloadPhase::Running
+    );
+}
+
 #[tokio::test]
 async fn teardown_published_local_attachment_emits_publication_refresh() {
     let (event_tx, mut event_rx) = mpsc::unbounded_channel();

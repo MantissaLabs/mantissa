@@ -2680,12 +2680,13 @@ impl WorkloadManager {
         Ok(updated)
     }
 
-    /// Retires one unavailable service-owned workload directly into `Stopped`.
+    /// Retires an unavailable service workload and retries removal of its network attachments.
     ///
     /// Service reconciliation uses this when a superseded service task belongs to a node that
     /// cannot be asked to stop anymore, such as an explicitly left or health-down peer. The
     /// replicated workload and attachment rows still need to leave the active views so task,
     /// discovery, and forwarding state converge on the replacement replicas only.
+    /// Already stopping or terminal workloads keep their state while attachment cleanup is retried.
     pub async fn retire_unavailable_service_workload(
         &self,
         id: Uuid,
@@ -2710,6 +2711,13 @@ impl WorkloadManager {
                 | WorkloadPhase::Failed
                 | WorkloadPhase::Exited(_)
         ) {
+            // Retirement can be observed before attachment cleanup finishes, and delayed
+            // replication can restore an older attachment after its first removal.
+            self.teardown_runtime_attachments(id, HashSet::new(), true)
+                .await
+                .with_context(|| {
+                    format!("retire network attachments for unavailable workload {id}")
+                })?;
             return Ok(spec);
         }
 

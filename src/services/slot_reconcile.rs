@@ -397,7 +397,7 @@ impl ServiceController {
         Ok(())
     }
 
-    /// Stops tasks no longer referenced by the service spec using deterministic cleanup ownership.
+    /// Stops superseded tasks and retries attachment cleanup after their owners become unavailable.
     async fn reconcile_extra_tasks(
         &self,
         spec: &ServiceSpecValue,
@@ -411,7 +411,15 @@ impl ServiceController {
             if service_tasks.is_desired(task.id) {
                 continue;
             }
-            if !task_state_healthy(&task.state) {
+
+            let task_stopping_or_terminal = matches!(
+                task.state,
+                WorkloadPhase::Stopping
+                    | WorkloadPhase::Stopped
+                    | WorkloadPhase::Failed
+                    | WorkloadPhase::Exited(_)
+            );
+            if !task_state_healthy(&task.state) && !task_stopping_or_terminal {
                 if matches!(task.state, WorkloadPhase::VolumeUnavailable)
                     && task_age_allows_cleanup(task, self.timing.cleanup_min_age)
                 {
@@ -427,7 +435,7 @@ impl ServiceController {
             if !task_age_allows_cleanup(task, self.timing.cleanup_min_age) {
                 continue;
             }
-            if handoff_requires_slot_reconciliation(spec, task) {
+            if !task_stopping_or_terminal && handoff_requires_slot_reconciliation(spec, task) {
                 let Some(metadata) = task.service_owner() else {
                     continue;
                 };
@@ -453,6 +461,27 @@ impl ServiceController {
                 health_snapshot,
                 owner_active_cluster_member,
             );
+            if task_stopping_or_terminal {
+                // The service and workload domains can arrive in either order. Keep tasks
+                // from a newer service generation until its assignment becomes visible.
+                if !runtime_owner_unavailable
+                    || task
+                        .service_owner()
+                        .is_some_and(|owner| owner.service_epoch > spec.service_epoch)
+                {
+                    continue;
+                }
+
+                match self.network_registry.list_attachments_for_task(task.id) {
+                    Ok(attachments) if attachments.is_empty() => continue,
+                    Ok(_) => {}
+                    Err(error) => {
+                        tracing::warn!(target: "services", task = %task.id, %error, "failed to inspect attachments for retired service task");
+                        continue;
+                    }
+                }
+            }
+
             let cleanup_owner = if task.node_id == self.local_node_id {
                 // The runtime owner already has the workload row and can stop the task without
                 // making another node pull the entire workload domain first.
@@ -470,6 +499,16 @@ impl ServiceController {
             };
             if cleanup_owner != self.local_node_id {
                 remote_cleanup_owners.insert(cleanup_owner);
+                continue;
+            }
+
+            if task_stopping_or_terminal {
+                self.retire_unavailable_service_task_best_effort(
+                    &spec.service_name,
+                    task.id,
+                    health_snapshot,
+                )
+                .await;
                 continue;
             }
 
@@ -1679,6 +1718,26 @@ mod tests {
     use super::*;
     use crate::workload::model::WorkloadServiceMetadata;
     use anyhow::anyhow;
+
+    impl ServiceController {
+        /// Drives cleanup from stored rows so workload tests cover newly observed terminal state.
+        pub(crate) async fn reconcile_extra_tasks_from_store(
+            &self,
+            spec: &ServiceSpecValue,
+            eligible_nodes: &[Uuid],
+            health_snapshot: &HashMap<Uuid, HealthStatus>,
+        ) -> anyhow::Result<()> {
+            let inventory = self.collect_task_inventory().await?;
+            let desired_ids = build_replica_slots(spec)
+                .iter()
+                .filter_map(|slot| slot.replica_id)
+                .collect();
+            let tasks = inventory.service_task_snapshot(&spec.service_name, desired_ids);
+            self.reconcile_extra_tasks(spec, &tasks, eligible_nodes, health_snapshot)
+                .await;
+            Ok(())
+        }
+    }
 
     /// Preferred placement keeps the deterministic slot target while the node is usable.
     #[test]
