@@ -177,6 +177,7 @@ impl Scheduler {
         ttl_ms: u64,
         intents: Vec<ExactTaskLeaseIntent>,
     ) -> Result<PreparedTaskLeaseBatch, SchedulerError> {
+        let state_guard = self.lock_recovered_state().await?;
         if intents.is_empty() {
             return Ok(PreparedTaskLeaseBatch { leases: Vec::new() });
         }
@@ -338,17 +339,14 @@ impl Scheduler {
                 continue;
             }
 
-            if let Err(e) = self
-                .store
-                .upsert(&self.store_key, new_snapshot.clone())
-                .await
-            {
+            if let Err(e) = self.persist_snapshot(new_snapshot.clone()).await {
                 let _ = self
                     .state
                     .compare_and_swap(&Some(new_state_arc.clone()), current_opt.clone());
                 return Err(SchedulerError::Store(e));
             }
 
+            drop(state_guard);
             self.publish_digest_from_snapshot(&new_snapshot).await;
             return Ok(PreparedTaskLeaseBatch { leases });
         }
@@ -385,6 +383,7 @@ impl Scheduler {
         ttl_ms: u64,
         intents: Vec<TaskLeaseIntent>,
     ) -> Result<PreparedTaskLeaseBatch, SchedulerError> {
+        let state_guard = self.lock_recovered_state().await?;
         if intents.is_empty() {
             crate::observability::metrics::record_scheduler_prepare("success", "empty");
             return Ok(PreparedTaskLeaseBatch { leases: Vec::new() });
@@ -500,11 +499,7 @@ impl Scheduler {
                 continue;
             }
 
-            if let Err(e) = self
-                .store
-                .upsert(&self.store_key, new_snapshot.clone())
-                .await
-            {
+            if let Err(e) = self.persist_snapshot(new_snapshot.clone()).await {
                 let _ = self
                     .state
                     .compare_and_swap(&Some(new_state_arc.clone()), current_opt.clone());
@@ -516,6 +511,7 @@ impl Scheduler {
                 return Err(error);
             }
 
+            drop(state_guard);
             self.publish_digest_from_snapshot(&new_snapshot).await;
             crate::observability::metrics::record_scheduler_prepare("success", "ok");
             return Ok(PreparedTaskLeaseBatch { leases });
@@ -531,6 +527,7 @@ impl Scheduler {
         expected_slot_ids: &[SlotId],
         expected_gpu_device_ids: &[String],
     ) -> Result<SchedulerSnapshot, SchedulerError> {
+        let state_guard = self.lock_recovered_state().await?;
         loop {
             let current_opt = self.state.load_full();
             let current_arc = match current_opt.as_ref() {
@@ -606,17 +603,14 @@ impl Scheduler {
                 continue;
             }
 
-            if let Err(e) = self
-                .store
-                .upsert(&self.store_key, new_snapshot.clone())
-                .await
-            {
+            if let Err(e) = self.persist_snapshot(new_snapshot.clone()).await {
                 let _ = self
                     .state
                     .compare_and_swap(&Some(new_state_arc.clone()), current_opt.clone());
                 return Err(SchedulerError::Store(e));
             }
 
+            drop(state_guard);
             self.publish_digest_from_snapshot(&new_snapshot).await;
             return Ok(new_snapshot);
         }
@@ -629,6 +623,7 @@ impl Scheduler {
         coordinator_node_id: Uuid,
         prepared_leases: &[PreparedTaskLease],
     ) -> Result<SchedulerSnapshot, SchedulerError> {
+        let state_guard = self.lock_recovered_state().await?;
         loop {
             let current_opt = self.state.load_full();
             let current_arc = match current_opt.as_ref() {
@@ -742,17 +737,14 @@ impl Scheduler {
                 continue;
             }
 
-            if let Err(e) = self
-                .store
-                .upsert(&self.store_key, new_snapshot.clone())
-                .await
-            {
+            if let Err(e) = self.persist_snapshot(new_snapshot.clone()).await {
                 let _ = self
                     .state
                     .compare_and_swap(&Some(new_state_arc.clone()), current_opt.clone());
                 return Err(SchedulerError::Store(e));
             }
 
+            drop(state_guard);
             self.publish_digest_from_snapshot(&new_snapshot).await;
             return Ok(new_snapshot);
         }
@@ -764,6 +756,7 @@ impl Scheduler {
         coordinator_node_id: Uuid,
         intents: Vec<AbortTaskLeaseIntent>,
     ) -> Result<SchedulerSnapshot, SchedulerError> {
+        let state_guard = self.lock_recovered_state().await?;
         if intents.is_empty() {
             return self
                 .state
@@ -829,17 +822,14 @@ impl Scheduler {
                 continue;
             }
 
-            if let Err(e) = self
-                .store
-                .upsert(&self.store_key, new_snapshot.clone())
-                .await
-            {
+            if let Err(e) = self.persist_snapshot(new_snapshot.clone()).await {
                 let _ = self
                     .state
                     .compare_and_swap(&Some(new_state_arc.clone()), current_opt.clone());
                 return Err(SchedulerError::Store(e));
             }
 
+            drop(state_guard);
             self.publish_digest_from_snapshot(&new_snapshot).await;
             return Ok(new_snapshot);
         }
@@ -851,6 +841,7 @@ impl Scheduler {
         coordinator_node_id: Uuid,
         group_id: Uuid,
     ) -> Result<SchedulerSnapshot, SchedulerError> {
+        let state_guard = self.lock_recovered_state().await?;
         loop {
             let current_opt = self.state.load_full();
             let current_arc = match current_opt.as_ref() {
@@ -941,17 +932,14 @@ impl Scheduler {
                 continue;
             }
 
-            if let Err(e) = self
-                .store
-                .upsert(&self.store_key, new_snapshot.clone())
-                .await
-            {
+            if let Err(e) = self.persist_snapshot(new_snapshot.clone()).await {
                 let _ = self
                     .state
                     .compare_and_swap(&Some(new_state_arc.clone()), current_opt.clone());
                 return Err(SchedulerError::Store(e));
             }
 
+            drop(state_guard);
             self.publish_digest_from_snapshot(&new_snapshot).await;
             return Ok(new_snapshot);
         }
@@ -959,6 +947,7 @@ impl Scheduler {
 
     /// Reclaims expired prepared leases so leaked scheduler capacity becomes visible again.
     pub async fn reap_expired_leases(&self) -> Result<Vec<Uuid>, SchedulerError> {
+        let state_guard = self.lock_recovered_state().await?;
         loop {
             let current_opt = self.state.load_full();
             let current_arc = match current_opt.as_ref() {
@@ -983,17 +972,14 @@ impl Scheduler {
                 continue;
             }
 
-            if let Err(e) = self
-                .store
-                .upsert(&self.store_key, new_snapshot.clone())
-                .await
-            {
+            if let Err(e) = self.persist_snapshot(new_snapshot.clone()).await {
                 let _ = self
                     .state
                     .compare_and_swap(&Some(new_state_arc.clone()), current_opt.clone());
                 return Err(SchedulerError::Store(e));
             }
 
+            drop(state_guard);
             self.publish_digest_from_snapshot(&new_snapshot).await;
             crate::observability::metrics::record_scheduler_expired_leases_reaped(expired.len());
             return Ok(expired);

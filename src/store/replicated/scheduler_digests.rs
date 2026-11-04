@@ -62,7 +62,7 @@ pub type SchedulerDigestStore = Arc<SchedulerDigestStoreInner>;
 
 /// Opens the replicated scheduler digest store backed by Redb.
 pub fn open_scheduler_digest_store(
-    db: Arc<redb::Database>,
+    db: Arc<mantissa_store::database::Database>,
     actor: Uuid,
 ) -> std::io::Result<SchedulerDigestStore> {
     open_arc_store(db, actor, SchedulerDigestStoreInner::open)

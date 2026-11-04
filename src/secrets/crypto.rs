@@ -225,7 +225,7 @@ mod tests {
     use super::SecretKeyring;
     use crate::secrets::master_key::envelope::PassphraseProvider;
     use crate::store::local::SecretMasterStore;
-    use redb::Database;
+    use mantissa_store::database::Database;
     use std::sync::Arc;
     use tempfile::tempdir;
     use uuid::Uuid;

@@ -110,7 +110,10 @@ pub type PeersStoreInner = CrdtMstStore<PeerRegAdapter, XXHash128, PeerTables>;
 
 pub type PeersStore = Arc<PeersStoreInner>;
 
-pub fn open_peers_store(db: Arc<redb::Database>, actor: uuid::Uuid) -> std::io::Result<PeersStore> {
+pub fn open_peers_store(
+    db: Arc<mantissa_store::database::Database>,
+    actor: uuid::Uuid,
+) -> std::io::Result<PeersStore> {
     open_arc_store(db, actor, PeersStoreInner::open)
 }
 

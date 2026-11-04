@@ -1,8 +1,9 @@
 use crate::store::path::open_state_database;
 use crate::store::replicated::peers::open_peers_store;
 use anyhow::{Context, Result, bail};
+use mantissa_store::database::Database;
 use mantissa_store::uuid_key::UuidKey;
-use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition, TableError};
+use redb::{ReadableTable, TableDefinition, TableError};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -317,7 +318,6 @@ mod tests {
     use super::*;
     use crate::store::local::{LocalTokenStore, SecretMasterStore, load_or_create_node_id};
     use crate::topology::peers::{PeerLabelState, PeerMembership, PeerSchedulingState, PeerValue};
-    use redb::ReadableDatabase;
     use std::sync::Arc;
     use uuid::Uuid;
 
@@ -408,7 +408,8 @@ mod tests {
         let original_id;
 
         {
-            let db = Arc::new(redb::Database::create(&db_path).expect("create db"));
+            let db =
+                Arc::new(mantissa_store::database::Database::create(&db_path).expect("create db"));
             original_id = load_or_create_node_id(&db).expect("node id");
             let token_store = LocalTokenStore::new(db.clone()).expect("token store");
             token_store.write("MNTISA-1-abc234").expect("write token");
@@ -460,7 +461,7 @@ mod tests {
             assert!(!path.exists(), "identity file should be removed: {path:?}");
         }
 
-        let db = Arc::new(redb::Database::open(&db_path).expect("open db"));
+        let db = Arc::new(mantissa_store::database::Database::open(&db_path).expect("open db"));
         let new_id = load_or_create_node_id(&db).expect("new node id");
         assert_ne!(new_id, Uuid::nil());
         assert_ne!(new_id, original_id);

@@ -95,6 +95,9 @@ pub type AgentStoreInner = CrdtMstStore<AgentRegAdapter, XXHash128, AgentTables>
 pub type AgentStore = Arc<AgentStoreInner>;
 
 /// Opens the replicated agent store for one local actor identifier.
-pub fn open_agent_store(db: Arc<redb::Database>, actor: Uuid) -> std::io::Result<AgentStore> {
+pub fn open_agent_store(
+    db: Arc<mantissa_store::database::Database>,
+    actor: Uuid,
+) -> std::io::Result<AgentStore> {
     open_arc_store(db, actor, AgentStoreInner::open)
 }

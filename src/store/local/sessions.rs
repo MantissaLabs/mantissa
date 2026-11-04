@@ -8,7 +8,8 @@ use chacha20poly1305::{
 };
 use hkdf::Hkdf;
 use mantissa_net::noise::NoiseKeys;
-use redb::{Database, ReadableTable, TableDefinition};
+use mantissa_store::database::Database;
+use redb::{ReadableTable, TableDefinition};
 use sha2::Sha256;
 use std::{
     io,

@@ -221,7 +221,7 @@ mod tests {
     async fn immutable_coordinator_survives_lost_gossip_and_rebinding() {
         let dir = tempfile::tempdir().expect("create planner tempdir");
         let db = Arc::new(
-            redb::Database::create(dir.path().join("planner.redb"))
+            mantissa_store::database::Database::create(dir.path().join("planner.redb"))
                 .expect("create planner database"),
         );
         let coordinator = Uuid::from_u128(1);

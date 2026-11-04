@@ -21,14 +21,14 @@
 use merkle_search_tree::diff::{PageRange, diff};
 use merkle_search_tree::digest::{Hasher as MstHasher, PageDigest};
 use merkle_search_tree::{MerkleSearchTree, builder::Builder};
-use redb::{ReadableDatabase, ReadableTable, Table};
+use redb::{ReadableTable, Table};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::hash::Hasher;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::{hash::Hash, io, sync::Arc};
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use tracing::debug;
 
 use crate::adapter::RegAdapter;
@@ -305,16 +305,20 @@ where
         + 'static,
     T: TableSet,
 {
-    db: Arc<redb::Database>,
+    db: Arc<crate::database::Database>,
     actor: C::Actor,
     hasher: H,
     mst: SharedInMemoryMerkleSearchTree<C, H>,
     // Serializes each durable mutation with the MST update/rebuild that makes
     // the anti-entropy root reflect that durable state. Redb already serializes
     // write transactions; this gate covers the post-commit in-memory index step.
-    mutation_gate: Mutex<()>,
+    write_lock: Mutex<()>,
     root_schema_version: AtomicU32,
     change_clock: AtomicU64,
+    // Zero forces a rebuild. Other values identify the store generation represented by the MST.
+    indexed_change_clock: AtomicU64,
+    // Recovery invalidates every domain, including indexes whose own rows were not being written.
+    indexed_database_generation: AtomicU64,
     preserve_local_tombs: bool,
     _tables: std::marker::PhantomData<T>,
 }
@@ -333,7 +337,7 @@ where
     T: TableSet,
 {
     /// Create a builder to customize MST options (e.g., hasher).
-    pub fn builder(db: Arc<redb::Database>, actor: C::Actor) -> StoreBuilder<C, H, T> {
+    pub fn builder(db: Arc<crate::database::Database>, actor: C::Actor) -> StoreBuilder<C, H, T> {
         StoreBuilder::<C, H, T> {
             db,
             actor,
@@ -345,27 +349,27 @@ where
 
     /// Start a delta-apply session. Apply one or more chunks, then call `commit()`.
     ///
-    /// The session holds the store mutation gate for its full lifetime because
+    /// The session holds the store store write lock for its full lifetime because
     /// chunk application mutates Redb without updating the MST until commit.
     /// Without that gate, another writer could rebuild or patch the MST from an
     /// interleaved durable state and leave the anti-entropy root stale.
     pub async fn begin_delta_apply(&self) -> DeltaApplySession<'_, C, H, T> {
-        let mutation = self.mutation_gate.lock().await;
+        let write_guard = self.write_lock.lock().await;
         DeltaApplySession {
             store: self,
             finalize: FinalizeStrategy::Rebuild,
-            _mutation: mutation,
+            _write_guard: write_guard,
         }
     }
 
-    /// Open (or initialize) the underlying tables and create an empty in-memory MST.
-    pub fn open(db: Arc<redb::Database>, actor: C::Actor) -> crate::Result<Self> {
+    /// Opens the domain tables with default hashing and lazy reconstruction of durable rows.
+    pub fn open(db: Arc<crate::database::Database>, actor: C::Actor) -> crate::Result<Self> {
         Self::builder(db, actor).build()
     }
 
     /// Return whether a register value exists for key `k`.
     pub fn exists(&self, k: &C::Key) -> crate::Result<bool> {
-        let r = self.db.begin_read().map_err(into_err)?;
+        let r = self.begin_read()?;
         let t = r.open_table(T::values()).map_err(into_err)?;
         Ok(t.get(Self::encode_key(k).as_slice())
             .map_err(into_err)?
@@ -374,7 +378,7 @@ where
 
     /// Return whether a tombstone currently exists for key `k`.
     pub fn has_tombstone(&self, k: &C::Key) -> crate::Result<bool> {
-        let r = self.db.begin_read().map_err(into_err)?;
+        let r = self.begin_read()?;
         let t = r.open_table(T::tombs()).map_err(into_err)?;
         Ok(t.get(Self::encode_key(k).as_slice())
             .map_err(into_err)?
@@ -387,7 +391,7 @@ where
     /// origin. Future inbound tombstones at or below the frontier are stale and
     /// must not recreate the deleted rows.
     pub fn tombstone_prune_frontier(&self, origin_actor: &[u8]) -> crate::Result<u64> {
-        let r = self.db.begin_read().map_err(into_err)?;
+        let r = self.begin_read()?;
         let meta = r.open_table(T::meta()).map_err(into_err)?;
         let frontier_key = tombstone_prune_frontier_key(origin_actor);
         Ok(meta
@@ -399,7 +403,7 @@ where
 
     /// Loads all durable tombstone prune frontiers for sync with slower peers.
     pub fn load_tombstone_prune_frontiers(&self) -> crate::Result<TombstonePruneFrontiers> {
-        let r = self.db.begin_read().map_err(into_err)?;
+        let r = self.begin_read()?;
         let meta = r.open_table(T::meta()).map_err(into_err)?;
         let mut frontiers = Vec::new();
         for row in meta.iter().map_err(into_err)? {
@@ -438,7 +442,8 @@ where
             return Ok(0);
         }
 
-        let _mutation = self.mutation_gate.lock().await;
+        let _write_guard = self.write_lock.lock().await;
+        self.ensure_mst_matches_storage().await?;
 
         // Advancing a frontier and deleting the tombstones it covers are committed
         // together. New tombstones at or below a stored frontier are also rejected.
@@ -456,7 +461,7 @@ where
         }
 
         let candidates = {
-            let r = self.db.begin_read().map_err(into_err)?;
+            let r = self.begin_read()?;
             let tombs = r.open_table(T::tombs()).map_err(into_err)?;
             let mut candidates = Vec::new();
             for row in tombs.iter().map_err(into_err)? {
@@ -472,7 +477,7 @@ where
             candidates
         };
 
-        let w = self.db.begin_write().map_err(into_err)?;
+        let w = self.begin_write()?;
         let mut pruned = 0usize;
         {
             let mut tombs = w.open_table(T::tombs()).map_err(into_err)?;
@@ -505,11 +510,10 @@ where
                 advance_tombstone_prune_frontier_in_meta(&mut meta, origin_actor, *sequence)?;
             }
         }
-        w.commit().map_err(into_err)?;
+        self.commit_store_write(w, pruned > 0)?;
 
         if pruned > 0 {
-            self.rebuild_mst_from_disk_unlocked().await?;
-            self.bump_change_clock();
+            self.replace_mst_from_storage().await?;
         }
 
         Ok(pruned)
@@ -525,12 +529,12 @@ where
         origin_actor: &[u8],
         sequence: u64,
     ) -> crate::Result<()> {
-        let w = self.db.begin_write().map_err(into_err)?;
+        let w = self.begin_write()?;
         {
             let mut meta = w.open_table(T::meta()).map_err(into_err)?;
             advance_tombstone_prune_frontier_in_meta(&mut meta, origin_actor, sequence)?;
         }
-        w.commit().map_err(into_err)?;
+        self.commit_store_write(w, false)?;
         Ok(())
     }
 
@@ -624,14 +628,113 @@ where
         C::snapshot_reg_at_version(reg, self.current_root_schema_version())
     }
 
+    /// Reads through the shared database owner, which recovers invalidated Redb handles.
+    fn begin_read(&self) -> crate::Result<crate::database::ReadTransaction<'_>> {
+        self.db.begin_read().map_err(into_err)
+    }
+
+    /// Opens a write only after the shared database has a usable recovered handle.
+    fn begin_write(&self) -> crate::Result<crate::database::WriteTransaction<'_>> {
+        self.db.begin_write().map_err(into_err)
+    }
+
+    /// Detects committed rows that the in-memory MST has not incorporated yet.
+    fn mst_matches_storage(&self) -> bool {
+        !self.db.recovery_required()
+            && self.indexed_database_generation.load(Ordering::Acquire) == self.db.generation()
+            && self.indexed_change_clock.load(Ordering::Acquire)
+                == self.change_clock.load(Ordering::Acquire)
+    }
+
+    /// Records the stored changes included in the MST while both write locks are held.
+    fn record_indexed_changes(&self) {
+        self.indexed_change_clock
+            .store(self.change_clock.load(Ordering::Acquire), Ordering::Release);
+    }
+
+    /// Invalidates cached views immediately after a durable mutation, before any await.
+    ///
+    /// The database owner separately invalidates every domain after an uncertain commit.
+    fn commit_store_write(
+        &self,
+        transaction: crate::database::WriteTransaction<'_>,
+        changed: bool,
+    ) -> crate::Result<()> {
+        let result = transaction.commit().map_err(into_err);
+        if changed && result.is_ok() {
+            self.bump_change_clock();
+        }
+
+        result
+    }
+
+    /// Rebuilds an MST that no longer matches stored rows before another write or sync read.
+    ///
+    /// The caller holds `write_lock`, including when repairing a cancelled write.
+    async fn ensure_mst_matches_storage(&self) -> crate::Result<()> {
+        if !self.mst_matches_storage() {
+            self.replace_mst_from_storage().await?;
+        }
+        self.check_mst_matches_storage()
+    }
+
+    /// Rejects an index whose database changed again while reconstruction was finishing.
+    fn check_mst_matches_storage(&self) -> crate::Result<()> {
+        if self.mst_matches_storage() {
+            Ok(())
+        } else {
+            Err(Box::new(Error::Other(
+                "state database changed during index reconstruction; retry the operation"
+                    .to_string(),
+            )))
+        }
+    }
+
+    /// Locks a complete MST for range reads, rebuilding it from storage when stale.
+    async fn lock_mst_for_read(
+        &self,
+    ) -> crate::Result<RwLockReadGuard<'_, InMemoryMerkleSearchTree<C, H>>> {
+        let tree = self.mst.read().await;
+        if self.mst_matches_storage() {
+            return Ok(tree);
+        }
+        // A writer holding the store write lock may be waiting for this tree lock.
+        drop(tree);
+
+        let _write_guard = self.write_lock.lock().await;
+        self.ensure_mst_matches_storage().await?;
+        let tree = self.mst.read().await;
+        self.check_mst_matches_storage()?;
+        Ok(tree)
+    }
+
+    /// Locks a complete MST for root and page-summary reads that update cached hashes.
+    async fn lock_mst_for_write(
+        &self,
+    ) -> crate::Result<RwLockWriteGuard<'_, InMemoryMerkleSearchTree<C, H>>> {
+        let tree = self.mst.write().await;
+        if self.mst_matches_storage() {
+            return Ok(tree);
+        }
+        // A writer holding the store write lock may be waiting for this tree lock.
+        drop(tree);
+
+        let _write_guard = self.write_lock.lock().await;
+        self.ensure_mst_matches_storage().await?;
+        let tree = self.mst.write().await;
+        self.check_mst_matches_storage()?;
+        Ok(tree)
+    }
+
     /// Builds a replacement MST from durable rows for startup recovery and schema changes.
     ///
     /// Read errors must abort the rebuild so a partial scan cannot replace the current tree.
-    fn build_tree_from_disk_at_version(
+    /// The snapshot's database generation prevents delayed installation from hiding recovery.
+    fn build_mst_from_storage(
         &self,
         root_schema_version: u32,
-    ) -> crate::Result<InMemoryMerkleSearchTree<C, H>> {
-        let r = self.db.begin_read().map_err(into_err)?;
+    ) -> crate::Result<(InMemoryMerkleSearchTree<C, H>, u64)> {
+        let r = self.begin_read()?;
         let values = r.open_table(T::values()).map_err(into_err)?;
         let tombs = r.open_table(T::tombs()).map_err(into_err)?;
 
@@ -666,7 +769,7 @@ where
         };
         tomb_list.sort_by(|(ka, _), (kb, _)| ka.cmp(kb));
 
-        let mut tree = Builder::default().with_hasher(H::default()).build();
+        let mut tree = Builder::default().with_hasher(self.hasher.clone()).build();
         for (k, snap) in actives {
             tree.upsert(k, &Entry::Active(snap));
         }
@@ -674,40 +777,41 @@ where
             tree.upsert(k, &Self::deleted_entry(&tombstone));
         }
 
-        Ok(tree)
+        Ok((tree, r.database_generation()))
     }
 
     /// Rebuilds the in-memory MST from durable registers and tombstones.
     ///
-    /// This private helper assumes the caller already holds `mutation_gate`.
+    /// This private helper assumes the caller already holds `write_lock`.
     /// Keeping it separate lets write paths rebuild after their Redb commit
     /// without re-entering the same async mutex.
-    async fn rebuild_mst_from_disk_unlocked(&self) -> crate::Result<()> {
-        let tree = self.build_tree_from_disk_at_version(self.current_root_schema_version())?;
-        *self.mst.write().await = tree;
-        Ok(())
+    async fn replace_mst_from_storage(&self) -> crate::Result<()> {
+        self.replace_mst_for_schema(self.current_root_schema_version()).await
     }
 
     /// Rebuild the in-memory MST from durable registers + tombstones.
     pub async fn rebuild_mst_from_disk(&self) -> crate::Result<()> {
-        let _mutation = self.mutation_gate.lock().await;
-        self.rebuild_mst_from_disk_unlocked().await
+        let _write_guard = self.write_lock.lock().await;
+        self.replace_mst_from_storage().await
     }
 
     /// Rebuilds the in-memory MST for one semantic root schema version.
     ///
-    /// This private helper assumes the caller already holds `mutation_gate`.
+    /// This private helper assumes the caller already holds `write_lock`.
     /// It updates the schema marker only after the replacement tree has been
     /// built, so concurrent writers cannot project new leaves into the wrong
-    /// in-memory root.
-    async fn rebuild_mst_from_disk_at_version_unlocked(
-        &self,
-        root_schema_version: u32,
-    ) -> crate::Result<()> {
-        let tree = self.build_tree_from_disk_at_version(root_schema_version)?;
-        *self.mst.write().await = tree;
+    /// in-memory root. A failed rebuild leaves the index invalid until repair succeeds.
+    async fn replace_mst_for_schema(&self, root_schema_version: u32) -> crate::Result<()> {
+        self.indexed_change_clock.store(0, Ordering::Release);
+        self.db.recover().await.map_err(into_err)?;
+        let (tree, database_generation) = self.build_mst_from_storage(root_schema_version)?;
+        let mut current = self.mst.write().await;
+        *current = tree;
         self.root_schema_version
             .store(root_schema_version, Ordering::Release);
+        self.indexed_database_generation
+            .store(database_generation, Ordering::Release);
+        self.record_indexed_changes();
         Ok(())
     }
 
@@ -716,68 +820,86 @@ where
         &self,
         root_schema_version: u32,
     ) -> crate::Result<()> {
-        let _mutation = self.mutation_gate.lock().await;
-        self.rebuild_mst_from_disk_at_version_unlocked(root_schema_version)
-            .await
+        let _write_guard = self.write_lock.lock().await;
+        self.replace_mst_for_schema(root_schema_version).await
     }
 
-    /// Replace the current in-memory MST with one built from given entries.
+    /// Installs a complete caller-supplied snapshot as the store's anti-entropy index.
     pub async fn rebuild_mst<Ia, It>(&self, actives: Ia, tombs: It)
     where
         Ia: IntoIterator<Item = (C::Key, C::Snapshot)>,
         It: IntoIterator<Item = (C::Key, TombstoneRecord)>,
     {
-        let _mutation = self.mutation_gate.lock().await;
-        let mut t = Builder::default().with_hasher(H::default()).build();
+        let _write_guard = self.write_lock.lock().await;
+        let database_generation = self.db.generation();
+        self.indexed_change_clock.store(0, Ordering::Release);
+        let mut t = Builder::default().with_hasher(self.hasher.clone()).build();
         for (k, s) in actives {
             t.upsert(k, &Entry::Active(s));
         }
         for (k, tombstone) in tombs {
             t.upsert(k, &Self::deleted_entry(&tombstone));
         }
-        *self.mst.write().await = t;
+        let mut current = self.mst.write().await;
+        *current = t;
+        self.indexed_database_generation
+            .store(database_generation, Ordering::Release);
+        self.record_indexed_changes();
     }
 
-    /// Hex root of the MST (useful for anti-entropy quick checks).
-    pub async fn root_hex(&self) -> String {
-        let mut t = self.mst.write().await;
-        t.root_hash().to_string()
+    /// Returns the peer-comparison root only after any incomplete MST update has been repaired.
+    pub async fn root_hex(&self) -> crate::Result<String> {
+        let mut tree = self.lock_mst_for_write().await?;
+        Ok(tree.root_hash().to_string())
     }
 
-    /// Binary root digest of the MST (16 bytes for XXH3-128).
-    pub async fn root_digest(&self) -> [u8; 16] {
-        let mut t = self.mst.write().await;
+    /// Returns a sync root from a complete MST, propagating storage errors during repair.
+    pub async fn root_digest(&self) -> crate::Result<[u8; 16]> {
+        let mut t = self.lock_mst_for_write().await?;
         let d = t.root_hash();
         let mut out = [0u8; 16];
         out.copy_from_slice(d.as_ref());
-        out
+        Ok(out)
     }
 
-    /// Binary root digest of the MST for one semantic root-schema version.
+    /// Serves a negotiated sync schema without changing the cached tree's projection.
     pub async fn root_digest_at_version(
         &self,
         root_schema_version: u32,
     ) -> crate::Result<[u8; 16]> {
-        if root_schema_version == self.current_root_schema_version() {
-            return Ok(self.root_digest().await);
-        }
-
-        let mut tree = self.build_tree_from_disk_at_version(root_schema_version)?;
+        let mut current = self.lock_mst_for_write().await?;
+        let mut projected;
+        let tree = if root_schema_version == self.current_root_schema_version() {
+            &mut *current
+        } else {
+            (projected, _) = self.build_mst_from_storage(root_schema_version)?;
+            &mut projected
+        };
         let digest = tree.root_hash();
         let mut out = [0u8; 16];
         out.copy_from_slice(digest.as_ref());
         Ok(out)
     }
 
-    /// Advance the internal monotonic change counter after a successful write.
+    /// Invalidates cached projections after a commit succeeds or its outcome is uncertain.
     #[inline]
     fn bump_change_clock(&self) {
         self.change_clock.fetch_add(1, Ordering::Release);
     }
 
-    /// Expose the current change counter so callers can detect when cached views are stale.
+    /// Invalidates cached views after domain writes or recovery of the shared database.
     pub fn change_clock(&self) -> u64 {
-        self.change_clock.load(Ordering::Acquire)
+        self.change_clock.load(Ordering::Acquire) + self.db.generation()
+    }
+
+    /// Identifies database recovery separately from ordinary writes for mutable component caches.
+    pub fn database_generation(&self) -> u64 {
+        self.db.generation()
+    }
+
+    /// Coordinates recovery before components reload state that they also maintain in memory.
+    pub async fn recover_database(&self) -> crate::Result<()> {
+        self.db.recover().await.map_err(into_err)
     }
 
     /// Garbage-collects tombstones proven safe by an external sync barrier.
@@ -796,7 +918,8 @@ where
         if policy.tombstone_batch_limit == 0 {
             return Ok(report);
         }
-        let _mutation = self.mutation_gate.lock().await;
+        let _write_guard = self.write_lock.lock().await;
+        self.ensure_mst_matches_storage().await?;
         if barrier.root_schema_version != self.current_root_schema_version() {
             return Err(Box::new(Error::Other(format!(
                 "tombstone GC barrier root schema {} does not match current store root schema {}",
@@ -822,8 +945,7 @@ where
             // The MST crate currently supports upsert but not delete. Rebuild
             // once per GC batch instead of trying to emulate removal with a
             // sentinel leaf, which would keep deleted keys in the root.
-            self.rebuild_mst_from_disk_unlocked().await?;
-            self.bump_change_clock();
+            self.replace_mst_from_storage().await?;
         }
 
         Ok(report)
@@ -845,7 +967,8 @@ where
             return Ok(report);
         }
 
-        let _mutation = self.mutation_gate.lock().await;
+        let _write_guard = self.write_lock.lock().await;
+        self.ensure_mst_matches_storage().await?;
         let candidates = self.collect_register_compaction_candidates(
             max_values,
             policy.mvreg_batch_limit,
@@ -869,7 +992,7 @@ where
                 &Entry::Active(candidate.snapshot.clone()),
             );
         }
-        self.bump_change_clock();
+        self.record_indexed_changes();
 
         Ok(report)
     }
@@ -884,7 +1007,7 @@ where
         batch_limit: usize,
         report: &mut StoreGcReport,
     ) -> crate::Result<Vec<TombstoneGcCandidate>> {
-        let r = self.db.begin_read().map_err(into_err)?;
+        let r = self.begin_read()?;
         let tombs_by_observed = r.open_table(T::tombs_by_observed()).map_err(into_err)?;
         let mut candidates = Vec::with_capacity(batch_limit.min(1024));
         let mut it = tombs_by_observed.iter().map_err(into_err)?;
@@ -921,7 +1044,7 @@ where
         batch_limit: usize,
         report: &mut StoreGcReport,
     ) -> crate::Result<Vec<RegisterCompactionCandidate<C>>> {
-        let r = self.db.begin_read().map_err(into_err)?;
+        let r = self.begin_read()?;
         let values = r.open_table(T::values()).map_err(into_err)?;
         let mut candidates = Vec::new();
         let mut it = values.iter().map_err(into_err)?;
@@ -962,7 +1085,7 @@ where
         &self,
         candidates: &[RegisterCompactionCandidate<C>],
     ) -> crate::Result<Vec<usize>> {
-        let w = self.db.begin_write().map_err(into_err)?;
+        let w = self.begin_write()?;
         let mut applied = Vec::new();
         {
             let mut values = w.open_table(T::values()).map_err(into_err)?;
@@ -985,7 +1108,7 @@ where
                 applied.push(index);
             }
         }
-        w.commit().map_err(into_err)?;
+        self.commit_store_write(w, !applied.is_empty())?;
 
         Ok(applied)
     }
@@ -1000,7 +1123,7 @@ where
         candidates: &[TombstoneGcCandidate],
         eligible_before_unix_ms: u64,
     ) -> crate::Result<usize> {
-        let w = self.db.begin_write().map_err(into_err)?;
+        let w = self.begin_write()?;
         let mut pruned = 0usize;
         {
             let mut tombs = w.open_table(T::tombs()).map_err(into_err)?;
@@ -1048,7 +1171,7 @@ where
                 pruned = pruned.saturating_add(1);
             }
         }
-        w.commit().map_err(into_err)?;
+        self.commit_store_write(w, pruned > 0)?;
         Ok(pruned)
     }
 
@@ -1061,14 +1184,15 @@ where
     /// Atomically derives and writes a value from the latest durable register snapshot.
     ///
     /// Domain stores use this for read-modify-write operations whose fields must survive
-    /// concurrent local writes and inbound delta application under the shared mutation gate.
+    /// concurrent local writes and inbound delta application under the shared store write lock.
     /// Returning `None` leaves the row and its MST root unchanged.
     pub async fn update_value<F>(&self, k: &C::Key, update: F) -> crate::Result<bool>
     where
         F: FnOnce(Option<&C::Snapshot>) -> Option<C::Value>,
     {
-        let _mutation = self.mutation_gate.lock().await;
-        let w = self.db.begin_write().map_err(into_err)?;
+        let _write_guard = self.write_lock.lock().await;
+        self.ensure_mst_matches_storage().await?;
+        let w = self.begin_write()?;
         let kb = Self::encode_key(k);
         let new_reg = {
             let mut values = w.open_table(T::values()).map_err(into_err)?;
@@ -1107,16 +1231,15 @@ where
 
             let _ = tombs.remove(kb.as_slice()).map_err(into_err)?;
         }
-        w.commit().map_err(into_err)?;
+        self.commit_store_write(w, true)?;
 
-        // Reflect in MST after the durable commit. Readers that need a fully current
-        // semantic view should use the durable tables; the MST is the anti-entropy
-        // index and is refreshed immediately after each successful write.
+        // Publish the indexed generation only after applying the committed register.
+        // If cancelled while waiting for this lock, readers rebuild the MST from disk.
         let mut t = self.mst.write().await;
         let snap = self.snapshot_reg_for_current_version(&new_reg);
         t.upsert(k.clone(), &Entry::Active(snap));
 
-        self.bump_change_clock();
+        self.record_indexed_changes();
 
         Ok(true)
     }
@@ -1148,9 +1271,10 @@ where
             return Ok(true);
         }
 
-        let _mutation = self.mutation_gate.lock().await;
+        let _write_guard = self.write_lock.lock().await;
+        self.ensure_mst_matches_storage().await?;
         let mut merged: Vec<(C::Key, C::Reg)> = Vec::with_capacity(requested.len());
-        let w = self.db.begin_write().map_err(into_err)?;
+        let w = self.begin_write()?;
         {
             let mut values = w.open_table(T::values()).map_err(into_err)?;
             let mut tombs = w.open_table(T::tombs()).map_err(into_err)?;
@@ -1189,7 +1313,7 @@ where
                 merged.push((key, reg));
             }
         }
-        w.commit().map_err(into_err)?;
+        self.commit_store_write(w, true)?;
 
         let mut tree = self.mst.write().await;
         for (key, reg) in &merged {
@@ -1197,20 +1321,21 @@ where
             tree.upsert(key.clone(), &Entry::Active(snap));
         }
 
-        self.bump_change_clock();
+        self.record_indexed_changes();
         Ok(true)
     }
 
     /// Remove key and persist a tombstone with a monotonic sequence.
     pub async fn remove(&self, k: &C::Key) -> crate::Result<u64> {
-        let _mutation = self.mutation_gate.lock().await;
+        let _write_guard = self.write_lock.lock().await;
+        self.ensure_mst_matches_storage().await?;
         // First check if tomb already exists; if so, do NOT allocate a new seq.
         //
         // Delete operations are idempotent per key. Re-removing an already deleted
         // key must keep the original tombstone metadata so peers do not observe a
         // fresh delete generation every time a caller retries.
         let (already_tombstoned, needs_value_drop) = {
-            let r = self.db.begin_read().map_err(into_err)?;
+            let r = self.begin_read()?;
             let tombstones = r.open_table(T::tombs()).map_err(into_err)?;
             let values = r.open_table(T::values()).map_err(into_err)?;
 
@@ -1226,18 +1351,18 @@ where
 
         if let Some(tombstone) = already_tombstoned {
             // Ensure value row is gone and MST reflects the *existing* monotonic ts.
-            let w = self.db.begin_write().map_err(into_err)?;
+            let w = self.begin_write()?;
             if needs_value_drop {
                 let mut values = w.open_table(T::values()).map_err(into_err)?;
                 let _ = values
                     .remove(Self::encode_key(k).as_slice())
                     .map_err(into_err)?;
             }
-            w.commit().map_err(into_err)?;
+            self.commit_store_write(w, true)?;
 
             let mut t = self.mst.write().await;
             t.upsert(k.clone(), &Self::deleted_entry(&tombstone));
-            self.bump_change_clock();
+            self.record_indexed_changes();
             return Ok(tombstone.sequence);
         }
 
@@ -1246,7 +1371,7 @@ where
         // `tomb_seq` is local to this store actor. It is paired with origin_actor
         // in TombstoneRecord so later GC/prune logic can reason about exactly
         // which actor generated a delete marker.
-        let w = self.db.begin_write().map_err(into_err)?;
+        let w = self.begin_write()?;
 
         let sequence = {
             let mut meta = w.open_table(T::meta()).map_err(into_err)?;
@@ -1286,11 +1411,11 @@ where
                 .insert(index_key.as_slice(), &[] as &[u8])
                 .map_err(into_err)?;
         }
-        w.commit().map_err(into_err)?;
+        self.commit_store_write(w, true)?;
 
         let mut t = self.mst.write().await;
         t.upsert(k.clone(), &Self::deleted_entry(&tombstone));
-        self.bump_change_clock();
+        self.record_indexed_changes();
         Ok(sequence)
     }
 
@@ -1299,8 +1424,9 @@ where
     /// This is intended for recovery/testing scenarios where a local store is missing entries
     /// and should accept the next sync payload, not for user-facing delete operations.
     pub async fn purge_local(&self, k: &C::Key) -> crate::Result<()> {
-        let _mutation = self.mutation_gate.lock().await;
-        let w = self.db.begin_write().map_err(into_err)?;
+        let _write_guard = self.write_lock.lock().await;
+        self.ensure_mst_matches_storage().await?;
+        let w = self.begin_write()?;
         {
             let mut values = w.open_table(T::values()).map_err(into_err)?;
             let _ = values
@@ -1328,17 +1454,17 @@ where
             }
             let _ = tombs.remove(kb.as_slice()).map_err(into_err)?;
         }
-        w.commit().map_err(into_err)?;
+        self.commit_store_write(w, true)?;
 
-        self.rebuild_mst_from_disk_unlocked().await?;
-        self.bump_change_clock();
+        self.replace_mst_from_storage().await?;
         Ok(())
     }
 
     /// Merge a remote register for key `k` into durable state and MST, clearing any local tombstone.
     pub async fn merge_register(&self, k: &C::Key, incoming: &C::Reg) -> crate::Result<()> {
-        let _mutation = self.mutation_gate.lock().await;
-        let w = self.db.begin_write().map_err(into_err)?;
+        let _write_guard = self.write_lock.lock().await;
+        self.ensure_mst_matches_storage().await?;
+        let w = self.begin_write()?;
         let kb = Self::encode_key(k);
         let merged = {
             let mut values = w.open_table(T::values()).map_err(into_err)?;
@@ -1372,24 +1498,25 @@ where
             }
             let _ = tombs.remove(kb.as_slice()).map_err(into_err)?;
         }
-        w.commit().map_err(into_err)?;
+        self.commit_store_write(w, true)?;
 
         let mut t = self.mst.write().await;
         let snap = self.snapshot_reg_for_current_version(&merged);
         t.upsert(k.clone(), &Entry::Active(snap));
-        self.bump_change_clock();
+        self.record_indexed_changes();
         Ok(())
     }
 
     /// Apply an inbound tombstone (idempotent, monotonic).
     pub async fn apply_tombstone(&self, k: &C::Key, ts: u64) -> io::Result<()> {
-        let _mutation = self.mutation_gate.lock().await;
+        let _write_guard = self.write_lock.lock().await;
+        self.ensure_mst_matches_storage().await?;
         // This scalar helper is kept for local/test callers that only have a
         // tombstone sequence. Sync delta application uses TombstoneRecord directly
         // so it can preserve the remote origin actor.
         let incoming = self.local_tombstone(ts);
         let next_tombstone = {
-            let r = self.db.begin_read().map_err(into_err)?;
+            let r = self.begin_read()?;
             let meta = r.open_table(T::meta()).map_err(into_err)?;
             let tombs = r.open_table(T::tombs()).map_err(into_err)?;
             let kb = Self::encode_key(k);
@@ -1418,7 +1545,7 @@ where
             Self::merge_tombstone_records(current, incoming)
         };
 
-        let w = self.db.begin_write().map_err(into_err)?;
+        let w = self.begin_write()?;
         let kb = Self::encode_key(k);
         {
             let mut values = w.open_table(T::values()).map_err(into_err)?;
@@ -1457,17 +1584,17 @@ where
                 .insert(index_key.as_slice(), &[] as &[u8])
                 .map_err(into_err)?;
         }
-        w.commit().map_err(into_err)?;
+        self.commit_store_write(w, true)?;
 
         let mut t = self.mst.write().await;
         t.upsert(k.clone(), &Self::deleted_entry(&next_tombstone));
-        self.bump_change_clock();
+        self.record_indexed_changes();
         Ok(())
     }
 
     /// Apply one streamed delta chunk (register merges + tombstones) without updating the MST.
     ///
-    /// This is used only by `DeltaApplySession`, which holds `mutation_gate`
+    /// This is used only by `DeltaApplySession`, which holds `write_lock`
     /// until `commit()` rebuilds the MST from disk. Callers that need one-shot
     /// delta application should use `apply_delta_chunk_update_mst()` instead.
     fn apply_delta_chunk(
@@ -1475,11 +1602,7 @@ where
         regs: Registers<C::Key, C::Reg>,
         tombs: Tombstones<C::Key>,
     ) -> io::Result<()> {
-        let (_mst_updates, changed) = self.write_delta_chunk_merged_latest(regs, tombs)?;
-
-        if changed {
-            self.bump_change_clock();
-        }
+        let _ = self.write_delta_chunk_merged_latest(regs, tombs)?;
 
         Ok(())
     }
@@ -1491,23 +1614,12 @@ where
         regs: Registers<C::Key, C::Reg>,
         tombs: Tombstones<C::Key>,
     ) -> io::Result<()> {
-        let _mutation = self.mutation_gate.lock().await;
-        let mst_is_empty = {
-            let tree = self.mst.read().await;
-            tree.node_iter().next().is_none()
-        };
+        let _write_guard = self.write_lock.lock().await;
+        self.ensure_mst_matches_storage().await?;
 
-        // An opened handle starts with an empty MST even when Redb already contains rows.
-        // Rebuild the complete index before applying an incremental chunk so a multi-chunk
-        // stream cannot leave durable rows missing from the in-memory root.
-        if mst_is_empty {
-            self.rebuild_mst_from_disk_unlocked().await?;
-        }
+        let ((merged_regs, merged_tombs), _) = self.write_delta_chunk_merged_latest(regs, tombs)?;
 
-        let ((merged_regs, merged_tombs), changed) =
-            self.write_delta_chunk_merged_latest(regs, tombs)?;
-
-        // Reflect in MST in the same logical order: regs then tombs.
+        // Tombstones must win if a chunk contains both a register and a deletion for one key.
         {
             let mut t = self.mst.write().await;
             for (k, reg) in &merged_regs {
@@ -1517,10 +1629,7 @@ where
             for (k, tombstone) in merged_tombs {
                 t.upsert(k.clone(), &Self::deleted_entry(&tombstone));
             }
-        }
-
-        if changed {
-            self.bump_change_clock();
+            self.record_indexed_changes();
         }
 
         Ok(())
@@ -1547,7 +1656,7 @@ where
         let mut merged_tombs = Vec::with_capacity(tombs.len());
         let mut changed = false;
 
-        let w = self.db.begin_write().map_err(into_err)?;
+        let w = self.begin_write()?;
         {
             let mut values = w.open_table(T::values()).map_err(into_err)?;
             let mut tomb_table = w.open_table(T::tombs()).map_err(into_err)?;
@@ -1671,15 +1780,15 @@ where
                 merged_tombs.push((key, next_tombstone));
             }
         }
-        w.commit().map_err(into_err)?;
+        self.commit_store_write(w, changed)?;
 
         Ok(((merged_regs, merged_tombs), changed))
     }
 
     /// Rebuild MST once after a sequence of `apply_delta_chunk()` calls.
     pub async fn finalize_after_stream(&self) -> crate::Result<()> {
-        let _mutation = self.mutation_gate.lock().await;
-        self.rebuild_mst_from_disk_unlocked().await
+        let _write_guard = self.write_lock.lock().await;
+        self.replace_mst_from_storage().await
     }
 
     /// Dump durable (key, snapshot) and (key, tombstone).
@@ -1712,7 +1821,7 @@ where
         actives.clear();
         tombs.clear();
 
-        let r = self.db.begin_read().map_err(into_err)?;
+        let r = self.begin_read()?;
         let values = r.open_table(T::values()).map_err(into_err)?;
         let tomb_table = r.open_table(T::tombs()).map_err(into_err)?;
 
@@ -1755,7 +1864,7 @@ where
         actives.clear();
         tombs.clear();
 
-        let r = self.db.begin_read().map_err(into_err)?;
+        let r = self.begin_read()?;
         let values = r.open_table(T::values()).map_err(into_err)?;
         let tomb_table = r.open_table(T::tombs()).map_err(into_err)?;
 
@@ -1788,7 +1897,7 @@ where
     where
         F: FnMut(C::Key, C::Snapshot),
     {
-        let r = self.db.begin_read().map_err(into_err)?;
+        let r = self.begin_read()?;
         let values = r.open_table(T::values()).map_err(into_err)?;
         for row in values.iter().map_err(into_err)? {
             let (k, v) = row.map_err(into_err)?;
@@ -1812,7 +1921,7 @@ where
     where
         F: FnMut(C::Key, TombstoneRecord),
     {
-        let r = self.db.begin_read().map_err(into_err)?;
+        let r = self.begin_read()?;
         let tombs = r.open_table(T::tombs()).map_err(into_err)?;
         for row in tombs.iter().map_err(into_err)? {
             let (k, tombstone) = row.map_err(into_err)?;
@@ -1827,7 +1936,7 @@ where
 
     /// Read and return the current snapshot for key `k`, if present.
     pub fn get_snapshot(&self, k: &C::Key) -> crate::Result<Option<C::Snapshot>> {
-        let r = self.db.begin_read().map_err(into_err)?;
+        let r = self.begin_read()?;
         let t = r.open_table(T::values()).map_err(into_err)?;
         let kb = Self::encode_key(k);
         match t.get(kb.as_slice()).map_err(into_err)? {
@@ -1847,7 +1956,7 @@ where
     /// This is the escape hatch used by peer metadata code that must inspect
     /// values omitted from the MST snapshot projection.
     pub fn get_reg(&self, k: &C::Key) -> crate::Result<Option<C::Reg>> {
-        let r = self.db.begin_read().map_err(into_err)?;
+        let r = self.begin_read()?;
         let t = r.open_table(T::values()).map_err(into_err)?;
         let kb = Self::encode_key(k);
         match t.get(kb.as_slice()).map_err(into_err)? {
@@ -1856,9 +1965,9 @@ where
         }
     }
 
-    /// Return page summaries (inclusive [start,end] + digest) for the current MST.
+    /// Returns complete page summaries so anti-entropy can locate mismatched key ranges.
     pub async fn page_range_summary(&self) -> crate::Result<Vec<PageDigestRange>> {
-        let mut t = self.mst.write().await;
+        let mut t = self.lock_mst_for_write().await?;
         // Ensure root is computed
         let _ = t.root_hash();
         let prs = t.serialise_page_ranges().unwrap_or_default();
@@ -1874,16 +1983,19 @@ where
         Ok(out)
     }
 
-    /// Return page summaries for one semantic root-schema version.
+    /// Projects page summaries for a peer's negotiated schema without replacing the cached tree.
     pub async fn page_range_summary_at_version(
         &self,
         root_schema_version: u32,
     ) -> crate::Result<Vec<PageDigestRange>> {
-        if root_schema_version == self.current_root_schema_version() {
-            return self.page_range_summary().await;
-        }
-
-        let mut tree = self.build_tree_from_disk_at_version(root_schema_version)?;
+        let mut current = self.lock_mst_for_write().await?;
+        let mut projected;
+        let tree = if root_schema_version == self.current_root_schema_version() {
+            &mut *current
+        } else {
+            (projected, _) = self.build_mst_from_storage(root_schema_version)?;
+            &mut projected
+        };
         let _ = tree.root_hash();
         let prs = tree.serialise_page_ranges().unwrap_or_default();
 
@@ -1905,7 +2017,7 @@ where
         &self,
         want: &[PageDigestRange],
     ) -> crate::Result<RegistersAndTombs<C::Key, C::Reg>> {
-        let r = self.db.begin_read().map_err(into_err)?;
+        let r = self.begin_read()?;
         let values = r.open_table(T::values()).map_err(into_err)?;
         let tombstones = r.open_table(T::tombs()).map_err(into_err)?;
         let mut registers_out = Vec::new();
@@ -1955,12 +2067,12 @@ where
         want: &[PageDigestRange],
         root_schema_version: u32,
     ) -> crate::Result<Vec<RowDigest>> {
+        let tree = self.lock_mst_for_read().await?;
         if root_schema_version != self.current_root_schema_version() {
             return self.row_digests_from_disk(want, root_schema_version);
         }
 
         let mut range_cursor = SortedRangeCursor::new(want);
-        let tree = self.mst.read().await;
         Ok(tree
             .node_iter()
             .filter_map(|node| {
@@ -1979,7 +2091,7 @@ where
         want: &[PageDigestRange],
         root_schema_version: u32,
     ) -> crate::Result<Vec<RowDigest>> {
-        let r = self.db.begin_read().map_err(into_err)?;
+        let r = self.begin_read()?;
         let values = r.open_table(T::values()).map_err(into_err)?;
         let tombstones = r.open_table(T::tombs()).map_err(into_err)?;
 
@@ -2034,6 +2146,7 @@ where
             .map(|row| (row.key.as_slice(), &row.digest))
             .collect();
 
+        let tree = self.lock_mst_for_read().await?;
         if root_schema_version != self.current_root_schema_version() {
             return Ok(self
                 .row_digests_from_disk(want, root_schema_version)?
@@ -2044,7 +2157,6 @@ where
         }
 
         let mut range_cursor = SortedRangeCursor::new(want);
-        let tree = self.mst.read().await;
         Ok(tree
             .node_iter()
             .filter_map(|node| {
@@ -2069,7 +2181,7 @@ where
         let differing_keys = self
             .differing_row_keys(want, have_rows, root_schema_version)
             .await?;
-        let r = self.db.begin_read().map_err(into_err)?;
+        let r = self.begin_read()?;
         let values = r.open_table(T::values()).map_err(into_err)?;
         let tombstones = r.open_table(T::tombs()).map_err(into_err)?;
 
@@ -2146,8 +2258,12 @@ where
     // Debug helpers (feature-gated). When disabled, they are cheap no-ops.
     pub async fn debug_dump_root(&self, label: &str) {
         if std::env::var_os("CRDT_STORE_DEBUG_DUMP").is_some() {
-            let hex = self.root_hex().await;
-            debug!(target: "merkle search tree", "{label}: root={hex}");
+            match self.root_hex().await {
+                Ok(hex) => debug!(target: "merkle search tree", "{label}: root={hex}"),
+                Err(error) => {
+                    debug!(target: "merkle search tree", "{label}: root unavailable: {error}")
+                }
+            }
         } else {
             let _ = label;
         }
@@ -2155,7 +2271,13 @@ where
 
     pub async fn debug_dump_ranges(&self, label: &str, limit: usize) {
         if std::env::var_os("CRDT_STORE_DEBUG_DUMP").is_some() {
-            let mut t = self.mst.write().await;
+            let mut t = match self.lock_mst_for_write().await {
+                Ok(tree) => tree,
+                Err(error) => {
+                    debug!(target: "merkle search tree", "{label}: ranges unavailable: {error}");
+                    return;
+                }
+            };
             let _ = t.root_hash();
             let prs = t.serialise_page_ranges().unwrap_or_default();
 
@@ -2229,7 +2351,7 @@ where
         + 'static,
     T: TableSet,
 {
-    db: Arc<redb::Database>,
+    db: Arc<crate::database::Database>,
     actor: C::Actor,
     hasher: Option<H>,
     preserve_local_tombs: bool,
@@ -2264,7 +2386,7 @@ where
         self
     }
 
-    /// Build and open the store.
+    /// Opens domain tables and leaves the MST to rebuild before its first read or mutation.
     pub fn build(self) -> crate::Result<CrdtMstStore<C, H, T>> {
         // Ensure tables exist
         let w = self.db.begin_write().map_err(into_err)?;
@@ -2283,9 +2405,11 @@ where
             actor: self.actor,
             hasher,
             mst,
-            mutation_gate: Mutex::new(()),
+            write_lock: Mutex::new(()),
             root_schema_version: AtomicU32::new(DEFAULT_ROOT_SCHEMA_VERSION),
             change_clock: AtomicU64::new(1),
+            indexed_change_clock: AtomicU64::new(0),
+            indexed_database_generation: AtomicU64::new(0),
             preserve_local_tombs: self.preserve_local_tombs,
             _tables: std::marker::PhantomData,
         })
@@ -2310,7 +2434,7 @@ where
 {
     store: &'a CrdtMstStore<C, H, T>,
     finalize: FinalizeStrategy,
-    _mutation: tokio::sync::MutexGuard<'a, ()>,
+    _write_guard: tokio::sync::MutexGuard<'a, ()>,
 }
 
 impl<'a, C, H, T> DeltaApplySession<'a, C, H, T>
@@ -2338,7 +2462,7 @@ where
     /// Finalize once after all chunks (rebuild MST from disk).
     pub async fn commit(self) -> crate::Result<()> {
         match self.finalize {
-            FinalizeStrategy::Rebuild => self.store.rebuild_mst_from_disk_unlocked().await,
+            FinalizeStrategy::Rebuild => self.store.replace_mst_from_storage().await,
             FinalizeStrategy::NoOp => Ok(()),
         }
     }
@@ -2435,14 +2559,15 @@ mod tests {
     use tempfile::TempDir;
     use uuid::Uuid;
 
-    /// Injects backend read errors after a store scan has already visited some rows.
-    #[derive(Debug)]
-    struct FailingReadBackend {
-        inner: InMemoryBackend,
+    /// Injects read and commit failures without affecting fixture setup.
+    #[derive(Debug, Default)]
+    struct FaultInjectingBackend {
+        inner: Arc<InMemoryBackend>,
         fail_reads: Arc<AtomicBool>,
+        fail_sync: Arc<AtomicBool>,
     }
 
-    impl StorageBackend for FailingReadBackend {
+    impl StorageBackend for FaultInjectingBackend {
         /// Preserves the backing length while failures are limited to reads.
         fn len(&self) -> io::Result<u64> {
             self.inner.len()
@@ -2462,8 +2587,12 @@ mod tests {
             self.inner.set_len(len)
         }
 
-        /// Keeps fixture commits successful so only read errors are under test.
+        /// Fails commit synchronization after the test has populated the database.
         fn sync_data(&self) -> io::Result<()> {
+            if self.fail_sync.load(Ordering::Relaxed) {
+                return Err(io::Error::other("injected storage sync failure"));
+            }
+
             self.inner.sync_data()
         }
 
@@ -2482,6 +2611,37 @@ mod tests {
         const TOMBS: &'static str = "tombs";
         const TOMBS_BY_OBSERVED: &'static str = "tombs_by_observed";
         const META: &'static str = "meta";
+    }
+
+    struct SecondDomainTables;
+
+    impl TableSet for SecondDomainTables {
+        const VALUES: &'static str = "other_values";
+        const TOMBS: &'static str = "other_tombs";
+        const TOMBS_BY_OBSERVED: &'static str = "other_tombs_by_observed";
+        const META: &'static str = "other_meta";
+    }
+
+    /// Retains fixture bytes across recovery while allowing independent read and commit faults.
+    fn database_with_storage_faults(
+        fail_reads: Arc<AtomicBool>,
+        fail_sync: Arc<AtomicBool>,
+        cache_bytes: usize,
+    ) -> Arc<crate::database::Database> {
+        let backend = Arc::new(InMemoryBackend::default());
+        Arc::new(
+            crate::database::Database::with_backend_factory(
+                move || {
+                    Ok(FaultInjectingBackend {
+                        inner: backend.clone(),
+                        fail_reads: fail_reads.clone(),
+                        fail_sync: fail_sync.clone(),
+                    })
+                },
+                cache_bytes,
+            )
+            .unwrap(),
+        )
     }
 
     type Adapter = StoreMvRegAdapterSorted<UuidKey, String, Uuid>;
@@ -2656,10 +2816,13 @@ mod tests {
         }
     }
 
-    fn temp_db() -> (TempDir, Arc<redb::Database>) {
+    fn temp_db() -> (TempDir, Arc<crate::database::Database>) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("mst.redb");
-        (dir, Arc::new(redb::Database::create(path).unwrap()))
+        (
+            dir,
+            Arc::new(crate::database::Database::create(path).unwrap()),
+        )
     }
 
     fn key(n: u8) -> UuidKey {
@@ -2746,17 +2909,362 @@ mod tests {
         Ok((value, &bytes[end..]))
     }
 
+    /// Committed cleanup must invalidate roots and caches even when the following rebuild fails.
+    #[tokio::test]
+    async fn failed_cleanup_rebuild_blocks_stale_roots_and_recovers() {
+        for operation in ["gc", "frontier", "purge"] {
+            let (_dir, db) = temp_db();
+            let store: CrdtMstStore<Adapter, XXHash128, TestTables> =
+                CrdtMstStore::open(db.clone(), actor(1)).unwrap();
+            store
+                .upsert_many([
+                    (key(1), "removed".to_string()),
+                    (key(2), "retained".to_string()),
+                ])
+                .await
+                .unwrap();
+            let sequence = if operation == "purge" {
+                0
+            } else {
+                store.remove(&key(1)).await.unwrap()
+            };
+            let original = store.get_reg(&key(2)).unwrap().unwrap();
+            let clock_before = store.change_clock();
+
+            // A malformed surviving row makes rebuilding fail after cleanup commits its deletion.
+            let transaction = db.begin_write().unwrap();
+            {
+                let mut values = transaction.open_table(TestTables::values()).unwrap();
+                values
+                    .insert(key(2).as_ref(), b"invalid register".as_slice())
+                    .unwrap();
+            }
+            transaction.commit().unwrap();
+
+            let result = match operation {
+                "gc" => store
+                    .garbage_collect_tombstones(
+                        &tombstone_gc_policy(0, 10),
+                        tombstone_gc_barrier(u64::MAX),
+                        u64::MAX,
+                    )
+                    .await
+                    .map(|_| ()),
+                "frontier" => store
+                    .apply_tombstone_prune_frontiers(vec![(actor(1).as_bytes().to_vec(), sequence)])
+                    .await
+                    .map(|_| ()),
+                "purge" => store.purge_local(&key(1)).await,
+                _ => unreachable!(),
+            };
+
+            assert!(
+                result.is_err(),
+                "{operation} must report the failed rebuild"
+            );
+            assert!(store.change_clock() > clock_before);
+            assert!(!store.exists(&key(1)).unwrap());
+            assert!(!store.has_tombstone(&key(1)).unwrap());
+            assert!(store.root_hex().await.is_err());
+            assert!(store.root_digest().await.is_err());
+            assert!(store.root_digest_at_version(2).await.is_err());
+            assert!(store.page_range_summary().await.is_err());
+            assert!(store.page_range_summary_at_version(2).await.is_err());
+            assert!(
+                store
+                    .row_digests_for_ranges(&[key_range(1, 2)], 1)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                store
+                    .export_page_ranges_delta_filtered(&[key_range(1, 2)], &[], 1)
+                    .await
+                    .is_err()
+            );
+            assert!(store.upsert(&key(3), "later".to_string()).await.is_err());
+            assert!(!store.exists(&key(3)).unwrap());
+
+            let transaction = db.begin_write().unwrap();
+            {
+                let mut values = transaction.open_table(TestTables::values()).unwrap();
+                values
+                    .insert(
+                        key(2).as_ref(),
+                        Adapter::encode_reg(&original).unwrap().as_slice(),
+                    )
+                    .unwrap();
+            }
+            transaction.commit().unwrap();
+
+            // A retry with nothing left to prune must still repair the invalid index.
+            store
+                .garbage_collect_tombstones(
+                    &tombstone_gc_policy(0, 10),
+                    tombstone_gc_barrier(u64::MAX),
+                    u64::MAX,
+                )
+                .await
+                .unwrap();
+            let reopened: CrdtMstStore<Adapter, XXHash128, TestTables> =
+                CrdtMstStore::open(db, actor(1)).unwrap();
+            assert_eq!(
+                store.root_digest().await.unwrap(),
+                reopened.root_digest().await.unwrap()
+            );
+            assert_eq!(
+                store.get_snapshot(&key(2)).unwrap().unwrap().as_slice(),
+                &["retained".to_string()]
+            );
+        }
+    }
+
+    /// Cancelling a writer after commit must not hide new rows behind the old MST or cache clock.
+    #[tokio::test]
+    async fn cancelled_index_update_is_repaired_before_serving_roots() {
+        let (_dir, db) = temp_db();
+        let store: CrdtMstStore<Adapter, XXHash128, TestTables> =
+            CrdtMstStore::open(db.clone(), actor(1)).unwrap();
+        store.upsert(&key(1), "first".to_string()).await.unwrap();
+        let clock_before = store.change_clock();
+        let tree = store.mst.read().await;
+        let row_key = key(2);
+        let mut write = Box::pin(store.upsert(&row_key, "second".to_string()));
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+
+        assert!(std::future::Future::poll(write.as_mut(), &mut context).is_pending());
+        assert!(store.exists(&row_key).unwrap());
+        assert!(store.change_clock() > clock_before);
+        drop(write);
+        drop(tree);
+
+        let reopened: CrdtMstStore<Adapter, XXHash128, TestTables> =
+            CrdtMstStore::open(db, actor(1)).unwrap();
+        assert_eq!(
+            store.root_digest().await.unwrap(),
+            reopened.root_digest().await.unwrap()
+        );
+    }
+
+    /// Dropping a delta session must leave its committed rows available to the next root reader.
+    #[tokio::test]
+    async fn dropped_delta_session_repairs_its_committed_rows() {
+        let (_dir, db) = temp_db();
+        let store: CrdtMstStore<Adapter, XXHash128, TestTables> =
+            CrdtMstStore::open(db.clone(), actor(1)).unwrap();
+        store.upsert(&key(1), "first".to_string()).await.unwrap();
+        let session = store.begin_delta_apply().await;
+
+        session
+            .apply_chunk(
+                vec![(key(2), concurrent_reg(&[(1, 1, "second")]))],
+                Vec::new(),
+            )
+            .unwrap();
+        drop(session);
+
+        let reopened: CrdtMstStore<Adapter, XXHash128, TestTables> =
+            CrdtMstStore::open(db, actor(1)).unwrap();
+        assert_eq!(
+            store.root_digest().await.unwrap(),
+            reopened.root_digest().await.unwrap()
+        );
+    }
+
+    /// An uncertain commit must invalidate the cached root even when the write returns an error.
+    #[tokio::test]
+    async fn failed_commit_blocks_cached_roots() {
+        let fail_sync = Arc::new(AtomicBool::new(false));
+        let backend = Arc::new(InMemoryBackend::default());
+        let backend_fail_sync = fail_sync.clone();
+        let db = crate::database::Database::with_backend_factory(
+            move || {
+                Ok(FaultInjectingBackend {
+                    inner: backend.clone(),
+                    fail_sync: backend_fail_sync.clone(),
+                    ..Default::default()
+                })
+            },
+            1 << 20,
+        )
+        .unwrap();
+        let store: CrdtMstStore<Adapter, XXHash128, TestTables> =
+            CrdtMstStore::open(Arc::new(db), actor(1)).unwrap();
+        store.upsert(&key(1), "first".to_string()).await.unwrap();
+        store.root_digest().await.unwrap();
+        let clock_before = store.change_clock();
+
+        fail_sync.store(true, Ordering::Relaxed);
+        assert!(
+            store
+                .upsert(&key(2), "uncertain".to_string())
+                .await
+                .is_err()
+        );
+
+        assert!(store.change_clock() > clock_before);
+        assert!(store.root_digest().await.is_err());
+        assert!(store.page_range_summary().await.is_err());
+        assert!(store.load_all().is_err());
+        assert!(store.get_snapshot(&key(1)).is_err());
+        assert!(store.advance_tombstone_prune_frontier(&[], 1).is_err());
+    }
+
+    /// One failed commit must invalidate every domain and recover through their existing handles.
+    #[tokio::test]
+    async fn commit_failure_recovers_all_domains_without_recreating_stores() {
+        let fail_sync = Arc::new(AtomicBool::new(false));
+        let db = database_with_storage_faults(Arc::default(), fail_sync.clone(), 1 << 20);
+        let first: CrdtMstStore<Adapter, XXHash128, TestTables> =
+            CrdtMstStore::open(db.clone(), actor(1)).unwrap();
+        let second: CrdtMstStore<Adapter, XXHash128, SecondDomainTables> =
+            CrdtMstStore::open(db.clone(), actor(1)).unwrap();
+        first.upsert(&key(1), "first".to_string()).await.unwrap();
+        second.upsert(&key(3), "other".to_string()).await.unwrap();
+        first.root_digest().await.unwrap();
+        let second_root = second.root_digest().await.unwrap();
+        let second_clock = second.change_clock();
+
+        fail_sync.store(true, Ordering::Release);
+        assert!(
+            first
+                .upsert(&key(2), "uncertain".to_string())
+                .await
+                .is_err()
+        );
+        fail_sync.store(false, Ordering::Release);
+
+        assert!(second.change_clock() > second_clock);
+        assert!(!first.mst_matches_storage());
+        assert!(!second.mst_matches_storage());
+        assert_eq!(second.root_digest().await.unwrap(), second_root);
+        assert!(second.mst_matches_storage());
+        first.root_digest().await.unwrap();
+        assert!(first.mst_matches_storage());
+
+        first.upsert(&key(4), "resumed".to_string()).await.unwrap();
+        let reopened: CrdtMstStore<Adapter, XXHash128, TestTables> =
+            CrdtMstStore::open(db, actor(1)).unwrap();
+        assert_eq!(
+            first.root_digest().await.unwrap(),
+            reopened.root_digest().await.unwrap()
+        );
+        assert_eq!(
+            first.get_snapshot(&key(4)).unwrap().unwrap().as_slice(),
+            &["resumed".to_string()]
+        );
+    }
+
+    /// A rebuild read before recovery must not be stamped as current after its delayed installation.
+    #[tokio::test]
+    async fn recovery_during_index_install_requires_a_new_rebuild() {
+        let fail_sync = Arc::new(AtomicBool::new(false));
+        let db = database_with_storage_faults(Arc::default(), fail_sync.clone(), 1 << 20);
+        let store: CrdtMstStore<Adapter, XXHash128, TestTables> =
+            CrdtMstStore::open(db.clone(), actor(1)).unwrap();
+        let other: CrdtMstStore<Adapter, XXHash128, SecondDomainTables> =
+            CrdtMstStore::open(db, actor(1)).unwrap();
+        store.upsert(&key(1), "retained".to_string()).await.unwrap();
+        other.upsert(&key(2), "other".to_string()).await.unwrap();
+        let expected = store.root_digest().await.unwrap();
+        let tree = store.mst.read().await;
+        let mut rebuild = Box::pin(store.rebuild_mst_from_disk());
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(std::future::Future::poll(rebuild.as_mut(), &mut context).is_pending());
+
+        fail_sync.store(true, Ordering::Release);
+        assert!(
+            other
+                .upsert(&key(3), "uncertain".to_string())
+                .await
+                .is_err()
+        );
+        fail_sync.store(false, Ordering::Release);
+        other.root_digest().await.unwrap();
+        drop(tree);
+        rebuild.await.unwrap();
+
+        assert!(!store.mst_matches_storage());
+        assert_eq!(store.root_digest().await.unwrap(), expected);
+        assert!(store.mst_matches_storage());
+    }
+
+    /// Writes through a reopened store must include older durable rows in its repaired index.
+    #[tokio::test]
+    async fn reopened_store_write_preserves_existing_root_entries() {
+        let (_dir, db) = temp_db();
+        let first: CrdtMstStore<Adapter, XXHash128, TestTables> =
+            CrdtMstStore::open(db.clone(), actor(1)).unwrap();
+        first.upsert(&key(1), "first".to_string()).await.unwrap();
+        let reopened: CrdtMstStore<Adapter, XXHash128, TestTables> =
+            CrdtMstStore::open(db.clone(), actor(1)).unwrap();
+
+        reopened
+            .upsert(&key(2), "second".to_string())
+            .await
+            .unwrap();
+
+        let complete: CrdtMstStore<Adapter, XXHash128, TestTables> =
+            CrdtMstStore::open(db, actor(1)).unwrap();
+        assert_eq!(
+            reopened.root_digest().await.unwrap(),
+            complete.root_digest().await.unwrap()
+        );
+    }
+
+    /// Repair must use the configured hasher so rebuilding does not change valid sync roots.
+    #[tokio::test]
+    async fn rebuild_preserves_configured_hasher() {
+        #[derive(Clone, Default)]
+        struct SeededHasher(u8);
+
+        impl<T: Hash> MstHasher<16, T> for SeededHasher {
+            /// Makes the test hasher's non-default state visible in both keys and row digests.
+            fn hash(&self, value: &T) -> merkle_search_tree::digest::Digest<16> {
+                let digest = MstHasher::<16, T>::hash(&XXHash128, value);
+                let mut bytes: [u8; 16] = digest.as_ref().try_into().unwrap();
+                bytes[0] ^= self.0;
+                merkle_search_tree::digest::Digest::new(bytes)
+            }
+        }
+
+        let (_dir, db) = temp_db();
+        let hasher = SeededHasher(42);
+        let store = CrdtMstStore::<Adapter, SeededHasher, TestTables>::builder(db, actor(1))
+            .with_hasher(hasher.clone())
+            .build()
+            .unwrap();
+        store.upsert(&key(1), "retained".to_string()).await.unwrap();
+        let mut expected = Builder::default().with_hasher(hasher).build();
+        expected.upsert(
+            key(1),
+            &Entry::Active(store.get_snapshot(&key(1)).unwrap().unwrap()),
+        );
+        let expected_root: [u8; 16] = expected.root_hash().as_ref().try_into().unwrap();
+
+        assert_eq!(store.root_digest().await.unwrap(), expected_root);
+        store.rebuild_mst_from_disk().await.unwrap();
+
+        assert_eq!(store.root_digest().await.unwrap(), expected_root);
+    }
+
     /// Returns read errors even when a snapshot visitor has already processed earlier rows.
     #[tokio::test]
     async fn snapshot_scan_propagates_storage_read_errors() {
         let fail_reads = Arc::new(AtomicBool::new(false));
-        let db = redb::Database::builder()
-            .set_cache_size(0)
-            .create_with_backend(FailingReadBackend {
-                inner: InMemoryBackend::new(),
-                fail_reads: fail_reads.clone(),
-            })
-            .unwrap();
+        let backend = Arc::new(InMemoryBackend::default());
+        let backend_fail_reads = fail_reads.clone();
+        let db = crate::database::Database::with_backend_factory(
+            move || {
+                Ok(FaultInjectingBackend {
+                    inner: backend.clone(),
+                    fail_reads: backend_fail_reads.clone(),
+                    ..Default::default()
+                })
+            },
+            0,
+        )
+        .unwrap();
         let store: CrdtMstStore<Adapter, XXHash128, TestTables> =
             CrdtMstStore::open(Arc::new(db), actor(1)).unwrap();
 
@@ -2796,7 +3304,7 @@ mod tests {
         assert!(!store.exists(&k).unwrap());
 
         // Tombstone reflected in MST root
-        let root = store.root_hex().await;
+        let root = store.root_hex().await.unwrap();
         assert!(!root.is_empty());
     }
 
@@ -2808,7 +3316,7 @@ mod tests {
             CrdtMstStore::open(db, actor(1)).unwrap();
         let row_key = key(1);
         store.upsert(&row_key, "first".to_string()).await.unwrap();
-        let initial_root = store.root_digest().await;
+        let initial_root = store.root_digest().await.unwrap();
 
         let changed = store
             .update_value(&row_key, |snapshot| {
@@ -2818,7 +3326,7 @@ mod tests {
             .await
             .unwrap();
         assert!(!changed);
-        assert_eq!(store.root_digest().await, initial_root);
+        assert_eq!(store.root_digest().await.unwrap(), initial_root);
 
         let changed = store
             .update_value(&row_key, |snapshot| {
@@ -2852,7 +3360,7 @@ mod tests {
             .upsert(&second_key, "remove-through-4".to_string())
             .await
             .unwrap();
-        let initial_root = store.root_digest().await;
+        let initial_root = store.root_digest().await.unwrap();
 
         let mut checked = 0usize;
         let accepted = store
@@ -2879,7 +3387,7 @@ mod tests {
                 .as_slice(),
             &["remove-through-4"]
         );
-        assert_eq!(store.root_digest().await, initial_root);
+        assert_eq!(store.root_digest().await.unwrap(), initial_root);
     }
 
     /// Raw register loading should preserve encoded key order for cached indexes.
@@ -2926,8 +3434,8 @@ mod tests {
         store.upsert(&key(1), "v1".into()).await.unwrap();
         store.rebuild_mst_from_disk().await.unwrap();
 
-        let s = store.root_hex().await; // string representation from MST
-        let d = store.root_digest().await; // raw bytes
+        let s = store.root_hex().await.unwrap(); // string representation from MST
+        let d = store.root_digest().await.unwrap(); // raw bytes
         // The MerkleSearchTree's root to_string() is base64 over the raw digest bytes.
         use base64::Engine as _;
         let expect = base64::engine::general_purpose::STANDARD.encode(d);
@@ -3024,7 +3532,10 @@ mod tests {
             .apply_delta_chunk_update_mst(registers, tombstones)
             .await
             .unwrap();
-        assert_eq!(source.root_hex().await, requester.root_hex().await);
+        assert_eq!(
+            source.root_hex().await.unwrap(),
+            requester.root_hex().await.unwrap()
+        );
 
         source
             .upsert(&key(100), "changed".to_string())
@@ -3048,7 +3559,10 @@ mod tests {
             .apply_delta_chunk_update_mst(registers, tombstones)
             .await
             .unwrap();
-        assert_eq!(source.root_hex().await, requester.root_hex().await);
+        assert_eq!(
+            source.root_hex().await.unwrap(),
+            requester.root_hex().await.unwrap()
+        );
     }
 
     /// An empty requester should still ask for and converge the complete remote tree.
@@ -3080,7 +3594,10 @@ mod tests {
             .apply_delta_chunk_update_mst(registers, tombstones)
             .await
             .unwrap();
-        assert_eq!(source.root_hex().await, requester.root_hex().await);
+        assert_eq!(
+            source.root_hex().await.unwrap(),
+            requester.root_hex().await.unwrap()
+        );
     }
 
     /// Malformed page digests should fail before entering the MST diff implementation.
@@ -3105,17 +3622,17 @@ mod tests {
 
         // First a higher remote ts arrives
         store.apply_tombstone(&k, 100).await.unwrap();
-        let root_after_high = store.root_hex().await;
+        let root_after_high = store.root_hex().await.unwrap();
         // Then a stale lower ts arrives
         store.apply_tombstone(&k, 10).await.unwrap();
-        let root_after_lower = store.root_hex().await;
+        let root_after_lower = store.root_hex().await.unwrap();
 
         // Disk must hold 100, and MST leaf must also be 100 (not 10)
         let (_, tombs) = store.load_all().unwrap();
         assert_eq!(tombs[0].1.sequence, 100);
         assert_eq!(root_after_high, root_after_lower);
         store.apply_tombstone(&k, 10).await.unwrap();
-        let root_after = store.root_hex().await;
+        let root_after = store.root_hex().await.unwrap();
         assert_eq!(root_after_lower, root_after);
     }
 
@@ -3209,13 +3726,13 @@ mod tests {
             )
             .await
             .unwrap();
-        let root_before = store.root_hex().await;
+        let root_before = store.root_hex().await.unwrap();
 
         let report = store
             .garbage_collect_tombstones(&tombstone_gc_policy(0, 10), tombstone_gc_barrier(30), 100)
             .await
             .unwrap();
-        let root_after = store.root_hex().await;
+        let root_after = store.root_hex().await.unwrap();
         let (_actives, mut tombs) = store.load_all().unwrap();
         tombs.sort_by_key(|(key, _)| *key);
 
@@ -3235,7 +3752,7 @@ mod tests {
         assert_ne!(root_before, root_after);
 
         store.rebuild_mst_from_disk().await.unwrap();
-        assert_eq!(root_after, store.root_hex().await);
+        assert_eq!(root_after, store.root_hex().await.unwrap());
 
         let stale_tombstone = TombstoneRecord::new(2, origin.clone(), 0);
         store
@@ -3270,13 +3787,13 @@ mod tests {
             )
             .await
             .unwrap();
-        let root_before = store.root_hex().await;
+        let root_before = store.root_hex().await.unwrap();
 
         let pruned = store
             .apply_tombstone_prune_frontiers(vec![(origin.clone(), 2)])
             .await
             .unwrap();
-        let root_after = store.root_hex().await;
+        let root_after = store.root_hex().await.unwrap();
         let (_actives, mut tombs) = store.load_all().unwrap();
         tombs.sort_by_key(|(key, _)| *key);
 
@@ -3331,7 +3848,7 @@ mod tests {
                 .unwrap(),
             1
         );
-        let root_before_second_apply = store.root_hex().await;
+        let root_before_second_apply = store.root_hex().await.unwrap();
         let change_clock_before_second_apply = store.change_clock();
 
         assert_eq!(
@@ -3351,10 +3868,10 @@ mod tests {
         );
         assert!(store.has_tombstone(&key(2)).unwrap());
         assert!(!store.has_tombstone(&key(3)).unwrap());
-        assert_ne!(store.root_hex().await, root_before_second_apply);
+        assert_ne!(store.root_hex().await.unwrap(), root_before_second_apply);
         assert!(store.change_clock() > change_clock_before_second_apply);
 
-        let root_before_noop = store.root_hex().await;
+        let root_before_noop = store.root_hex().await.unwrap();
         let change_clock_before_noop = store.change_clock();
         assert_eq!(
             store
@@ -3363,7 +3880,7 @@ mod tests {
                 .unwrap(),
             0
         );
-        assert_eq!(store.root_hex().await, root_before_noop);
+        assert_eq!(store.root_hex().await.unwrap(), root_before_noop);
         assert_eq!(store.change_clock(), change_clock_before_noop);
     }
 
@@ -3457,7 +3974,7 @@ mod tests {
             .compact_registers(&mvreg_compaction_policy(1, 10))
             .await
             .unwrap();
-        let root_after = store.root_hex().await;
+        let root_after = store.root_hex().await.unwrap();
         let reg = store.get_reg(&compacted_key).unwrap().unwrap();
 
         assert_eq!(
@@ -3472,7 +3989,7 @@ mod tests {
         assert_eq!(reg.read_values(), vec!["winner".to_string()]);
 
         store.rebuild_mst_from_disk().await.unwrap();
-        assert_eq!(root_after, store.root_hex().await);
+        assert_eq!(root_after, store.root_hex().await.unwrap());
     }
 
     #[tokio::test]
@@ -3579,7 +4096,7 @@ mod tests {
         local.remove(&tomb_key).await.unwrap();
         remote.remove(&tomb_key).await.unwrap();
 
-        let root_before = local.root_hex().await;
+        let root_before = local.root_hex().await.unwrap();
         let remote_ranges = remote.page_range_summary().await.unwrap();
         let (regs, tombs) = remote.export_page_ranges_delta(&remote_ranges).unwrap();
 
@@ -3594,7 +4111,7 @@ mod tests {
             .find(|(key, _)| *key == tomb_key)
             .map(|(_, tombstone)| tombstone.sequence)
             .expect("local tombstone present");
-        let root_after = local.root_hex().await;
+        let root_after = local.root_hex().await.unwrap();
 
         assert_eq!(local_ts, 2);
         assert_eq!(root_before, root_after);
@@ -3613,14 +4130,14 @@ mod tests {
             .await
             .unwrap();
 
-        let root_before = store.root_hex().await;
+        let root_before = store.root_hex().await.unwrap();
         let change_clock_before = store.change_clock();
         store
             .apply_delta_chunk_update_mst(vec![(k, reg)], Vec::new())
             .await
             .unwrap();
 
-        assert_eq!(store.root_hex().await, root_before);
+        assert_eq!(store.root_hex().await.unwrap(), root_before);
         assert_eq!(store.change_clock(), change_clock_before);
     }
 
@@ -3638,14 +4155,14 @@ mod tests {
             .await
             .unwrap();
 
-        let root_before = store.root_hex().await;
+        let root_before = store.root_hex().await.unwrap();
         let change_clock_before = store.change_clock();
         store
             .apply_delta_chunk_update_mst(Vec::new(), vec![(k, tombstone)])
             .await
             .unwrap();
 
-        assert_eq!(store.root_hex().await, root_before);
+        assert_eq!(store.root_hex().await.unwrap(), root_before);
         assert_eq!(store.change_clock(), change_clock_before);
     }
 
@@ -3660,7 +4177,7 @@ mod tests {
             .apply_delta_chunk_update_mst(vec![(k, concurrent_reg(&[(1, 1, "same")]))], Vec::new())
             .await
             .unwrap();
-        let root_before = store.root_hex().await;
+        let root_before = store.root_hex().await.unwrap();
         let change_clock_before = store.change_clock();
 
         store
@@ -3669,7 +4186,7 @@ mod tests {
             .unwrap();
         let reg = store.get_reg(&k).unwrap().unwrap();
 
-        assert_eq!(store.root_hex().await, root_before);
+        assert_eq!(store.root_hex().await.unwrap(), root_before);
         assert_eq!(store.change_clock(), change_clock_before + 1);
         assert_eq!(reg.entries().len(), 2);
     }
@@ -3905,7 +4422,7 @@ mod tests {
         sess.commit().await.unwrap();
 
         // Roots match after commit
-        assert_eq!(src.root_hex().await, dst.root_hex().await);
+        assert_eq!(src.root_hex().await.unwrap(), dst.root_hex().await.unwrap());
     }
 
     /// An empty MST over populated Redb state should rebuild before duplicate chunks arrive.
@@ -3935,7 +4452,7 @@ mod tests {
             .unwrap();
 
         // No finalize call is needed, and duplicate rows do not count as durable changes.
-        assert_eq!(src.root_hex().await, dst.root_hex().await);
+        assert_eq!(src.root_hex().await.unwrap(), dst.root_hex().await.unwrap());
         assert_eq!(dst.change_clock(), change_clock_before);
     }
 
@@ -3968,7 +4485,7 @@ mod tests {
 
         let root_v1 = store.root_digest_at_version(1).await.unwrap();
         assert_eq!(store.current_root_schema_version(), 1);
-        assert_eq!(store.root_digest().await, root_v1);
+        assert_eq!(store.root_digest().await.unwrap(), root_v1);
 
         let root_v2 = store.root_digest_at_version(2).await.unwrap();
         assert_ne!(root_v1, root_v2);
@@ -3978,7 +4495,7 @@ mod tests {
         assert_ne!(ranges_v1, ranges_v2);
 
         assert_eq!(store.current_root_schema_version(), 1);
-        assert_eq!(store.root_digest().await, root_v1);
+        assert_eq!(store.root_digest().await.unwrap(), root_v1);
         let snapshot_after_non_current_reads = store.get_snapshot(&k).unwrap().unwrap();
         assert_eq!(snapshot_after_non_current_reads, snapshot_v1);
 
@@ -3993,7 +4510,7 @@ mod tests {
 
         store.rebuild_mst_from_disk_at_version(2).await.unwrap();
         assert_eq!(store.current_root_schema_version(), 2);
-        assert_eq!(store.root_digest().await, root_v2);
+        assert_eq!(store.root_digest().await.unwrap(), root_v2);
 
         let snapshot_v2 = store.get_snapshot(&k).unwrap().unwrap();
         assert_eq!(

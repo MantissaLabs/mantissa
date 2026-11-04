@@ -960,7 +960,7 @@ mod tests {
     fn temp_network_registry() -> NetworkRegistry {
         let dir = tempdir().expect("tempdir");
         let path = dir.path().join("network-service-registry.redb");
-        let db = Arc::new(redb::Database::create(path).expect("create db"));
+        let db = Arc::new(mantissa_store::database::Database::create(path).expect("create db"));
         let actor = Uuid::new_v4();
         NetworkRegistry::new(
             open_network_spec_store(db.clone(), actor).expect("open network spec store"),
@@ -1036,7 +1036,7 @@ mod tests {
         let db_path = dir
             .path()
             .join(format!("network-reopen-{}.redb", Uuid::new_v4()));
-        let db = Arc::new(redb::Database::create(db_path).expect("create db"));
+        let db = Arc::new(mantissa_store::database::Database::create(db_path).expect("create db"));
         let actor = Uuid::new_v4();
         let spec = sample_network_spec();
         let peer = sample_network_peer(spec.id);

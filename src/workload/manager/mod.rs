@@ -2359,7 +2359,7 @@ impl WorkloadManager {
         self.load_spec(id).await
     }
 
-    /// Keeps a missing task distinct from a storage failure for public inspection responses.
+    /// Distinguishes missing tasks from storage failures before inspection or controller decisions.
     pub(crate) async fn try_inspect_workload(
         &self,
         id: Uuid,

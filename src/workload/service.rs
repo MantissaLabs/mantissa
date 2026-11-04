@@ -1770,7 +1770,7 @@ mod tests {
         let db_path = dir
             .path()
             .join(format!("workload-reopen-{}.redb", Uuid::new_v4()));
-        let db = Arc::new(redb::Database::create(db_path).expect("create db"));
+        let db = Arc::new(mantissa_store::database::Database::create(db_path).expect("create db"));
         let actor = Uuid::new_v4();
         let complete = sample_complete_workload_value();
         let status_only = sample_status_only_workload_value();

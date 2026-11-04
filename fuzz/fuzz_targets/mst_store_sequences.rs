@@ -164,34 +164,53 @@ async fn apply_store_op(store: &Store, op: &StoreOp) {
 
 /// Verifies rebuilding the in-memory MST from durable rows preserves the root.
 async fn assert_rebuild_preserves_root(store: &Store) {
-    let before = store.root_hex().await;
+    let before = store.root_hex().await.expect("read current store root");
     store
         .rebuild_mst_from_disk()
         .await
         .expect("store rebuild should succeed");
-    assert_eq!(store.root_hex().await, before);
-    assert_eq!(store.root_digest().await.len(), 16);
+    assert_eq!(
+        store.root_hex().await.expect("read current store root"),
+        before
+    );
+    assert_eq!(
+        store
+            .root_digest()
+            .await
+            .expect("read current store root")
+            .len(),
+        16
+    );
 }
 
 /// Verifies a reopened store can rebuild the same root from shared durable rows.
 async fn assert_reopened_rebuild_preserves_root(
     source: &Store,
-    db: Arc<redb::Database>,
+    db: Arc<mantissa_store::database::Database>,
     actor: Uuid,
 ) {
-    let expected = source.root_hex().await;
+    let expected = source.root_hex().await.expect("read current store root");
     let reopened = Store::open(db, actor).expect("reopened store should initialize");
     reopened
         .rebuild_mst_from_disk()
         .await
         .expect("reopened store rebuild should succeed");
-    assert_eq!(reopened.root_hex().await, expected);
+    assert_eq!(
+        reopened.root_hex().await.expect("read current store root"),
+        expected
+    );
 }
 
 /// Verifies two stores expose the same current MST root.
 async fn assert_roots_equal(left: &Store, right: &Store) {
-    assert_eq!(left.root_hex().await, right.root_hex().await);
-    assert_eq!(left.root_digest().await, right.root_digest().await);
+    assert_eq!(
+        left.root_hex().await.expect("read current store root"),
+        right.root_hex().await.expect("read current store root")
+    );
+    assert_eq!(
+        left.root_digest().await.expect("read current store root"),
+        right.root_digest().await.expect("read current store root")
+    );
 }
 
 /// Exports all source ranges and applies them through incremental MST updates.
@@ -311,10 +330,13 @@ fn duplicated_ranges(ranges: &[PageDigestRange]) -> Vec<PageDigestRange> {
 }
 
 /// Opens one isolated Redb-backed fuzz store.
-fn open_store(actor: Uuid) -> (TempDir, Arc<redb::Database>, Store) {
+fn open_store(actor: Uuid) -> (TempDir, Arc<mantissa_store::database::Database>, Store) {
     let dir = tempfile::tempdir().expect("store fuzz tempdir should be created");
     let path = dir.path().join("mst.redb");
-    let db = Arc::new(redb::Database::create(path).expect("store fuzz database should be created"));
+    let db = Arc::new(
+        mantissa_store::database::Database::create(path)
+            .expect("store fuzz database should be created"),
+    );
     let store = Store::open(db.clone(), actor).expect("store fuzz database should open");
     (dir, db, store)
 }

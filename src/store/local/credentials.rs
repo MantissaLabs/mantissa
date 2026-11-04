@@ -1,5 +1,6 @@
 use crate::store::tx::{into_io, with_read_tx, with_write_tx};
-use redb::{Database, ReadableTable, TableDefinition};
+use mantissa_store::database::Database;
+use redb::{ReadableTable, TableDefinition};
 use std::{io, sync::Arc};
 use uuid::Uuid;
 

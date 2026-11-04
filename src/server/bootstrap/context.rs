@@ -17,7 +17,7 @@ pub struct BootstrapContext {
     pub self_id: Uuid,
     pub noise_keys: Arc<NoiseKeys>,
     pub signing_key: SigningKey,
-    pub db: Arc<redb::Database>,
+    pub db: Arc<mantissa_store::database::Database>,
     pub node: node::Node,
     pub node_client: mantissa_protocol::node::node::Client,
 }
@@ -32,7 +32,7 @@ impl BootstrapContext {
         self_id: Uuid,
         noise_keys: Arc<NoiseKeys>,
         signing_key: SigningKey,
-        db: Arc<redb::Database>,
+        db: Arc<mantissa_store::database::Database>,
         node: node::Node,
         node_client: crate::node_capnp::node::Client,
     ) -> Self {

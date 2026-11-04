@@ -7,12 +7,15 @@ use uuid::Uuid;
 /// This centralizes the common `open -> Arc::new` pattern across store wrappers
 /// to keep each store module focused on table/type declarations.
 pub fn open_arc_store<Store, Open>(
-    db: Arc<redb::Database>,
+    db: Arc<mantissa_store::database::Database>,
     actor: Uuid,
     open: Open,
 ) -> io::Result<Arc<Store>>
 where
-    Open: FnOnce(Arc<redb::Database>, Uuid) -> Result<Store, Box<mantissa_store::error::Error>>,
+    Open: FnOnce(
+        Arc<mantissa_store::database::Database>,
+        Uuid,
+    ) -> Result<Store, Box<mantissa_store::error::Error>>,
 {
     open(db, actor).map(Arc::new).map_err(io::Error::other)
 }

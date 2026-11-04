@@ -1,5 +1,6 @@
 use crate::store::tx::{into_io, with_read_tx, with_write_tx};
-use redb::{Database, ReadableTable, TableDefinition};
+use mantissa_store::database::Database;
+use redb::{ReadableTable, TableDefinition};
 use std::io;
 use uuid::Uuid;
 
@@ -73,14 +74,14 @@ mod tests {
         let db_path = dir.path().join("state.redb");
 
         {
-            let db = redb::Database::create(&db_path).expect("create redb");
+            let db = mantissa_store::database::Database::create(&db_path).expect("create redb");
             assert_eq!(
                 next_root_schema_publication_generation(&db).expect("first generation"),
                 1
             );
         }
 
-        let db = redb::Database::create(&db_path).expect("reopen redb");
+        let db = mantissa_store::database::Database::create(&db_path).expect("reopen redb");
         assert_eq!(
             next_root_schema_publication_generation(&db).expect("second generation"),
             2

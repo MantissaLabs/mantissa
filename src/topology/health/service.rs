@@ -4,6 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 impl health::Server for Health {
+    /// Reports membership health only when storage can provide a complete peer index.
     async fn ping(
         self: std::rc::Rc<Self>,
         _params: health::PingParams,
@@ -17,7 +18,10 @@ impl health::Server for Health {
             .map_err(|e| capnp::Error::failed(e.to_string()))?
             .as_secs();
 
-        let digest = topo.peers_root_digest().await.unwrap_or([0u8; 16]);
+        let digest = topo
+            .peers_root_digest()
+            .await
+            .map_err(|error| capnp::Error::failed(format!("read peer root: {error}")))?;
 
         let mut out = results.get();
         out.set_ok(true);

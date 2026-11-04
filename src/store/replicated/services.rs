@@ -25,6 +25,9 @@ pub type ServiceStoreInner = CrdtMstStore<
 
 pub type ServiceStore = Arc<ServiceStoreInner>;
 
-pub fn open_service_store(db: Arc<redb::Database>, actor: Uuid) -> std::io::Result<ServiceStore> {
+pub fn open_service_store(
+    db: Arc<mantissa_store::database::Database>,
+    actor: Uuid,
+) -> std::io::Result<ServiceStore> {
     open_arc_store(db, actor, ServiceStoreInner::open)
 }

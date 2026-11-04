@@ -5,8 +5,8 @@ use std::sync::Arc;
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
 use mantissa::cluster::SUPPORTED_ROOT_SCHEMA_VERSION;
-use mantissa::store::replicated::cluster_operations::open_cluster_operation_domain_store;
 use mantissa::store::replicated::agents::open_agent_store;
+use mantissa::store::replicated::cluster_operations::open_cluster_operation_domain_store;
 use mantissa::store::replicated::cluster_views::ClusterViewDomainStoreInner;
 use mantissa::store::replicated::ingress::open_ingress_pool_store;
 use mantissa::store::replicated::jobs::open_job_store;
@@ -23,8 +23,8 @@ use mantissa::store::replicated::secret_key_sync::open_secret_master_key_store;
 use mantissa::store::replicated::secrets::open_secret_store;
 use mantissa::store::replicated::services::open_service_store;
 use mantissa::store::replicated::volumes::{
-    open_replicated_volume_group_status_store, open_replicated_volume_plan_store,
-    open_volume_node_store, open_volume_spec_store,
+    open_replicated_volume_capacity_request_store, open_replicated_volume_group_status_store,
+    open_replicated_volume_plan_store, open_volume_node_store, open_volume_spec_store,
 };
 use mantissa::store::replicated::workloads::open_workload_store;
 use mantissa_protocol::sync::Domain;
@@ -111,9 +111,7 @@ async fn run(input: DeltaInput) {
                     SUPPORTED_ROOT_SCHEMA_VERSION.saturating_add(1)
                 };
                 let roots_before = domain_roots(&registry).await;
-                let result = registry
-                    .rebuild_msts_for_root_schema_version(version)
-                    .await;
+                let result = registry.rebuild_msts_for_root_schema_version(version).await;
                 if result.is_err() {
                     assert_eq!(domain_roots(&registry).await, roots_before);
                 }
@@ -170,7 +168,9 @@ async fn apply_delta(
 async fn open_registry(actor: Uuid) -> (TempDir, ReplicatedStoreRegistry) {
     let dir = tempfile::tempdir().expect("replicated delta fuzz tempdir should be created");
     let db_path = dir.path().join("replicated-delta.redb");
-    let db = Arc::new(redb::Database::create(db_path).expect("fuzz database should open"));
+    let db = Arc::new(
+        mantissa_store::database::Database::create(db_path).expect("fuzz database should open"),
+    );
 
     let handles = ReplicatedStoreHandles {
         peers: open_peers_store(db.clone(), actor).expect("open peers store"),
@@ -198,6 +198,8 @@ async fn open_registry(actor: Uuid) -> (TempDir, ReplicatedStoreRegistry) {
             .expect("open volume plans store"),
         volume_group_statuses: open_replicated_volume_group_status_store(db.clone(), actor)
             .expect("open volume group statuses store"),
+        volume_capacity_requests: open_replicated_volume_capacity_request_store(db.clone(), actor)
+            .expect("open volume capacity requests store"),
         ingress_pools: open_ingress_pool_store(db.clone(), actor).expect("open ingress pool store"),
         scheduler_digests: open_scheduler_digest_store(db, actor)
             .expect("open scheduler digest store"),

@@ -3382,6 +3382,7 @@ dependencies = [
  "capnpc",
  "crdts",
  "merkle-search-tree",
+ "parking_lot",
  "redb",
  "serde",
  "tempfile",

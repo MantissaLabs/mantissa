@@ -2913,7 +2913,7 @@ impl WorkloadManager {
             return Ok(());
         }
 
-        let mut working = self.load_spec(spec.id).await.unwrap_or(spec);
+        let mut working = self.try_load_spec(spec.id).await?.unwrap_or(spec);
         if working.node_id != self.local_node_id {
             return Ok(());
         }
@@ -2965,7 +2965,7 @@ impl WorkloadManager {
         }
 
         // Drive a single state transition to `Creating` once image pull has completed.
-        working = self.load_spec(working.id).await.unwrap_or(working);
+        working = self.try_load_spec(working.id).await?.unwrap_or(working);
         if self.reconcile_recorded_running_task(&mut working).await? {
             return Ok(());
         }

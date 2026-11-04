@@ -114,7 +114,7 @@ mod tests {
     use crate::store::replicated::services::open_service_store;
     use crate::workload::types::ExecutionSpec;
     use chrono::{DateTime, Duration as ChronoDuration, Utc};
-    use redb::Database;
+    use mantissa_store::database::Database;
     use std::cmp::Ordering;
     use tempfile::tempdir;
 

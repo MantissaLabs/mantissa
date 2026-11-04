@@ -112,7 +112,7 @@ fn install_gc_test_config(
 fn open_test_scheduler_digest_store(actor: Uuid) -> (TempDir, SchedulerDigestStore) {
     let dir = tempfile::tempdir().expect("create scheduler digest store tempdir");
     let db = Arc::new(
-        redb::Database::create(dir.path().join("store.redb"))
+        mantissa_store::database::Database::create(dir.path().join("store.redb"))
             .expect("create scheduler digest redb database"),
     );
     let store = open_scheduler_digest_store(db, actor).expect("open scheduler digest store");
@@ -120,10 +120,16 @@ fn open_test_scheduler_digest_store(actor: Uuid) -> (TempDir, SchedulerDigestSto
 }
 
 /// Opens one isolated workload store and keeps the database handle available for reopen tests.
-fn open_reopenable_workload_store(actor: Uuid) -> (TempDir, Arc<redb::Database>, WorkloadStore) {
+fn open_reopenable_workload_store(
+    actor: Uuid,
+) -> (
+    TempDir,
+    Arc<mantissa_store::database::Database>,
+    WorkloadStore,
+) {
     let dir = tempfile::tempdir().expect("create workload store tempdir");
     let db = Arc::new(
-        redb::Database::create(dir.path().join("store.redb"))
+        mantissa_store::database::Database::create(dir.path().join("store.redb"))
             .expect("create workload redb database"),
     );
     let store = open_workload_store(db.clone(), actor).expect("open workload store");
@@ -133,10 +139,14 @@ fn open_reopenable_workload_store(actor: Uuid) -> (TempDir, Arc<redb::Database>,
 /// Opens one isolated scheduler-digest store and keeps the database handle for reopen tests.
 fn open_reopenable_scheduler_digest_store(
     actor: Uuid,
-) -> (TempDir, Arc<redb::Database>, SchedulerDigestStore) {
+) -> (
+    TempDir,
+    Arc<mantissa_store::database::Database>,
+    SchedulerDigestStore,
+) {
     let dir = tempfile::tempdir().expect("create scheduler digest store tempdir");
     let db = Arc::new(
-        redb::Database::create(dir.path().join("store.redb"))
+        mantissa_store::database::Database::create(dir.path().join("store.redb"))
             .expect("create scheduler digest redb database"),
     );
     let store =
@@ -510,7 +520,12 @@ async fn wait_scheduler_digest_roots_equal_all(
         for node in cluster {
             roots.push((
                 node.id(),
-                node.node.stores.scheduler_digests.root_hex().await,
+                node.node
+                    .stores
+                    .scheduler_digests
+                    .root_hex()
+                    .await
+                    .expect("read current store root"),
             ));
         }
 
@@ -557,7 +572,15 @@ async fn wait_workload_roots_equal_all(
     loop {
         let mut roots = Vec::with_capacity(cluster.len());
         for node in cluster {
-            roots.push((node.id(), node.node.stores.workloads.root_hex().await));
+            roots.push((
+                node.id(),
+                node.node
+                    .stores
+                    .workloads
+                    .root_hex()
+                    .await
+                    .expect("read current store root"),
+            ));
         }
 
         let all_non_empty = roots.iter().all(|(_, root)| !root.is_empty());
@@ -927,7 +950,10 @@ local_test!(store_gc_prunes_converged_tombstones_on_all_replicas, {
         .await
         .expect("upsert digest on store A");
     replicate_all_scheduler_digest_rows(&store_a, &store_b).await;
-    assert_eq!(store_a.root_hex().await, store_b.root_hex().await);
+    assert_eq!(
+        store_a.root_hex().await.expect("read current store root"),
+        store_b.root_hex().await.expect("read current store root")
+    );
 
     store_a
         .remove(&key)
@@ -936,7 +962,10 @@ local_test!(store_gc_prunes_converged_tombstones_on_all_replicas, {
     replicate_all_scheduler_digest_rows(&store_a, &store_b).await;
     assert!(store_a.has_tombstone(&key).expect("check A tombstone"));
     assert!(store_b.has_tombstone(&key).expect("check B tombstone"));
-    assert_eq!(store_a.root_hex().await, store_b.root_hex().await);
+    assert_eq!(
+        store_a.root_hex().await.expect("read current store root"),
+        store_b.root_hex().await.expect("read current store root")
+    );
 
     let report_a = store_a
         .garbage_collect_tombstones(
@@ -959,7 +988,10 @@ local_test!(store_gc_prunes_converged_tombstones_on_all_replicas, {
     assert_eq!(report_b.tombstones_pruned, 1);
     assert!(!store_a.has_tombstone(&key).expect("check A after GC"));
     assert!(!store_b.has_tombstone(&key).expect("check B after GC"));
-    assert_eq!(store_a.root_hex().await, store_b.root_hex().await);
+    assert_eq!(
+        store_a.root_hex().await.expect("read current store root"),
+        store_b.root_hex().await.expect("read current store root")
+    );
 });
 
 // A store that already pruned a tombstone must reject the same stale tombstone from a peer.
@@ -990,7 +1022,7 @@ local_test!(store_gc_prune_frontier_rejects_stale_peer_tombstone, {
         )
         .await
         .expect("GC tombstone on store A");
-    let root_after_gc = store_a.root_hex().await;
+    let root_after_gc = store_a.root_hex().await.expect("read current store root");
     assert!(!store_a.has_tombstone(&key).expect("check A after GC"));
     assert!(store_b.has_tombstone(&key).expect("check B before GC"));
 
@@ -1002,7 +1034,7 @@ local_test!(store_gc_prune_frontier_rejects_stale_peer_tombstone, {
             .expect("check A after stale delta")
     );
     assert_eq!(
-        store_a.root_hex().await,
+        store_a.root_hex().await.expect("read current store root"),
         root_after_gc,
         "stale peer tombstone must not change the pruned store root"
     );
@@ -1032,7 +1064,10 @@ local_test!(
         replicate_all_scheduler_digest_rows(&store_b, &store_a).await;
         assert_visible_scheduler_versions(&store_a, &key, &[1, 2]);
         assert_visible_scheduler_versions(&store_b, &key, &[1, 2]);
-        assert_eq!(store_a.root_hex().await, store_b.root_hex().await);
+        assert_eq!(
+            store_a.root_hex().await.expect("read current store root"),
+            store_b.root_hex().await.expect("read current store root")
+        );
 
         let (stale_registers, _) = store_b
             .load_all_regs()
@@ -1052,7 +1087,10 @@ local_test!(
             .await
             .expect("apply stale pre-compaction register");
         assert_visible_scheduler_versions(&store_b, &key, &[2]);
-        assert_eq!(store_a.root_hex().await, store_b.root_hex().await);
+        assert_eq!(
+            store_a.root_hex().await.expect("read current store root"),
+            store_b.root_hex().await.expect("read current store root")
+        );
     }
 );
 
@@ -1141,7 +1179,10 @@ local_test!(store_gc_and_compaction_survive_reopen, {
         .await
         .expect("compact digest register");
     assert_visible_scheduler_versions(&digest_store_a, &digest_key, &[2]);
-    let compacted_root = digest_store_a.root_hex().await;
+    let compacted_root = digest_store_a
+        .root_hex()
+        .await
+        .expect("read current store root");
 
     let reopened_digests =
         open_scheduler_digest_store(digest_db.clone(), actor_a).expect("reopen digest store");
@@ -1149,7 +1190,13 @@ local_test!(store_gc_and_compaction_survive_reopen, {
         .rebuild_mst_from_disk()
         .await
         .expect("rebuild reopened digest MST");
-    assert_eq!(reopened_digests.root_hex().await, compacted_root);
+    assert_eq!(
+        reopened_digests
+            .root_hex()
+            .await
+            .expect("read current store root"),
+        compacted_root
+    );
     assert_visible_scheduler_versions(&reopened_digests, &digest_key, &[2]);
 
     reopened_digests
@@ -1336,7 +1383,12 @@ local_test!(
                 states.push(format!(
                     "{} root={} tombstones={} live_rows={}",
                     &node.id().to_string()[..8],
-                    node.node.stores.workloads.root_hex().await,
+                    node.node
+                        .stores
+                        .workloads
+                        .root_hex()
+                        .await
+                        .expect("read current store root"),
                     workload_tombstone_count(&node.node.stores.workloads),
                     live_rows
                 ));

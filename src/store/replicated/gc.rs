@@ -788,7 +788,9 @@ mod tests {
     #[tokio::test]
     async fn semantic_master_key_gc_requires_view_retirement() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let db = Arc::new(redb::Database::create(dir.path().join("gc.redb")).expect("db"));
+        let db = Arc::new(
+            mantissa_store::database::Database::create(dir.path().join("gc.redb")).expect("db"),
+        );
         let actor = uuid::Uuid::from_u128(1);
         let peer = uuid::Uuid::from_u128(2);
         let secrets = open_secret_store(db.clone(), actor).expect("secret store");
@@ -1029,7 +1031,9 @@ mod tests {
     #[tokio::test]
     async fn semantic_master_key_gc_prunes_only_converged_unreferenced_rows() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let db = Arc::new(redb::Database::create(dir.path().join("gc.redb")).expect("db"));
+        let db = Arc::new(
+            mantissa_store::database::Database::create(dir.path().join("gc.redb")).expect("db"),
+        );
         let actor = uuid::Uuid::from_u128(1);
         let peer = uuid::Uuid::from_u128(2);
         let cross_view_peer = uuid::Uuid::from_u128(3);
@@ -1241,7 +1245,9 @@ mod tests {
     #[tokio::test]
     async fn semantic_master_key_gc_rejects_stale_master_key_root_barrier() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let db = Arc::new(redb::Database::create(dir.path().join("gc.redb")).expect("db"));
+        let db = Arc::new(
+            mantissa_store::database::Database::create(dir.path().join("gc.redb")).expect("db"),
+        );
         let actor = uuid::Uuid::from_u128(1);
         let peer = uuid::Uuid::from_u128(2);
         let secrets = open_secret_store(db.clone(), actor).expect("secret store");

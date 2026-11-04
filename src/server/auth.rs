@@ -1,5 +1,6 @@
 use crate::{config::DEFAULT_SESSION_TICKET_TTL_SECS, crypto::rand};
-use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
+use mantissa_store::database::Database;
+use redb::{ReadableTable, TableDefinition};
 use std::{
     io,
     sync::Arc,
@@ -383,7 +384,7 @@ impl AuthStore {
 #[cfg(test)]
 mod tests {
     use super::{AuthStore, T_REVERSE, T_TICKETS, TicketRecord, ioerr, now_secs};
-    use redb::Database;
+    use mantissa_store::database::Database;
     use std::sync::Arc;
     use tempfile::tempdir;
     use uuid::Uuid;

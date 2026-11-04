@@ -1,9 +1,10 @@
 use data_encoding::Specification;
 use getrandom::getrandom;
 use mantissa_protocol::rest::rest_admin;
-use redb::Database;
+use mantissa_store::database::Database;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::{io, rc::Rc, sync::Arc};
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 
 use crate::store::local::LocalRestTokenStore;
 
@@ -16,6 +17,10 @@ pub struct RestTokenStoreInMemory {
 }
 
 impl RestTokenStoreInMemory {
+    /// Installs the durable token selected after persistence or database recovery.
+    async fn set(&self, token: Option<String>) {
+        *self.inner.write().await = token.unwrap_or_default();
+    }
     /// Initializes the in-memory store with an optional persisted token.
     pub fn new(initial: Option<String>) -> Self {
         Self {
@@ -51,14 +56,18 @@ impl RestTokenStoreInMemory {
 /// Persistent REST token store loaded during daemon bootstrap.
 #[derive(Clone)]
 pub struct RestTokenStore {
+    database: Arc<Database>,
     local_store: LocalRestTokenStore,
     in_memory: RestTokenStoreInMemory,
+    cached_database_generation: Arc<AtomicU64>,
+    token_update_lock: Arc<Mutex<()>>,
 }
 
 impl RestTokenStore {
     /// Loads the node-local REST bearer token, creating it when requested.
     pub fn load(database: Arc<Database>, create_missing: bool) -> io::Result<Self> {
-        let local_store = LocalRestTokenStore::new(database)?;
+        let local_store = LocalRestTokenStore::new(database.clone())?;
+        let generation = database.generation();
         let token = match local_store.read()? {
             Some(saved) if is_valid_rest_token_format(&saved) => Some(saved),
             _ if create_missing => {
@@ -70,6 +79,9 @@ impl RestTokenStore {
         };
         let in_memory = RestTokenStoreInMemory::new(token);
         Ok(Self {
+            cached_database_generation: Arc::new(AtomicU64::new(generation)),
+            token_update_lock: Arc::new(Mutex::new(())),
+            database,
             local_store,
             in_memory,
         })
@@ -77,6 +89,7 @@ impl RestTokenStore {
 
     /// Returns the current REST bearer token, creating one when needed.
     pub async fn current_token(&self) -> io::Result<String> {
+        self.refresh_cached_token().await?;
         if let Some(token) = self.in_memory.current().await {
             return Ok(token);
         }
@@ -85,13 +98,50 @@ impl RestTokenStore {
 
     /// Rotates, persists, and returns the new REST bearer token.
     pub async fn rotate_and_persist(&self) -> io::Result<String> {
-        let new_token = self.in_memory.rotate().await?;
+        let _token_guard = self.token_update_lock.lock().await;
+        self.database.recover().await.map_err(io::Error::other)?;
+        let generation = self.database.generation();
+        let new_token = generate_rest_token()?;
+        self.cached_database_generation.store(0, Ordering::Release);
         self.local_store.write(&new_token)?;
+        self.in_memory.set(Some(new_token.clone())).await;
+        self.cached_database_generation.store(generation, Ordering::Release);
         Ok(new_token)
     }
 
-    /// Validates a presented REST bearer token.
+    /// Reloads persisted tokens after recovery without keeping an uncertain rotation in memory.
+    async fn refresh_cached_token(&self) -> io::Result<()> {
+        if self.cached_database_generation.load(Ordering::Acquire) == self.database.generation() {
+            return Ok(());
+        }
+        let _token_guard = self.token_update_lock.lock().await;
+        if self.cached_database_generation.load(Ordering::Acquire) == self.database.generation() {
+            return Ok(());
+        }
+        self.database.recover().await.map_err(io::Error::other)?;
+        let generation = self.database.generation();
+        let token = self.local_store.read()?;
+        if token
+            .as_ref()
+            .is_some_and(|token| !is_valid_rest_token_format(token))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid persisted REST token",
+            ));
+        }
+
+        self.in_memory.set(token).await;
+        self.cached_database_generation.store(generation, Ordering::Release);
+        Ok(())
+    }
+
+    /// Rejects REST authentication when recovery cannot establish the current durable token.
     pub async fn matches(&self, presented: &str) -> bool {
+        if let Err(error) = self.refresh_cached_token().await {
+            tracing::warn!(target: "store", %error, "REST token validation waits for state database recovery");
+            return false;
+        }
         self.in_memory.matches(presented).await
     }
 }
@@ -242,5 +292,31 @@ mod tests {
         let token = store.current_token().await.unwrap();
         assert!(is_valid_rest_token_format(&token));
         assert_eq!(local_store.read().unwrap().as_deref(), Some(token.as_str()));
+    }
+
+    /// Cancelled rotation must not keep the old bearer token after its replacement committed.
+    #[tokio::test]
+    async fn cancelled_rest_rotation_reloads_the_persisted_token() {
+        let directory = tempdir().unwrap();
+        let database = Arc::new(Database::create(directory.path().join("state.redb")).unwrap());
+        let store = RestTokenStore::load(database.clone(), true).unwrap();
+        let previous = store.current_token().await.unwrap();
+        let cached = store.in_memory.inner.read().await;
+        let mut rotation = Box::pin(store.rotate_and_persist());
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+
+        assert!(std::future::Future::poll(rotation.as_mut(), &mut context).is_pending());
+        let persisted = LocalRestTokenStore::new(database)
+            .unwrap()
+            .read()
+            .unwrap()
+            .unwrap();
+        assert!(persisted != previous);
+        drop(rotation);
+        drop(cached);
+
+        assert!(store.current_token().await.unwrap() == persisted);
+        assert!(store.matches(&persisted).await);
+        assert!(!store.matches(&previous).await);
     }
 }

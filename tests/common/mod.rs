@@ -8,8 +8,8 @@ pub fn temp_db_dir() -> tempfile::TempDir {
     tempfile::tempdir().expect("tempdir")
 }
 
-pub fn temp_db(path: &PathBuf) -> Arc<redb::Database> {
-    Arc::new(redb::Database::create(path).expect("create redb"))
+pub fn temp_db(path: &PathBuf) -> Arc<mantissa_store::database::Database> {
+    Arc::new(mantissa_store::database::Database::create(path).expect("create redb"))
 }
 
 pub fn fixed_noise_keys(byte: u8) -> mantissa_net::noise::NoiseKeys {

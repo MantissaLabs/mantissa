@@ -658,7 +658,7 @@ mod tests {
         let db_path = dir
             .path()
             .join(format!("scheduler-digest-{}.redb", Uuid::new_v4()));
-        let db = Arc::new(redb::Database::create(db_path).expect("create db"));
+        let db = Arc::new(mantissa_store::database::Database::create(db_path).expect("create db"));
         let actor = Uuid::new_v4();
         let store = open_scheduler_digest_store(db, actor).expect("open digest store");
         store
@@ -702,7 +702,7 @@ mod tests {
         let db_path = dir
             .path()
             .join(format!("scheduler-digest-noop-{}.redb", Uuid::new_v4()));
-        let db = Arc::new(redb::Database::create(db_path).expect("create db"));
+        let db = Arc::new(mantissa_store::database::Database::create(db_path).expect("create db"));
         let actor = Uuid::new_v4();
         let store = open_scheduler_digest_store(db, actor).expect("open digest store");
         store
@@ -718,18 +718,24 @@ mod tests {
             .upsert(current.clone())
             .await
             .expect("upsert current digest");
-        let root_after_current = registry.store.root_digest().await;
+        let root_after_current = registry.store.root_digest().await.unwrap();
         let clock_after_current = registry.store.change_clock();
 
         registry
             .upsert(current.clone())
             .await
             .expect("repeat current digest");
-        assert_eq!(registry.store.root_digest().await, root_after_current);
+        assert_eq!(
+            registry.store.root_digest().await.unwrap(),
+            root_after_current
+        );
         assert_eq!(registry.store.change_clock(), clock_after_current);
 
         registry.upsert(stale).await.expect("observe stale digest");
-        assert_eq!(registry.store.root_digest().await, root_after_current);
+        assert_eq!(
+            registry.store.root_digest().await.unwrap(),
+            root_after_current
+        );
         assert_eq!(registry.store.change_clock(), clock_after_current);
         assert_eq!(
             registry.get(node_id).expect("lookup digest"),
@@ -746,7 +752,7 @@ mod tests {
             "scheduler-digest-timestamp-{}.redb",
             Uuid::new_v4()
         ));
-        let db = Arc::new(redb::Database::create(db_path).expect("create db"));
+        let db = Arc::new(mantissa_store::database::Database::create(db_path).expect("create db"));
         let actor = Uuid::new_v4();
         let store = open_scheduler_digest_store(db, actor).expect("open digest store");
         store
@@ -764,7 +770,7 @@ mod tests {
             .upsert(current.clone())
             .await
             .expect("upsert current digest");
-        let root_after_current = registry.store.root_digest().await;
+        let root_after_current = registry.store.root_digest().await.unwrap();
         let clock_after_current = registry.store.change_clock();
 
         registry
@@ -772,7 +778,10 @@ mod tests {
             .await
             .expect("observe timestamp-only digest");
 
-        assert_eq!(registry.store.root_digest().await, root_after_current);
+        assert_eq!(
+            registry.store.root_digest().await.unwrap(),
+            root_after_current
+        );
         assert_eq!(registry.store.change_clock(), clock_after_current);
         assert_eq!(
             registry.get(node_id).expect("lookup digest"),
@@ -788,7 +797,7 @@ mod tests {
         let db_path = dir
             .path()
             .join(format!("scheduler-digest-publish-{}.redb", Uuid::new_v4()));
-        let db = Arc::new(redb::Database::create(db_path).expect("create db"));
+        let db = Arc::new(mantissa_store::database::Database::create(db_path).expect("create db"));
         let actor = Uuid::new_v4();
         let store = open_scheduler_digest_store(db, actor).expect("open digest store");
         store
@@ -850,7 +859,7 @@ mod tests {
         let db_path = dir
             .path()
             .join(format!("scheduler-digest-reopen-{}.redb", Uuid::new_v4()));
-        let db = Arc::new(redb::Database::create(db_path).expect("create db"));
+        let db = Arc::new(mantissa_store::database::Database::create(db_path).expect("create db"));
         let actor = Uuid::new_v4();
         let node_id = Uuid::new_v4();
         let digest = sample_digest(node_id, 12);

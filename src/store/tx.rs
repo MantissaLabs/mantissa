@@ -1,4 +1,4 @@
-use redb::{Database, ReadTransaction, ReadableDatabase, WriteTransaction};
+use mantissa_store::database::{Database, ReadTransaction, WriteTransaction};
 use std::io;
 
 /// Maps Redb and serialization errors into `io::Error` for store APIs.

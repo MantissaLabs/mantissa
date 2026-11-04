@@ -72,7 +72,7 @@ mod tests {
     use crate::store::replicated::workloads::open_workload_store;
     use crate::workload::model::{ExecutionPlatform, IsolationMode};
     use crate::workload::model::{WorkloadPhase, WorkloadValueDraft};
-    use redb::Database;
+    use mantissa_store::database::Database;
     use std::sync::Arc;
     use tempfile::tempdir;
 

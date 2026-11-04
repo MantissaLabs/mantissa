@@ -998,7 +998,7 @@ impl NetworkRegistry {
 
     /// Return the attachment store root hash used to detect forwarding drift.
     pub async fn attachments_root_hex(&self) -> Result<String> {
-        Ok(self.attachments.root_hex().await)
+        self.attachments.root_hex().await.map_err(Into::into)
     }
 
     /// Remove every attachment associated with a network.
@@ -1265,7 +1265,7 @@ mod tests {
     use crate::store::replicated::networks::{
         open_network_attachment_store, open_network_peer_store, open_network_spec_store,
     };
-    use redb::Database;
+    use mantissa_store::database::Database;
     use std::sync::Arc;
     use tempfile::tempdir;
 
@@ -1362,7 +1362,7 @@ mod tests {
 
             sync.apply_chunk(vec![(key, register)], Vec::new()).unwrap();
             sync.commit().await.unwrap();
-            let root = registry.specs.root_digest().await;
+            let root = registry.specs.root_digest().await.unwrap();
             let generation = registry.specs.change_clock();
 
             assert_eq!(delayed.await.unwrap(), None);
@@ -1375,7 +1375,7 @@ mod tests {
                     .find(|value| value.id == spec.id),
                 Some(current),
             );
-            assert_eq!(registry.specs.root_digest().await, root);
+            assert_eq!(registry.specs.root_digest().await.unwrap(), root);
             assert_eq!(registry.specs.change_clock(), generation);
         }
     }
@@ -1388,7 +1388,7 @@ mod tests {
         registry.upsert_spec(spec.clone()).await.unwrap();
         let observed = registry.get_spec(spec.id).unwrap().unwrap();
         registry.remove_spec(spec.id).await.unwrap();
-        let root = registry.specs.root_digest().await;
+        let root = registry.specs.root_digest().await.unwrap();
         let generation = registry.specs.change_clock();
 
         let saved = registry
@@ -1399,7 +1399,7 @@ mod tests {
         assert_eq!(saved, None);
         assert_eq!(registry.get_spec(spec.id).unwrap(), None);
         assert!(registry.list_specs().unwrap().is_empty());
-        assert_eq!(registry.specs.root_digest().await, root);
+        assert_eq!(registry.specs.root_digest().await.unwrap(), root);
         assert_eq!(registry.specs.change_clock(), generation);
     }
 

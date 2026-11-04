@@ -84,7 +84,7 @@ async fn temp_master_key_replication(
 ) {
     let dir = tempdir().expect("master key replication dir");
     let db = Arc::new(
-        redb::Database::create(dir.path().join("secret-master-keys.redb"))
+        mantissa_store::database::Database::create(dir.path().join("secret-master-keys.redb"))
             .expect("create master key replication db"),
     );
     let store =
@@ -282,8 +282,9 @@ async fn setup_workload_manager() -> TestHarness {
     let scheduler_path = scheduler_dir
         .path()
         .join(format!("scheduler-{}.redb", Uuid::new_v4()));
-    let scheduler_db =
-        Arc::new(redb::Database::create(scheduler_path).expect("create scheduler db"));
+    let scheduler_db = Arc::new(
+        mantissa_store::database::Database::create(scheduler_path).expect("create scheduler db"),
+    );
     let scheduler_store =
         open_scheduler_store(scheduler_db.clone(), actor).expect("open scheduler store");
     scheduler_store
@@ -295,7 +296,9 @@ async fn setup_workload_manager() -> TestHarness {
     let registry_path = registry_dir
         .path()
         .join(format!("registry-{}.redb", Uuid::new_v4()));
-    let registry_db = Arc::new(redb::Database::create(registry_path).expect("create registry db"));
+    let registry_db = Arc::new(
+        mantissa_store::database::Database::create(registry_path).expect("create registry db"),
+    );
     let peers_store = open_peers_store(registry_db.clone(), actor).expect("open peers store");
     peers_store
         .rebuild_mst_from_disk()
@@ -310,7 +313,8 @@ async fn setup_workload_manager() -> TestHarness {
     let task_path = task_dir
         .path()
         .join(format!("task-{}.redb", Uuid::new_v4()));
-    let task_db = Arc::new(redb::Database::create(task_path).expect("create task db"));
+    let task_db =
+        Arc::new(mantissa_store::database::Database::create(task_path).expect("create task db"));
     let workload_store = open_workload_store(task_db.clone(), actor).expect("open workload store");
     workload_store
         .rebuild_mst_from_disk()
@@ -320,7 +324,9 @@ async fn setup_workload_manager() -> TestHarness {
     let service_path = service_dir
         .path()
         .join(format!("service-{}.redb", Uuid::new_v4()));
-    let service_db = Arc::new(redb::Database::create(service_path).expect("create service db"));
+    let service_db = Arc::new(
+        mantissa_store::database::Database::create(service_path).expect("create service db"),
+    );
     let service_store = open_service_store(service_db.clone(), actor).expect("open service store");
     service_store
         .rebuild_mst_from_disk()
@@ -332,7 +338,9 @@ async fn setup_workload_manager() -> TestHarness {
     let network_path = network_dir
         .path()
         .join(format!("network-{}.redb", Uuid::new_v4()));
-    let network_db = Arc::new(redb::Database::create(network_path).expect("create network db"));
+    let network_db = Arc::new(
+        mantissa_store::database::Database::create(network_path).expect("create network db"),
+    );
     let network_spec_store =
         open_network_spec_store(network_db.clone(), actor).expect("open network spec store");
     network_spec_store
@@ -358,7 +366,9 @@ async fn setup_workload_manager() -> TestHarness {
     let secret_path = secret_dir
         .path()
         .join(format!("secret-{}.redb", Uuid::new_v4()));
-    let secret_db = Arc::new(redb::Database::create(secret_path).expect("create secret db"));
+    let secret_db = Arc::new(
+        mantissa_store::database::Database::create(secret_path).expect("create secret db"),
+    );
     let secret_store = open_secret_store(secret_db.clone(), actor).expect("open secret store");
     secret_store
         .rebuild_mst_from_disk()
@@ -369,7 +379,9 @@ async fn setup_workload_manager() -> TestHarness {
     let volume_path = volume_dir
         .path()
         .join(format!("volume-{}.redb", Uuid::new_v4()));
-    let volume_db = Arc::new(redb::Database::create(volume_path).expect("create volume db"));
+    let volume_db = Arc::new(
+        mantissa_store::database::Database::create(volume_path).expect("create volume db"),
+    );
     let volume_spec_store =
         open_volume_spec_store(volume_db.clone(), actor).expect("open volume spec store");
     volume_spec_store
@@ -413,7 +425,9 @@ async fn setup_workload_manager() -> TestHarness {
     let master_path = master_dir
         .path()
         .join(format!("master-{}.redb", Uuid::new_v4()));
-    let master_db = Arc::new(redb::Database::create(master_path).expect("create master db"));
+    let master_db = Arc::new(
+        mantissa_store::database::Database::create(master_path).expect("create master db"),
+    );
     let master_envelope_provider =
         Arc::new(PassphraseProvider::for_test().expect("master envelope provider"));
     let master_store = SecretMasterStore::new(master_db.clone(), master_envelope_provider)
@@ -955,7 +969,7 @@ local_test!(publish_master_key_rows_skips_visible_grants_and_current, {
     let node_id = Uuid::new_v4();
     let local_dir = tempdir().expect("local master key dir");
     let local_db = Arc::new(
-        redb::Database::create(local_dir.path().join("secret-master.redb"))
+        mantissa_store::database::Database::create(local_dir.path().join("secret-master.redb"))
             .expect("create local master key db"),
     );
     let secret_master_store = SecretMasterStore::new(
@@ -1018,7 +1032,7 @@ local_test!(transition_master_key_rows_use_mst_sync_without_gossip, {
     let node_id = Uuid::new_v4();
     let local_dir = tempdir().expect("local master key dir");
     let local_db = Arc::new(
-        redb::Database::create(local_dir.path().join("secret-master.redb"))
+        mantissa_store::database::Database::create(local_dir.path().join("secret-master.redb"))
             .expect("create local master key db"),
     );
     let secret_master_store = SecretMasterStore::new(
@@ -1085,7 +1099,7 @@ local_test!(
         let first_sender_id = Uuid::new_v4();
         let local_dir = tempdir().expect("local master key dir");
         let local_db = Arc::new(
-            redb::Database::create(local_dir.path().join("secret-master.redb"))
+            mantissa_store::database::Database::create(local_dir.path().join("secret-master.redb"))
                 .expect("create local master key db"),
         );
         let secret_master_store = SecretMasterStore::new(

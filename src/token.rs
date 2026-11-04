@@ -1,9 +1,10 @@
 use async_trait::async_trait;
 use data_encoding::Specification;
 use getrandom::getrandom;
-use redb::Database;
+use mantissa_store::database::Database;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::{io, sync::Arc};
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 
 use crate::store::local::LocalTokenStore;
 
@@ -83,14 +84,18 @@ pub fn is_valid_format(token: &str) -> bool {
 
 #[derive(Clone)]
 pub struct TokenStore {
+    database: Arc<Database>,
     local_store: LocalTokenStore,
     in_memory: TokenStoreInMemory,
+    cached_database_generation: Arc<AtomicU64>,
+    token_update_lock: Arc<Mutex<()>>,
 }
 
 impl TokenStore {
     /// Load from `redb`. If empty or invalid, generate a fresh token and persist it.
     pub fn load(database: Arc<Database>) -> io::Result<Self> {
-        let local_store = LocalTokenStore::new(database)?;
+        let local_store = LocalTokenStore::new(database.clone())?;
+        let generation = database.generation();
         let token = match local_store.read()? {
             Some(saved) if is_valid_format(&saved) => saved,
             _ => {
@@ -102,41 +107,80 @@ impl TokenStore {
         };
         let in_memory = TokenStoreInMemory::new(Some(token));
         Ok(Self {
+            cached_database_generation: Arc::new(AtomicU64::new(generation)),
+            token_update_lock: Arc::new(Mutex::new(())),
+            database,
             local_store,
             in_memory,
         })
     }
 
-    /// Give a `TokenStore` handle to components that already expect the in-memory store
-    /// (e.g., when wiring `ServerImpl::new`).
-    #[allow(dead_code)]
-    pub fn in_memory_handle(&self) -> TokenStoreInMemory {
-        self.in_memory.clone()
-    }
-
-    /// The current token string (always present after `load`).
-    pub async fn current_token(&self) -> String {
-        // In practice this is always Some(...) after load()
-        self.in_memory.current().await.unwrap_or_default()
+    /// Returns the join token only after its cache agrees with the recovered database.
+    pub async fn current_token(&self) -> io::Result<String> {
+        self.refresh_cached_token().await?;
+        self.in_memory.current().await.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "persisted join token is missing")
+        })
     }
 
     /// Rotate, persist, and return the new token.
     pub async fn rotate_and_persist(&self) -> io::Result<String> {
-        let new_token = self.in_memory.rotate().await?;
-        self.local_store.write(&new_token)?;
+        let new_token = generate_token()?;
+        self.persist_token(&new_token).await?;
         Ok(new_token)
     }
 
     /// Replace the token with `token` and persist it.
     #[allow(dead_code)]
     pub async fn set_and_persist(&self, token: &str) -> io::Result<()> {
-        self.in_memory.set(token).await;
-        self.local_store.write(token)?;
+        self.persist_token(token).await?;
         Ok(())
     }
 
-    /// Convenience for server join checks.
+    /// Persists rotation before publishing it and leaves cancelled or failed updates uncached.
+    async fn persist_token(&self, token: &str) -> io::Result<()> {
+        let _token_guard = self.token_update_lock.lock().await;
+        self.database.recover().await.map_err(io::Error::other)?;
+        let generation = self.database.generation();
+        self.cached_database_generation.store(0, Ordering::Release);
+        self.local_store.write(token)?;
+        self.in_memory.set(token).await;
+        self.cached_database_generation.store(generation, Ordering::Release);
+        Ok(())
+    }
+
+    /// Reloads tokens after database recovery or an interrupted rotation before authentication.
+    async fn refresh_cached_token(&self) -> io::Result<()> {
+        if self.cached_database_generation.load(Ordering::Acquire) == self.database.generation() {
+            return Ok(());
+        }
+        let _token_guard = self.token_update_lock.lock().await;
+        if self.cached_database_generation.load(Ordering::Acquire) == self.database.generation() {
+            return Ok(());
+        }
+        self.database.recover().await.map_err(io::Error::other)?;
+        let generation = self.database.generation();
+        let token = self.local_store.read()?.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "persisted join token is missing")
+        })?;
+        if !is_valid_format(&token) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid persisted join token",
+            ));
+        }
+
+        self.in_memory.set(&token).await;
+        self.cached_database_generation.store(generation, Ordering::Release);
+        Ok(())
+    }
+
+    /// Rejects join authentication if recovery cannot establish the current durable token.
     pub async fn matches(&self, presented: &str) -> bool {
+        if let Err(error) = self.refresh_cached_token().await {
+            tracing::warn!(target: "store", %error, "join token validation waits for state database recovery");
+            return false;
+        }
         self.in_memory.matches(presented).await
     }
 }
@@ -145,7 +189,7 @@ impl TokenStore {
 impl mantissa_net::noise::NoisePskProvider for TokenStore {
     /// Derive the active Noise PSK from the current join token.
     async fn psk(&self) -> io::Result<[u8; 32]> {
-        let token = self.current_token().await;
+        let token = self.current_token().await?;
         mantissa_net::noise::derive_psk_from_token(&token)
     }
 }
@@ -153,9 +197,35 @@ impl mantissa_net::noise::NoisePskProvider for TokenStore {
 #[cfg(test)]
 mod tests {
     use crate::{store::local::LocalTokenStore, token::TokenStore};
-    use redb::Database;
+    use mantissa_store::database::Database;
     use std::sync::Arc;
     use tempfile::tempdir;
+
+    /// Cancelled rotation must reload the committed token before the next authentication check.
+    #[tokio::test]
+    async fn cancelled_rotation_reloads_the_persisted_token() {
+        let directory = tempdir().unwrap();
+        let database = Arc::new(Database::create(directory.path().join("state.redb")).unwrap());
+        let store = TokenStore::load(database.clone()).unwrap();
+        let previous = store.current_token().await.unwrap();
+        let cached = store.in_memory.inner.read().await;
+        let mut rotation = Box::pin(store.rotate_and_persist());
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+
+        assert!(std::future::Future::poll(rotation.as_mut(), &mut context).is_pending());
+        let persisted = LocalTokenStore::new(database)
+            .unwrap()
+            .read()
+            .unwrap()
+            .unwrap();
+        assert!(persisted != previous);
+        drop(rotation);
+        drop(cached);
+
+        assert!(store.current_token().await.unwrap() == persisted);
+        assert!(store.matches(&persisted).await);
+        assert!(!store.matches(&previous).await);
+    }
 
     #[test]
     fn local_token_store_roundtrip() {
@@ -180,7 +250,7 @@ mod tests {
         {
             let database = Arc::new(Database::create(&db_path).unwrap());
             let persistent_a = TokenStore::load(database.clone()).unwrap();
-            token_a = persistent_a.current_token().await;
+            token_a = persistent_a.current_token().await.unwrap();
         }
 
         // "Restart"
@@ -188,7 +258,7 @@ mod tests {
             let database_reopen = Arc::new(Database::create(&db_path).unwrap());
 
             let persistent_b = TokenStore::load(database_reopen).unwrap();
-            let token_b = persistent_b.current_token().await;
+            let token_b = persistent_b.current_token().await.unwrap();
 
             // Assert tokens are equal.
             assert_eq!(token_a, token_b, "token must be stable across restart");
@@ -200,7 +270,7 @@ mod tests {
         // restart again → must see rotated value
         let database_third = Arc::new(Database::create(&db_path).unwrap());
         let persistent_c = TokenStore::load(database_third).unwrap();
-        let token_c = persistent_c.current_token().await;
+        let token_c = persistent_c.current_token().await.unwrap();
         assert_eq!(token_c, token_rotated);
     }
 }

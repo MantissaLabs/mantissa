@@ -252,7 +252,11 @@ impl Topology {
 
     /// Current Peers MST root digest (16 bytes) as seen locally.
     pub async fn peers_root_digest(&self) -> std::io::Result<[u8; 16]> {
-        Ok(self.stores.peers.root_digest().await)
+        self.stores
+            .peers
+            .root_digest()
+            .await
+            .map_err(io::Error::other)
     }
 
     /// Populate a NodeInfo builder with this node's identity and addresses.

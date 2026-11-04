@@ -498,7 +498,7 @@ local_test!(jobs_healthy_deadline_fails_bootstrapping_attempt, {
 local_test!(jobs_retry_backoff_survives_controller_restart, {
     let state_dir = tempdir().expect("state dir");
     let db_path = state_dir.path().join("state.redb");
-    let db = Arc::new(redb::Database::create(db_path).expect("create redb"));
+    let db = Arc::new(mantissa_store::database::Database::create(db_path).expect("create redb"));
     let self_id = Uuid::new_v4();
     let noise_keys = Arc::new(NoiseKeys::from_private_bytes([0x21; 32]));
     let signing = ed25519_dalek::SigningKey::from_bytes(&[0x31; 32]);
@@ -1303,7 +1303,7 @@ async fn describe_backend_exit_events(
 
 /// Creates one restartable headless node backed by the provided durable state and runtime.
 async fn create_restartable_job_node(
-    db: Arc<redb::Database>,
+    db: Arc<mantissa_store::database::Database>,
     self_id: Uuid,
     keys: HeadlessKeys,
     runtime_backend: Arc<dyn RuntimeBackend + Send + Sync>,

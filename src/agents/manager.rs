@@ -461,9 +461,14 @@ impl AgentController {
         let Some(workload_id) = run.workload_id else {
             return self.ensure_run_started(session, run).await;
         };
-        let spec = match self.workload_manager.inspect_workload(workload_id).await {
-            Ok(spec) => spec,
-            Err(error) => {
+        let spec = match self
+            .workload_manager
+            .try_inspect_workload(workload_id)
+            .await?
+        {
+            Some(spec) => spec,
+            None => {
+                let error = format!("workload {workload_id} is missing");
                 let mut failed_run = run.clone();
                 failed_run.mark_failed(
                     None,

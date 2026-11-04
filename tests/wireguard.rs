@@ -440,7 +440,9 @@ local_test!(wireguard_restart_reuses_persisted_identity, {
 
     let temp_dir = tempdir().expect("create tempdir for persisted wireguard test database");
     let db_path = temp_dir.path().join("wireguard-restart.redb");
-    let db = Arc::new(redb::Database::create(db_path).expect("create persisted redb"));
+    let db = Arc::new(
+        mantissa_store::database::Database::create(db_path).expect("create persisted redb"),
+    );
     let self_id = Uuid::new_v4();
     let noise_keys = Arc::new(mantissa_net::noise::NoiseKeys::from_private_bytes(
         [0x71; 32],

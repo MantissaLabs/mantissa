@@ -11,6 +11,7 @@ capnp::generated_code!(pub mod store_capnp);
 
 pub mod adapter;
 pub mod codec;
+pub mod database;
 pub mod error;
 pub mod gc;
 pub mod hash;

@@ -60,7 +60,7 @@ use super::split_validation::VolumeMembershipChangeBlocker;
 use super::{REPLICATED_VOLUME_FORMAT_VERSION, ReplicatedVolumeSupport};
 use crate::cluster::ClusterViewState;
 use crate::config::{CheckedReplicatedVolumeConfig, ReplicatedVolumeConfig};
-use crate::store::path::open_state_database;
+use crate::store::path::open_volume_database;
 use crate::store::replicated::peers::PeersStore;
 
 #[path = "runtime/attachment_recovery.rs"]

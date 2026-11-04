@@ -940,10 +940,10 @@ impl AttachmentProvisionerApi for BlockingAttachmentProvisioner {
     }
 }
 
-fn temp_db(prefix: &str) -> (Arc<redb::Database>, tempfile::TempDir) {
+fn temp_db(prefix: &str) -> (Arc<mantissa_store::database::Database>, tempfile::TempDir) {
     let dir = tempdir().expect("tempdir");
     let path = dir.path().join(format!("{prefix}-{}.redb", Uuid::new_v4()));
-    let db = Arc::new(redb::Database::create(path).expect("create db"));
+    let db = Arc::new(mantissa_store::database::Database::create(path).expect("create db"));
     (db, dir)
 }
 
@@ -986,9 +986,24 @@ async fn persist_test_admission_group(
     record
 }
 
+/// Builds a workload manager with optional forwarding and attachment test doubles.
 async fn setup_manager_with_forwarding(
     forwarding_events: Option<mpsc::UnboundedSender<ForwardingEvent>>,
     attachment_override: Option<Arc<dyn AttachmentProvisionerApi>>,
+) -> (
+    WorkloadManager,
+    Rc<Scheduler>,
+    Arc<MockRuntimeBackend>,
+    NetworkRegistry,
+) {
+    setup_manager_with_workload_database(forwarding_events, attachment_override, None).await
+}
+
+/// Allows storage failure tests to modify workload rows without affecting the other domain stores.
+async fn setup_manager_with_workload_database(
+    forwarding_events: Option<mpsc::UnboundedSender<ForwardingEvent>>,
+    attachment_override: Option<Arc<dyn AttachmentProvisionerApi>>,
+    workload_database: Option<Arc<mantissa_store::database::Database>>,
 ) -> (
     WorkloadManager,
     Rc<Scheduler>,
@@ -1021,7 +1036,13 @@ async fn setup_manager_with_forwarding(
     let session_store =
         LocalSessionStore::open(registry_db.clone(), noise_keys.as_ref()).expect("open sessions");
 
-    let (task_db, _task_dir) = temp_db("tasks");
+    let (task_db, _task_dir) = match workload_database {
+        Some(database) => (database, None),
+        None => {
+            let (database, directory) = temp_db("tasks");
+            (database, Some(directory))
+        }
+    };
     let workload_store = open_workload_store(task_db.clone(), actor).expect("open workload store");
     workload_store
         .rebuild_mst_from_disk()
@@ -1558,6 +1579,50 @@ fn test_task_spec(manager: &WorkloadManager, name: &str) -> WorkloadSpec {
         launch_attempt: 0,
         last_terminal_observed_launch: None,
     }
+}
+
+/// An unreadable workload must stop launch before the runtime can use an older supplied spec.
+#[tokio::test]
+async fn runtime_launch_propagates_workload_read_failure() {
+    use crate::store::replicated::workloads::WorkloadTables;
+    use mantissa_store::table_set::TableSet;
+
+    let (database, _directory) = temp_db("unreadable-workload");
+    let (manager, _scheduler, runtime, _network_registry) =
+        setup_manager_with_workload_database(None, None, Some(database.clone())).await;
+    let spec = test_task_spec(&manager, "unreadable-workload");
+    let transaction = database
+        .begin_write()
+        .expect("begin unreadable row fixture");
+    {
+        let mut values = transaction
+            .open_table(WorkloadTables::values())
+            .expect("open workload values");
+        values
+            .insert(
+                UuidKey::from(spec.id).as_ref(),
+                b"invalid register".as_slice(),
+            )
+            .expect("insert unreadable row");
+    }
+    transaction.commit().expect("commit unreadable row fixture");
+
+    let error = manager
+        .ensure_task_running(spec)
+        .await
+        .expect_err("unreadable state must stop runtime launch");
+
+    assert!(
+        error.to_string().starts_with("task lookup failed:"),
+        "unexpected error: {error:#}"
+    );
+    assert!(
+        runtime
+            .list_instances(RuntimeListScope::All)
+            .await
+            .expect("list runtime instances")
+            .is_empty()
+    );
 }
 
 /// Exact owned-status lookup distinguishes delivery lag, ownership, and durable removal.
@@ -8323,7 +8388,12 @@ async fn repeated_remove_spec_does_not_move_removed_task_root() {
         .remove_spec_through_epoch(original.id, original.task_epoch)
         .await
         .expect("remove task spec");
-    let root_after_remove = manager.core.store.root_digest().await;
+    let root_after_remove = manager
+        .core
+        .store
+        .root_digest()
+        .await
+        .expect("read current store root");
     let clock_after_remove = manager.core.store.change_clock();
 
     manager
@@ -8331,7 +8401,15 @@ async fn repeated_remove_spec_does_not_move_removed_task_root() {
         .await
         .expect("repeat task spec remove");
 
-    assert_eq!(manager.core.store.root_digest().await, root_after_remove);
+    assert_eq!(
+        manager
+            .core
+            .store
+            .root_digest()
+            .await
+            .expect("read current store root"),
+        root_after_remove
+    );
     assert_eq!(manager.core.store.change_clock(), clock_after_remove);
 }
 
@@ -8812,8 +8890,16 @@ async fn stale_delta_after_durable_remove_does_not_recreate_row() {
         .await
         .expect("apply resolved delta to remote store");
     assert_eq!(
-        manager.core.store.root_digest().await,
-        remote_store.root_digest().await,
+        manager
+            .core
+            .store
+            .root_digest()
+            .await
+            .expect("read current store root"),
+        remote_store
+            .root_digest()
+            .await
+            .expect("read current store root"),
         "both stores must converge after receiving task state and removal in opposite orders"
     );
     let remote_snapshot = remote_store
@@ -9330,7 +9416,12 @@ async fn inbound_timestamp_only_service_progress_does_not_move_workload_root() {
         .await
         .expect("apply initial inbound progress");
 
-    let root_after_initial = manager.core.store.root_digest().await;
+    let root_after_initial = manager
+        .core
+        .store
+        .root_digest()
+        .await
+        .expect("read current store root");
     let clock_after_initial = manager.core.store.change_clock();
     let stored = manager
         .core
@@ -9355,7 +9446,15 @@ async fn inbound_timestamp_only_service_progress_does_not_move_workload_root() {
         .expect("inbound progress should remain stored");
     assert_eq!(after.updated_at, stored.updated_at);
     assert_eq!(after.counts, stored.counts);
-    assert_eq!(manager.core.store.root_digest().await, root_after_initial);
+    assert_eq!(
+        manager
+            .core
+            .store
+            .root_digest()
+            .await
+            .expect("read current store root"),
+        root_after_initial
+    );
     assert_eq!(manager.core.store.change_clock(), clock_after_initial);
 }
 
@@ -9378,7 +9477,12 @@ async fn inbound_timestamp_only_task_spec_does_not_move_workload_root() {
         .await
         .expect("apply initial inbound task spec");
 
-    let root_after_initial = manager.core.store.root_digest().await;
+    let root_after_initial = manager
+        .core
+        .store
+        .root_digest()
+        .await
+        .expect("read current store root");
     let clock_after_initial = manager.core.store.change_clock();
     let stored = manager
         .core
@@ -9403,7 +9507,15 @@ async fn inbound_timestamp_only_task_spec_does_not_move_workload_root() {
         .and_then(|snapshot| select_best_workload_value(snapshot.as_slice()))
         .expect("inbound task spec should remain stored");
     assert_eq!(after.updated_at, stored.updated_at);
-    assert_eq!(manager.core.store.root_digest().await, root_after_initial);
+    assert_eq!(
+        manager
+            .core
+            .store
+            .root_digest()
+            .await
+            .expect("read current store root"),
+        root_after_initial
+    );
     assert_eq!(manager.core.store.change_clock(), clock_after_initial);
 }
 
@@ -12062,16 +12174,22 @@ async fn periodic_reconcile_clears_failed_mount_publication_before_task_retry() 
                 .reconcile_local_tasks()
                 .await
                 .expect("run periodic workload reconciliation");
-            for _ in 0..1_000 {
-                if reconcile_manager
-                    .load_spec(task_id)
-                    .await
-                    .is_ok_and(|spec| matches!(spec.state, WorkloadPhase::Running))
-                {
-                    break;
+            // Runtime work may still be finishing on another thread. Wait for its result
+            // instead of assuming a fixed number of executor yields is enough under load.
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if reconcile_manager
+                        .load_spec(task_id)
+                        .await
+                        .is_ok_and(|spec| matches!(spec.state, WorkloadPhase::Running))
+                    {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
                 }
-                tokio::task::yield_now().await;
-            }
+            })
+            .await
+            .expect("periodic reconciliation should finish launching the task");
         })
         .await;
     let running = manager.load_spec(task_id).await.expect("load retried task");

@@ -2698,6 +2698,7 @@ dependencies = [
  "capnpc",
  "crdts",
  "merkle-search-tree",
+ "parking_lot",
  "redb",
  "serde",
  "thiserror 1.0.69",

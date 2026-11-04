@@ -81,7 +81,7 @@ pub type IngressPoolStore = Arc<IngressPoolStoreInner>;
 
 /// Open or create the public ingress pool specification store scoped to the provided actor.
 pub fn open_ingress_pool_store(
-    db: Arc<redb::Database>,
+    db: Arc<mantissa_store::database::Database>,
     actor: Uuid,
 ) -> std::io::Result<IngressPoolStore> {
     open_arc_store(db, actor, IngressPoolStoreInner::open)

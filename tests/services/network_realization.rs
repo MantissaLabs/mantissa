@@ -398,7 +398,8 @@ local_test!(
 
         let state_dir = tempdir().expect("state dir");
         let db_path = state_dir.path().join("on-demand-network-restart.redb");
-        let db = Arc::new(redb::Database::create(db_path).expect("create redb"));
+        let db =
+            Arc::new(mantissa_store::database::Database::create(db_path).expect("create redb"));
         let self_id = Uuid::new_v4();
         let noise_keys = Arc::new(NoiseKeys::from_private_bytes([0x91; 32]));
         let signing = ed25519_dalek::SigningKey::from_bytes(&[0x71; 32]);

@@ -141,7 +141,7 @@ mod tests {
     async fn out_of_view_peer_cannot_be_returned_from_cache() {
         let directory = tempfile::tempdir().expect("create peer directory tempdir");
         let db = Arc::new(
-            redb::Database::create(directory.path().join("peers.redb"))
+            mantissa_store::database::Database::create(directory.path().join("peers.redb"))
                 .expect("create peer directory database"),
         );
         let local_node_id = Uuid::from_u128(1);

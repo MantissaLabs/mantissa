@@ -401,9 +401,13 @@ impl JobController {
             return self.launch_reserved_attempt(reserved, workload_id).await;
         };
 
-        match self.workload_manager.inspect_workload(workload_id).await {
-            Ok(task) => self.adopt_observed_task(spec, task).await,
-            Err(_) => self.launch_reserved_attempt(spec, workload_id).await,
+        match self
+            .workload_manager
+            .try_inspect_workload(workload_id)
+            .await?
+        {
+            Some(task) => self.adopt_observed_task(spec, task).await,
+            None => self.launch_reserved_attempt(spec, workload_id).await,
         }
     }
 
@@ -437,9 +441,9 @@ impl JobController {
                 .await;
         };
 
-        match self.workload_manager.inspect_workload(workload_id).await {
-            Ok(task) => self.adopt_observed_task(spec, task).await,
-            Err(_) => {
+        match self.workload_manager.try_inspect_workload(workload_id).await? {
+            Some(task) => self.adopt_observed_task(spec, task).await,
+            None => {
                 self.fail_or_retry_missing_task(
                     spec,
                     format!(
@@ -467,8 +471,12 @@ impl JobController {
             return Ok(());
         };
 
-        match self.workload_manager.inspect_workload(workload_id).await {
-            Ok(workload) => {
+        match self
+            .workload_manager
+            .try_inspect_workload(workload_id)
+            .await?
+        {
+            Some(workload) => {
                 if workload_phase_is_terminal(&workload.state) {
                     let mut current = match self.registry.get(spec.id)? {
                         Some(current) => current,
@@ -501,7 +509,7 @@ impl JobController {
                 }
                 Ok(())
             }
-            Err(_) => {
+            None => {
                 let mut current = match self.registry.get(spec.id)? {
                     Some(current) => current,
                     None => return Ok(()),

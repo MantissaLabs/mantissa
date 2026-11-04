@@ -2411,7 +2411,7 @@ mod tests {
         let db_path = dir
             .path()
             .join(format!("registry-test-{}.redb", Uuid::new_v4()));
-        let db = Arc::new(redb::Database::create(db_path).expect("create db"));
+        let db = Arc::new(mantissa_store::database::Database::create(db_path).expect("create db"));
         let local_id = Uuid::new_v4();
         let peers = open_peers_store(db.clone(), local_id).expect("open peers store");
         let noise_keys = NoiseKeys::from_private_bytes([seed; 32]);
@@ -2463,7 +2463,7 @@ mod tests {
         let db_path = dir
             .path()
             .join(format!("registry-peer-value-{}.redb", Uuid::new_v4()));
-        let db = Arc::new(redb::Database::create(db_path).expect("create db"));
+        let db = Arc::new(mantissa_store::database::Database::create(db_path).expect("create db"));
         let local_id = Uuid::new_v4();
         let peer_id = Uuid::new_v4();
         let peers = open_peers_store(db.clone(), local_id).expect("open peers store");
@@ -2529,7 +2529,7 @@ mod tests {
         let db_path = dir
             .path()
             .join(format!("registry-session-left-{}.redb", Uuid::new_v4()));
-        let db = Arc::new(redb::Database::create(db_path).expect("create db"));
+        let db = Arc::new(mantissa_store::database::Database::create(db_path).expect("create db"));
         let local_id = Uuid::new_v4();
         let peer_id = Uuid::new_v4();
         let peers = open_peers_store(db.clone(), local_id).expect("open peers store");
@@ -2570,7 +2570,7 @@ mod tests {
             "registry-session-cache-left-{}.redb",
             Uuid::new_v4()
         ));
-        let db = Arc::new(redb::Database::create(db_path).expect("create db"));
+        let db = Arc::new(mantissa_store::database::Database::create(db_path).expect("create db"));
         let local_id = Uuid::new_v4();
         let peer_id = Uuid::new_v4();
         let peers = open_peers_store(db.clone(), local_id).expect("open peers store");
@@ -2626,7 +2626,7 @@ mod tests {
         let db_path = dir
             .path()
             .join(format!("registry-local-left-cache-{}.redb", Uuid::new_v4()));
-        let db = Arc::new(redb::Database::create(db_path).expect("create db"));
+        let db = Arc::new(mantissa_store::database::Database::create(db_path).expect("create db"));
         let local_id = Uuid::new_v4();
         let peer_id = Uuid::new_v4();
         let peers = open_peers_store(db.clone(), local_id).expect("open peers store");
@@ -2690,7 +2690,7 @@ mod tests {
             "registry-local-left-refresh-{}.redb",
             Uuid::new_v4()
         ));
-        let db = Arc::new(redb::Database::create(db_path).expect("create db"));
+        let db = Arc::new(mantissa_store::database::Database::create(db_path).expect("create db"));
         let local_id = Uuid::new_v4();
         let peer_id = Uuid::new_v4();
         let peers = open_peers_store(db.clone(), local_id).expect("open peers store");
@@ -2752,7 +2752,7 @@ mod tests {
             "registry-direct-session-left-{}.redb",
             Uuid::new_v4()
         ));
-        let db = Arc::new(redb::Database::create(db_path).expect("create db"));
+        let db = Arc::new(mantissa_store::database::Database::create(db_path).expect("create db"));
         let local_id = Uuid::new_v4();
         let peer_id = Uuid::new_v4();
         let peers = open_peers_store(db.clone(), local_id).expect("open peers store");
@@ -2807,7 +2807,7 @@ mod tests {
         let db_path = dir
             .path()
             .join(format!("registry-session-ticket-{}.redb", Uuid::new_v4()));
-        let db = Arc::new(redb::Database::create(db_path).expect("create db"));
+        let db = Arc::new(mantissa_store::database::Database::create(db_path).expect("create db"));
         let local_id = Uuid::new_v4();
         let peer_id = Uuid::new_v4();
         let peers = open_peers_store(db.clone(), local_id).expect("open peers store");

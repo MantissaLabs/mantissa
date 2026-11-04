@@ -1,5 +1,5 @@
 use mantissa_net::paths::ensure_state_dir;
-use redb::Database;
+use mantissa_store::database::Database;
 use std::{
     fs::{self, OpenOptions},
     io,
@@ -25,9 +25,21 @@ pub fn open_default_database() -> io::Result<Database> {
 
 /// Open a Redb state database after ensuring the backing file is owner-only.
 pub fn open_state_database(path: impl AsRef<Path>) -> io::Result<Database> {
-    let path = path.as_ref();
+    open_database_file(path.as_ref(), |path| Database::create(path))
+}
+
+/// Opens the volume runtime's separate catalog and Raft database with private file permissions.
+pub(crate) fn open_volume_database(path: impl AsRef<Path>) -> io::Result<redb::Database> {
+    open_database_file(path.as_ref(), |path| redb::Database::create(path))
+}
+
+/// Applies the same private file permissions to state and volume databases before opening.
+fn open_database_file<D>(
+    path: &Path,
+    open: impl FnOnce(&Path) -> Result<D, redb::DatabaseError>,
+) -> io::Result<D> {
     ensure_state_db_file(path)?;
-    let db = Database::create(path).map_err(|err| io::Error::other(err.to_string()))?;
+    let db = open(path).map_err(|err| io::Error::other(err.to_string()))?;
     restrict_state_db_file(path)?;
     Ok(db)
 }

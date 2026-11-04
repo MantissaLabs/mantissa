@@ -165,7 +165,7 @@ pub type NetworkAttachmentStore = Arc<NetworkAttachmentStoreInner>;
 
 /// Open or create the network specification store scoped to the provided actor.
 pub fn open_network_spec_store(
-    db: Arc<redb::Database>,
+    db: Arc<mantissa_store::database::Database>,
     actor: Uuid,
 ) -> std::io::Result<NetworkSpecStore> {
     open_arc_store(db, actor, NetworkSpecStoreInner::open)
@@ -173,7 +173,7 @@ pub fn open_network_spec_store(
 
 /// Open or create the network peer state store scoped to the provided actor.
 pub fn open_network_peer_store(
-    db: Arc<redb::Database>,
+    db: Arc<mantissa_store::database::Database>,
     actor: Uuid,
 ) -> std::io::Result<NetworkPeerStore> {
     open_arc_store(db, actor, NetworkPeerStoreInner::open)
@@ -181,7 +181,7 @@ pub fn open_network_peer_store(
 
 /// Open or create the network attachment store scoped to the provided actor.
 pub fn open_network_attachment_store(
-    db: Arc<redb::Database>,
+    db: Arc<mantissa_store::database::Database>,
     actor: Uuid,
 ) -> std::io::Result<NetworkAttachmentStore> {
     open_arc_store(db, actor, NetworkAttachmentStoreInner::open)

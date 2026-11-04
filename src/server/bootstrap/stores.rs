@@ -250,7 +250,7 @@ impl BootstrapStores {
     /// Builds the local semantic root schema support range advertised at startup.
     pub(super) fn restore_root_schema_state(
         &self,
-        db: &redb::Database,
+        db: &mantissa_store::database::Database,
         override_state: Option<RootSchemaState>,
     ) -> BootstrapResult<RootSchemaState> {
         let publication_generation = next_root_schema_publication_generation(db)

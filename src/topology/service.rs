@@ -1060,7 +1060,7 @@ impl topology::Server for Topology {
         _params: topology::ShowTokenParams,
         mut results: topology::ShowTokenResults,
     ) -> Result<(), Error> {
-        let token = self.stores.token_store.current_token().await;
+        let token = self.stores.token_store.current_token().await?;
         results.get().set_token(&token);
         Ok(())
     }

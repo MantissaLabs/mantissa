@@ -6,12 +6,12 @@ use std::sync::Arc;
 
 use ed25519_dalek::SigningKey;
 use libfuzzer_sys::fuzz_target;
+use mantissa::cluster::ClusterViewState;
 use mantissa::registry::Registry;
 use mantissa::scheduler::{
     AbortTaskLeaseIntent, ExactTaskLeaseIntent, GpuDeviceSpec, GpuDeviceState,
     GpuReservationRequest, LeaseReservation, PreparedTaskLease, ResourceSlot, Scheduler,
-    SchedulerSnapshot, SlotCapacity, SlotReservationRequest, SlotSpec, SlotState,
-    TaskLeaseIntent,
+    SchedulerSnapshot, SlotCapacity, SlotReservationRequest, SlotSpec, SlotState, TaskLeaseIntent,
 };
 use mantissa::store::local::LocalSessionStore;
 use mantissa::store::replicated::peers::open_peers_store;
@@ -184,7 +184,10 @@ impl SchedulerInput {
                 }
                 10 => {
                     checked_mutation(&scheduler, |scheduler, _before| async move {
-                        scheduler.init_resources(slot_specs(), gpu_specs()).await.map(|_| ())
+                        scheduler
+                            .init_resources(slot_specs(), gpu_specs())
+                            .await
+                            .map(|_| ())
                     })
                     .await
                     .ok();
@@ -520,7 +523,9 @@ where
 async fn make_scheduler(actor: Uuid) -> (Rc<Scheduler>, TempDir) {
     let dir = tempfile::tempdir().expect("scheduler fuzz tempdir should be created");
     let db_path = dir.path().join("scheduler-fuzz.redb");
-    let db = Arc::new(redb::Database::create(db_path).expect("scheduler fuzz db should open"));
+    let db = Arc::new(
+        mantissa_store::database::Database::create(db_path).expect("scheduler fuzz db should open"),
+    );
 
     let scheduler_store = open_scheduler_store(db.clone(), actor).expect("scheduler store opens");
     scheduler_store
@@ -545,6 +550,7 @@ async fn make_scheduler(actor: Uuid) -> (Rc<Scheduler>, TempDir) {
         Arc::new(noise_keys),
         actor,
         health_monitor,
+        ClusterViewState::default(),
     );
     let scheduler = Scheduler::new(scheduler_store, registry, actor).expect("scheduler opens");
 
@@ -681,7 +687,10 @@ fn assert_unique_sorted_slots(slots: &[ResourceSlot]) {
     for slot in slots {
         assert!(seen.insert(slot.slot_id), "duplicate scheduler slot id");
         if let Some(previous) = previous {
-            assert!(previous < slot.slot_id, "scheduler slots should stay sorted");
+            assert!(
+                previous < slot.slot_id,
+                "scheduler slots should stay sorted"
+            );
         }
         previous = Some(slot.slot_id);
     }
@@ -722,7 +731,10 @@ fn assert_lease_consistency(snapshot: &SchedulerSnapshot) {
 }
 
 /// Records or compares one lease metadata row.
-fn assert_consistent_lease(leases: &mut BTreeMap<Uuid, LeaseReservation>, lease: &LeaseReservation) {
+fn assert_consistent_lease(
+    leases: &mut BTreeMap<Uuid, LeaseReservation>,
+    lease: &LeaseReservation,
+) {
     if let Some(existing) = leases.insert(lease.lease_id, lease.clone()) {
         assert_eq!(existing.coordinator_node_id, lease.coordinator_node_id);
         assert_eq!(existing.task_id, lease.task_id);

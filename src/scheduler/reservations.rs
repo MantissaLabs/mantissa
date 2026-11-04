@@ -26,6 +26,7 @@ impl Scheduler {
         slot_requests: Vec<SlotReservationRequest>,
         gpu_requests: Vec<GpuReservationRequest>,
     ) -> Result<SchedulerSnapshot, SchedulerError> {
+        let state_guard = self.lock_recovered_state().await?;
         if slot_requests.is_empty() && gpu_requests.is_empty() {
             return self
                 .state
@@ -186,11 +187,7 @@ impl Scheduler {
                 continue;
             }
 
-            if let Err(e) = self
-                .store
-                .upsert(&self.store_key, new_snapshot.clone())
-                .await
-            {
+            if let Err(e) = self.persist_snapshot(new_snapshot.clone()).await {
                 // Durable persistence failed; roll back the published state so readers continue
                 // to observe the pre-update snapshot.
                 let _ = self
@@ -199,6 +196,7 @@ impl Scheduler {
                 return Err(SchedulerError::Store(e));
             }
 
+            drop(state_guard);
             self.publish_digest_from_snapshot(&new_snapshot).await;
             return Ok(new_snapshot);
         }
@@ -225,6 +223,7 @@ impl Scheduler {
         slots: Vec<SlotId>,
         gpu_device_ids: Vec<String>,
     ) -> Result<SchedulerSnapshot, SchedulerError> {
+        let state_guard = self.lock_recovered_state().await?;
         let slot_ids: BTreeSet<SlotId> = slots.into_iter().collect();
         let gpu_ids: BTreeSet<String> = gpu_device_ids.into_iter().collect();
 
@@ -332,17 +331,14 @@ impl Scheduler {
                 continue;
             }
 
-            if let Err(e) = self
-                .store
-                .upsert(&self.store_key, new_snapshot.clone())
-                .await
-            {
+            if let Err(e) = self.persist_snapshot(new_snapshot.clone()).await {
                 let _ = self
                     .state
                     .compare_and_swap(&Some(new_state_arc.clone()), current_opt.clone());
                 return Err(SchedulerError::Store(e));
             }
 
+            drop(state_guard);
             self.publish_digest_from_snapshot(&new_snapshot).await;
             return Ok(new_snapshot);
         }

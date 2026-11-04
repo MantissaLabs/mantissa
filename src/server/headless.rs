@@ -212,7 +212,7 @@ struct HeadlessLifecycle {
 
 /// Durable identity and any temporary directory kept alive for the lifetime of a test node.
 struct HeadlessResources {
-    _database: Arc<redb::Database>,
+    _database: Arc<mantissa_store::database::Database>,
     _keys: HeadlessKeys,
     temporary_directory: Option<PathBuf>,
 }
@@ -232,7 +232,7 @@ struct HeadlessTransportState {
 
 /// Isolated durable identity and storage prepared by the convenience constructors.
 struct HeadlessState {
-    database: Arc<redb::Database>,
+    database: Arc<mantissa_store::database::Database>,
     keys: HeadlessKeys,
     id: Uuid,
     temporary_directory: PathBuf,
@@ -241,7 +241,7 @@ struct HeadlessState {
 impl HeadlessNode {
     /// Starts a real node through shared heap-allocated startup, regardless of the test fixture.
     pub fn new_with(
-        db: Arc<redb::Database>,
+        db: Arc<mantissa_store::database::Database>,
         self_id: Uuid,
         keys: HeadlessKeys,
         cfg: HeadlessConfig,
@@ -251,7 +251,7 @@ impl HeadlessNode {
 
     /// Builds a real node while preserving a test-reserved storage socket.
     pub fn new_with_replicated_volume_listener(
-        db: Arc<redb::Database>,
+        db: Arc<mantissa_store::database::Database>,
         self_id: Uuid,
         keys: HeadlessKeys,
         cfg: HeadlessConfig,
@@ -262,7 +262,7 @@ impl HeadlessNode {
 
     /// Keeps large bootstrap state and its result out of every constructor caller's stack.
     fn new_with_optional_replicated_volume_listener(
-        db: Arc<redb::Database>,
+        db: Arc<mantissa_store::database::Database>,
         self_id: Uuid,
         keys: HeadlessKeys,
         cfg: HeadlessConfig,
@@ -339,7 +339,7 @@ impl HeadlessNode {
 
     /// From-parts wrapper for **in-process** transport.
     pub async fn new_inproc_from_parts(
-        db: Arc<redb::Database>,
+        db: Arc<mantissa_store::database::Database>,
         noise_keys: Arc<NoiseKeys>,
         signing_key: ed25519_dalek::SigningKey,
         self_id: Uuid,
@@ -356,7 +356,7 @@ impl HeadlessNode {
     /// From-parts wrapper for **TCP** at a specific address (e.g., "127.0.0.1:6578").
     pub async fn new_tcp_at_from_parts(
         addr: String,
-        db: Arc<redb::Database>,
+        db: Arc<mantissa_store::database::Database>,
         noise_keys: Arc<NoiseKeys>,
         signing_key: ed25519_dalek::SigningKey,
         self_id: Uuid,
@@ -376,7 +376,7 @@ impl HeadlessNode {
 
     /// From-parts wrapper for **TCP** on an ephemeral loopback port.
     pub async fn new_tcp_ephemeral_from_parts(
-        db: Arc<redb::Database>,
+        db: Arc<mantissa_store::database::Database>,
         noise_keys: Arc<NoiseKeys>,
         signing_key: ed25519_dalek::SigningKey,
         self_id: Uuid,
@@ -397,7 +397,7 @@ impl HeadlessNode {
 
     /// From-parts, but with a custom periodic sync tick.
     pub async fn new_inproc_with_tick_from_parts(
-        db: Arc<redb::Database>,
+        db: Arc<mantissa_store::database::Database>,
         noise_keys: Arc<NoiseKeys>,
         signing_key: ed25519_dalek::SigningKey,
         self_id: Uuid,
@@ -417,7 +417,7 @@ impl HeadlessNode {
 
     /// Restarts caller-owned node state on an ephemeral TCP port with the selected sync interval.
     pub async fn new_tcp_ephemeral_with_tick_from_parts(
-        db: Arc<redb::Database>,
+        db: Arc<mantissa_store::database::Database>,
         noise_keys: Arc<NoiseKeys>,
         signing_key: ed25519_dalek::SigningKey,
         self_id: Uuid,
@@ -620,48 +620,32 @@ impl HeadlessNode {
         Ok(())
     }
 
-    /// Reads the active-view peer root through sync so convergence checks observe the public protocol.
-    pub async fn local_peers_root_hex(&self) -> String {
-        let cluster_view = {
-            let view_req = self.clients.cluster.topology.get_cluster_view_request();
-            match view_req.send().promise.await {
-                Ok(resp) => match resp.get().and_then(|reader| reader.get_view()) {
-                    Ok(view_reader) => match ClusterViewId::from_capnp(view_reader) {
-                        Ok(view) => view,
-                        Err(_) => return String::new(),
-                    },
-                    Err(_) => return String::new(),
-                },
-                Err(_) => return String::new(),
+    /// Reads the peer root through sync, preserving errors so failed reads cannot look converged.
+    pub async fn local_peers_root_hex(&self) -> Result<String, capnp::Error> {
+        let view_response = self
+            .clients
+            .cluster
+            .topology
+            .get_cluster_view_request()
+            .send()
+            .promise
+            .await?;
+        let cluster_view = ClusterViewId::from_capnp(view_response.get()?.get_view()?)
+            .map_err(capnp::Error::failed)?;
+
+        let mut roots_request = self.clients.cluster.sync.get_roots_for_view_request();
+        cluster_view.write_capnp(roots_request.get().init_req().init_view());
+        let response = roots_request.send().promise.await?;
+        let roots = response.get()?.get_roots()?;
+        for entry in roots.iter() {
+            if entry.get_domain()? == Domain::Peers {
+                return Ok(bytes_to_hex(entry.get_root_digest()?));
             }
-        };
-
-        let mut roots_req = self.clients.cluster.sync.get_roots_for_view_request();
-        {
-            let mut req = roots_req.get().init_req();
-            cluster_view.write_capnp(req.reborrow().init_view());
         }
 
-        match roots_req.send().promise.await {
-            Ok(resp) => match resp.get() {
-                Ok(reader) => match reader.get_roots() {
-                    Ok(list) => {
-                        for idx in 0..list.len() {
-                            let entry = list.get(idx);
-                            if matches!(entry.get_domain(), Ok(Domain::Peers))
-                                && let Ok(digest) = entry.get_root_digest()
-                            {
-                                return bytes_to_hex(digest);
-                            }
-                        }
-                        String::new()
-                    }
-                    Err(_) => String::new(),
-                },
-                Err(_) => String::new(),
-            },
-            Err(_) => String::new(),
-        }
+        Err(capnp::Error::failed(
+            "sync response omitted the peer root".to_string(),
+        ))
     }
 
     /// Stop accepting new connections (simulate node down).
@@ -1013,7 +997,7 @@ fn create_headless_state() -> io::Result<HeadlessState> {
     std::fs::create_dir_all(&temporary_directory)?;
 
     let db_path = temporary_directory.join("state.redb");
-    let db = Arc::new(redb::Database::create(db_path).map_err(to_io)?);
+    let db = Arc::new(mantissa_store::database::Database::create(db_path).map_err(to_io)?);
 
     let noise_keys = Arc::new(NoiseKeys::from_private_bytes([0x11; 32]));
     let signing_key = ed25519_dalek::SigningKey::from_bytes(&[0xA5; 32]);

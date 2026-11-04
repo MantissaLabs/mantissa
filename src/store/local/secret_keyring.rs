@@ -3,8 +3,9 @@ use crate::secrets::master_key::envelope::{
     MasterKeyDescriptor, MasterKeyPlaintext, ProviderHandle, WrappedMasterKeyRecord,
 };
 use crate::store::tx::{into_io, with_read_tx, with_write_tx};
+use mantissa_store::database::Database;
 use parking_lot::{Mutex, MutexGuard};
-use redb::{Database, ReadableTable, TableDefinition};
+use redb::{ReadableTable, TableDefinition};
 use std::collections::BTreeSet;
 use std::{io, sync::Arc};
 use uuid::Uuid;
@@ -556,7 +557,7 @@ mod tests {
         MasterKeyCipherSuite, MasterKeyDescriptor, MasterKeyPlaintext, PassphraseProvider,
         Provider, WrappedMasterKeyRecord,
     };
-    use redb::Database;
+    use mantissa_store::database::Database;
     use std::io;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};

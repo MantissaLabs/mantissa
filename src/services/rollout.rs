@@ -425,7 +425,7 @@ impl ServiceController {
         let current_replica_ids = current_spec.assigned_replica_ids();
         let current_assignments = self
             .collect_assignments(&service_name, &current_replica_ids)
-            .await;
+            .await?;
         let desired_graph = RolloutTemplateGraph::from_templates(&service_name, &task_templates)?;
         let current_graph =
             RolloutTemplateGraph::from_templates(&service_name, &current_spec.task_templates)?;

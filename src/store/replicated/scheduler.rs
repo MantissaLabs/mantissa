@@ -28,7 +28,7 @@ pub type SchedulerStoreInner = CrdtMstStore<
 pub type SchedulerStore = Arc<SchedulerStoreInner>;
 
 pub fn open_scheduler_store(
-    db: Arc<redb::Database>,
+    db: Arc<mantissa_store::database::Database>,
     actor: Uuid,
 ) -> std::io::Result<SchedulerStore> {
     open_arc_store(db, actor, SchedulerStoreInner::open)

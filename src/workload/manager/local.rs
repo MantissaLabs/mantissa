@@ -416,8 +416,8 @@ impl WorkloadManager {
             let slot_ids = plan.slot_ids();
             let slot_id = slot_ids.first().copied();
             let (task_epoch, phase_version, launch_attempt, last_terminal_observed_launch) =
-                match self.load_spec(plan.id).await {
-                    Ok(current) => (
+                match self.try_load_spec(plan.id).await? {
+                    Some(current) => (
                         current.task_epoch,
                         if matches!(current.state, WorkloadPhase::Running) {
                             current.phase_version
@@ -427,7 +427,7 @@ impl WorkloadManager {
                         current.launch_attempt.max(1),
                         current.last_terminal_observed_launch,
                     ),
-                    Err(_) => (0, 1, 1, None),
+                    None => (0, 1, 1, None),
                 };
             let spec = WorkloadSpec {
                 id: plan.id,

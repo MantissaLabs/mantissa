@@ -224,7 +224,9 @@ mod tests {
     async fn make_test_registry() -> TestRegistry {
         let dir = tempfile::tempdir().expect("create tempdir");
         let db_path = dir.path().join("volumes.redb");
-        let db = Arc::new(redb::Database::create(db_path).expect("create volume db"));
+        let db = Arc::new(
+            mantissa_store::database::Database::create(db_path).expect("create volume db"),
+        );
         let actor = Uuid::new_v4();
         let spec_store = open_volume_spec_store(db.clone(), actor).expect("open volume spec store");
         spec_store

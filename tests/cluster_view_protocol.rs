@@ -83,7 +83,7 @@ async fn submit_cluster_operation_record(node: &TestNode, operation: &ClusterOpe
 }
 
 /// Opens a replicated cluster-operation store with an isolated test actor.
-fn open_test_operation_store(db: Arc<redb::Database>) -> ClusterOperationStore {
+fn open_test_operation_store(db: Arc<mantissa_store::database::Database>) -> ClusterOperationStore {
     ClusterOperationStore::new(db, Uuid::new_v4()).expect("open operation store")
 }
 
@@ -100,7 +100,7 @@ async fn persist_test_operation(
 
 /// Seeds the target key rows that production persists before a transition operation becomes visible.
 async fn persist_test_transition_key(
-    db: Arc<redb::Database>,
+    db: Arc<mantissa_store::database::Database>,
     node_id: Uuid,
     operation: &ClusterOperationRecord,
 ) {
@@ -1344,7 +1344,7 @@ local_test!(cluster_view_split_label_selector_assigns_peers, {
 local_test!(cluster_view_replays_pending_operation_on_startup, {
     let temp_dir = tempfile::tempdir().expect("tempdir");
     let db_path = temp_dir.path().join("state.redb");
-    let db = Arc::new(redb::Database::create(db_path).expect("create redb"));
+    let db = Arc::new(mantissa_store::database::Database::create(db_path).expect("create redb"));
     let operation_store = open_test_operation_store(db.clone());
     let node_id = Uuid::new_v4();
 
@@ -1417,7 +1417,7 @@ local_test!(cluster_view_replays_pending_operation_on_startup, {
 local_test!(cluster_view_startup_restores_split_peer_scope, {
     let temp_dir = tempfile::tempdir().expect("tempdir");
     let db_path = temp_dir.path().join("state.redb");
-    let db = Arc::new(redb::Database::create(db_path).expect("create redb"));
+    let db = Arc::new(mantissa_store::database::Database::create(db_path).expect("create redb"));
     let self_id = Uuid::new_v4();
     let peer_a = Uuid::new_v4();
     let peer_b = Uuid::new_v4();
@@ -1596,7 +1596,7 @@ local_test!(cluster_view_startup_restores_split_peer_scope, {
 local_test!(cluster_view_startup_preserves_persisted_self_drain_fence, {
     let temp_dir = tempfile::tempdir().expect("tempdir");
     let db_path = temp_dir.path().join("state.redb");
-    let db = Arc::new(redb::Database::create(db_path).expect("create redb"));
+    let db = Arc::new(mantissa_store::database::Database::create(db_path).expect("create redb"));
     let self_id = Uuid::new_v4();
     let peers = open_peers_store(db.clone(), self_id).expect("open peers store");
     let persisted_scheduling = PeerSchedulingState {
@@ -1728,7 +1728,7 @@ local_test!(cluster_view_startup_preserves_persisted_self_drain_fence, {
 local_test!(cluster_view_startup_replay_skips_dry_run_operation, {
     let temp_dir = tempfile::tempdir().expect("tempdir");
     let db_path = temp_dir.path().join("state.redb");
-    let db = Arc::new(redb::Database::create(db_path).expect("create redb"));
+    let db = Arc::new(mantissa_store::database::Database::create(db_path).expect("create redb"));
     let operation_store = open_test_operation_store(db.clone());
 
     let source_view = ClusterViewId::legacy_default();
@@ -1817,7 +1817,7 @@ local_test!(cluster_view_startup_replay_skips_dry_run_operation, {
 local_test!(cluster_view_startup_restores_persisted_active_view, {
     let temp_dir = tempfile::tempdir().expect("tempdir");
     let db_path = temp_dir.path().join("state.redb");
-    let db = Arc::new(redb::Database::create(db_path).expect("create redb"));
+    let db = Arc::new(mantissa_store::database::Database::create(db_path).expect("create redb"));
     let operation_store = open_test_operation_store(db.clone());
     let view_store =
         ClusterViewStore::new(db.clone(), Uuid::new_v4()).expect("open cluster view store");
@@ -1885,7 +1885,7 @@ local_test!(cluster_view_startup_restores_persisted_active_view, {
 local_test!(cluster_view_startup_finishes_persisted_split_transition, {
     let temp_dir = tempfile::tempdir().expect("tempdir");
     let db_path = temp_dir.path().join("state.redb");
-    let db = Arc::new(redb::Database::create(db_path).expect("create redb"));
+    let db = Arc::new(mantissa_store::database::Database::create(db_path).expect("create redb"));
     let operation_store = open_test_operation_store(db.clone());
     let node_id = Uuid::new_v4();
     let sibling_node_id = Uuid::new_v4();
@@ -1999,7 +1999,7 @@ local_test!(cluster_view_startup_finishes_persisted_split_transition, {
 local_test!(cluster_view_startup_rejects_unrelated_split_target, {
     let temp_dir = tempfile::tempdir().expect("tempdir");
     let db_path = temp_dir.path().join("state.redb");
-    let db = Arc::new(redb::Database::create(db_path).expect("create redb"));
+    let db = Arc::new(mantissa_store::database::Database::create(db_path).expect("create redb"));
     let operation_store = open_test_operation_store(db.clone());
     let node_id = Uuid::new_v4();
     let view_store = ClusterViewStore::new(db.clone(), node_id).expect("open cluster view store");
@@ -2070,7 +2070,8 @@ local_test!(
     {
         let temp_dir = tempfile::tempdir().expect("tempdir");
         let db_path = temp_dir.path().join("state.redb");
-        let db = Arc::new(redb::Database::create(db_path).expect("create redb"));
+        let db =
+            Arc::new(mantissa_store::database::Database::create(db_path).expect("create redb"));
         let operation_store = open_test_operation_store(db.clone());
         let node_id = Uuid::new_v4();
         let source_view = ClusterViewId::legacy_default();
@@ -2133,7 +2134,8 @@ local_test!(
     {
         let temp_dir = tempfile::tempdir().expect("tempdir");
         let db_path = temp_dir.path().join("state.redb");
-        let db = Arc::new(redb::Database::create(db_path).expect("create redb"));
+        let db =
+            Arc::new(mantissa_store::database::Database::create(db_path).expect("create redb"));
         let operation_store = open_test_operation_store(db.clone());
         let node_id = Uuid::new_v4();
         let view_store =
@@ -2254,7 +2256,7 @@ local_test!(
 local_test!(cluster_view_startup_gc_prunes_terminal_operations, {
     let temp_dir = tempfile::tempdir().expect("tempdir");
     let db_path = temp_dir.path().join("state.redb");
-    let db = Arc::new(redb::Database::create(db_path).expect("create redb"));
+    let db = Arc::new(mantissa_store::database::Database::create(db_path).expect("create redb"));
     let operation_store = open_test_operation_store(db.clone());
     let source_view = ClusterViewId::legacy_default();
     let target_view = ClusterViewId::new(source_view.cluster_id, source_view.epoch + 1);
@@ -2324,7 +2326,8 @@ local_test!(
     {
         let temp_dir = tempfile::tempdir().expect("tempdir");
         let db_path = temp_dir.path().join("state.redb");
-        let db = Arc::new(redb::Database::create(db_path).expect("create redb"));
+        let db =
+            Arc::new(mantissa_store::database::Database::create(db_path).expect("create redb"));
         let self_id = Uuid::new_v4();
         let offline_peer_id = Uuid::new_v4();
         let operation_store = open_test_operation_store(db.clone());

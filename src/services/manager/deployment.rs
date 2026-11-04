@@ -984,7 +984,7 @@ impl ServiceController {
         let mut assignments: BTreeMap<(String, u16), Uuid> = BTreeMap::new();
         for assignment in self
             .collect_assignments(&service_name, &assigned_task_ids)
-            .await
+            .await?
         {
             assignments.insert(
                 (assignment.template.clone(), assignment.replica),
@@ -1935,42 +1935,36 @@ impl ServiceController {
         Ok(())
     }
 
-    /// Builds the current assignment view for a service by inspecting every tracked task id.
+    /// Collects confirmed assignments without treating unreadable workload rows as missing.
     pub(super) async fn collect_assignments(
         &self,
         service_name: &str,
         task_ids: &[Uuid],
-    ) -> Vec<ServiceReplicaAssignment> {
+    ) -> anyhow::Result<Vec<ServiceReplicaAssignment>> {
         let mut assignments = Vec::new();
         for task_id in task_ids {
-            match self.workload_manager.inspect_workload(*task_id).await {
-                Ok(spec) => {
-                    if let Some((template, replica)) =
-                        parse_template_and_replica(service_name, &spec.name)
-                    {
-                        assignments.push(ServiceReplicaAssignment {
-                            task_id: spec.id,
-                            template,
-                            replica,
-                        });
-                    } else {
-                        tracing::debug!(
-                            target: "services",
-                            "unable to map task '{}' back to service '{}' template",
-                            spec.name,
-                            service_name
-                        );
-                    }
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        target: "services",
-                        "failed to inspect task {task_id} for service '{service_name}': {err}"
-                    );
-                }
+            let Some(spec) = self.workload_manager.try_inspect_workload(*task_id).await? else {
+                continue;
+            };
+
+            if let Some((template, replica)) = parse_template_and_replica(service_name, &spec.name)
+            {
+                assignments.push(ServiceReplicaAssignment {
+                    task_id: spec.id,
+                    template,
+                    replica,
+                });
+            } else {
+                tracing::debug!(
+                    target: "services",
+                    "unable to map task '{}' back to service '{}' template",
+                    spec.name,
+                    service_name
+                );
             }
         }
-        assignments
+
+        Ok(assignments)
     }
 
     /// Starts a batch of workloads, retrying without node targets to keep deployments progressing.

@@ -66,7 +66,9 @@ async fn setup_discovery_harness_with_subnet(dns_port: u16, subnet_cidr: &str) -
     let network_path = network_dir
         .path()
         .join(format!("network-{}.redb", Uuid::new_v4()));
-    let network_db = Arc::new(redb::Database::create(network_path).expect("create network db"));
+    let network_db = Arc::new(
+        mantissa_store::database::Database::create(network_path).expect("create network db"),
+    );
 
     let spec_store =
         open_network_spec_store(network_db.clone(), actor).expect("open network spec store");
@@ -91,7 +93,8 @@ async fn setup_discovery_harness_with_subnet(dns_port: u16, subnet_cidr: &str) -
     let task_path = task_dir
         .path()
         .join(format!("task-{}.redb", Uuid::new_v4()));
-    let task_db = Arc::new(redb::Database::create(task_path).expect("create task db"));
+    let task_db =
+        Arc::new(mantissa_store::database::Database::create(task_path).expect("create task db"));
     let workloads = open_workload_store(task_db, actor).expect("open workload store");
     workloads
         .rebuild_mst_from_disk()
@@ -102,7 +105,9 @@ async fn setup_discovery_harness_with_subnet(dns_port: u16, subnet_cidr: &str) -
     let service_path = service_dir
         .path()
         .join(format!("service-{}.redb", Uuid::new_v4()));
-    let service_db = Arc::new(redb::Database::create(service_path).expect("create service db"));
+    let service_db = Arc::new(
+        mantissa_store::database::Database::create(service_path).expect("create service db"),
+    );
     let service_store = open_service_store(service_db, actor).expect("open service store");
     service_store
         .rebuild_mst_from_disk()
@@ -154,8 +159,10 @@ async fn setup_discovery_harness_with_subnet(dns_port: u16, subnet_cidr: &str) -
 async fn test_cluster_registry(actor: Uuid) -> Registry {
     let dir = tempdir().expect("peer tempdir");
     let db = Arc::new(
-        redb::Database::create(dir.path().join(format!("peers-{}.redb", Uuid::new_v4())))
-            .expect("create peer db"),
+        mantissa_store::database::Database::create(
+            dir.path().join(format!("peers-{}.redb", Uuid::new_v4())),
+        )
+        .expect("create peer db"),
     );
     let peers = open_peers_store(db.clone(), actor).expect("open peers store");
     peers
@@ -179,8 +186,10 @@ async fn test_cluster_registry(actor: Uuid) -> Registry {
 async fn test_ingress_pool_registry(actor: Uuid) -> IngressPoolRegistry {
     let dir = tempdir().expect("ingress tempdir");
     let db = Arc::new(
-        redb::Database::create(dir.path().join(format!("ingress-{}.redb", Uuid::new_v4())))
-            .expect("create ingress db"),
+        mantissa_store::database::Database::create(
+            dir.path().join(format!("ingress-{}.redb", Uuid::new_v4())),
+        )
+        .expect("create ingress db"),
     );
     let store = open_ingress_pool_store(db, actor).expect("open ingress pool store");
     store

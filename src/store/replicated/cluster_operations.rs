@@ -8,7 +8,7 @@ use mantissa_store::mst_store::CrdtMstStore;
 use mantissa_store::mvreg::{MvReg, MvRegEntry, MvRegSnapshot};
 use mantissa_store::table_set::TableSet;
 use mantissa_store::uuid_key::UuidKey;
-use redb::TableDefinition;
+use redb::{ReadableTable, TableDefinition};
 use std::io;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -128,13 +128,13 @@ pub type ClusterOperationDomainStore = Arc<ClusterOperationDomainStoreInner>;
 /// Topology-facing handle for the replicated split/merge operation ledger.
 #[derive(Clone)]
 pub struct ClusterOperationStore {
-    db: Arc<redb::Database>,
+    db: Arc<mantissa_store::database::Database>,
     domain: ClusterOperationDomainStore,
 }
 
 impl ClusterOperationStore {
     /// Opens the replicated split/merge operation ledger for the provided local actor.
-    pub fn new(db: Arc<redb::Database>, actor: Uuid) -> io::Result<Self> {
+    pub fn new(db: Arc<mantissa_store::database::Database>, actor: Uuid) -> io::Result<Self> {
         with_write_tx(&db, |tx| {
             let _ = tx
                 .open_table(T_CLUSTER_OPERATION_COMMIT_MARKERS)
@@ -245,7 +245,7 @@ impl ClusterOperationStore {
 
 /// Opens the replicated split/merge operation ledger for one local actor.
 pub fn open_cluster_operation_domain_store(
-    db: Arc<redb::Database>,
+    db: Arc<mantissa_store::database::Database>,
     actor: Uuid,
 ) -> io::Result<ClusterOperationDomainStore> {
     open_arc_store(db, actor, |db, actor| {
@@ -346,7 +346,7 @@ mod tests {
     async fn cluster_operation_store_delete_many_writes_tombstones() {
         let dir = tempdir().expect("create temp dir");
         let db = Arc::new(
-            redb::Database::create(dir.path().join("operations.redb"))
+            mantissa_store::database::Database::create(dir.path().join("operations.redb"))
                 .expect("create redb database"),
         );
         let operation_id = Uuid::from_u128(0xC);

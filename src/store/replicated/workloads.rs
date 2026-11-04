@@ -130,7 +130,10 @@ pub type WorkloadStoreInner = CrdtMstStore<WorkloadRegAdapter, XXHash128, Worklo
 
 pub type WorkloadStore = Arc<WorkloadStoreInner>;
 
-pub fn open_workload_store(db: Arc<redb::Database>, actor: Uuid) -> std::io::Result<WorkloadStore> {
+pub fn open_workload_store(
+    db: Arc<mantissa_store::database::Database>,
+    actor: Uuid,
+) -> std::io::Result<WorkloadStore> {
     open_arc_store(db, actor, |db, actor| {
         WorkloadStoreInner::builder(db, actor)
             .with_preserve_local_tombs(true)

@@ -61,6 +61,9 @@ pub type JobStoreInner = CrdtMstStore<JobRegAdapter, XXHash128, JobTables>;
 pub type JobStore = Arc<JobStoreInner>;
 
 /// Opens the replicated job store for one local actor identifier.
-pub fn open_job_store(db: Arc<redb::Database>, actor: Uuid) -> std::io::Result<JobStore> {
+pub fn open_job_store(
+    db: Arc<mantissa_store::database::Database>,
+    actor: Uuid,
+) -> std::io::Result<JobStore> {
     open_arc_store(db, actor, JobStoreInner::open)
 }

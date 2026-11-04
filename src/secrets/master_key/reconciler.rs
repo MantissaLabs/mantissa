@@ -427,7 +427,8 @@ mod tests {
     async fn harness() -> ReconcilerHarness {
         let dir = tempfile::tempdir().expect("tempdir");
         let db_path = dir.path().join("state.redb");
-        let db = Arc::new(redb::Database::create(db_path).expect("create redb"));
+        let db =
+            Arc::new(mantissa_store::database::Database::create(db_path).expect("create redb"));
         let local_node_id = Uuid::from_u128(1);
         let noise_keys = Arc::new(NoiseKeys::from_private_bytes([7u8; 32]));
         let envelope_provider =

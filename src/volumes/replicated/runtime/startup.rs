@@ -12,7 +12,7 @@ use super::{
     StorageServiceFactory, TcpListener, TcpTransportSettings, UblkOwnerId, UblkSystem, Uuid,
     UuidNodeIdAdapter, VolumeCommandAdapter, VolumeGroupStarter, VolumeMembershipChangeBlocker,
     VolumeMembershipLocks, VolumeSingleflightMap, VolumeTransport, lifecycle_calls,
-    open_state_database, raft_group_idle_timeout, unix_time_ms, volume, warn,
+    open_volume_database, raft_group_idle_timeout, unix_time_ms, volume, warn,
 };
 
 impl ReplicatedVolumeRuntime {
@@ -103,7 +103,7 @@ impl ReplicatedVolumeRuntime {
             let max_saved_groups = checked.runtime_limits.max_saved_groups();
             move || -> Result<_> {
                 let database = Arc::new(
-                    open_state_database(&catalog_path)
+                    open_volume_database(&catalog_path)
                         .context("open the replicated-volume local database")?,
                 );
                 let replicas = ReplicaCatalog::open(Arc::clone(&database), pool)?;

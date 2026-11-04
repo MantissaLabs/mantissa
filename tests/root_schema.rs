@@ -86,7 +86,7 @@ async fn new_node_with_root_schema(
 
 /// Starts one restartable node backed by caller-provided durable state and root schema range.
 async fn create_restartable_node_with_root_schema(
-    db: Arc<redb::Database>,
+    db: Arc<mantissa_store::database::Database>,
     self_id: Uuid,
     keys: HeadlessKeys,
     local_volume_root: PathBuf,
@@ -646,7 +646,8 @@ local_test!(
 
         let state_dir = tempdir().expect("root schema restart state dir");
         let db_path = state_dir.path().join("state.redb");
-        let db = Arc::new(redb::Database::create(db_path).expect("create redb"));
+        let db =
+            Arc::new(mantissa_store::database::Database::create(db_path).expect("create redb"));
         let self_id = Uuid::new_v4();
         let keys = HeadlessKeys::new(
             Arc::new(NoiseKeys::from_private_bytes([0x41; 32])),

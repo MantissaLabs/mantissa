@@ -1,10 +1,12 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Result as AnyhowResult;
 use arc_swap::ArcSwapOption;
 use mantissa_store::uuid_key::UuidKey;
 use parking_lot::RwLock as SyncRwLock;
+use tokio::sync::{RwLock, RwLockReadGuard};
 use tracing::warn;
 use uuid::Uuid;
 
@@ -46,6 +48,9 @@ pub struct Scheduler {
     store: SchedulerStore,
     store_key: UuidKey,
     state: Arc<ArcSwapOption<SchedulerState>>, // stores Option<Arc<SchedulerState>>
+    // Recovery must wait for optimistic snapshot updates to finish persisting or rolling back.
+    state_reload_lock: RwLock<()>,
+    cached_database_generation: AtomicU64,
     registry: Registry,
     digest_publisher: SyncRwLock<Option<SchedulerDigestPublisher>>,
     digest_registry: SyncRwLock<Option<SchedulerDigestRegistry>>,
@@ -59,6 +64,7 @@ impl Scheduler {
         resource_id: Uuid,
     ) -> Result<Self, SchedulerError> {
         let store_key = UuidKey::from(resource_id);
+        let database_generation = store.database_generation();
         let existing_snapshot = store
             .get_snapshot(&store_key)?
             .and_then(|snap| snap.as_slice().last().cloned());
@@ -71,6 +77,8 @@ impl Scheduler {
             store,
             store_key,
             state,
+            state_reload_lock: RwLock::new(()),
+            cached_database_generation: AtomicU64::new(database_generation),
             registry,
             digest_publisher: SyncRwLock::new(None),
             digest_registry: SyncRwLock::new(None),
@@ -130,12 +138,70 @@ impl Scheduler {
         registry.upsert(digest).await
     }
 
-    /// Returns the latest in-memory scheduler snapshot, if the scheduler has been initialized.
+    /// Returns initialized capacity only after recovered reservations have been reloaded.
     pub async fn snapshot(&self) -> Option<SchedulerSnapshot> {
+        if self.cached_database_generation.load(Ordering::Acquire)
+            != self.store.database_generation()
+            && let Err(error) = self.lock_recovered_state().await
+        {
+            warn!(target: "scheduler", %error, "scheduler snapshot waits for state database recovery");
+            return None;
+        }
         self.state
             .load_full()
             .as_ref()
             .map(|state| state.snapshot.clone())
+    }
+
+    /// Keeps normal updates concurrent while recovery exclusively reloads durable reservations.
+    /// A failed commit may have persisted despite the caller rolling its optimistic snapshot back.
+    async fn lock_recovered_state(&self) -> Result<RwLockReadGuard<'_, ()>, SchedulerError> {
+        loop {
+            let state_guard = self.state_reload_lock.read().await;
+            if self.cached_database_generation.load(Ordering::Acquire)
+                == self.store.database_generation()
+            {
+                return Ok(state_guard);
+            }
+            drop(state_guard);
+
+            let _reload_guard = self.state_reload_lock.write().await;
+            if self.cached_database_generation.load(Ordering::Acquire)
+                == self.store.database_generation()
+            {
+                continue;
+            }
+            self.store.recover_database().await?;
+            let generation = self.store.database_generation();
+            let snapshot = self
+                .store
+                .get_snapshot(&self.store_key)?
+                .and_then(|snapshot| snapshot.as_slice().last().cloned());
+            self.state
+                .store(snapshot.map(|snapshot| Arc::new(SchedulerState::new(snapshot))));
+            self.cached_database_generation
+                .store(generation, Ordering::Release);
+        }
+    }
+
+    /// Rejects in-flight updates derived before recovery, while the storage transaction is held.
+    /// An update can already hold shared state access when another commit invalidates the database.
+    async fn persist_snapshot(&self, snapshot: SchedulerSnapshot) -> mantissa_store::Result<()> {
+        let generation = self.cached_database_generation.load(Ordering::Acquire);
+        let written = self
+            .store
+            .update_value(&self.store_key, |_| {
+                (self.store.database_generation() == generation).then_some(snapshot)
+            })
+            .await?;
+
+        if !written {
+            return Err(Box::new(mantissa_store::error::Error::Other(
+                "state database recovered during scheduler update; retry the operation".to_string(),
+            )));
+        }
+
+        Ok(())
     }
 
     /// Publishes one compact digest for the provided snapshot when the publisher is configured.

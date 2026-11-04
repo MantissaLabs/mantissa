@@ -307,7 +307,7 @@ impl ReplicatedVolumeTestStorageLimits {
 
 /// Durable inputs needed to restart one complete storage node with the same identity.
 pub(crate) struct ReplicatedVolumeTestNodeState {
-    database: Arc<redb::Database>,
+    database: Arc<mantissa_store::database::Database>,
     pub(crate) node_id: Uuid,
     noise_keys: Arc<NoiseKeys>,
     signing_key: ed25519_dalek::SigningKey,
@@ -851,7 +851,7 @@ pub(crate) async fn start_replicated_volume_test_cluster_with_node_count(
         fs::create_dir_all(node_root.join("replicas"))
             .with_context(|| format!("create replica pool for node {index}"))?;
         let database = Arc::new(
-            redb::Database::create(node_root.join("state.redb"))
+            mantissa_store::database::Database::create(node_root.join("state.redb"))
                 .with_context(|| format!("create database for storage node {index}"))?,
         );
         let node_id = Uuid::new_v4();
@@ -1570,7 +1570,13 @@ pub(crate) async fn public_task_is_gone_from_cluster(
 pub(crate) async fn public_task_cluster_diagnostics(cluster: &[TestNode], task_id: Uuid) -> String {
     let mut reports = Vec::with_capacity(cluster.len());
     for node in cluster {
-        let root = node.node.stores.workloads.root_digest().await;
+        let root = node
+            .node
+            .stores
+            .workloads
+            .root_digest()
+            .await
+            .expect("read current store root");
         let stored = match node
             .node
             .stores
@@ -4493,7 +4499,7 @@ pub(crate) async fn create_recording_node(
 }
 
 pub(crate) async fn create_recording_node_with_parts(
-    db: Arc<redb::Database>,
+    db: Arc<mantissa_store::database::Database>,
     self_id: Uuid,
     keys: HeadlessKeys,
     manager: Arc<RecordingRuntimeBackend>,

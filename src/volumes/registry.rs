@@ -1081,7 +1081,7 @@ mod tests {
     async fn test_registry() -> TestRegistry {
         let dir = tempfile::tempdir().expect("create volume registry tempdir");
         let db = Arc::new(
-            redb::Database::create(dir.path().join("volumes.redb"))
+            mantissa_store::database::Database::create(dir.path().join("volumes.redb"))
                 .expect("create volume registry database"),
         );
         let actor = Uuid::new_v4();
@@ -1165,7 +1165,7 @@ mod tests {
         .await;
         sync.apply_chunk(vec![(key, register)], Vec::new()).unwrap();
         sync.commit().await.unwrap();
-        let root = test.node_store.root_digest().await;
+        let root = test.node_store.root_digest().await.unwrap();
         let clock = test.node_store.change_clock();
         delayed.await.unwrap();
         test.registry
@@ -1173,7 +1173,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(test.node_store.root_digest().await, root);
+        assert_eq!(test.node_store.root_digest().await.unwrap(), root);
         assert_eq!(test.node_store.change_clock(), clock);
         assert_eq!(
             test.node_store
@@ -1242,7 +1242,7 @@ mod tests {
             std::slice::from_ref(&published),
         );
 
-        let root = test.node_store.root_digest().await;
+        let root = test.node_store.root_digest().await.unwrap();
         assert!(
             test.registry
                 .update_node_state(published, |_| {})
@@ -1250,7 +1250,7 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        assert_eq!(test.node_store.root_digest().await, root);
+        assert_eq!(test.node_store.root_digest().await.unwrap(), root);
     }
 
     /// Builds one deterministic desired-capacity row for direct merge tests.
@@ -1740,7 +1740,7 @@ mod tests {
         stale_node.updated_at = "9999-12-31T23:59:59Z".to_string();
         let stale_dir = tempfile::tempdir().expect("create stale node store tempdir");
         let stale_db = Arc::new(
-            redb::Database::create(stale_dir.path().join("stale-nodes.redb"))
+            mantissa_store::database::Database::create(stale_dir.path().join("stale-nodes.redb"))
                 .expect("create stale node store database"),
         );
         let stale_node_store =

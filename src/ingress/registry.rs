@@ -228,7 +228,8 @@ mod tests {
     /// Opens one isolated ingress pool store for a specific CRDT actor.
     fn temp_store(actor: Uuid) -> (tempfile::TempDir, IngressPoolStore) {
         let dir = tempdir().expect("tempdir");
-        let db = redb::Database::create(dir.path().join("ingress.redb")).expect("create db");
+        let db = mantissa_store::database::Database::create(dir.path().join("ingress.redb"))
+            .expect("create db");
         let store = open_ingress_pool_store(Arc::new(db), actor).expect("open ingress pool store");
         (dir, store)
     }
@@ -247,7 +248,8 @@ mod tests {
     #[tokio::test]
     async fn registry_round_trips_ingress_pool_specs() {
         let dir = tempdir().expect("tempdir");
-        let db = redb::Database::create(dir.path().join("ingress.redb")).expect("create db");
+        let db = mantissa_store::database::Database::create(dir.path().join("ingress.redb"))
+            .expect("create db");
         let store =
             open_ingress_pool_store(Arc::new(db), Uuid::new_v4()).expect("open ingress pool store");
         let registry = IngressPoolRegistry::new(store);

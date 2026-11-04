@@ -1323,7 +1323,7 @@ pub(crate) async fn wait_for_min_local_service_task_count_refs(
 
 /// Creates one restartable headless node backed by the provided durable state and runtime.
 pub(crate) async fn create_restartable_service_node(
-    db: Arc<redb::Database>,
+    db: Arc<mantissa_store::database::Database>,
     self_id: Uuid,
     keys: HeadlessKeys,
     runtime_backend: Arc<dyn RuntimeBackend + Send + Sync>,

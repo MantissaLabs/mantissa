@@ -39,7 +39,10 @@ pub type SecretStoreInner = CrdtMstStore<SecretRegAdapter, XXHash128, SecretTabl
 pub type SecretStore = Arc<SecretStoreInner>;
 
 /// Opens the replicated secret store backed by Redb.
-pub fn open_secret_store(db: Arc<redb::Database>, actor: Uuid) -> std::io::Result<SecretStore> {
+pub fn open_secret_store(
+    db: Arc<mantissa_store::database::Database>,
+    actor: Uuid,
+) -> std::io::Result<SecretStore> {
     open_arc_store(db, actor, |db, actor| {
         SecretStoreInner::builder(db, actor)
             .with_preserve_local_tombs(true)

@@ -708,7 +708,10 @@ impl TestNode {
 
     /// Current node's own `peers` root (hex), via local Sync.
     pub async fn root_hex(&self) -> String {
-        self.node.local_peers_root_hex().await
+        self.node
+            .local_peers_root_hex()
+            .await
+            .expect("read peer root through sync")
     }
 
     /// Wait until two nodes report the same peers root hash (or timeout).

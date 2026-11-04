@@ -4,7 +4,7 @@ use crate::common;
 local_test!(restart_restores_volume_node_state, {
     let state_dir = tempdir().expect("state dir");
     let db_path = state_dir.path().join("state.redb");
-    let db = Arc::new(redb::Database::create(db_path).expect("create redb"));
+    let db = Arc::new(mantissa_store::database::Database::create(db_path).expect("create redb"));
     let self_id = Uuid::new_v4();
     let noise = Arc::new(NoiseKeys::from_private_bytes([0x82; 32]));
     let signing = ed25519_dalek::SigningKey::from_bytes(&[0x52; 32]);

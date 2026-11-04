@@ -207,7 +207,7 @@ pub type SecretMasterKeyStore = Arc<SecretMasterKeyStoreInner>;
 
 /// Opens the replicated secret-master-key store backed by Redb.
 pub fn open_secret_master_key_store(
-    db: Arc<redb::Database>,
+    db: Arc<mantissa_store::database::Database>,
     actor: Uuid,
 ) -> io::Result<SecretMasterKeyStore> {
     open_arc_store(db, actor, |db, actor| {
@@ -687,7 +687,7 @@ mod tests {
     async fn temp_store(actor: Uuid) -> (tempfile::TempDir, super::SecretMasterKeyStore) {
         let dir = tempfile::tempdir().expect("create tempdir");
         let path = dir.path().join("secret-master-keys.redb");
-        let db = Arc::new(redb::Database::create(path).expect("create redb"));
+        let db = Arc::new(mantissa_store::database::Database::create(path).expect("create redb"));
         let store = open_secret_master_key_store(db, actor).expect("open store");
         store.rebuild_mst_from_disk().await.expect("rebuild store");
         (dir, store)
@@ -834,7 +834,10 @@ mod tests {
             .await
             .expect("apply delta");
 
-        assert_eq!(left.root_digest().await, right.root_digest().await);
+        assert_eq!(
+            left.root_digest().await.unwrap(),
+            right.root_digest().await.unwrap()
+        );
         assert_eq!(
             current_for_scope(&right, ClusterViewId::legacy_default()).expect("read current"),
             Some(current)

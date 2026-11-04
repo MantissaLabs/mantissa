@@ -31,6 +31,7 @@ impl Scheduler {
         I: IntoIterator<Item = SlotSpec>,
         G: IntoIterator<Item = GpuDeviceSpec>,
     {
+        let state_guard = self.lock_recovered_state().await?;
         let current = self.state.load_full();
         if let Some(current) = current.as_ref() {
             return Err(SchedulerError::AlreadyInitialized {
@@ -72,11 +73,12 @@ impl Scheduler {
             });
         }
 
-        if let Err(e) = self.store.upsert(&self.store_key, snapshot.clone()).await {
+        if let Err(e) = self.persist_snapshot(snapshot.clone()).await {
             let _ = self.state.compare_and_swap(&Some(state_arc.clone()), None);
             return Err(SchedulerError::Store(e));
         }
 
+        drop(state_guard);
         self.publish_digest_from_snapshot(&snapshot).await;
         Ok(snapshot)
     }
@@ -306,6 +308,7 @@ impl Scheduler {
         expected_version: u64,
         gpu_devices: Vec<GpuDeviceSpec>,
     ) -> Result<SchedulerSnapshot, SchedulerError> {
+        let state_guard = self.lock_recovered_state().await?;
         if gpu_devices.is_empty() {
             return self
                 .state
@@ -347,17 +350,14 @@ impl Scheduler {
                 continue;
             }
 
-            if let Err(e) = self
-                .store
-                .upsert(&self.store_key, new_snapshot.clone())
-                .await
-            {
+            if let Err(e) = self.persist_snapshot(new_snapshot.clone()).await {
                 let _ = self
                     .state
                     .compare_and_swap(&Some(new_state_arc.clone()), current_opt.clone());
                 return Err(SchedulerError::Store(e));
             }
 
+            drop(state_guard);
             self.publish_digest_from_snapshot(&new_snapshot).await;
             return Ok(new_snapshot);
         }

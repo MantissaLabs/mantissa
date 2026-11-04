@@ -571,7 +571,7 @@ local_test!(services_deployment_exhausts_retries_and_fails, {
 local_test!(services_deploying_generation_resumes_after_restart, {
     let state_dir = tempdir().expect("state dir");
     let db_path = state_dir.path().join("state.redb");
-    let db = Arc::new(redb::Database::create(db_path).expect("create redb"));
+    let db = Arc::new(mantissa_store::database::Database::create(db_path).expect("create redb"));
     let self_id = Uuid::new_v4();
     let noise_keys = Arc::new(NoiseKeys::from_private_bytes([0x63; 32]));
     let signing = ed25519_dalek::SigningKey::from_bytes(&[0x73; 32]);

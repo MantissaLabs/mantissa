@@ -6,18 +6,18 @@ use mantissa_protocol::topology::{
 };
 use mantissa_store::adapter::StoreMvRegAdapterSorted;
 use mantissa_store::codec::StoreValueCodec;
+use mantissa_store::database::Database;
 use mantissa_store::hash::XXHash128;
 use mantissa_store::mst_store::CrdtMstStore;
 use mantissa_store::mvreg::MvRegSnapshot;
 use mantissa_store::table_set::TableSet;
 use mantissa_store::uuid_key::UuidKey;
-use redb::{Database, ReadableTable, TableDefinition};
+use redb::{ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::io;
 use std::io::Cursor;
 use std::sync::Arc;
-use tracing::warn;
 use uuid::Uuid;
 
 /// Redb table storing one persisted active cluster view record.
@@ -471,22 +471,12 @@ impl ClusterViewStore {
         })
     }
 
-    /// Rebuilds the in-memory MST for the replicated cluster-view metadata domain.
+    /// Rebuilds the cluster-view MST without deleting metadata if stored rows cannot be read.
     pub async fn rebuild_cluster_view_domain_mst(&self) -> io::Result<()> {
-        match self.cluster_view_domain.rebuild_mst_from_disk().await {
-            Ok(()) => Ok(()),
-            Err(err) => {
-                warn!(
-                    target: "cluster_view",
-                    "failed to rebuild cluster-view metadata MST, purging stale local metadata: {err}"
-                );
-                self.purge_cluster_view_domain_data()?;
-                self.cluster_view_domain
-                    .rebuild_mst_from_disk()
-                    .await
-                    .map_err(io::Error::other)
-            }
-        }
+        self.cluster_view_domain
+            .rebuild_mst_from_disk()
+            .await
+            .map_err(io::Error::other)
     }
 
     /// Returns the replicated cluster-view root under one negotiated schema projection.
@@ -497,59 +487,6 @@ impl ClusterViewStore {
         self.cluster_view_domain
             .root_digest_at_version(root_schema_version)
             .await
-    }
-
-    /// Purges all replicated cluster-view metadata rows from local storage.
-    ///
-    /// This provides the hard-cutover path for metadata schema changes: names can be restored
-    /// from durable cluster operations and node counts are republished from live membership state.
-    fn purge_cluster_view_domain_data(&self) -> io::Result<()> {
-        with_write_tx(&self.db, |tx| {
-            {
-                let mut values = tx
-                    .open_table(ClusterViewDomainTables::values())
-                    .map_err(into_io)?;
-                let keys = values
-                    .iter()
-                    .map_err(into_io)?
-                    .map(|entry| entry.map(|(key, _)| key.value().to_vec()).map_err(into_io))
-                    .collect::<io::Result<Vec<_>>>()?;
-                for key in keys {
-                    let _ = values.remove(key.as_slice()).map_err(into_io)?;
-                }
-            }
-            {
-                let mut tombs = tx
-                    .open_table(ClusterViewDomainTables::tombs())
-                    .map_err(into_io)?;
-                let keys = tombs
-                    .iter()
-                    .map_err(into_io)?
-                    .map(|entry| entry.map(|(key, _)| key.value().to_vec()).map_err(into_io))
-                    .collect::<io::Result<Vec<_>>>()?;
-                for key in keys {
-                    let _ = tombs.remove(key.as_slice()).map_err(into_io)?;
-                }
-            }
-            {
-                let mut meta = tx
-                    .open_table(ClusterViewDomainTables::meta())
-                    .map_err(into_io)?;
-                let keys = meta
-                    .iter()
-                    .map_err(into_io)?
-                    .map(|entry| {
-                        entry
-                            .map(|(key, _)| key.value().to_string())
-                            .map_err(into_io)
-                    })
-                    .collect::<io::Result<Vec<_>>>()?;
-                for key in keys {
-                    let _ = meta.remove(key.as_str()).map_err(into_io)?;
-                }
-            }
-            Ok(())
-        })
     }
 
     /// Returns the replicated cluster-view metadata domain handle for sync anti-entropy.
@@ -1111,7 +1048,7 @@ mod tests {
 
         let retired = ClusterViewId::new(cluster_id, 3);
         assert!(store.retire_view(retired).await.expect("retire view"));
-        let first_root = store.cluster_view_domain.root_digest().await;
+        let first_root = store.cluster_view_domain.root_digest().await.unwrap();
         assert!(store.view_is_retired(retired).expect("read retirement"));
         assert!(
             store
@@ -1130,7 +1067,10 @@ mod tests {
                 .await
                 .expect("replay older retirement")
         );
-        assert_eq!(store.cluster_view_domain.root_digest().await, first_root);
+        assert_eq!(
+            store.cluster_view_domain.root_digest().await.unwrap(),
+            first_root
+        );
 
         let (lower, higher) = tokio::join!(
             store.retire_view(ClusterViewId::new(cluster_id, 4)),
@@ -1188,6 +1128,81 @@ mod tests {
         assert_eq!(metadata.name, Some(name));
         assert_eq!(metadata.node_count, Some(node_count));
         assert_eq!(metadata.retired_through_epoch, Some(view.epoch));
+    }
+
+    /// A failed startup rebuild must preserve both valid metadata and the row that needs repair.
+    #[tokio::test]
+    async fn failed_cluster_view_rebuild_preserves_metadata() {
+        let dir = tempdir().expect("tempdir");
+        let db =
+            Arc::new(Database::create(dir.path().join("cluster-view.redb")).expect("create db"));
+        let actor = Uuid::new_v4();
+        let cluster_id = ClusterId::from_uuid(Uuid::new_v4());
+        let view = ClusterViewId::new(cluster_id, 3);
+        let store = ClusterViewStore::new(db.clone(), actor).expect("open cluster-view store");
+        let name = ClusterNameRecord {
+            name: "retained".to_string(),
+            updated_at_unix_ms: 10,
+            actor_node_id: actor,
+        };
+        store.write_active_view(view).expect("persist active view");
+        store
+            .upsert_cluster_name(cluster_id, &name)
+            .await
+            .expect("persist name");
+        let bad_key = UuidKey::from(Uuid::new_v4());
+        let removed_key = UuidKey::from(Uuid::new_v4());
+        store
+            .cluster_view_domain
+            .remove(&removed_key)
+            .await
+            .expect("persist tombstone");
+        let transaction = db.begin_write().expect("begin malformed-row fixture");
+        {
+            let mut values = transaction
+                .open_table(ClusterViewDomainTables::values())
+                .expect("open metadata values");
+            values
+                .insert(bad_key.as_ref(), b"invalid register".as_slice())
+                .expect("insert malformed row");
+        }
+        transaction.commit().expect("commit malformed row");
+
+        assert!(store.rebuild_cluster_view_domain_mst().await.is_err());
+
+        assert_eq!(
+            store
+                .read_persisted_cluster_view()
+                .expect("read active view")
+                .active_view,
+            Some(view)
+        );
+        assert_eq!(
+            store
+                .winning_cluster_metadata_for(cluster_id)
+                .expect("read retained metadata")
+                .expect("metadata exists")
+                .name,
+            Some(name)
+        );
+        assert!(
+            store
+                .cluster_view_domain
+                .has_tombstone(&removed_key)
+                .expect("read retained tombstone")
+        );
+        let transaction = db.begin_read().expect("read metadata after failure");
+        let values = transaction
+            .open_table(ClusterViewDomainTables::values())
+            .expect("open metadata values");
+        assert_eq!(
+            values
+                .get(bad_key.as_ref())
+                .expect("read malformed row")
+                .expect("row was preserved")
+                .value(),
+            b"invalid register"
+        );
     }
 
     /// Reopening the cluster-view store should decode Cap'n Proto rows from Redb.

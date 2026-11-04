@@ -170,7 +170,8 @@ struct TestNetworkRegistry {
 async fn make_test_volume_registry() -> TestVolumeRegistry {
     let dir = tempfile::tempdir().expect("create volume tempdir");
     let db_path = dir.path().join("volumes.redb");
-    let db = Arc::new(redb::Database::create(db_path).expect("create volume db"));
+    let db =
+        Arc::new(mantissa_store::database::Database::create(db_path).expect("create volume db"));
     let actor = Uuid::new_v4();
     let spec_store = open_volume_spec_store(db.clone(), actor).expect("open volume spec store");
     spec_store
@@ -216,7 +217,8 @@ async fn make_test_volume_registry() -> TestVolumeRegistry {
 async fn make_test_network_registry() -> TestNetworkRegistry {
     let dir = tempfile::tempdir().expect("create network tempdir");
     let db_path = dir.path().join("networks.redb");
-    let db = Arc::new(redb::Database::create(db_path).expect("create network db"));
+    let db =
+        Arc::new(mantissa_store::database::Database::create(db_path).expect("create network db"));
     let actor = Uuid::new_v4();
     let spec_store = open_network_spec_store(db.clone(), actor).expect("open network spec store");
     spec_store

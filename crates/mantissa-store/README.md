@@ -25,11 +25,11 @@ a store against a Redb database:
 use std::sync::Arc;
 
 use mantissa_store::adapter::StoreMvRegAdapterSorted;
+use mantissa_store::database::Database;
 use mantissa_store::hash::XXHash128;
 use mantissa_store::mst_store::CrdtMstStore;
 use mantissa_store::table_set::TableSet;
 use mantissa_store::uuid_key::UuidKey;
-use redb::Database;
 use uuid::Uuid;
 
 struct MyTables;
@@ -53,7 +53,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .upsert(&UuidKey::from(Uuid::new_v4()), "value".to_string())
         .await?;
 
-    let root = store.root_hex().await;
+    let root = store.root_hex().await?;
     println!("domain root: {root}");
     Ok(())
 }
@@ -61,6 +61,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 Real Mantissa domains usually wrap this generic store behind a domain-specific
 type that chooses table names, compaction policy, and snapshot encoding.
+
+Root and range reads rebuild an incomplete MST before returning it, and
+propagate errors if durable rows cannot be read. All state stores share the
+recoverable database owner. When Redb invalidates its handle, new transactions
+request a background reopen after active transactions finish. Async index reads
+can await that recovery. Synchronous callers receive a temporary error and retry
+on their next controller pass. Existing store and controller handles remain valid.
+
+Recovery invalidates every domain's index and cached views. Failed attempts use
+exponential backoff from 100 ms to 5 s, including recurring commit failures after
+a successful reopen or commit. A quiet period resets the backoff. A successfully
+rolled-back `TransactionPoisoned` error leaves the handle usable without a
+reopen. Recovery never replays an uncertain commit or creates
+an empty replacement database if its backing file is missing or truncated.
 
 ## Anti-Entropy Flow
 

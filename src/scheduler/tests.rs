@@ -61,14 +61,24 @@ fn scheduler_config(
     }
 }
 
+/// Keeps each ordinary scheduler fixture's database file alive for the test.
 async fn make_scheduler() -> (Scheduler, tempfile::TempDir) {
     let dir = tempdir().expect("tempdir");
     let db_path = dir
         .path()
         .join(format!("scheduler-test-{}.redb", Uuid::new_v4()));
-    let db = Arc::new(redb::Database::create(db_path).expect("create db"));
+    let db = Arc::new(mantissa_store::database::Database::create(db_path).expect("create db"));
     let actor = Uuid::new_v4();
+    let scheduler = make_scheduler_with_database(db, actor).await;
 
+    (scheduler, dir)
+}
+
+/// Wires scheduler dependencies onto one shared database, including fault-injection backends.
+async fn make_scheduler_with_database(
+    db: Arc<mantissa_store::database::Database>,
+    actor: Uuid,
+) -> Scheduler {
     let scheduler_store = open_scheduler_store(db.clone(), actor).expect("open store");
     scheduler_store
         .rebuild_mst_from_disk()
@@ -97,9 +107,105 @@ async fn make_scheduler() -> (Scheduler, tempfile::TempDir) {
         crate::cluster::ClusterViewState::legacy_default(),
     );
 
-    let scheduler = Scheduler::new(scheduler_store, registry, actor).expect("scheduler init");
+    Scheduler::new(scheduler_store, registry, actor).expect("scheduler init")
+}
 
-    (scheduler, dir)
+/// An update admitted before a fault must not overwrite reservations recovered afterward.
+#[tokio::test]
+async fn in_flight_update_cannot_overwrite_recovered_reservations() {
+    use redb::{StorageBackend, backends::InMemoryBackend};
+    use std::io;
+    use std::sync::atomic::AtomicBool;
+
+    #[derive(Debug)]
+    struct CommitFailureBackend {
+        bytes: Arc<InMemoryBackend>,
+        fail_sync: Arc<AtomicBool>,
+    }
+
+    impl StorageBackend for CommitFailureBackend {
+        /// Preserves the same fixture bytes across recovery attempts.
+        fn len(&self) -> io::Result<u64> {
+            self.bytes.len()
+        }
+
+        /// Allows Redb to resolve the complete outcome of the uncertain commit.
+        fn read(&self, offset: u64, out: &mut [u8]) -> io::Result<()> {
+            self.bytes.read(offset, out)
+        }
+
+        /// Allows ordinary scheduler table creation during setup.
+        fn set_len(&self, len: u64) -> io::Result<()> {
+            self.bytes.set_len(len)
+        }
+
+        /// Fails one synchronization after retaining the transaction's writes.
+        fn sync_data(&self) -> io::Result<()> {
+            if self.fail_sync.swap(false, Ordering::AcqRel) {
+                return Err(io::Error::other("injected scheduler commit failure"));
+            }
+
+            self.bytes.sync_data()
+        }
+
+        /// Retains writes even when the following synchronization fails.
+        fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+            self.bytes.write(offset, data)
+        }
+    }
+
+    let bytes = Arc::new(InMemoryBackend::default());
+    let fail_sync = Arc::new(AtomicBool::new(false));
+    let backend_fault = fail_sync.clone();
+    let database = Arc::new(
+        mantissa_store::database::Database::with_backend_factory(
+            move || {
+                Ok(CommitFailureBackend {
+                    bytes: bytes.clone(),
+                    fail_sync: backend_fault.clone(),
+                })
+            },
+            0,
+        )
+        .unwrap(),
+    );
+    let actor = Uuid::new_v4();
+    let scheduler = make_scheduler_with_database(database.clone(), actor).await;
+    let original = scheduler
+        .init_slots([SlotSpec {
+            slot_id: 1,
+            capacity: SlotCapacity::new(1_000, 1024, 0),
+        }])
+        .await
+        .unwrap();
+    let pending_update_guard = scheduler.lock_recovered_state().await.unwrap();
+    let mut committed = original.clone();
+    committed.version += 1;
+    committed.slots[0].state = SlotState::Reserved(SlotReservation {
+        owner: actor,
+        task_id: None,
+        group_id: None,
+    });
+
+    fail_sync.store(true, Ordering::Release);
+    assert!(
+        scheduler
+            .store
+            .upsert(&scheduler.store_key, committed.clone())
+            .await
+            .is_err()
+    );
+    database.recover().await.unwrap();
+    assert!(scheduler.persist_snapshot(original).await.is_err());
+
+    let durable = scheduler
+        .store
+        .get_snapshot(&scheduler.store_key)
+        .unwrap()
+        .unwrap();
+    assert_eq!(durable.as_slice().last(), Some(&committed));
+    drop(pending_update_guard);
+    assert_eq!(scheduler.snapshot().await, Some(committed));
 }
 
 /// Builds one scheduler snapshot that exercises free, leased, and reserved resources.
@@ -213,7 +319,7 @@ async fn scheduler_store_reopens_capnp_rows() {
     let db_path = dir
         .path()
         .join(format!("scheduler-reopen-{}.redb", Uuid::new_v4()));
-    let db = Arc::new(redb::Database::create(db_path).expect("create db"));
+    let db = Arc::new(mantissa_store::database::Database::create(db_path).expect("create db"));
     let actor = Uuid::new_v4();
     let key = UuidKey::from(actor);
     let snapshot = sample_scheduler_snapshot();

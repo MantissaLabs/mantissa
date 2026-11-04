@@ -366,7 +366,7 @@ pub type ReplicatedVolumeCapacityRequestStore = Arc<ReplicatedVolumeCapacityRequ
 
 /// Open or create the volume specification store scoped to the provided actor.
 pub fn open_volume_spec_store(
-    db: Arc<redb::Database>,
+    db: Arc<mantissa_store::database::Database>,
     actor: Uuid,
 ) -> std::io::Result<VolumeSpecStore> {
     open_arc_store(db, actor, |db, actor| {
@@ -378,7 +378,7 @@ pub fn open_volume_spec_store(
 
 /// Open or create the volume node-state store scoped to the provided actor.
 pub fn open_volume_node_store(
-    db: Arc<redb::Database>,
+    db: Arc<mantissa_store::database::Database>,
     actor: Uuid,
 ) -> std::io::Result<VolumeNodeStore> {
     open_arc_store(db, actor, |db, actor| {
@@ -390,7 +390,7 @@ pub fn open_volume_node_store(
 
 /// Opens the immutable bootstrap-plan store for replicated volumes.
 pub fn open_replicated_volume_plan_store(
-    db: Arc<redb::Database>,
+    db: Arc<mantissa_store::database::Database>,
     actor: Uuid,
 ) -> std::io::Result<ReplicatedVolumePlanStore> {
     open_arc_store(db, actor, |db, actor| {
@@ -402,7 +402,7 @@ pub fn open_replicated_volume_plan_store(
 
 /// Opens the group-status store for replicated volumes.
 pub fn open_replicated_volume_group_status_store(
-    db: Arc<redb::Database>,
+    db: Arc<mantissa_store::database::Database>,
     actor: Uuid,
 ) -> std::io::Result<ReplicatedVolumeGroupStatusStore> {
     open_arc_store(db, actor, |db, actor| {
@@ -414,7 +414,7 @@ pub fn open_replicated_volume_group_status_store(
 
 /// Opens the desired-capacity store for replicated volumes.
 pub fn open_replicated_volume_capacity_request_store(
-    db: Arc<redb::Database>,
+    db: Arc<mantissa_store::database::Database>,
     actor: Uuid,
 ) -> std::io::Result<ReplicatedVolumeCapacityRequestStore> {
     open_arc_store(db, actor, |db, actor| {
@@ -484,7 +484,7 @@ mod tests {
     fn temporary_spec_store(actor: Uuid) -> (tempfile::TempDir, VolumeSpecStore) {
         let dir = tempfile::tempdir().expect("create volume store tempdir");
         let db = Arc::new(
-            redb::Database::create(dir.path().join("volumes.redb"))
+            mantissa_store::database::Database::create(dir.path().join("volumes.redb"))
                 .expect("create volume store database"),
         );
         let store = open_volume_spec_store(db, actor).expect("open volume spec store");
