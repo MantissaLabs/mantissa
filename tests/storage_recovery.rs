@@ -239,13 +239,17 @@ async fn verify_reservations_after_commit_failure(
         .first()
         .ok_or_else(|| anyhow::anyhow!("scheduler has no test slot"))?
         .slot_id;
+
+    // Another coordinator owns this reservation, so local orphan cleanup must retain it
+    // while this test compares recovered snapshots with the node's controllers running.
+    let reservation_owner = Uuid::new_v4();
     fail_next_sync.store(true, Ordering::Release);
     let reservation = scheduler
         .reserve_slots(
             before.version,
             vec![SlotReservationRequest {
                 slot_id,
-                owner: node.id,
+                owner: reservation_owner,
                 task_id: None,
                 group_id: None,
             }],
@@ -285,7 +289,10 @@ async fn verify_reservations_after_commit_failure(
         recovered == durable,
         "scheduler must reload durable reservations before admitting more tasks"
     );
-    anyhow::ensure!(recovered.slots.iter().any(|slot| slot.slot_id == slot_id && matches!(&slot.state, SlotState::Reserved(reservation) if reservation.owner == node.id)));
+    anyhow::ensure!(recovered.slots.iter().any(|slot| {
+        slot.slot_id == slot_id
+            && matches!(&slot.state, SlotState::Reserved(reservation) if reservation.owner == reservation_owner)
+    }));
 
     let released = scheduler.free_slots(recovered.version, [slot_id]).await?;
     anyhow::ensure!(

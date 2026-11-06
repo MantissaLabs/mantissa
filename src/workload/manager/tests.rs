@@ -4826,16 +4826,32 @@ async fn service_replica_metadata_defers_runtime_inspection_until_sampling() {
     );
 }
 
+/// Local cleanup must release unused local slots while retaining another coordinator's reservation.
 #[tokio::test]
 async fn reconcile_local_slot_reservations_releases_stale_local_slots() {
     let (manager, scheduler, _mock_cm, _network_registry) = setup_manager().await;
 
     let slot_a = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024, 0));
     let slot_b = SlotSpec::new(2, SlotCapacity::new(500, 128 * 1_024 * 1_024, 0));
-    scheduler
-        .init_slots(vec![slot_a.clone(), slot_b.clone()])
+    let remote_slot = SlotSpec::new(3, SlotCapacity::new(500, 128 * 1_024 * 1_024, 0));
+    let initial = scheduler
+        .init_slots(vec![slot_a.clone(), slot_b.clone(), remote_slot.clone()])
         .await
         .expect("init slots");
+
+    let remote_owner = Uuid::new_v4();
+    scheduler
+        .reserve_slots(
+            initial.version,
+            vec![SlotReservationRequest {
+                slot_id: remote_slot.slot_id,
+                owner: remote_owner,
+                task_id: None,
+                group_id: None,
+            }],
+        )
+        .await
+        .expect("reserve remote coordinator's slot");
 
     let running = manager
         .start_workload("svc", "img", vec![], 200, 64 * 1_024 * 1_024, None)
@@ -4924,6 +4940,18 @@ async fn reconcile_local_slot_reservations_releases_stale_local_slots() {
         .map(|slot| slot.state.clone())
         .expect("stale slot present");
     assert!(matches!(stale_state, SlotState::Free));
+
+    let remote_state = after
+        .slots
+        .iter()
+        .find(|slot| slot.slot_id == remote_slot.slot_id)
+        .map(|slot| &slot.state)
+        .expect("remote coordinator's slot present");
+    assert!(matches!(
+        remote_state,
+        SlotState::Reserved(reservation)
+            if reservation.owner == remote_owner && reservation.task_id.is_none()
+    ));
 }
 
 #[tokio::test]
