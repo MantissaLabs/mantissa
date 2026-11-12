@@ -57,6 +57,7 @@ The system needs to be:
 
 ## Naming, wording and commit messages
 
+- Never use semicolons in answers, code comments, or documentation.
 - Use the same word for the same idea each time.
 - Avoid abstract words and umbrella terms that could be confusing. Crystal clear words are preferred.
 - Avoid opaque terms like soak, seam, seal, etc. Use proper and easily understood terms, even if they are longer.

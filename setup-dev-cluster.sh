@@ -23,6 +23,7 @@ Notes:
   - Prefers VZ + virtiofs on supported macOS hosts and falls back to QEMU + 9p otherwise.
   - Enables Lima nested virtualization automatically on supported M3+ macOS 15+ hosts.
   - Uses Debian 13's Linux 6.12 kernel and enables the ublk kernel module.
+  - Installs the latest stable Firecracker and jailer when nested virtualization is enabled.
   - Mounts only the repo at /mantissa inside each VM.
   - Use "limactl shell --workdir /mantissa mantissa-N" to enter a VM.
   - Enables shared VM <-> VM network (user-v2) so VMs can ping each other.
@@ -233,12 +234,17 @@ ssh:
 
 EOF
 
-  # Provision block (quoted heredoc -> no host-side $ expansion)
-  cat >> "${DEST}" <<'PROVISION_1'
+  # Pass the final VM setting to provisioning so a validation fallback that
+  # disables nested virtualization also skips Firecracker installation.
+  cat >> "${DEST}" <<EOF
 provision:
   - mode: user
     script: |
       set -euxo pipefail
+      ENABLE_NESTED_VIRT="${ENABLE_NESTED_VIRT}"
+EOF
+
+  cat >> "${DEST}" <<'PROVISION_1'
       sudo apt-get update && sudo apt-get upgrade -y
 
       # Install development tools and the kernel package used by Mantissa.
@@ -266,6 +272,24 @@ provision:
         util-linux \
         wireguard \
         gpg
+
+      if [ "${ENABLE_NESTED_VIRT}" = "1" ]
+      then
+        bash /mantissa/scripts/install-firecracker.sh
+
+        # Debian's udev rule grants KVM access to this group. The script closes
+        # Lima's SSH connection afterward so later shells receive the membership.
+        if ! getent group kvm >/dev/null
+        then
+          sudo groupadd --system kvm
+        fi
+        sudo usermod -aG kvm "$USER"
+
+        if [ ! -c /dev/kvm ]
+        then
+          echo "Nested virtualization is enabled, but /dev/kvm is missing. Check the VM's kernel and host configuration." >&2
+        fi
+      fi
 
       # Keep the replicated-volume kernel drivers available after reboot and
       # fail provisioning when either required block-device layer is missing.
