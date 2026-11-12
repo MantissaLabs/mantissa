@@ -39,7 +39,7 @@ jobs:
             zstd
           rustup toolchain install nightly --component rust-src --component llvm-tools-preview
       - name: Install bpf-linker
-        run: bash .github/scripts/install-bpf-linker.sh
+        run: bash scripts/install-bpf-linker.sh
       - name: Install Cap'n Proto
         run: |
           sudo apt-get update

@@ -68,10 +68,9 @@ fn build_ebpf_without_warnings<'a>(
     };
 
     if !rustc_supports_target(toolchain_str, &target)? {
-        eprintln!(
-            "Skipping eBPF build: rustc toolchain `{toolchain_str}` does not list `{target}` (set MANTISSA_SKIP_BPF=1 to bypass eBPF compilation)."
+        bail!(
+            "rustc toolchain `{toolchain_str}` does not support `{target}`. Set MANTISSA_SKIP_BPF=1 to explicitly skip eBPF compilation."
         );
-        return Ok(());
     }
 
     for package in packages {
@@ -280,9 +279,8 @@ fn build_bpf() -> Result<()> {
     println!("cargo:rerun-if-env-changed=MANTISSA_SKIP_BPF");
     println!("cargo:rerun-if-env-changed=MANTISSA_BPF_TOOLCHAIN");
 
-    write_embedded_bpf_module(&[])?;
-
     if env::var_os("MANTISSA_SKIP_BPF").is_some() {
+        write_embedded_bpf_module(&[])?;
         return Ok(());
     }
 
@@ -333,17 +331,14 @@ fn build_bpf() -> Result<()> {
         .collect::<Result<Vec<_>>>()?;
 
     if packages.is_empty() {
-        return Ok(());
+        bail!("mantissa-ebpf is missing from the workspace");
     }
 
     for package in &packages {
         track_ebpf_inputs(&PathBuf::from(package.root_dir))?;
     }
 
-    if let Err(err) = ensure_bpf_linker() {
-        eprintln!("building without embedded eBPF programs: {err}");
-        return Ok(());
-    }
+    ensure_bpf_linker()?;
 
     let toolchain = match env::var("MANTISSA_BPF_TOOLCHAIN") {
         Ok(spec) => {
@@ -364,14 +359,13 @@ fn build_bpf() -> Result<()> {
 
     for program in BPF_PROGRAMS {
         let source = out_dir.join(program);
-        if source.exists() {
-            embedded.push((*program, source));
-        } else {
-            println!(
-                "cargo:warning=compiled eBPF artifact for {program} was not embedded because it was not found at {}",
+        if !source.is_file() {
+            bail!(
+                "compiled eBPF artifact for {program} was not found at {}",
                 source.display()
             );
         }
+        embedded.push((*program, source));
     }
 
     write_embedded_bpf_module(&embedded)?;
@@ -379,7 +373,7 @@ fn build_bpf() -> Result<()> {
 }
 
 #[cfg(not(target_os = "linux"))]
-/// No-op build hook on non-Linux hosts; eBPF programs are not compiled here.
+/// Leaves eBPF compilation to Linux hosts and supplies an empty module for cross builds.
 fn build_bpf() -> Result<()> {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux")
         && let Some(out_dir) = std::env::var_os("OUT_DIR")
@@ -393,14 +387,9 @@ fn build_bpf() -> Result<()> {
     Ok(())
 }
 
-/// Build script entry point that attempts eBPF compilation while degrading
-/// gracefully to runtime fallbacks when unavailable.
-fn main() {
-    if let Err(err) = build_bpf() {
-        println!(
-            "cargo:warning=building without embedded eBPF programs; networking will use non-BPF fallbacks where available: {err:#}"
-        );
-    }
+/// Rejects incomplete Linux builds so missing networking programs are found before runtime.
+fn main() -> Result<()> {
+    build_bpf()
 }
 
 #[cfg(target_os = "linux")]

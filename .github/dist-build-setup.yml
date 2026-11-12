@@ -32,4 +32,4 @@
 
 - name: Install bpf-linker
   shell: bash
-  run: bash .github/scripts/install-bpf-linker.sh
+  run: bash scripts/install-bpf-linker.sh
