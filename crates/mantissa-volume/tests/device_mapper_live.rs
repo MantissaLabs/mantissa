@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use devicemapper::{DM, DevId, DmFlags, DmName, DmOptions, DmUuid};
+use mantissa_volume::catalog::ReplicaKey;
 use mantissa_volume::driver::{
     BlockHandler, BlockIoError, MappedVolumeError, MappedVolumeLayout, MappedVolumeSystem,
     UblkDevice, UblkDeviceId, UblkDeviceState, UblkOwnerId, UblkQueueSettings, UblkSettings,
@@ -355,9 +356,14 @@ fn filesystem_capacity(path: &Path) -> Result<u64, Box<dyn Error>> {
         .and_then(|value| value.trim().parse::<u64>().map_err(Into::into))
 }
 
-/// Returns the current Mantissa-owned ublk device IDs.
-fn ublk_ids() -> BTreeSet<u32> {
-    UblkSystem::system(TEST_OWNER)
+/// Gives each inventory check its own ublk owner while live tests run in parallel.
+fn inventory_owner(descriptor: &VolumeDescriptor) -> UblkOwnerId {
+    UblkOwnerId::new(TEST_OWNER.get() ^ descriptor.generation().get())
+}
+
+/// Lists this test's ublk devices without counting other live tests' devices.
+fn ublk_ids(owner: UblkOwnerId) -> BTreeSet<u32> {
+    UblkSystem::system(owner)
         .devices()
         .expect("list live ublk devices")
         .into_iter()
@@ -365,12 +371,17 @@ fn ublk_ids() -> BTreeSet<u32> {
         .collect()
 }
 
-/// Returns the current Mantissa-owned mapped volume names.
-fn mapped_names(mapped_volumes: &MappedVolumeSystem) -> BTreeSet<String> {
+/// Lists this volume generation's mappings so parallel tests cannot look like leaks.
+fn mapped_names(
+    mapped_volumes: &MappedVolumeSystem,
+    descriptor: &VolumeDescriptor,
+) -> BTreeSet<String> {
+    let key = ReplicaKey::from(descriptor);
     mapped_volumes
         .owned_devices()
         .expect("list live mapped volumes")
         .into_iter()
+        .filter(|device| device.node_id() == mapped_node_id() && device.key() == key)
         .map(|device| device.name().to_string())
         .collect()
 }
@@ -485,20 +496,21 @@ fn wait_for(mut ready: impl FnMut() -> bool, failure: &str) {
     }
 }
 
+/// Verifies mapped I/O and mount cleanup leave no devices owned by this case.
 #[test]
 #[ignore = "requires root, Linux ublk, dm-linear, blkdiscard, ext4, and mount"]
 fn live_mapped_volume_io_mount_and_cleanup() -> Result<(), Box<dyn Error>> {
-    let ublk_system = UblkSystem::system(TEST_OWNER);
+    let descriptor = descriptor(1);
+    let owner = inventory_owner(&descriptor);
+    let ublk_system = UblkSystem::system(owner);
     ublk_system.require_features()?;
     let mapped_volumes = MappedVolumeSystem::new()?;
     mapped_volumes.require_features()?;
-    let before_ublk = ublk_ids();
-    let before_mapped = mapped_names(&mapped_volumes);
+    let before_ublk = ublk_ids(owner);
+    let before_mapped = mapped_names(&mapped_volumes, &descriptor);
 
-    let descriptor = descriptor(1);
     let blocks = Arc::new(MemoryBlocks::default());
-    let mut ublk_device =
-        UblkDevice::start(TEST_OWNER, ublk_settings(&descriptor), blocks.clone())?;
+    let mut ublk_device = UblkDevice::start(owner, ublk_settings(&descriptor), blocks.clone())?;
     let layout = MappedVolumeLayout::new(mapped_node_id(), &descriptor, ublk_device.block_path())?;
     let mut cleanup = MappingCleanup::new(mapped_volumes.clone(), &layout);
     let first = mapped_volumes.create_or_verify(&layout)?;
@@ -598,24 +610,26 @@ fn live_mapped_volume_io_mount_and_cleanup() -> Result<(), Box<dyn Error>> {
     assert!(mapped_volumes.inspect(&layout)?.is_none());
     assert!(!mapped_volumes.underlying_device_is_referenced(ublk_device.block_path())?);
     ublk_device.stop()?;
-    assert_eq!(before_mapped, mapped_names(&mapped_volumes));
-    assert_eq!(before_ublk, ublk_ids());
+    assert_eq!(before_mapped, mapped_names(&mapped_volumes, &descriptor));
+    assert_eq!(before_ublk, ublk_ids(owner));
     Ok(())
 }
 
+/// Verifies failed-I/O fencing allows filesystem detach and device removal.
 #[test]
 #[ignore = "requires root, Linux ublk, dm-linear, ext4, and mount"]
 fn live_failed_io_mapping_allows_ext4_detach() -> Result<(), Box<dyn Error>> {
-    let ublk_system = UblkSystem::system(TEST_OWNER);
+    let descriptor = descriptor(5);
+    let owner = inventory_owner(&descriptor);
+    let ublk_system = UblkSystem::system(owner);
     ublk_system.require_features()?;
     let mapped_volumes = MappedVolumeSystem::new()?;
     mapped_volumes.require_features()?;
-    let before_ublk = ublk_ids();
-    let before_mapped = mapped_names(&mapped_volumes);
+    let before_ublk = ublk_ids(owner);
+    let before_mapped = mapped_names(&mapped_volumes, &descriptor);
 
-    let descriptor = descriptor(5);
     let mut ublk_device = UblkDevice::start(
-        TEST_OWNER,
+        owner,
         ublk_settings(&descriptor),
         Arc::new(MemoryBlocks::default()),
     )?;
@@ -669,28 +683,30 @@ fn live_failed_io_mapping_allows_ext4_detach() -> Result<(), Box<dyn Error>> {
     cleanup.mapping_removed();
     mapped_volumes.fail_io_for_cleanup(layout.node_id(), layout.key(), &[])?;
     ublk_device.stop()?;
-    assert_eq!(before_mapped, mapped_names(&mapped_volumes));
-    assert_eq!(before_ublk, ublk_ids());
+    assert_eq!(before_mapped, mapped_names(&mapped_volumes, &descriptor));
+    assert_eq!(before_ublk, ublk_ids(owner));
     Ok(())
 }
 
+/// Verifies online expansion preserves mounted data and removes both ublk devices.
 #[test]
 #[ignore = "requires root, Linux ublk, dm-linear, ext4, resize2fs, and mount"]
 fn live_mapped_volume_expands_without_unmounting() -> Result<(), Box<dyn Error>> {
-    let ublk_system = UblkSystem::system(TEST_OWNER);
+    let initial = descriptor_with_capacity(4, CAPACITY_BYTES);
+    let expanded = descriptor_with_capacity(4, EXPANDED_CAPACITY_BYTES);
+    let owner = inventory_owner(&initial);
+    let ublk_system = UblkSystem::system(owner);
     ublk_system.require_features()?;
     let mapped_volumes = MappedVolumeSystem::new()?;
     mapped_volumes.require_features()?;
-    let before_ublk = ublk_ids();
-    let before_mapped = mapped_names(&mapped_volumes);
+    let before_ublk = ublk_ids(owner);
+    let before_mapped = mapped_names(&mapped_volumes, &initial);
 
-    let initial = descriptor_with_capacity(4, CAPACITY_BYTES);
-    let expanded = descriptor_with_capacity(4, EXPANDED_CAPACITY_BYTES);
     let blocks = Arc::new(MemoryBlocks::default());
     let mut initial_ublk_device =
-        UblkDevice::start(TEST_OWNER, ublk_settings(&initial), blocks.clone())?;
+        UblkDevice::start(owner, ublk_settings(&initial), blocks.clone())?;
     let mut expanded_ublk_device =
-        UblkDevice::start(TEST_OWNER, ublk_settings(&expanded), blocks.clone())?;
+        UblkDevice::start(owner, ublk_settings(&expanded), blocks.clone())?;
     let initial_layout =
         MappedVolumeLayout::new(mapped_node_id(), &initial, initial_ublk_device.block_path())?;
     let expanded_layout = MappedVolumeLayout::new(
@@ -811,8 +827,8 @@ fn live_mapped_volume_expands_without_unmounting() -> Result<(), Box<dyn Error>>
     cleanup.mapping_removed();
     expanded_ublk_device.stop()?;
     initial_ublk_device.stop()?;
-    assert_eq!(before_mapped, mapped_names(&mapped_volumes));
-    assert_eq!(before_ublk, ublk_ids());
+    assert_eq!(before_mapped, mapped_names(&mapped_volumes, &initial));
+    assert_eq!(before_ublk, ublk_ids(owner));
     Ok(())
 }
 

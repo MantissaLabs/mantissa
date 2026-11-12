@@ -6,6 +6,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::Arc;
@@ -29,6 +30,7 @@ const WAIT: Duration = Duration::from_secs(10);
 const EXT4_WAIT: Duration = Duration::from_secs(10);
 const CHILD_MARKER: &str = "MANTISSA_UBLK_TEST_MARKER";
 const BLOCKED_WRITE_MARKER: &str = "MANTISSA_UBLK_BLOCKED_WRITE_MARKER";
+const CLEANUP_CHILD_MARKER: &str = "MANTISSA_UBLK_CLEANUP_TEST_CHILD";
 const MIB: u64 = 1024 * 1024;
 const TIB: u64 = 1024 * 1024 * MIB;
 const PIB: u64 = 1024 * TIB;
@@ -247,9 +249,9 @@ fn process_entry_count(path: &str) -> usize {
         .count()
 }
 
-/// Returns the current set of Mantissa ublk device IDs.
-fn device_ids() -> BTreeSet<UblkDeviceId> {
-    UblkSystem::system(TEST_OWNER)
+/// Lists only this test's devices so parallel tests cannot affect leak checks.
+fn device_ids(owner: UblkOwnerId) -> BTreeSet<UblkDeviceId> {
+    UblkSystem::system(owner)
         .devices()
         .expect("read current ublk devices")
         .into_iter()
@@ -451,17 +453,43 @@ fn check_ext4(path: &Path) -> Ext4Check {
     }
 }
 
+/// Checks driver I/O and resource cleanup in a process without other live tests.
 #[test]
 #[ignore = "requires root, Linux ublk, blockdev, and blkdiscard"]
 fn live_driver_operations_and_cleanup() -> Result<(), Box<dyn Error>> {
-    let system = UblkSystem::system(TEST_OWNER);
+    if std::env::var_os(CLEANUP_CHILD_MARKER).is_none() {
+        let output = Command::new(std::env::current_exe()?)
+            .args([
+                "--ignored",
+                "--exact",
+                "live_driver_operations_and_cleanup",
+                "--nocapture",
+            ])
+            .env(CLEANUP_CHILD_MARKER, "1")
+            .output()?;
+        assert!(
+            output.status.success(),
+            "isolated cleanup test failed: {}\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        return Ok(());
+    }
+
+    // The parent still runs other tests, so the child needs its own kernel owner.
+    let owner = UblkOwnerId::new(TEST_OWNER.get() ^ u64::from(std::process::id()));
+    let system = UblkSystem::system(owner);
     let features = system.require_features()?;
     assert!(features.supports_user_recovery());
     assert!(features.supports_request_reissue());
-    // Start smol's one process-wide reactor before measuring resources owned
-    // by this device. The reactor thread intentionally outlives one device.
-    smol::block_on(smol::Timer::after(Duration::ZERO));
-    let before_devices = device_ids();
+
+    // Registering I/O waits for the shared reactor's descriptors to exist.
+    // A zero-duration timer can finish before its background thread opens them.
+    let (socket, peer) = UnixStream::pair()?;
+    drop(smol::Async::new(socket)?);
+    drop(peer);
+    let before_devices = device_ids(owner);
     let before_threads = process_entry_count("/proc/self/task");
     let before_files = process_entry_count("/proc/self/fd");
 
@@ -470,13 +498,13 @@ fn live_driver_operations_and_cleanup() -> Result<(), Box<dyn Error>> {
     assert_eq!(&[missing_id], after_reboot.missing());
 
     let handler = Arc::new(SparseMemoryHandler::default());
-    let mut device = UblkDevice::start(TEST_OWNER, settings(64 * MIB, 2), handler.clone())?;
+    let mut device = UblkDevice::start(owner, settings(64 * MIB, 2), handler.clone())?;
     let id = device.id();
     let info = system
         .device(id)?
         .expect("live device must be in inventory");
     assert!(
-        UblkSystem::system(UblkOwnerId::new(TEST_OWNER.get() ^ 1))
+        UblkSystem::system(UblkOwnerId::new(owner.get() ^ 1))
             .device(id)?
             .is_none(),
         "another node must not claim this ublk device"
@@ -533,7 +561,7 @@ fn live_driver_operations_and_cleanup() -> Result<(), Box<dyn Error>> {
         || system.device(id).ok().flatten().is_none(),
         "ublk device was not removed",
     );
-    assert_eq!(before_devices, device_ids());
+    assert_eq!(before_devices, device_ids(owner));
     assert_eq!(before_threads, process_entry_count("/proc/self/task"));
     assert_eq!(before_files, process_entry_count("/proc/self/fd"));
     Ok(())
