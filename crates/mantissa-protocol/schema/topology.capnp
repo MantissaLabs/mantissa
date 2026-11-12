@@ -311,47 +311,52 @@ struct Peer {
   labelsActorNodeId @18 :Data;
   # Actor node id used to resolve label-state conflicts deterministically.
 
-  executionPlatforms @19 :List(Text);
-  # Execution platforms this node can host, for example "oci" or "microvm".
+  runtimeContracts @19 :List(RuntimeSupportContract);
+  # Execution selectors and features offered together by each local runtime backend.
 
-  isolationModes @20 :List(Text);
-  # Isolation contracts this node can satisfy, for example "standard" or "sandboxed".
-
-  isolationProfiles @21 :List(Text);
-  # Optional named isolation profiles this node can satisfy for workload placement.
-
-  runtimeFeatureFlags @22 :List(Text);
-  # Runtime-specific feature flags such as "exec" or "lifecycle_events".
-
-  minimumRootSchemaVersion @23 :UInt32 = 1;
+  minimumRootSchemaVersion @20 :UInt32 = 1;
   # Lowest semantic root schema version this node binary still serves.
 
-  supportedRootSchemaVersion @24 :UInt32 = 1;
+  supportedRootSchemaVersion @21 :UInt32 = 1;
   # Highest semantic root schema version this node binary can serve.
 
-  rootSchemaUpdatedAtUnixMs @25 :UInt64;
+  rootSchemaUpdatedAtUnixMs @22 :UInt64;
   # Last publication time for this node's root-schema support range.
 
-  rootSchemaPublicationGeneration @26 :UInt64;
+  rootSchemaPublicationGeneration @23 :UInt64;
   # Durable per-node publication order for root-schema support changes.
 
-  membershipIncarnation @27 :UInt64;
+  membershipIncarnation @24 :UInt64;
   # SWIM-style incarnation number for membership conflict resolution.
 
-  membershipState @28 :PeerMembershipState;
+  membershipState @25 :PeerMembershipState;
   # Durable membership state for the peer identity.
 
-  readinessState @29 :NodeReadinessState;
+  readinessState @26 :NodeReadinessState;
   # Durable bootstrap/sync readiness state for the peer identity.
 
-  readinessUpdatedAtUnixMs @30 :UInt64;
+  readinessUpdatedAtUnixMs @27 :UInt64;
   # Last-writer timestamp for readiness state convergence.
 
-  readinessActorNodeId @31 :Data;
+  readinessActorNodeId @28 :Data;
   # Actor node id used to resolve readiness-state conflicts deterministically.
 
-  replicatedVolumeStorage @32 :ReplicatedVolumeStorageStatus;
+  replicatedVolumeStorage @29 :ReplicatedVolumeStorageStatus;
   # Replicated-volume storage currently offered by this node.
+}
+
+struct RuntimeSupportContract {
+  executionPlatform @0 :Text;
+  # Runtime family that supplies these features.
+
+  isolationMode @1 :Text;
+  # Isolation guarantees offered by this backend contract.
+
+  isolationProfile @2 :Text;
+  # Optional named policy, empty when no profile is selected.
+
+  featureFlags @3 :List(Text);
+  # Optional operations available with these same execution selectors.
 }
 
 struct NodeList {

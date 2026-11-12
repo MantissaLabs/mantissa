@@ -24,8 +24,9 @@ use crate::runtime::types::{
     ResourceLimits, RuntimeAttachOptions, RuntimeAttachmentTarget, RuntimeBackend,
     RuntimeCapabilities, RuntimeConfigInfo, RuntimeCreateRequest, RuntimeError, RuntimeExecOptions,
     RuntimeExecResult, RuntimeInfo, RuntimeListScope, RuntimeLogFrame, RuntimeLogStream,
-    RuntimeLogsOptions, RuntimeMount, RuntimeResult, RuntimeSandboxAccessMode,
-    RuntimeSandboxNetworkMode, RuntimeStateInfo, RuntimeSupportContract, RuntimeSupportProfile,
+    RuntimeLogsOptions, RuntimeMount, RuntimeNetworkConfig, RuntimeResult,
+    RuntimeSandboxAccessMode, RuntimeSandboxNetworkMode, RuntimeStateInfo, RuntimeSupportContract,
+    RuntimeSupportProfile,
 };
 use crate::scheduler::digest::SchedulerDigestRegistry;
 use crate::scheduler::{
@@ -188,7 +189,15 @@ fn workload_repair_hint_reservation_is_constant_time_per_peer() {
 
 #[derive(Clone, Default)]
 struct MockRuntimeBackend {
+    capabilities: Option<RuntimeCapabilities>,
     created: Arc<AsyncMutex<Vec<String>>>,
+    launch_stages: Arc<AsyncMutex<Vec<&'static str>>>,
+    hold_payload_until_start: Arc<AtomicBool>,
+    preparation_error: Arc<AsyncMutex<Option<RuntimeError>>>,
+    network_configuration_error: Arc<AsyncMutex<Option<RuntimeError>>>,
+    network_configuration_barrier: Arc<AsyncMutex<Option<Arc<tokio::sync::Barrier>>>>,
+    network_configurations: Arc<AsyncMutex<Vec<Vec<RuntimeNetworkConfig>>>>,
+    network_targets: Arc<AsyncMutex<HashMap<Uuid, RuntimeAttachmentTarget>>>,
     create_requests: Arc<AsyncMutex<Vec<RuntimeCreateRequest>>>,
     create_errors: Arc<AsyncMutex<VecDeque<RuntimeError>>>,
     exec_calls: Arc<AsyncMutex<Vec<ExecCall>>>,
@@ -299,11 +308,13 @@ impl super::volumes::ReplicatedVolumeAccess for FakeReplicatedVolumeAccess {
 
 #[async_trait]
 impl RuntimeBackend for MockRuntimeBackend {
+    /// Records the reserved network plan and creates inspect metadata for staged launch tests.
     async fn create_instance(&self, request: RuntimeCreateRequest) -> RuntimeResult<String> {
         if let Some(err) = self.create_errors.lock().await.pop_front() {
             return Err(err);
         }
 
+        self.launch_stages.lock().await.push("create");
         self.create_requests.lock().await.push(request.clone());
         let resource_limits = request.resource_limits;
         let volumes = request.volumes.unwrap_or_default();
@@ -333,25 +344,82 @@ impl RuntimeBackend for MockRuntimeBackend {
         Ok(id)
     }
 
-    async fn start_instance(&self, instance_id: &str) -> RuntimeResult<()> {
+    /// Exposes a synthetic namespace or device while allowing tests to keep the payload stopped.
+    async fn prepare_instance(&self, instance_id: &str) -> RuntimeResult<()> {
+        self.launch_stages.lock().await.push("prepare");
+        if let Some(error) = self.preparation_error.lock().await.clone() {
+            return Err(error);
+        }
         let mut inspect = self.inspect.lock().await;
         let mut found = false;
         for info in inspect.values_mut() {
             if info.id == instance_id || info.name == instance_id {
                 info.status = "Up".to_string();
                 info.state.raw_status = Some("running".to_string());
-                info.state.running = Some(true);
+                info.state.running = Some(!self.hold_payload_until_start.load(Ordering::Acquire));
                 if info.state.pid.unwrap_or_default() == 0 {
                     info.state.pid = Some(10_000);
                 }
-                info.attachment_target = Some(RuntimeAttachmentTarget::NetworkNamespacePid(
-                    info.state.pid.unwrap_or(10_000) as i32,
-                ));
+
                 found = true;
             }
         }
         if !found {
             return Err(RuntimeError::NotFound(instance_id.to_string()));
+        }
+        Ok(())
+    }
+
+    /// Releases a staged workload only after the manager has configured all requested networks.
+    async fn start_instance(&self, runtime_id: &str) -> RuntimeResult<()> {
+        self.launch_stages.lock().await.push("start");
+        let mut inspect = self.inspect.lock().await;
+        for info in inspect.values_mut() {
+            if info.id == runtime_id || info.name == runtime_id {
+                info.state.running = Some(true);
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns a per-network device override or the prepared synthetic namespace.
+    async fn network_attachment_target(
+        &self,
+        runtime_id: &str,
+        network_id: uuid::Uuid,
+    ) -> RuntimeResult<Option<RuntimeAttachmentTarget>> {
+        let targets = self.network_targets.lock().await;
+        if !targets.is_empty() {
+            return Ok(targets.get(&network_id).cloned());
+        }
+        drop(targets);
+        let info = self.inspect_instance(runtime_id).await?;
+        Ok(info
+            .state
+            .pid
+            .filter(|pid| *pid > 0)
+            .and_then(|pid| i32::try_from(pid).ok())
+            .map(RuntimeAttachmentTarget::NetworkNamespacePid))
+    }
+
+    /// Holds guest configuration at a barrier so tests can inspect unpublished attachments.
+    async fn configure_instance_networks(
+        &self,
+        _runtime_id: &str,
+        networks: &[RuntimeNetworkConfig],
+    ) -> RuntimeResult<()> {
+        self.launch_stages.lock().await.push("configure");
+        self.network_configurations
+            .lock()
+            .await
+            .push(networks.to_vec());
+        let barrier = self.network_configuration_barrier.lock().await.take();
+        if let Some(barrier) = barrier {
+            barrier.wait().await;
+            barrier.wait().await;
+        }
+        if let Some(error) = self.network_configuration_error.lock().await.clone() {
+            return Err(error);
         }
         Ok(())
     }
@@ -377,7 +445,6 @@ impl RuntimeBackend for MockRuntimeBackend {
                 info.state.raw_status = Some("exited".to_string());
                 info.state.running = Some(false);
                 info.state.pid = Some(0);
-                info.attachment_target = None;
             }
         }
         Ok(())
@@ -579,14 +646,15 @@ impl RuntimeBackend for MockRuntimeBackend {
         Ok(RuntimeExecResult { exit_code: Some(0) })
     }
 
+    /// Allows tests to distinguish backend operations even when execution selectors match.
     fn capabilities(&self) -> RuntimeCapabilities {
-        RuntimeCapabilities {
+        self.capabilities.unwrap_or(RuntimeCapabilities {
             exec: true,
             interactive_exec: true,
             logs: true,
             attach: true,
             lifecycle_events: false,
-        }
+        })
     }
 
     fn advertised_support(&self) -> RuntimeSupportProfile {
@@ -608,6 +676,40 @@ impl RuntimeBackend for MockRuntimeBackend {
             self.capabilities().feature_flags(),
         )
     }
+}
+
+/// Runtime operations must select the backend that can satisfy the workload's startup features.
+#[tokio::test]
+async fn workload_runtime_operations_keep_required_features() {
+    let (mut manager, _scheduler, _backend, _registry) = setup_manager().await;
+    let logs = Arc::new(MockRuntimeBackend {
+        capabilities: Some(RuntimeCapabilities {
+            logs: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let exec = Arc::new(MockRuntimeBackend {
+        capabilities: Some(RuntimeCapabilities {
+            exec: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    manager.runtime.runtime_set = RuntimeSet::new([
+        ("logs", logs as Arc<dyn RuntimeBackend + Send + Sync>),
+        ("exec", exec as Arc<dyn RuntimeBackend + Send + Sync>),
+    ])
+    .unwrap();
+    let mut spec = test_task_spec(&manager, "requires-exec");
+    spec.pre_stop_command = Some(vec!["shutdown".to_string()]);
+
+    let runtime = manager.named_runtime_ref_for_spec(&spec).unwrap();
+    let capabilities = manager.workload_runtime_capabilities(&spec).unwrap();
+
+    assert_eq!(runtime.backend_kind, "exec");
+    assert!(capabilities.exec);
+    assert!(!capabilities.logs);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -642,8 +744,6 @@ fn runtime_info_with_state(
             exit_code,
             error: error.map(str::to_string),
         },
-        attachment_target: (running && pid > 0)
-            .then_some(RuntimeAttachmentTarget::NetworkNamespacePid(pid as i32)),
         ..Default::default()
     }
 }
@@ -1234,6 +1334,7 @@ async fn local_agent_launch_builds_runtime_sandbox_policy() {
             execution_platform: ExecutionPlatform::Oci,
             isolation_mode: IsolationMode::Sandboxed,
             isolation_profile: Some("nono-default"),
+            required_features: &[],
             command: &command,
             tty: false,
             cpu_millis: 250,
@@ -2361,9 +2462,7 @@ async fn pull_image_for_task_retries_and_tracks_phase_progress() {
         .pull_image_for_task(
             spec.id,
             &spec.image,
-            spec.execution_platform,
-            spec.isolation_mode,
-            spec.isolation_profile.as_deref(),
+            &super::state::runtime_requirements(&spec),
             None,
         )
         .await
@@ -2661,9 +2760,7 @@ async fn pull_image_for_task_skips_pull_when_image_exists_locally() {
         .pull_image_for_task(
             spec.id,
             &spec.image,
-            spec.execution_platform,
-            spec.isolation_mode,
-            spec.isolation_profile.as_deref(),
+            &super::state::runtime_requirements(&spec),
             None,
         )
         .await
@@ -12807,4 +12904,195 @@ async fn multi_volume_bound_node_conflict_rejected() {
             .contains("references volumes bound to different nodes"),
         "unexpected error text: {err:#}"
     );
+}
+
+/// Builds two reserved networks and a backend whose payload stays stopped during preparation.
+async fn setup_staged_network_launch() -> (
+    WorkloadManager,
+    Arc<MockRuntimeBackend>,
+    NetworkRegistry,
+    Arc<RetryingAttachmentProvisioner>,
+    WorkloadStartRequest,
+) {
+    let provisioner = Arc::new(RetryingAttachmentProvisioner::new(0));
+    let (manager, scheduler, backend, registry) =
+        setup_manager_with_forwarding(None, Some(provisioner.clone())).await;
+    scheduler
+        .init_slots(vec![SlotSpec::new(1, SlotCapacity::new(2_000, 1 << 30, 0))])
+        .await
+        .unwrap();
+    backend
+        .hold_payload_until_start
+        .store(true, Ordering::Release);
+    let mut networks = Vec::new();
+    for (name, cidr) in [("first", "10.92.0.0/24"), ("second", "10.93.0.0/24")] {
+        let network = NetworkSpecValue::new(NetworkSpecDraft {
+            name: name.to_string(),
+            description: String::new(),
+            driver: NetworkDriver::Vxlan,
+            subnet_cidr: cidr.to_string(),
+            vni: 0,
+            mtu: 0,
+            sealed: false,
+            bpf_programs: Vec::new(),
+        });
+        registry.upsert_spec(network.clone()).await.unwrap();
+        registry
+            .upsert_peer_state(NetworkPeerStateValue::new(
+                network.id,
+                manager.local_node_id,
+                "local-node",
+                NetworkPeerState::Ready,
+                None,
+            ))
+            .await
+            .unwrap();
+        backend.network_targets.lock().await.insert(
+            network.id,
+            RuntimeAttachmentTarget::TapDevice(format!("tap-{name}")),
+        );
+        networks.push(network.id);
+    }
+    let request = WorkloadStartRequest {
+        name: "staged-networks".to_string(),
+        execution: ResolvedExecutionSpec {
+            networks,
+            ..empty_resolved_execution("staged-image")
+        },
+        execution_platform: ExecutionPlatform::Oci,
+        isolation_mode: IsolationMode::Standard,
+        isolation_profile: None,
+        gpu_device_ids: Vec::new(),
+        id: Some(Uuid::new_v4()),
+        slot_ids: Vec::new(),
+        owner: None,
+        dependency_requirements: Vec::new(),
+        service_placement_preferences: Vec::new(),
+        target_node: None,
+    };
+    (manager, backend, registry, provisioner, request)
+}
+
+/// A prepared VM can expose different NICs while its payload and attachment publication wait.
+#[tokio::test]
+async fn runtime_network_configuration_precedes_payload_and_readiness() {
+    let (manager, backend, registry, provisioner, request) = setup_staged_network_launch().await;
+    let task_id = request.id.unwrap();
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    *backend.network_configuration_barrier.lock().await = Some(barrier.clone());
+    let launch = manager.start_workloads_batch(vec![request]);
+    let observation = async {
+        tokio::time::timeout(Duration::from_secs(5), barrier.wait())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            *backend.launch_stages.lock().await,
+            ["create", "prepare", "configure"]
+        );
+        let create = backend.create_requests.lock().await[0].clone();
+        assert_eq!(create.networks.len(), 2);
+        assert_eq!(
+            backend.network_configurations.lock().await[0],
+            create.networks
+        );
+        assert!(
+            backend
+                .inspect
+                .lock()
+                .await
+                .values()
+                .all(|info| info.state.running == Some(false))
+        );
+        let attachments = registry.list_attachments_for_task(task_id).unwrap();
+        assert_eq!(attachments.len(), 2);
+        assert!(
+            attachments
+                .iter()
+                .all(|attachment| attachment.state == NetworkAttachmentState::Configuring)
+        );
+        for network in &create.networks {
+            let attachment = attachments
+                .iter()
+                .find(|attachment| attachment.id == network.attachment_id)
+                .unwrap();
+            assert_eq!(
+                attachment.assigned_ip.as_deref(),
+                Some(network.address.to_string().as_str())
+            );
+            assert_eq!(attachment.mac.as_deref(), Some(network.mac.as_str()));
+        }
+        let targets = provisioner.ensure_calls.lock().await.clone();
+        assert_eq!(targets.len(), 2);
+        assert!(targets.contains(&RuntimeAttachmentTarget::TapDevice("tap-first".to_string())));
+        assert!(targets.contains(&RuntimeAttachmentTarget::TapDevice(
+            "tap-second".to_string()
+        )));
+
+        barrier.wait().await;
+    };
+    let (workloads, ()) = tokio::join!(launch, observation);
+    let workloads = workloads.unwrap();
+
+    assert_eq!(workloads[0].state, WorkloadPhase::Running);
+    let stages = backend.launch_stages.lock().await;
+    assert_eq!(&stages[..4], ["create", "prepare", "configure", "start"]);
+    assert_eq!(stages.iter().filter(|stage| **stage == "start").count(), 1);
+    assert!(
+        registry
+            .list_attachments_for_task(task_id)
+            .unwrap()
+            .iter()
+            .all(|attachment| attachment.state == NetworkAttachmentState::Ready)
+    );
+}
+
+/// Guest configuration failure must release all reserved addresses without starting the payload.
+#[tokio::test]
+async fn runtime_network_configuration_failure_rolls_back_launch() {
+    let (manager, backend, registry, provisioner, request) = setup_staged_network_launch().await;
+    let task_id = request.id.unwrap();
+    *backend.network_configuration_error.lock().await = Some(RuntimeError::OperationFailed(
+        "guest configuration rejected".to_string(),
+    ));
+
+    let result = manager.start_workloads_batch(vec![request]).await;
+
+    assert!(result.is_err());
+    assert_eq!(
+        *backend.launch_stages.lock().await,
+        ["create", "prepare", "configure"]
+    );
+    assert_eq!(backend.stopped.lock().await.len(), 1);
+    assert_eq!(backend.removed.lock().await.len(), 1);
+    assert!(
+        registry
+            .list_attachments_for_task(task_id)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(provisioner.attachments.lock().await.is_empty());
+}
+
+/// Preparation failure must release the address reservations that existed before creation.
+#[tokio::test]
+async fn runtime_preparation_failure_releases_network_reservations() {
+    let (manager, backend, registry, provisioner, request) = setup_staged_network_launch().await;
+    let task_id = request.id.unwrap();
+    *backend.preparation_error.lock().await = Some(RuntimeError::OperationFailed(
+        "runtime preparation rejected".to_string(),
+    ));
+
+    let result = manager.start_workloads_batch(vec![request]).await;
+
+    assert!(result.is_err());
+    assert_eq!(*backend.launch_stages.lock().await, ["create", "prepare"]);
+    assert_eq!(backend.create_requests.lock().await[0].networks.len(), 2);
+    assert!(
+        registry
+            .list_attachments_for_task(task_id)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(provisioner.ensure_calls.lock().await.is_empty());
 }

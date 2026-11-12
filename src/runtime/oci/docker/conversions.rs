@@ -8,8 +8,8 @@ use bollard::errors::Error as BollardError;
 use bollard::service::{ContainerInspectResponse, MountPoint};
 
 use crate::runtime::types::{
-    RuntimeAttachmentTarget, RuntimeConfigInfo, RuntimeError, RuntimeInfo, RuntimeLogFrame,
-    RuntimeLogStream, RuntimeMount, RuntimeNetworkEndpoint, RuntimeStateInfo,
+    RuntimeConfigInfo, RuntimeError, RuntimeInfo, RuntimeLogFrame, RuntimeLogStream, RuntimeMount,
+    RuntimeNetworkEndpoint, RuntimeStateInfo,
 };
 
 /// Converts Docker mount records into the runtime-neutral host and container paths.
@@ -88,16 +88,6 @@ pub(super) fn runtime_info_from_inspect(inspect: ContainerInspectResponse) -> Ru
         .and_then(|state| state.exit_code)
         .and_then(|value| i32::try_from(value).ok());
     let error = inspect.state.as_ref().and_then(|state| state.error.clone());
-    let attachment_target = inspect.state.as_ref().and_then(|state| {
-        if !state.running.unwrap_or(false) {
-            return None;
-        }
-        state
-            .pid
-            .filter(|pid| *pid > 0)
-            .and_then(|pid| i32::try_from(pid).ok())
-            .map(RuntimeAttachmentTarget::NetworkNamespacePid)
-    });
     let network_endpoints = inspect
         .network_settings
         .as_ref()
@@ -135,7 +125,6 @@ pub(super) fn runtime_info_from_inspect(inspect: ContainerInspectResponse) -> Ru
         // list and inventory path only.
         created: 0,
         config: RuntimeConfigInfo { tty },
-        attachment_target,
         network_endpoints,
         mounts,
     }

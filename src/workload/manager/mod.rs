@@ -2384,7 +2384,7 @@ impl WorkloadManager {
             spec.execution_platform,
             spec.isolation_mode,
             spec.isolation_profile.as_deref(),
-            &[],
+            &state::runtime_requirements(spec).feature_flags,
         )
     }
 
@@ -2403,7 +2403,7 @@ impl WorkloadManager {
                 spec.execution_platform,
                 spec.isolation_mode,
                 spec.isolation_profile.as_deref(),
-                &[],
+                &state::runtime_requirements(spec).feature_flags,
             )
             .map_err(|err| anyhow!("failed to resolve runtime backend for {}: {err}", spec.id))
     }

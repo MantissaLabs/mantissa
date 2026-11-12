@@ -633,32 +633,18 @@ pub(crate) fn write_peer(mut builder: peer_capnp::Builder<'_>, value: &PeerValue
     builder.set_labels_updated_at_unix_ms(value.labels.updated_at_unix_ms);
     builder.set_labels_actor_node_id(value.labels.actor_node_id.as_bytes());
 
-    let mut execution_platforms = builder
+    let mut contracts = builder
         .reborrow()
-        .init_execution_platforms(value.runtime_support.execution_platforms.len() as u32);
-    for (idx, execution_platform) in value.runtime_support.execution_platforms.iter().enumerate() {
-        execution_platforms.set(idx as u32, execution_platform.as_str());
-    }
-
-    let mut isolation_modes = builder
-        .reborrow()
-        .init_isolation_modes(value.runtime_support.isolation_modes.len() as u32);
-    for (idx, isolation_mode) in value.runtime_support.isolation_modes.iter().enumerate() {
-        isolation_modes.set(idx as u32, isolation_mode.as_str());
-    }
-
-    let mut isolation_profiles = builder
-        .reborrow()
-        .init_isolation_profiles(value.runtime_support.isolation_profiles.len() as u32);
-    for (idx, isolation_profile) in value.runtime_support.isolation_profiles.iter().enumerate() {
-        isolation_profiles.set(idx as u32, isolation_profile);
-    }
-
-    let mut feature_flags = builder
-        .reborrow()
-        .init_runtime_feature_flags(value.runtime_support.feature_flags.len() as u32);
-    for (idx, feature_flag) in value.runtime_support.feature_flags.iter().enumerate() {
-        feature_flags.set(idx as u32, feature_flag);
+        .init_runtime_contracts(value.runtime_support.contracts.len() as u32);
+    for (index, contract) in value.runtime_support.contracts.iter().enumerate() {
+        let mut target = contracts.reborrow().get(index as u32);
+        target.set_execution_platform(contract.execution_platform.as_str());
+        target.set_isolation_mode(contract.isolation_mode.as_str());
+        target.set_isolation_profile(contract.isolation_profile.as_deref().unwrap_or_default());
+        let mut features = target.init_feature_flags(contract.feature_flags.len() as u32);
+        for (index, feature) in contract.feature_flags.iter().enumerate() {
+            features.set(index as u32, feature);
+        }
     }
 
     builder.set_minimum_root_schema_version(value.root_schema.minimum_supported_version);
@@ -728,28 +714,26 @@ pub(crate) fn read_peer(reader: peer_capnp::Reader<'_>) -> Result<PeerValue, Cap
     )
     .map_err(CapnpError::failed)?;
 
-    let execution_platforms = read_text_list(reader.get_execution_platforms()?)?;
-    let isolation_modes = read_text_list(reader.get_isolation_modes()?)?;
-    let isolation_profiles = read_text_list(reader.get_isolation_profiles()?)?;
-    let feature_flags = read_text_list(reader.get_runtime_feature_flags()?)?;
-    let runtime_support = if execution_platforms.is_empty()
-        && isolation_modes.is_empty()
-        && isolation_profiles.is_empty()
-        && feature_flags.is_empty()
-    {
-        RuntimeSupportProfile::default()
-    } else {
-        RuntimeSupportProfile::new(
-            execution_platforms
-                .into_iter()
-                .filter_map(|value| value.parse().ok()),
-            isolation_modes
-                .into_iter()
-                .filter_map(|value| value.parse().ok()),
-            isolation_profiles,
-            feature_flags,
-        )
-    };
+    let mut contracts = Vec::new();
+    for contract in reader.get_runtime_contracts()? {
+        let platform = contract
+            .get_execution_platform()?
+            .to_str()?
+            .parse()
+            .map_err(|_| CapnpError::failed("invalid runtime execution platform".to_string()))?;
+        let isolation = contract
+            .get_isolation_mode()?
+            .to_str()?
+            .parse()
+            .map_err(|_| CapnpError::failed("invalid runtime isolation mode".to_string()))?;
+        let profile = contract.get_isolation_profile()?.to_str()?;
+        let features = read_text_list(contract.get_feature_flags()?)?;
+        contracts.push(
+            crate::runtime::types::RuntimeSupportContract::new(platform, isolation, Some(profile))
+                .with_features(features),
+        );
+    }
+    let runtime_support = RuntimeSupportProfile::from_contracts(contracts);
 
     let root_schema = RootSchemaInfo::with_publication_generation(
         reader.get_minimum_root_schema_version(),
@@ -834,8 +818,7 @@ fn peer_store_codec_error<E: std::fmt::Display>(error: E) -> Box<mantissa_store:
 
 /// Peer snapshot projection used by the peer-domain MST.
 ///
-/// Root-schema metadata stays visible in every projection because peers use
-/// it to negotiate the projection version for the next anti-entropy exchange.
+/// Runtime contracts participate in hashing so capability changes trigger peer synchronization.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize, Hash)]
 pub struct PeerRootSnapshot {
     pub address: String,
@@ -853,19 +836,9 @@ pub struct PeerRootSnapshot {
     pub membership: PeerMembership,
 }
 
-impl PeerRootSnapshot {
-    /// Builds one peer-domain root snapshot for the requested semantic root schema version.
-    ///
-    /// Runtime support metadata becomes root-visible starting at v2 so newer binaries can
-    /// validate one concrete production projection split end-to-end while older projections
-    /// continue to converge during rolling upgrades.
-    pub fn from_value_at_version(value: &PeerValue, root_schema_version: u32) -> Self {
-        let runtime_support = if root_schema_version >= 2 {
-            value.runtime_support.clone()
-        } else {
-            RuntimeSupportProfile::default()
-        };
-
+impl From<&PeerValue> for PeerRootSnapshot {
+    /// Includes placement capabilities in peer hashes so anti-entropy detects their changes.
+    fn from(value: &PeerValue) -> Self {
         Self {
             address: value.address.clone(),
             hostname: value.hostname.clone(),
@@ -876,18 +849,11 @@ impl PeerRootSnapshot {
             scheduling: value.scheduling.clone(),
             readiness: value.readiness.clone(),
             labels: value.labels.clone(),
-            runtime_support,
+            runtime_support: value.runtime_support.clone(),
             replicated_volumes: value.replicated_volumes.clone(),
             root_schema: value.root_schema,
             membership: value.membership,
         }
-    }
-}
-
-impl From<&PeerValue> for PeerRootSnapshot {
-    /// Projects one full peer row into the subset that participates in root hashing.
-    fn from(value: &PeerValue) -> Self {
-        Self::from_value_at_version(value, crate::cluster::SUPPORTED_ROOT_SCHEMA_VERSION)
     }
 }
 
@@ -1560,9 +1526,9 @@ mod tests {
         assert_eq!(selected.membership, left.membership);
     }
 
-    /// Root-schema support metadata must be visible in the v1 peer-domain MST snapshot.
+    /// Root-schema support metadata must be visible in the peer-domain MST snapshot.
     #[test]
-    fn peer_root_snapshot_v1_includes_root_schema_metadata() {
+    fn peer_root_snapshot_includes_root_schema_metadata() {
         let peer = PeerValue {
             address: "127.0.0.1:7000".to_string(),
             hostname: "node-a".to_string(),
@@ -1587,46 +1553,16 @@ mod tests {
         let mut upgraded = peer.clone();
         upgraded.root_schema = crate::cluster::RootSchemaInfo::new(1, 4, 20).expect("root schema");
 
-        let before = PeerRootSnapshot::from_value_at_version(&peer, 1);
-        let after = PeerRootSnapshot::from_value_at_version(&upgraded, 1);
+        let before = PeerRootSnapshot::from(&peer);
+        let after = PeerRootSnapshot::from(&upgraded);
 
         assert_ne!(before, after);
         assert_eq!(after.root_schema.supported_version, 4);
     }
 
-    /// Root-schema support metadata must become root-visible in v2 projections.
+    /// Runtime capability changes must change peer hashes so scheduling sees updated support.
     #[test]
-    fn peer_root_snapshot_v2_includes_root_schema_metadata() {
-        let peer = PeerValue {
-            address: "127.0.0.1:7000".to_string(),
-            hostname: "node-a".to_string(),
-            platform_os: std::env::consts::OS.to_string(),
-            platform_arch: std::env::consts::ARCH.to_string(),
-            noise_static_pub: [1u8; 32],
-            signing_pub: [2u8; 32],
-            identity_sig: vec![3u8; 64],
-            wireguard: None,
-            replicated_volumes: Default::default(),
-            runtime_support: crate::runtime::types::RuntimeSupportProfile::default(),
-            scheduling: PeerSchedulingState::schedulable_default(Uuid::from_bytes([6u8; 16])),
-            readiness: Default::default(),
-            labels: PeerLabelState::default(),
-            root_schema: crate::cluster::RootSchemaInfo::new(1, 2, 10).expect("root schema"),
-            membership: super::PeerMembership::active(7),
-        };
-        let mut upgraded = peer.clone();
-        upgraded.root_schema = crate::cluster::RootSchemaInfo::new(1, 4, 20).expect("root schema");
-
-        let before = PeerRootSnapshot::from_value_at_version(&peer, 2);
-        let after = PeerRootSnapshot::from_value_at_version(&upgraded, 2);
-
-        assert_ne!(before, after);
-        assert_eq!(after.root_schema.supported_version, 4);
-    }
-
-    /// Runtime support remains root-neutral in v1 and becomes root-visible at v2.
-    #[test]
-    fn peer_root_snapshot_versions_gate_runtime_support_hashing() {
+    fn peer_root_snapshot_includes_runtime_support() {
         let peer = PeerValue {
             address: "127.0.0.1:7000".to_string(),
             hostname: "node-a".to_string(),
@@ -1650,12 +1586,13 @@ mod tests {
             membership: super::PeerMembership::active(7),
         };
 
-        let legacy = PeerRootSnapshot::from_value_at_version(&peer, 1);
-        let evolved = PeerRootSnapshot::from_value_at_version(&peer, 2);
+        let before = PeerRootSnapshot::from(&peer);
+        let mut updated = peer.clone();
+        updated.runtime_support = RuntimeSupportProfile::default();
+        let after = PeerRootSnapshot::from(&updated);
 
-        assert_eq!(legacy.runtime_support, RuntimeSupportProfile::default());
-        assert_eq!(evolved.runtime_support, peer.runtime_support);
-        assert_ne!(legacy, evolved);
+        assert_eq!(before.runtime_support, peer.runtime_support);
+        assert_ne!(before, after);
     }
 
     /// Peer store values must preserve every replicated field through Cap'n Proto.
@@ -1706,12 +1643,20 @@ mod tests {
                 5678,
                 actor,
             ),
-            runtime_support: RuntimeSupportProfile::new(
-                [crate::workload::model::ExecutionPlatform::Oci],
-                [crate::workload::model::IsolationMode::Sandboxed],
-                ["trusted"],
-                ["exec", "logs"],
-            ),
+            runtime_support: RuntimeSupportProfile::from_contracts([
+                crate::runtime::types::RuntimeSupportContract::new(
+                    crate::workload::model::ExecutionPlatform::Oci,
+                    crate::workload::model::IsolationMode::Sandboxed,
+                    Some("trusted"),
+                )
+                .with_features(["exec"]),
+                crate::runtime::types::RuntimeSupportContract::new(
+                    crate::workload::model::ExecutionPlatform::MicroVm,
+                    crate::workload::model::IsolationMode::Standard,
+                    None,
+                )
+                .with_features(["logs"]),
+            ]),
             root_schema: crate::cluster::RootSchemaInfo::with_publication_generation(1, 3, 9012, 4)
                 .expect("root schema"),
             membership: super::PeerMembership::left(44),
@@ -1725,5 +1670,11 @@ mod tests {
                 .expect("decode peer store value");
 
         assert_eq!(decoded, peer);
+        assert!(!decoded.runtime_support.supports_requirements(
+            crate::workload::model::ExecutionPlatform::MicroVm,
+            crate::workload::model::IsolationMode::Standard,
+            None,
+            &["exec".to_string()],
+        ));
     }
 }

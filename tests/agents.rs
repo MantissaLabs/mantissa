@@ -7,9 +7,10 @@ use common::convergence::wait_until;
 use common::testkit::{RuntimeBackendOverrideGuard, TestNode};
 use mantissa::runtime::testing::InMemoryRuntimeBackend;
 use mantissa::runtime::types::{
-    RuntimeAttachOptions, RuntimeBackend, RuntimeCreateRequest, RuntimeEvent, RuntimeExecOptions,
-    RuntimeExecResult, RuntimeInfo, RuntimeListScope, RuntimeLogFrame, RuntimeLogsOptions,
-    RuntimeResult, RuntimeSupportContract, RuntimeSupportProfile,
+    RuntimeAttachOptions, RuntimeAttachmentTarget, RuntimeBackend, RuntimeCreateRequest,
+    RuntimeEvent, RuntimeExecOptions, RuntimeExecResult, RuntimeInfo, RuntimeListScope,
+    RuntimeLogFrame, RuntimeLogsOptions, RuntimeNetworkConfig, RuntimeResult,
+    RuntimeSupportContract, RuntimeSupportProfile,
 };
 use mantissa::task::types::{TaskStateFilter, TaskValue};
 use mantissa::workload::model::{ExecutionPlatform, IsolationMode};
@@ -683,11 +684,38 @@ impl RuntimeBackend for RecordingRuntimeBackend {
     }
 
     /// Starts one in-memory runtime instance through the wrapped backend.
+    /// Prepares this test runtime before the manager provisions workload attachments.
+    async fn prepare_instance(&self, runtime_id: &str) -> RuntimeResult<()> {
+        self.inner.prepare_instance(runtime_id).await
+    }
+
+    /// Starts the wrapped workload after its host links and runtime networks are ready.
     async fn start_instance(&self, runtime_id: &str) -> RuntimeResult<()> {
         self.inner.start_instance(runtime_id).await
     }
 
-    /// Stops one in-memory runtime instance through the wrapped backend.
+    /// Preserves the wrapped runtime's target for each requested network.
+    async fn network_attachment_target(
+        &self,
+        runtime_id: &str,
+        network_id: Uuid,
+    ) -> RuntimeResult<Option<RuntimeAttachmentTarget>> {
+        self.inner
+            .network_attachment_target(runtime_id, network_id)
+            .await
+    }
+
+    /// Configures the wrapped runtime's networks before its payload starts.
+    async fn configure_instance_networks(
+        &self,
+        runtime_id: &str,
+        networks: &[RuntimeNetworkConfig],
+    ) -> RuntimeResult<()> {
+        self.inner
+            .configure_instance_networks(runtime_id, networks)
+            .await
+    }
+
     async fn stop_instance(
         &self,
         runtime_id: &str,

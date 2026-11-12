@@ -5,9 +5,10 @@ use chrono::Utc;
 use futures::{SinkExt, StreamExt};
 use mantissa::runtime::testing::new_in_memory_runtime_backend;
 use mantissa::runtime::types::{
-    RuntimeAttachOptions, RuntimeBackend, RuntimeCapabilities, RuntimeCreateRequest, RuntimeError,
-    RuntimeExecOptions, RuntimeExecResult, RuntimeInfo, RuntimeListScope, RuntimeLogFrame,
-    RuntimeLogStream, RuntimeLogsOptions, RuntimeStateInfo,
+    RuntimeAttachOptions, RuntimeAttachmentTarget, RuntimeBackend, RuntimeCapabilities,
+    RuntimeCreateRequest, RuntimeError, RuntimeExecOptions, RuntimeExecResult, RuntimeInfo,
+    RuntimeListScope, RuntimeLogFrame, RuntimeLogStream, RuntimeLogsOptions, RuntimeNetworkConfig,
+    RuntimeResult, RuntimeStateInfo,
 };
 use mantissa::task::types::{TaskValue, TaskValueDraft};
 use mantissa::workload::model::{ExecutionPlatform, IsolationMode, WorkloadPhase};
@@ -60,7 +61,37 @@ impl RuntimeBackend for StaticTaskStreamsRuntimeBackend {
     }
 
     /// Starts one synthetic runtime instance.
-    async fn start_instance(&self, _container_id: &str) -> Result<(), RuntimeError> {
+    /// Prepares this test runtime before the manager provisions workload attachments.
+    async fn prepare_instance(&self, _container_id: &str) -> Result<(), RuntimeError> {
+        Ok(())
+    }
+
+    /// Completes synthetic startup after the manager configures the workload networks.
+    async fn start_instance(&self, _runtime_id: &str) -> RuntimeResult<()> {
+        Ok(())
+    }
+
+    /// Supplies the synthetic namespace used by the attachment provisioner in these tests.
+    async fn network_attachment_target(
+        &self,
+        runtime_id: &str,
+        _network_id: uuid::Uuid,
+    ) -> RuntimeResult<Option<RuntimeAttachmentTarget>> {
+        let info = self.inspect_instance(runtime_id).await?;
+        Ok(info
+            .state
+            .pid
+            .filter(|pid| *pid > 0)
+            .and_then(|pid| i32::try_from(pid).ok())
+            .map(RuntimeAttachmentTarget::NetworkNamespacePid))
+    }
+
+    /// Accepts network configuration without changing host devices in this test backend.
+    async fn configure_instance_networks(
+        &self,
+        _runtime_id: &str,
+        _networks: &[RuntimeNetworkConfig],
+    ) -> RuntimeResult<()> {
         Ok(())
     }
 

@@ -9,8 +9,9 @@ use crate::agents::types::{
 };
 use crate::runtime::types::{
     ResourceLimits, RestartPolicyConfig, RestartPolicyType, RuntimeCreateRequest,
-    RuntimeInstanceRef, RuntimePortBinding, RuntimePortProtocol, RuntimeSandboxAccessMode,
-    RuntimeSandboxNetworkMode, RuntimeSandboxPathRule, RuntimeSandboxPolicy,
+    RuntimeInstanceRef, RuntimeNetworkConfig, RuntimePortBinding, RuntimePortProtocol,
+    RuntimeSandboxAccessMode, RuntimeSandboxNetworkMode, RuntimeSandboxPathRule,
+    RuntimeSandboxPolicy, RuntimeSupportContract,
 };
 use crate::workload::model::{
     ExecutionPlatform, IsolationMode, WorkloadEnvironmentVariable as TaskEnvironmentVariable,
@@ -35,6 +36,7 @@ pub(super) struct InstanceLaunchRequest<'a> {
     pub execution_platform: ExecutionPlatform,
     pub isolation_mode: IsolationMode,
     pub isolation_profile: Option<&'a str>,
+    pub required_features: &'a [String],
     pub command: &'a [String],
     pub tty: bool,
     pub cpu_millis: u64,
@@ -52,14 +54,49 @@ pub(super) struct InstanceLaunchRequest<'a> {
 }
 
 impl WorkloadManager {
-    /// Builds one admitted runtime instance launch request and guarantees the process is started.
+    /// Launches an admitted workload through network reservation, backend preparation,
+    /// host attachment provisioning, runtime configuration, and payload startup.
     ///
-    /// Both single-task and batch startup paths call this helper so create/start behavior cannot
-    /// drift between the two code paths. Callers hold the local launch barrier across their full
-    /// state transition, which prevents daemon quiescence from racing final task publications.
+    /// Single-task and batch starts share this sequence. Callers hold the local launch barrier
+    /// through final publication so daemon quiescence cannot interrupt a partial launch.
     pub(super) async fn launch_task_instance(
         &self,
         request: &InstanceLaunchRequest<'_>,
+    ) -> Result<RuntimeInstanceRef, anyhow::Error> {
+        let result = async {
+            let networks = self
+                .plan_runtime_networks(
+                    request.task_id,
+                    request.instance_name,
+                    request.networks,
+                    request.owner.and_then(WorkloadOwner::as_service_replica),
+                )
+                .await?;
+            self.launch_prepared_task_instance(request, networks).await
+        }
+        .await;
+
+        if result.is_err()
+            && let Err(error) = self
+                .teardown_runtime_attachments(
+                    request.task_id,
+                    std::collections::HashSet::new(),
+                    false,
+                )
+                .await
+        {
+            warn!(target: "task", task = %request.task_id, "failed to release network reservations after launch failure: {error:#}");
+        }
+
+        result
+    }
+
+    /// Creates backend state, prepares its attachment targets, configures networking, and
+    /// starts the workload. Failed stages attempt runtime rollback before host link cleanup.
+    async fn launch_prepared_task_instance(
+        &self,
+        request: &InstanceLaunchRequest<'_>,
+        networks: Vec<RuntimeNetworkConfig>,
     ) -> Result<RuntimeInstanceRef, anyhow::Error> {
         let restart_policy = request.restart_policy.map(restart_policy_to_config);
         let resource_limits =
@@ -162,6 +199,7 @@ impl WorkloadManager {
             execution_platform: request.execution_platform,
             isolation_mode: request.isolation_mode,
             isolation_profile: request.isolation_profile.map(str::to_string),
+            required_features: request.required_features.to_vec(),
             sandbox_policy: build_runtime_sandbox_policy(request),
             labels: Some(labels),
             command: if request.command.is_empty() {
@@ -184,37 +222,36 @@ impl WorkloadManager {
             resource_limits,
             dns_servers,
             gpu_device_ids,
+            networks: networks.clone(),
         };
         let retry_create_request = create_request.clone();
-        let execution_platform = request.execution_platform;
-        let isolation_mode = request.isolation_mode;
-        let isolation_profile = request.isolation_profile;
+        let requirements = RuntimeSupportContract::new(
+            request.execution_platform,
+            request.isolation_mode,
+            request.isolation_profile,
+        )
+        .with_features(request.required_features.iter().cloned());
 
-        let (instance_id, created_fresh) = match self
+        let instance_id = match self
             .runtime
             .runtime_set
             .create_instance(create_request)
             .await
         {
-            Ok(id) => (id, true),
+            Ok(id) => id,
             Err(err) => {
                 if is_name_conflict(&err) {
                     match self
-                        .resolve_existing_runtime_instance(
-                            request.instance_name,
-                            execution_platform,
-                            isolation_mode,
-                            isolation_profile,
-                        )
+                        .resolve_existing_runtime_instance(request.instance_name, &requirements)
                         .await
                     {
-                        Ok(Some(existing_id)) => (existing_id, false),
+                        Ok(Some(existing_id)) => existing_id,
                         Ok(None) => {
                             debug!(
                                 target: "task",
                                 task = %request.task_id,
                                 instance = %request.instance_name,
-                                "name conflict had no resolvable existing instance; retrying create once"
+                                "name conflict had no resolvable existing instance, retrying create once"
                             );
                             match self
                                 .runtime
@@ -222,7 +259,7 @@ impl WorkloadManager {
                                 .create_instance(retry_create_request)
                                 .await
                             {
-                                Ok(id) => (id, true),
+                                Ok(id) => id,
                                 Err(retry_err) => {
                                     cleanup_launch_artifacts(
                                         request.task_id,
@@ -254,33 +291,34 @@ impl WorkloadManager {
             }
         };
 
-        match self.runtime.runtime_set.start_instance(&instance_id).await {
-            Ok(_) => {}
-            Err(err) => {
-                if instance_already_running(&err) {
-                    debug!(
-                        target: "task",
-                        "instance {} already running while starting task {}",
-                        instance_id.handle,
-                        request.task_id
-                    );
-                } else {
-                    if created_fresh
-                        && let Err(remove_err) = self
-                            .runtime
-                            .runtime_set
-                            .remove_instance(&instance_id, true, true)
-                            .await
-                    {
-                        warn!(
-                            target: "task",
-                            "failed to remove instance {} after start failure: {remove_err}",
-                            instance_id.handle
-                        );
-                    }
-                    return Err(wrap_start_error(request.task_name, err));
-                }
+        let startup = async {
+            match self
+                .runtime
+                .runtime_set
+                .prepare_instance(&instance_id)
+                .await
+            {
+                Ok(()) => {}
+                Err(error) if instance_already_running(&error) => {}
+                Err(error) => return Err(wrap_start_error(request.task_name, error)),
             }
+
+            self.apply_runtime_networks(request.task_id, &instance_id, &networks)
+                .await?;
+            self.runtime
+                .runtime_set
+                .start_instance(&instance_id)
+                .await
+                .map_err(|error| wrap_start_error(request.task_name, error))
+        }
+        .await;
+
+        if let Err(error) = startup {
+            self.rollback_instance_launch(&instance_id, "runtime startup stage failed")
+                .await;
+            cleanup_launch_artifacts(request.task_id, &mut resolved, "runtime startup failed")
+                .await;
+            return Err(error);
         }
 
         Ok(instance_id)

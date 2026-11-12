@@ -6,9 +6,10 @@ use chrono::Utc;
 use tracing::warn;
 
 use crate::gpu::gpu_runtime_status;
+use crate::runtime::types::RuntimeSupportContract;
 use crate::workload::model::{
-    WorkloadAdmissionGroupRecord, WorkloadAdmissionState, WorkloadEvent, WorkloadOwner,
-    WorkloadPhase, WorkloadSpec,
+    WorkloadAdmissionGroupRecord, WorkloadAdmissionState, WorkloadEvent, WorkloadPhase,
+    WorkloadSpec,
 };
 
 use super::ReconcileTaskGuard;
@@ -340,12 +341,19 @@ impl WorkloadManager {
     ) -> Result<(), anyhow::Error> {
         for plan in plans.iter_mut() {
             let instance_name = format!("mantissa-{}", plan.id);
-            self.pull_image_for_task(
-                plan.id,
-                &plan.image,
+            let requirements = RuntimeSupportContract::new(
                 plan.execution_platform,
                 plan.isolation_mode,
                 plan.isolation_profile.as_deref(),
+            )
+            .with_features(super::planner::required_runtime_features(
+                plan.pre_stop_command.as_ref(),
+                plan.liveness.as_ref(),
+            ));
+            self.pull_image_for_task(
+                plan.id,
+                &plan.image,
+                &requirements,
                 plan.registry_auth.as_ref(),
             )
             .await?;
@@ -361,6 +369,7 @@ impl WorkloadManager {
                     execution_platform: plan.execution_platform,
                     isolation_mode: plan.isolation_mode,
                     isolation_profile: plan.isolation_profile.as_deref(),
+                    required_features: &requirements.feature_flags,
                     command: &plan.command,
                     tty: plan.tty,
                     cpu_millis: plan.requested_cpu_millis,
@@ -379,17 +388,6 @@ impl WorkloadManager {
                 .await?;
 
             plan.instance_id = Some(instance_id.clone());
-
-            self.ensure_runtime_attachments_or_rollback(
-                plan.id,
-                &plan.name,
-                &instance_id,
-                &plan.networks,
-                plan.owner
-                    .as_ref()
-                    .and_then(WorkloadOwner::as_service_replica),
-            )
-            .await?;
 
             plan.created_at = Utc::now();
         }

@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -300,6 +301,7 @@ pub struct RuntimeCreateRequest {
     pub execution_platform: ExecutionPlatform,
     pub isolation_mode: IsolationMode,
     pub isolation_profile: Option<String>,
+    pub required_features: Vec<String>,
     pub sandbox_policy: Option<RuntimeSandboxPolicy>,
     pub labels: Option<HashMap<String, String>>,
     pub command: Option<Vec<String>>,
@@ -312,6 +314,19 @@ pub struct RuntimeCreateRequest {
     pub resource_limits: ResourceLimits,
     pub dns_servers: Option<Vec<String>>,
     pub gpu_device_ids: Option<Vec<String>>,
+    pub networks: Vec<RuntimeNetworkConfig>,
+}
+
+/// Address and link settings reserved before a backend prepares its network devices.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuntimeNetworkConfig {
+    pub network_id: uuid::Uuid,
+    pub attachment_id: uuid::Uuid,
+    pub host_interface: String,
+    pub address: IpAddr,
+    pub prefix: u8,
+    pub mac: String,
+    pub mtu: u32,
 }
 
 /// Runtime-neutral host port binding passed to OCI-like backends.
@@ -460,7 +475,6 @@ pub struct RuntimeInfo {
     pub state: RuntimeStateInfo,
     pub created: i64,
     pub config: RuntimeConfigInfo,
-    pub attachment_target: Option<RuntimeAttachmentTarget>,
     pub network_endpoints: Vec<RuntimeNetworkEndpoint>,
     pub mounts: Vec<RuntimeMount>,
 }
@@ -523,343 +537,7 @@ impl RuntimeCapabilities {
     }
 }
 
-/// Reserved feature-flag prefix used to encode exact runtime support contracts.
-const RUNTIME_SUPPORT_CONTRACT_FLAG_PREFIX: &str = "runtime_contract:";
-
-/// One exact runtime contract advertised by one backend implementation.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct RuntimeSupportContract {
-    pub execution_platform: ExecutionPlatform,
-    pub isolation_mode: IsolationMode,
-    pub isolation_profile: Option<String>,
-}
-
-impl RuntimeSupportContract {
-    /// Builds one exact runtime contract from the scheduler-visible runtime selectors.
-    pub fn new(
-        execution_platform: ExecutionPlatform,
-        isolation_mode: IsolationMode,
-        isolation_profile: Option<&str>,
-    ) -> Self {
-        Self {
-            execution_platform,
-            isolation_mode,
-            isolation_profile: isolation_profile
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(ToOwned::to_owned),
-        }
-    }
-
-    /// Encodes this contract into the reserved runtime-support feature-flag namespace.
-    pub fn feature_flag(&self) -> String {
-        let isolation_profile = self.isolation_profile.as_deref().unwrap_or("_");
-        format!(
-            "{RUNTIME_SUPPORT_CONTRACT_FLAG_PREFIX}{}:{}:{isolation_profile}",
-            self.execution_platform.as_str(),
-            self.isolation_mode.as_str(),
-        )
-    }
-
-    /// Decodes one reserved runtime-support feature flag into an exact contract.
-    pub fn from_feature_flag(value: &str) -> Option<Self> {
-        let encoded = value.strip_prefix(RUNTIME_SUPPORT_CONTRACT_FLAG_PREFIX)?;
-        let mut parts = encoded.splitn(3, ':');
-        let execution_platform = parts.next()?.parse().ok()?;
-        let isolation_mode = parts.next()?.parse().ok()?;
-        let isolation_profile = match parts.next()? {
-            "_" => None,
-            value => Some(value.to_string()),
-        };
-
-        Some(Self {
-            execution_platform,
-            isolation_mode,
-            isolation_profile,
-        })
-    }
-}
-
-/// Cluster-visible runtime support metadata advertised by one node.
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize, Hash)]
-pub struct RuntimeSupportProfile {
-    #[serde(default = "default_execution_platforms")]
-    pub execution_platforms: Vec<ExecutionPlatform>,
-    #[serde(default = "default_isolation_modes")]
-    pub isolation_modes: Vec<IsolationMode>,
-    #[serde(default)]
-    pub isolation_profiles: Vec<String>,
-    #[serde(default)]
-    pub feature_flags: Vec<String>,
-}
-
-impl Default for RuntimeSupportProfile {
-    /// Builds the current task-era default node profile for legacy or test rows.
-    fn default() -> Self {
-        Self::new(
-            [ExecutionPlatform::Oci],
-            [IsolationMode::Standard],
-            Vec::<String>::new(),
-            RuntimeCapabilities {
-                exec: true,
-                interactive_exec: true,
-                logs: true,
-                attach: true,
-                lifecycle_events: true,
-            }
-            .feature_flags(),
-        )
-    }
-}
-
-impl RuntimeSupportProfile {
-    /// Normalizes one runtime support profile into a deterministic, deduplicated form.
-    pub fn new<I, J, K, L>(
-        execution_platforms: I,
-        isolation_modes: J,
-        isolation_profiles: K,
-        feature_flags: L,
-    ) -> Self
-    where
-        I: IntoIterator<Item = ExecutionPlatform>,
-        J: IntoIterator<Item = IsolationMode>,
-        K: IntoIterator,
-        K::Item: Into<String>,
-        L: IntoIterator,
-        L::Item: Into<String>,
-    {
-        let mut execution_platforms: Vec<ExecutionPlatform> =
-            execution_platforms.into_iter().collect();
-        execution_platforms.sort_unstable();
-        execution_platforms.dedup();
-        if execution_platforms.is_empty() {
-            execution_platforms.push(ExecutionPlatform::Oci);
-        }
-
-        let mut isolation_modes: Vec<IsolationMode> = isolation_modes.into_iter().collect();
-        isolation_modes.sort_unstable();
-        isolation_modes.dedup();
-        if isolation_modes.is_empty() {
-            isolation_modes.push(IsolationMode::Standard);
-        }
-
-        let mut isolation_profiles: Vec<String> = isolation_profiles
-            .into_iter()
-            .map(Into::into)
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
-            .collect();
-        isolation_profiles.sort_unstable();
-        isolation_profiles.dedup();
-
-        let mut feature_flags: Vec<String> = feature_flags
-            .into_iter()
-            .map(Into::into)
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
-            .collect();
-        feature_flags.sort_unstable();
-        feature_flags.dedup();
-
-        Self {
-            execution_platforms,
-            isolation_modes,
-            isolation_profiles,
-            feature_flags,
-        }
-    }
-
-    /// Builds the default profile for one OCI runtime backend from its feature flags.
-    pub fn from_oci_capabilities(capabilities: RuntimeCapabilities) -> Self {
-        Self::new(
-            [ExecutionPlatform::Oci],
-            [IsolationMode::Standard],
-            Vec::<String>::new(),
-            capabilities.feature_flags(),
-        )
-    }
-
-    /// Builds one profile from exact backend contracts while preserving summarized legacy fields.
-    pub fn from_exact_contracts<I, J>(contracts: I, feature_flags: J) -> Self
-    where
-        I: IntoIterator<Item = RuntimeSupportContract>,
-        J: IntoIterator,
-        J::Item: Into<String>,
-    {
-        let mut contracts: Vec<RuntimeSupportContract> = contracts.into_iter().collect();
-        contracts.sort_unstable();
-        contracts.dedup();
-
-        let execution_platforms = contracts.iter().map(|value| value.execution_platform);
-        let isolation_modes = contracts.iter().map(|value| value.isolation_mode);
-        let isolation_profiles = contracts
-            .iter()
-            .filter_map(|value| value.isolation_profile.clone());
-
-        let mut profile = Self::new(
-            execution_platforms,
-            isolation_modes,
-            isolation_profiles,
-            feature_flags,
-        );
-        profile
-            .feature_flags
-            .extend(contracts.into_iter().map(|value| value.feature_flag()));
-        profile.feature_flags.sort_unstable();
-        profile.feature_flags.dedup();
-        profile
-    }
-
-    /// Returns whether this profile carries exact backend contracts.
-    pub fn advertises_exact_contracts(&self) -> bool {
-        self.feature_flags
-            .iter()
-            .any(|value| RuntimeSupportContract::from_feature_flag(value).is_some())
-    }
-
-    /// Returns the feature flags that are not part of the reserved contract namespace.
-    pub fn non_contract_feature_flags(&self) -> Vec<String> {
-        self.feature_flags
-            .iter()
-            .filter(|value| RuntimeSupportContract::from_feature_flag(value).is_none())
-            .cloned()
-            .collect()
-    }
-
-    /// Returns the exact contracts this profile advertises.
-    ///
-    /// Legacy profiles without reserved contract flags are expanded using their
-    /// summarized runtime fields so existing single-backend behavior stays intact.
-    pub fn supported_contracts(&self) -> Vec<RuntimeSupportContract> {
-        let mut contracts = self
-            .feature_flags
-            .iter()
-            .filter_map(|value| RuntimeSupportContract::from_feature_flag(value))
-            .collect::<Vec<_>>();
-
-        if contracts.is_empty() {
-            for execution_platform in &self.execution_platforms {
-                for isolation_mode in &self.isolation_modes {
-                    contracts.push(RuntimeSupportContract::new(
-                        *execution_platform,
-                        *isolation_mode,
-                        None,
-                    ));
-                    for isolation_profile in &self.isolation_profiles {
-                        contracts.push(RuntimeSupportContract::new(
-                            *execution_platform,
-                            *isolation_mode,
-                            Some(isolation_profile),
-                        ));
-                    }
-                }
-            }
-        }
-
-        contracts.sort_unstable();
-        contracts.dedup();
-        contracts
-    }
-
-    /// Returns true when this node advertises support for the requested runtime family.
-    pub fn supports_execution_platform(&self, execution_platform: ExecutionPlatform) -> bool {
-        self.execution_platforms.contains(&execution_platform)
-    }
-
-    /// Returns true when this node advertises the requested isolation mode.
-    pub fn supports_isolation_mode(&self, isolation_mode: IsolationMode) -> bool {
-        self.isolation_modes.contains(&isolation_mode)
-    }
-
-    /// Returns true when this node advertises the requested isolation profile, if any.
-    pub fn supports_isolation_profile(&self, isolation_profile: Option<&str>) -> bool {
-        let Some(isolation_profile) = isolation_profile
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        else {
-            return true;
-        };
-        self.isolation_profiles
-            .iter()
-            .any(|value| value == isolation_profile)
-    }
-
-    /// Returns true when this node advertises every required runtime feature flag.
-    pub fn supports_feature_flags(&self, required_flags: &[String]) -> bool {
-        required_flags
-            .iter()
-            .all(|required| self.feature_flags.iter().any(|value| value == required))
-    }
-
-    /// Returns true when this profile satisfies the requested runtime requirements.
-    pub fn supports_requirements(
-        &self,
-        execution_platform: ExecutionPlatform,
-        isolation_mode: IsolationMode,
-        isolation_profile: Option<&str>,
-        feature_flags: &[String],
-    ) -> bool {
-        if self.advertises_exact_contracts() {
-            let requested =
-                RuntimeSupportContract::new(execution_platform, isolation_mode, isolation_profile);
-            self.supported_contracts().contains(&requested)
-                && self.supports_feature_flags(feature_flags)
-        } else {
-            self.supports_execution_platform(execution_platform)
-                && self.supports_isolation_mode(isolation_mode)
-                && self.supports_isolation_profile(isolation_profile)
-                && self.supports_feature_flags(feature_flags)
-        }
-    }
-
-    /// Selects the more complete runtime profile between two concurrent peer rows.
-    pub fn preferred(left: Option<&Self>, right: Option<&Self>) -> Option<Self> {
-        type PrecedenceKey<'a> = (
-            usize,
-            usize,
-            usize,
-            usize,
-            &'a Vec<ExecutionPlatform>,
-            &'a Vec<IsolationMode>,
-            &'a Vec<String>,
-            &'a Vec<String>,
-        );
-
-        fn precedence_key(value: &RuntimeSupportProfile) -> PrecedenceKey<'_> {
-            (
-                value.execution_platforms.len(),
-                value.isolation_modes.len(),
-                value.isolation_profiles.len(),
-                value.feature_flags.len(),
-                &value.execution_platforms,
-                &value.isolation_modes,
-                &value.isolation_profiles,
-                &value.feature_flags,
-            )
-        }
-
-        match (left, right) {
-            (Some(left), Some(right)) => {
-                if precedence_key(left) >= precedence_key(right) {
-                    Some(left.clone())
-                } else {
-                    Some(right.clone())
-                }
-            }
-            (Some(left), None) => Some(left.clone()),
-            (None, Some(right)) => Some(right.clone()),
-            (None, None) => None,
-        }
-    }
-}
-
-fn default_execution_platforms() -> Vec<ExecutionPlatform> {
-    vec![ExecutionPlatform::Oci]
-}
-
-fn default_isolation_modes() -> Vec<IsolationMode> {
-    vec![IsolationMode::Standard]
-}
+pub use super::support::{RuntimeSupportContract, RuntimeSupportProfile};
 
 /// Runtime lifecycle events used by task reconciliation.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -874,7 +552,28 @@ pub trait RuntimeBackend {
     /// Creates one new runtime instance and returns its backend handle.
     async fn create_instance(&self, request: RuntimeCreateRequest) -> RuntimeResult<RuntimeHandle>;
 
-    /// Starts one existing runtime instance.
+    /// Prepares runtime devices before host attachment provisioning. OCI backends start the
+    /// namespace-owning process here, while VM backends can keep the guest payload stopped.
+    async fn prepare_instance(&self, runtime_id: &str) -> RuntimeResult<()>;
+
+    /// Resolves this network's attachment target even when its workload has not started yet.
+    async fn network_attachment_target(
+        &self,
+        runtime_id: &str,
+        network_id: uuid::Uuid,
+    ) -> RuntimeResult<Option<RuntimeAttachmentTarget>>;
+
+    /// Applies the reserved network settings inside a prepared runtime after host links exist.
+    /// VM backends use this stage to verify guest readiness and configure its interfaces.
+    /// Repeated calls must be safe because attachment repair shares the launch configuration path.
+    async fn configure_instance_networks(
+        &self,
+        runtime_id: &str,
+        networks: &[RuntimeNetworkConfig],
+    ) -> RuntimeResult<()>;
+
+    /// Starts the workload after host attachments and runtime network configuration succeed.
+    /// OCI processes already started during preparation need no further launch operation.
     async fn start_instance(&self, runtime_id: &str) -> RuntimeResult<()>;
 
     /// Stops one existing runtime instance.

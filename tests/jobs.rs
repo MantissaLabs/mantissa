@@ -10,8 +10,8 @@ use common::testkit::{
 use mantissa::runtime::set::RuntimeSet;
 use mantissa::runtime::testing::IN_MEMORY_RUNTIME_BACKEND_KIND;
 use mantissa::runtime::types::{
-    RuntimeBackend, RuntimeCapabilities, RuntimeCreateRequest, RuntimeError, RuntimeEvent,
-    RuntimeInfo, RuntimeListScope,
+    RuntimeAttachmentTarget, RuntimeBackend, RuntimeCapabilities, RuntimeCreateRequest,
+    RuntimeError, RuntimeEvent, RuntimeInfo, RuntimeListScope, RuntimeNetworkConfig, RuntimeResult,
 };
 use mantissa::server::headless::{HeadlessConfig, HeadlessKeys, HeadlessNode, HeadlessTransport};
 use mantissa::task::types::{TaskStateFilter, TaskValue};
@@ -1457,8 +1457,36 @@ impl RuntimeBackend for ControllableExitRuntimeBackend {
         Ok(runtime_id)
     }
 
-    async fn start_instance(&self, runtime_id: &str) -> Result<(), RuntimeError> {
+    /// Prepares this test runtime before the manager provisions workload attachments.
+    async fn prepare_instance(&self, runtime_id: &str) -> Result<(), RuntimeError> {
+        self.inner.prepare_instance(runtime_id).await
+    }
+
+    /// Starts the wrapped workload after its host links and runtime networks are ready.
+    async fn start_instance(&self, runtime_id: &str) -> RuntimeResult<()> {
         self.inner.start_instance(runtime_id).await
+    }
+
+    /// Preserves the wrapped runtime's target for each requested network.
+    async fn network_attachment_target(
+        &self,
+        runtime_id: &str,
+        network_id: Uuid,
+    ) -> RuntimeResult<Option<RuntimeAttachmentTarget>> {
+        self.inner
+            .network_attachment_target(runtime_id, network_id)
+            .await
+    }
+
+    /// Configures the wrapped runtime's networks before its payload starts.
+    async fn configure_instance_networks(
+        &self,
+        runtime_id: &str,
+        networks: &[RuntimeNetworkConfig],
+    ) -> RuntimeResult<()> {
+        self.inner
+            .configure_instance_networks(runtime_id, networks)
+            .await
     }
 
     async fn stop_instance(

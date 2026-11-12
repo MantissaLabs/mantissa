@@ -644,7 +644,7 @@ async fn usage_sample_real_docker_reports_cpu_delta_and_memory() {
 
     let result: Result<(), String> = async {
         manager
-            .start_instance(&container_id)
+            .prepare_instance(&container_id)
             .await
             .map_err(|err| format!("start usage sample test container failed: {err}"))?;
 
@@ -832,7 +832,7 @@ async fn tty_attach_real_docker_emits_prompt_before_input() {
         .await
         .expect("create tty attach test container");
     manager
-        .start_instance(&container_id)
+        .prepare_instance(&container_id)
         .await
         .expect("start tty attach test container");
 
@@ -902,7 +902,7 @@ async fn tty_attach_real_docker_reattach_redraws_prompt_after_disconnect() {
         .await
         .expect("create tty reattach test container");
     manager
-        .start_instance(&container_id)
+        .prepare_instance(&container_id)
         .await
         .expect("start tty reattach test container");
 
@@ -1006,7 +1006,7 @@ async fn tty_attach_rejects_exited_container() {
         .await
         .expect("create stopped tty attach test container");
     manager
-        .start_instance(&container_id)
+        .prepare_instance(&container_id)
         .await
         .expect("start stopped tty attach test container");
 

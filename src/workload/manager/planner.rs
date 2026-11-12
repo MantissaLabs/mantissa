@@ -1257,7 +1257,7 @@ fn gpu_runtime_preflight(snapshot: &SchedulerSnapshot) -> (bool, Option<String>)
 }
 
 /// Derives the runtime feature flags required to execute one workload intent safely.
-fn required_runtime_features(
+pub(super) fn required_runtime_features(
     pre_stop_command: Option<&Vec<String>>,
     liveness: Option<&WorkloadLivenessProbe>,
 ) -> Vec<String> {

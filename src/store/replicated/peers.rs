@@ -24,12 +24,9 @@ impl TableSet for PeerTables {
 
 /// Peer-specific MVReg adapter with a custom root-visible projection.
 ///
-/// Most MVReg-backed domains can use `StoreMvRegAdapterSorted` and only provide
-/// a compaction rank when they want GC to drop older concurrent values. Peers
-/// are different: the durable `PeerValue` contains fields that are intentionally
-/// omitted or version-gated in `PeerRootSnapshot` so older binaries can keep
-/// negotiating stable MST roots. If peer compaction is enabled later, add that
-/// ranking to this adapter instead of replacing it with the generic adapter.
+/// Peer hashes include placement capabilities and membership state while omitting
+/// host platform details. Keep this projection explicit so stored peer rows and
+/// the fields that trigger synchronization can be reviewed together.
 pub struct PeerRegAdapter;
 
 impl RegAdapter for PeerRegAdapter {
@@ -48,17 +45,10 @@ impl RegAdapter for PeerRegAdapter {
 
     /// Projects one peer register into the root-visible snapshot used by the MST.
     fn snapshot_reg(reg: &Self::Reg) -> Self::Snapshot {
-        Self::snapshot_reg_at_version(reg, crate::cluster::SUPPORTED_ROOT_SCHEMA_VERSION)
-    }
-
-    /// Projects one peer register into the requested semantic root snapshot used by the MST.
-    fn snapshot_reg_at_version(reg: &Self::Reg, root_schema_version: u32) -> Self::Snapshot {
         let values = reg
             .entries()
             .iter()
-            .map(|entry| {
-                PeerRootSnapshot::from_value_at_version(entry.value(), root_schema_version)
-            })
+            .map(|entry| PeerRootSnapshot::from(entry.value()))
             .collect::<Vec<_>>();
         MvRegSnapshot::from_unsorted(values)
     }

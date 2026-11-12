@@ -6,10 +6,11 @@ use tracing::warn;
 
 use crate::runtime::registry_auth::RegistryAuth;
 use crate::runtime::types::{
-    RuntimeAttachOptions, RuntimeBackend, RuntimeCapabilities, RuntimeCreateRequest, RuntimeError,
-    RuntimeEvent, RuntimeExecOptions, RuntimeExecResult, RuntimeInfo, RuntimeInstanceRef,
-    RuntimeListScope, RuntimeLogFrame, RuntimeLogsOptions, RuntimeResult, RuntimeSupportContract,
-    RuntimeSupportProfile, RuntimeUsageSample,
+    RuntimeAttachOptions, RuntimeAttachmentTarget, RuntimeBackend, RuntimeCapabilities,
+    RuntimeCreateRequest, RuntimeError, RuntimeEvent, RuntimeExecOptions, RuntimeExecResult,
+    RuntimeInfo, RuntimeInstanceRef, RuntimeListScope, RuntimeLogFrame, RuntimeLogsOptions,
+    RuntimeNetworkConfig, RuntimeResult, RuntimeSupportContract, RuntimeSupportProfile,
+    RuntimeUsageSample,
 };
 use crate::workload::model::{ExecutionPlatform, IsolationMode};
 
@@ -78,20 +79,15 @@ impl RuntimeSet {
 
         let mut capabilities = RuntimeCapabilities::default();
         let mut exact_contracts = Vec::new();
-        let mut feature_flags = Vec::new();
         for entry in &entries {
             capabilities = capabilities.merged(entry.capabilities);
-            exact_contracts.extend(entry.support.supported_contracts());
-            feature_flags.extend(entry.support.non_contract_feature_flags());
+            exact_contracts.extend(entry.support.contracts.iter().cloned());
         }
 
         Ok(Self {
             entries: Arc::new(entries),
             capabilities,
-            advertised_support: RuntimeSupportProfile::from_exact_contracts(
-                exact_contracts,
-                feature_flags,
-            ),
+            advertised_support: RuntimeSupportProfile::from_contracts(exact_contracts),
         })
     }
 
@@ -158,7 +154,51 @@ impl RuntimeSet {
         }
     }
 
-    /// Starts one known runtime instance.
+    /// Prepares the selected backend's devices before the network layer attaches host links.
+    pub async fn prepare_instance(&self, runtime: &RuntimeInstanceRef) -> RuntimeResult<()> {
+        let result = self
+            .backend_for_runtime(runtime)?
+            .prepare_instance(&runtime.handle)
+            .await;
+        if let Err(error) = &result {
+            crate::observability::metrics::record_runtime_failure("prepare", error);
+        }
+        result
+    }
+
+    /// Resolves a target for one network rather than sharing a namespace target across all NICs.
+    pub async fn network_attachment_target(
+        &self,
+        runtime: &RuntimeInstanceRef,
+        network_id: uuid::Uuid,
+    ) -> RuntimeResult<Option<RuntimeAttachmentTarget>> {
+        let result = self
+            .backend_for_runtime(runtime)?
+            .network_attachment_target(&runtime.handle, network_id)
+            .await;
+        if let Err(error) = &result {
+            crate::observability::metrics::record_runtime_failure("network_target", error);
+        }
+        result
+    }
+
+    /// Completes guest or process network configuration before workload startup is committed.
+    pub async fn configure_instance_networks(
+        &self,
+        runtime: &RuntimeInstanceRef,
+        networks: &[RuntimeNetworkConfig],
+    ) -> RuntimeResult<()> {
+        let result = self
+            .backend_for_runtime(runtime)?
+            .configure_instance_networks(&runtime.handle, networks)
+            .await;
+        if let Err(error) = &result {
+            crate::observability::metrics::record_runtime_failure("configure_networks", error);
+        }
+        result
+    }
+
+    /// Starts a prepared workload after its network configuration succeeds.
     pub async fn start_instance(&self, runtime: &RuntimeInstanceRef) -> RuntimeResult<()> {
         match self
             .backend_for_runtime(runtime)?
@@ -329,12 +369,14 @@ impl RuntimeSet {
     pub async fn inspect_named_instance(
         &self,
         name: &str,
-        execution_platform: ExecutionPlatform,
-        isolation_mode: IsolationMode,
-        isolation_profile: Option<&str>,
+        requirements: &RuntimeSupportContract,
     ) -> RuntimeResult<Option<RuntimeDiscoveredInstance>> {
-        let entries =
-            self.matching_backends(execution_platform, isolation_mode, isolation_profile, &[]);
+        let entries = self.matching_backends(
+            requirements.execution_platform,
+            requirements.isolation_mode,
+            requirements.isolation_profile.as_deref(),
+            &requirements.feature_flags,
+        );
         if entries.is_empty() {
             return Ok(None);
         }
@@ -362,9 +404,12 @@ impl RuntimeSet {
         }
 
         if last_error.is_none() {
-            for entry in
-                self.matching_backends(execution_platform, isolation_mode, isolation_profile, &[])
-            {
+            for entry in self.matching_backends(
+                requirements.execution_platform,
+                requirements.isolation_mode,
+                requirements.isolation_profile.as_deref(),
+                &requirements.feature_flags,
+            ) {
                 let listed = entry
                     .backend
                     .list_instances(RuntimeListScope::Workloads)
@@ -449,15 +494,13 @@ impl RuntimeSet {
     pub async fn image_present(
         &self,
         image: &str,
-        execution_platform: ExecutionPlatform,
-        isolation_mode: IsolationMode,
-        isolation_profile: Option<&str>,
+        requirements: &RuntimeSupportContract,
     ) -> RuntimeResult<bool> {
         self.select_backend_for_requirements(
-            execution_platform,
-            isolation_mode,
-            isolation_profile,
-            &[],
+            requirements.execution_platform,
+            requirements.isolation_mode,
+            requirements.isolation_profile.as_deref(),
+            &requirements.feature_flags,
         )?
         .backend
         .image_present(image)
@@ -468,9 +511,7 @@ impl RuntimeSet {
     pub async fn pull_image(
         &self,
         image: &str,
-        execution_platform: ExecutionPlatform,
-        isolation_mode: IsolationMode,
-        isolation_profile: Option<&str>,
+        requirements: &RuntimeSupportContract,
         registry_auth: Option<&RegistryAuth>,
     ) -> RuntimeResult<()> {
         if let Some(auth) = registry_auth {
@@ -478,10 +519,10 @@ impl RuntimeSet {
         }
 
         self.select_backend_for_requirements(
-            execution_platform,
-            isolation_mode,
-            isolation_profile,
-            &[],
+            requirements.execution_platform,
+            requirements.isolation_mode,
+            requirements.isolation_profile.as_deref(),
+            &requirements.feature_flags,
         )?
         .backend
         .pull_image(image, registry_auth)
@@ -513,9 +554,10 @@ impl RuntimeSet {
 
     /// Returns the runtime contracts supported by the currently registered backend set.
     pub fn supported_contracts(&self) -> Vec<RuntimeSupportContract> {
-        self.advertised_support.supported_contracts()
+        self.advertised_support.contracts.clone()
     }
 
+    /// Keeps creation on a backend that satisfies the same features used for image selection.
     fn select_backend_for_request(
         &self,
         request: &RuntimeCreateRequest,
@@ -524,7 +566,7 @@ impl RuntimeSet {
             request.execution_platform,
             request.isolation_mode,
             request.isolation_profile.as_deref(),
-            &[],
+            &request.required_features,
         )
     }
 
@@ -604,13 +646,16 @@ mod tests {
     struct StubRuntimeBackend {
         support: Option<RuntimeSupportProfile>,
         created: tokio::sync::Mutex<Vec<RuntimeCreateRequest>>,
+        pulled: tokio::sync::Mutex<Vec<String>>,
     }
 
     impl StubRuntimeBackend {
+        /// Assigns concrete contracts so routing tests can distinguish backend capabilities.
         fn with_support(support: RuntimeSupportProfile) -> Self {
             Self {
                 support: Some(support),
                 created: tokio::sync::Mutex::new(Vec::new()),
+                pulled: tokio::sync::Mutex::new(Vec::new()),
             }
         }
     }
@@ -622,7 +667,37 @@ mod tests {
             Ok(format!("{}-instance", request.name))
         }
 
+        /// Accepts preparation without creating host devices in backend selection tests.
+        async fn prepare_instance(&self, _runtime_id: &str) -> RuntimeResult<()> {
+            Ok(())
+        }
+
+        /// Accepts final startup after the manager has configured this synthetic runtime.
         async fn start_instance(&self, _runtime_id: &str) -> RuntimeResult<()> {
+            Ok(())
+        }
+
+        /// Supplies the synthetic namespace when a routing test requests an attachment target.
+        async fn network_attachment_target(
+            &self,
+            runtime_id: &str,
+            _network_id: uuid::Uuid,
+        ) -> RuntimeResult<Option<RuntimeAttachmentTarget>> {
+            let info = self.inspect_instance(runtime_id).await?;
+            Ok(info
+                .state
+                .pid
+                .filter(|pid| *pid > 0)
+                .and_then(|pid| i32::try_from(pid).ok())
+                .map(RuntimeAttachmentTarget::NetworkNamespacePid))
+        }
+
+        /// Accepts network settings without changing host devices in backend selection tests.
+        async fn configure_instance_networks(
+            &self,
+            _runtime_id: &str,
+            _networks: &[RuntimeNetworkConfig],
+        ) -> RuntimeResult<()> {
             Ok(())
         }
 
@@ -674,9 +749,10 @@ mod tests {
 
         async fn pull_image(
             &self,
-            _image: &str,
+            image: &str,
             _registry_auth: Option<&RegistryAuth>,
         ) -> RuntimeResult<()> {
+            self.pulled.lock().await.push(image.to_string());
             Ok(())
         }
 
@@ -740,7 +816,7 @@ mod tests {
     }
 
     #[test]
-    fn runtime_set_preserves_legacy_profile_defaults_for_unqualified_requests() {
+    fn runtime_set_advertises_unqualified_backend_contracts() {
         let runtime_set = RuntimeSet::new([(
             "in-memory",
             Arc::new(StubRuntimeBackend::with_support(
@@ -827,5 +903,93 @@ mod tests {
         assert_eq!(docker_runtime.handle, "oci-instance");
         assert_eq!(sandboxed_runtime.backend_kind, "oci-sandboxed");
         assert_eq!(sandboxed_runtime.handle, "sandboxed-instance");
+    }
+
+    /// Placement must not borrow OCI operations to satisfy a MicroVM contract.
+    #[test]
+    fn runtime_set_keeps_features_with_their_execution_contract() {
+        let oci = RuntimeSupportProfile::from_exact_contracts(
+            [RuntimeSupportContract::new(
+                ExecutionPlatform::Oci,
+                IsolationMode::Standard,
+                None,
+            )],
+            ["exec"],
+        );
+        let microvm = RuntimeSupportProfile::from_exact_contracts(
+            [RuntimeSupportContract::new(
+                ExecutionPlatform::MicroVm,
+                IsolationMode::Sandboxed,
+                None,
+            )],
+            ["logs"],
+        );
+        let set = RuntimeSet::new([
+            (
+                "oci",
+                Arc::new(StubRuntimeBackend::with_support(oci)) as SharedRuntimeBackend,
+            ),
+            (
+                "microvm",
+                Arc::new(StubRuntimeBackend::with_support(microvm)) as SharedRuntimeBackend,
+            ),
+        ])
+        .unwrap();
+
+        let support = set.advertised_support();
+
+        assert!(support.supports_requirements(
+            ExecutionPlatform::MicroVm,
+            IsolationMode::Sandboxed,
+            None,
+            &["logs".to_string()]
+        ));
+        assert!(!support.supports_requirements(
+            ExecutionPlatform::MicroVm,
+            IsolationMode::Sandboxed,
+            None,
+            &["exec".to_string()]
+        ));
+    }
+
+    /// Separate implementations of the same selectors cannot combine their partial feature sets.
+    #[tokio::test]
+    async fn runtime_set_uses_one_backend_for_image_pull_and_creation() {
+        let selectors =
+            RuntimeSupportContract::new(ExecutionPlatform::Oci, IsolationMode::Standard, None);
+        let logs = Arc::new(StubRuntimeBackend::with_support(
+            RuntimeSupportProfile::from_exact_contracts([selectors.clone()], ["logs"]),
+        ));
+        let exec = Arc::new(StubRuntimeBackend::with_support(
+            RuntimeSupportProfile::from_exact_contracts([selectors.clone()], ["exec"]),
+        ));
+        let set = RuntimeSet::new([
+            ("logs", logs.clone() as SharedRuntimeBackend),
+            ("exec", exec.clone() as SharedRuntimeBackend),
+        ])
+        .unwrap();
+        let requirements = selectors.with_features(["exec"]);
+
+        assert!(!set.advertised_support().supports_requirements(
+            ExecutionPlatform::Oci,
+            IsolationMode::Standard,
+            None,
+            &["exec".to_string(), "logs".to_string()]
+        ));
+        set.pull_image("image", &requirements, None).await.unwrap();
+        let runtime = set
+            .create_instance(RuntimeCreateRequest {
+                name: "needs-exec".to_string(),
+                required_features: requirements.feature_flags,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(runtime.backend_kind, "exec");
+        assert!(logs.pulled.lock().await.is_empty());
+        assert!(logs.created.lock().await.is_empty());
+        assert_eq!(*exec.pulled.lock().await, ["image"]);
+        assert_eq!(exec.created.lock().await.len(), 1);
     }
 }

@@ -575,18 +575,14 @@ local_test!(root_schema_all_upgraded_peers_serve_latest_projection, {
     );
 });
 
-// Validates a real production peer-domain subfield stays root-neutral in v1 and root-visible in v2.
+// Capability changes must update the current peer root so anti-entropy propagates them.
 local_test!(
-    root_schema_peer_runtime_support_only_affects_v2_projection,
+    root_schema_peer_runtime_support_affects_current_projection,
     {
-        let anchor = new_node_with_root_schema(1, 2).await;
-
-        let anchor_root_v1_before = peers_root_hex_at_version(&anchor, 1)
+        let anchor = new_node_with_root_schema(1, 1).await;
+        let before = peers_root_hex_at_version(&anchor, 1)
             .await
-            .expect("anchor serves v1 roots");
-        let anchor_root_v2_before = peers_root_hex_at_version(&anchor, 2)
-            .await
-            .expect("anchor serves v2 roots");
+            .expect("read peer root");
 
         anchor.node.stop_cluster_background_tasks();
         update_peer_runtime_support(
@@ -596,44 +592,27 @@ local_test!(
                 [ExecutionPlatform::Oci],
                 [IsolationMode::Standard, IsolationMode::Sandboxed],
                 ["default", "oci-default"],
-                [
-                    "exec",
-                    "interactive_exec",
-                    "logs",
-                    "runtime.feature.root-schema-v2",
-                ],
+                ["exec", "logs", "runtime.feature.updated"],
             ),
         )
         .await;
 
-        let updated_support = stored_peer_runtime_support(&anchor, anchor.id())
+        let support = stored_peer_runtime_support(&anchor, anchor.id())
             .expect("updated local runtime support");
-        assert!(
-            updated_support
+        assert!(support.contracts.iter().any(|contract| {
+            contract
                 .feature_flags
                 .iter()
-                .any(|flag| flag == "runtime.feature.root-schema-v2"),
-            "local runtime support update should persist before root comparison"
-        );
+                .any(|flag| flag == "runtime.feature.updated")
+        }));
 
-        let anchor_root_v1_after = peers_root_hex_at_version(&anchor, 1)
+        let after = peers_root_hex_at_version(&anchor, 1)
             .await
-            .expect("anchor serves v1 roots after runtime support update");
-        let anchor_root_v2_after = peers_root_hex_at_version(&anchor, 2)
-            .await
-            .expect("anchor serves v2 roots after runtime support update");
+            .expect("read updated peer root");
 
-        assert_eq!(
-            anchor_root_v1_before, anchor_root_v1_after,
-            "v1 peer roots should ignore runtime-support-only updates"
-        );
         assert_ne!(
-            anchor_root_v2_before, anchor_root_v2_after,
-            "v2 peer roots should include runtime support updates"
-        );
-        assert_ne!(
-            anchor_root_v1_after, anchor_root_v2_after,
-            "v1 and v2 roots should diverge once runtime support becomes root-visible"
+            before, after,
+            "peer roots must include runtime capability changes"
         );
     }
 );

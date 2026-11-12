@@ -22,8 +22,9 @@ pub(crate) use mantissa::node::id::set_node_id;
 pub(crate) use mantissa::runtime::set::RuntimeSet;
 pub(crate) use mantissa::runtime::testing::IN_MEMORY_RUNTIME_BACKEND_KIND;
 pub(crate) use mantissa::runtime::types::{
-    RuntimeBackend, RuntimeCapabilities, RuntimeCreateRequest, RuntimeError, RuntimeEvent,
-    RuntimeInfo, RuntimeListScope, RuntimeUsageSample,
+    RuntimeAttachmentTarget, RuntimeBackend, RuntimeCapabilities, RuntimeCreateRequest,
+    RuntimeError, RuntimeEvent, RuntimeInfo, RuntimeListScope, RuntimeNetworkConfig, RuntimeResult,
+    RuntimeUsageSample,
 };
 pub(crate) use mantissa::scheduler::SlotReservationRequest;
 pub(crate) use mantissa::scheduler::SlotState;
@@ -1421,8 +1422,36 @@ impl RuntimeBackend for SlowCreateRuntimeBackend {
         self.inner.create_instance(request).await
     }
 
-    async fn start_instance(&self, container_id: &str) -> Result<(), RuntimeError> {
-        self.inner.start_instance(container_id).await
+    /// Prepares this test runtime before the manager provisions workload attachments.
+    async fn prepare_instance(&self, container_id: &str) -> Result<(), RuntimeError> {
+        self.inner.prepare_instance(container_id).await
+    }
+
+    /// Starts the wrapped workload after its host links and runtime networks are ready.
+    async fn start_instance(&self, runtime_id: &str) -> RuntimeResult<()> {
+        self.inner.start_instance(runtime_id).await
+    }
+
+    /// Preserves the wrapped runtime's target for each requested network.
+    async fn network_attachment_target(
+        &self,
+        runtime_id: &str,
+        network_id: Uuid,
+    ) -> RuntimeResult<Option<RuntimeAttachmentTarget>> {
+        self.inner
+            .network_attachment_target(runtime_id, network_id)
+            .await
+    }
+
+    /// Configures the wrapped runtime's networks before its payload starts.
+    async fn configure_instance_networks(
+        &self,
+        runtime_id: &str,
+        networks: &[RuntimeNetworkConfig],
+    ) -> RuntimeResult<()> {
+        self.inner
+            .configure_instance_networks(runtime_id, networks)
+            .await
     }
 
     async fn stop_instance(
@@ -1494,6 +1523,33 @@ pub(crate) struct ExitSignalRuntimeBackend {
 
 #[async_trait]
 impl RuntimeBackend for ExitSignalRuntimeBackend {
+    /// Prepares the delegated runtime before the manager provisions host links.
+    async fn prepare_instance(&self, runtime_id: &str) -> RuntimeResult<()> {
+        self.inner.prepare_instance(runtime_id).await
+    }
+
+    /// Preserves the delegated backend's target selection for each network.
+    async fn network_attachment_target(
+        &self,
+        runtime_id: &str,
+        network_id: Uuid,
+    ) -> RuntimeResult<Option<RuntimeAttachmentTarget>> {
+        self.inner
+            .network_attachment_target(runtime_id, network_id)
+            .await
+    }
+
+    /// Applies network configuration through the delegated runtime before workload start.
+    async fn configure_instance_networks(
+        &self,
+        runtime_id: &str,
+        networks: &[RuntimeNetworkConfig],
+    ) -> RuntimeResult<()> {
+        self.inner
+            .configure_instance_networks(runtime_id, networks)
+            .await
+    }
+
     async fn create_instance(&self, request: RuntimeCreateRequest) -> Result<String, RuntimeError> {
         let task_id = request
             .name
@@ -1628,6 +1684,33 @@ impl CreateFailureAfterBaselineRuntimeBackend {
 
 #[async_trait]
 impl RuntimeBackend for CreateFailureAfterBaselineRuntimeBackend {
+    /// Prepares the delegated runtime before the manager provisions host links.
+    async fn prepare_instance(&self, runtime_id: &str) -> RuntimeResult<()> {
+        self.inner.prepare_instance(runtime_id).await
+    }
+
+    /// Preserves the delegated backend's target selection for each network.
+    async fn network_attachment_target(
+        &self,
+        runtime_id: &str,
+        network_id: Uuid,
+    ) -> RuntimeResult<Option<RuntimeAttachmentTarget>> {
+        self.inner
+            .network_attachment_target(runtime_id, network_id)
+            .await
+    }
+
+    /// Applies network configuration through the delegated runtime before workload start.
+    async fn configure_instance_networks(
+        &self,
+        runtime_id: &str,
+        networks: &[RuntimeNetworkConfig],
+    ) -> RuntimeResult<()> {
+        self.inner
+            .configure_instance_networks(runtime_id, networks)
+            .await
+    }
+
     async fn create_instance(&self, request: RuntimeCreateRequest) -> Result<String, RuntimeError> {
         if self.fail_creates.load(Ordering::Relaxed) {
             return Err(RuntimeError::backend(Some(500), "injected create failure"));

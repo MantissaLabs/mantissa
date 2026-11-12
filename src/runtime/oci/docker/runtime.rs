@@ -27,10 +27,11 @@ use tokio::sync::mpsc::{Receiver as MpscReceiver, Sender as MpscSender, Unbounde
 use crate::runtime::registry_auth::RegistryAuth;
 use crate::runtime::types::RuntimeSupportContract;
 use crate::runtime::types::{
-    RestartPolicyType, RuntimeAttachOptions, RuntimeBackend, RuntimeCapabilities,
-    RuntimeCreateRequest, RuntimeError, RuntimeEvent, RuntimeExecOptions, RuntimeExecResult,
-    RuntimeInfo, RuntimeListScope, RuntimeLogFrame, RuntimeLogsOptions, RuntimePortBinding,
-    RuntimeResult, RuntimeSupportProfile, RuntimeUsageSample,
+    RestartPolicyType, RuntimeAttachOptions, RuntimeAttachmentTarget, RuntimeBackend,
+    RuntimeCapabilities, RuntimeCreateRequest, RuntimeError, RuntimeEvent, RuntimeExecOptions,
+    RuntimeExecResult, RuntimeInfo, RuntimeListScope, RuntimeLogFrame, RuntimeLogsOptions,
+    RuntimeNetworkConfig, RuntimePortBinding, RuntimeResult, RuntimeSupportProfile,
+    RuntimeUsageSample,
 };
 use crate::workload::model::{ExecutionPlatform, IsolationMode};
 
@@ -55,6 +56,7 @@ impl RuntimeBackend for DockerRuntimeBackend {
             execution_platform: _execution_platform,
             isolation_mode,
             isolation_profile: _isolation_profile,
+            required_features: _,
             sandbox_policy,
             labels,
             command,
@@ -67,6 +69,7 @@ impl RuntimeBackend for DockerRuntimeBackend {
             resource_limits,
             dns_servers,
             gpu_device_ids,
+            networks: _,
         } = request;
         let sandbox_policy = match isolation_mode {
             IsolationMode::Standard => None,
@@ -195,8 +198,8 @@ impl RuntimeBackend for DockerRuntimeBackend {
         Ok(response.id)
     }
 
-    /// Starts one existing Docker container.
-    async fn start_instance(&self, container_id: &str) -> RuntimeResult<()> {
+    /// Starts the Docker process so the host can configure its network namespace.
+    async fn prepare_instance(&self, container_id: &str) -> RuntimeResult<()> {
         debug!("Starting container: {container_id}");
 
         self.run_unit_runtime_call(
@@ -206,6 +209,35 @@ impl RuntimeBackend for DockerRuntimeBackend {
                 .start_container(container_id, None::<StartContainerOptions>),
         )
         .await
+    }
+
+    /// Completes startup for an OCI process already started to expose its namespace.
+    async fn start_instance(&self, _runtime_id: &str) -> RuntimeResult<()> {
+        Ok(())
+    }
+
+    /// Resolves each requested network through this OCI process's live namespace.
+    async fn network_attachment_target(
+        &self,
+        runtime_id: &str,
+        _network_id: uuid::Uuid,
+    ) -> RuntimeResult<Option<RuntimeAttachmentTarget>> {
+        let info = self.inspect_instance(runtime_id).await?;
+        Ok(info
+            .state
+            .pid
+            .filter(|pid| *pid > 0)
+            .and_then(|pid| i32::try_from(pid).ok())
+            .map(RuntimeAttachmentTarget::NetworkNamespacePid))
+    }
+
+    /// Host namespace provisioning has already applied network settings for this OCI process.
+    async fn configure_instance_networks(
+        &self,
+        _runtime_id: &str,
+        _networks: &[RuntimeNetworkConfig],
+    ) -> RuntimeResult<()> {
+        Ok(())
     }
 
     /// Stops one Docker container.

@@ -10,8 +10,8 @@ use crate::runtime::registry_auth::RegistryAuth;
 use crate::runtime::types::{
     RuntimeAttachmentTarget, RuntimeBackend, RuntimeCapabilities, RuntimeCreateRequest,
     RuntimeError, RuntimeExecOptions, RuntimeExecResult, RuntimeInfo, RuntimeListScope,
-    RuntimeLogFrame, RuntimeLogsOptions, RuntimeResult, RuntimeStateInfo, RuntimeSupportProfile,
-    RuntimeUsageSample,
+    RuntimeLogFrame, RuntimeLogsOptions, RuntimeNetworkConfig, RuntimeResult, RuntimeStateInfo,
+    RuntimeSupportProfile, RuntimeUsageSample,
 };
 use crate::workload::model::ExecutionPlatform;
 
@@ -36,6 +36,7 @@ struct InMemoryRuntimeEntry {
     name: String,
     image: String,
     labels: HashMap<String, String>,
+    prepared: bool,
     running: bool,
 }
 
@@ -100,6 +101,7 @@ impl RuntimeBackend for InMemoryRuntimeBackend {
             name: request.name.clone(),
             image: request.image,
             labels: request.labels.unwrap_or_default(),
+            prepared: false,
             running: false,
         };
 
@@ -108,8 +110,8 @@ impl RuntimeBackend for InMemoryRuntimeBackend {
         Ok(id)
     }
 
-    /// Marks one in-memory runtime as started.
-    async fn start_instance(&self, runtime_id: &str) -> RuntimeResult<()> {
+    /// Prepares synthetic network devices without reporting the workload as running.
+    async fn prepare_instance(&self, runtime_id: &str) -> RuntimeResult<()> {
         let Some(id) = self.resolve_runtime_id(runtime_id).await else {
             return Err(Self::not_found(runtime_id));
         };
@@ -118,7 +120,60 @@ impl RuntimeBackend for InMemoryRuntimeBackend {
         let Some(instance) = instances.get_mut(&id) else {
             return Err(Self::not_found(runtime_id));
         };
+
+        instance.prepared = true;
+        Ok(())
+    }
+
+    /// Publishes synthetic workload execution only after runtime preparation has succeeded.
+    async fn start_instance(&self, runtime_id: &str) -> RuntimeResult<()> {
+        let id = self
+            .resolve_runtime_id(runtime_id)
+            .await
+            .ok_or_else(|| Self::not_found(runtime_id))?;
+        let mut instances = self.instances.lock().await;
+        let instance = instances
+            .get_mut(&id)
+            .ok_or_else(|| Self::not_found(runtime_id))?;
+
+        if !instance.prepared {
+            return Err(RuntimeError::OperationFailed(
+                "runtime instance has not been prepared".to_string(),
+            ));
+        }
+
         instance.running = true;
+        Ok(())
+    }
+
+    /// Supplies one synthetic namespace target for each network of a prepared instance.
+    async fn network_attachment_target(
+        &self,
+        runtime_id: &str,
+        _network_id: uuid::Uuid,
+    ) -> RuntimeResult<Option<RuntimeAttachmentTarget>> {
+        let id = self
+            .resolve_runtime_id(runtime_id)
+            .await
+            .ok_or_else(|| Self::not_found(runtime_id))?;
+        let instances = self.instances.lock().await;
+        let instance = instances
+            .get(&id)
+            .ok_or_else(|| Self::not_found(runtime_id))?;
+        Ok(instance
+            .prepared
+            .then_some(RuntimeAttachmentTarget::NetworkNamespacePid(1000)))
+    }
+
+    /// Accepts the already validated synthetic network configuration without touching the host.
+    async fn configure_instance_networks(
+        &self,
+        runtime_id: &str,
+        _networks: &[RuntimeNetworkConfig],
+    ) -> RuntimeResult<()> {
+        self.resolve_runtime_id(runtime_id)
+            .await
+            .ok_or_else(|| Self::not_found(runtime_id))?;
         Ok(())
     }
 
@@ -137,6 +192,7 @@ impl RuntimeBackend for InMemoryRuntimeBackend {
             return Err(Self::not_found(runtime_id));
         };
         instance.running = false;
+        instance.prepared = false;
         Ok(())
     }
 
@@ -211,6 +267,7 @@ impl RuntimeBackend for InMemoryRuntimeBackend {
         let Some(instance) = instances.get_mut(&id) else {
             return Err(Self::not_found(runtime_id));
         };
+        instance.prepared = true;
         instance.running = true;
         Ok(())
     }
@@ -256,17 +313,17 @@ impl RuntimeBackend for InMemoryRuntimeBackend {
                 state: RuntimeStateInfo {
                     raw_status: Some(if entry.running {
                         "running".to_string()
+                    } else if entry.prepared {
+                        "created".to_string()
                     } else {
                         "exited".to_string()
                     }),
                     running: Some(entry.running),
-                    pid: Some(if entry.running { 1000 } else { 0 }),
+                    pid: Some(if entry.prepared { 1000 } else { 0 }),
                     ..Default::default()
                 },
                 created: 0,
-                attachment_target: entry
-                    .running
-                    .then_some(RuntimeAttachmentTarget::NetworkNamespacePid(1000)),
+
                 ..Default::default()
             });
         }
@@ -297,17 +354,17 @@ impl RuntimeBackend for InMemoryRuntimeBackend {
             state: RuntimeStateInfo {
                 raw_status: Some(if entry.running {
                     "running".to_string()
+                } else if entry.prepared {
+                    "created".to_string()
                 } else {
                     "exited".to_string()
                 }),
                 running: Some(entry.running),
-                pid: Some(if entry.running { 1000 } else { 0 }),
+                pid: Some(if entry.prepared { 1000 } else { 0 }),
                 ..Default::default()
             },
             created: 0,
-            attachment_target: entry
-                .running
-                .then_some(RuntimeAttachmentTarget::NetworkNamespacePid(1000)),
+
             ..Default::default()
         })
     }
@@ -391,6 +448,59 @@ fn current_unix_time_millis() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Preparation must expose attachment targets while payload execution waits for final start.
+    #[tokio::test]
+    async fn prepared_instance_has_network_target_before_payload_starts() {
+        let backend = InMemoryRuntimeBackend::default();
+        let id = backend
+            .create_instance(RuntimeCreateRequest {
+                name: "staged".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let network = uuid::Uuid::new_v4();
+
+        assert!(backend.start_instance(&id).await.is_err());
+        assert_eq!(
+            backend
+                .network_attachment_target(&id, network)
+                .await
+                .unwrap(),
+            None
+        );
+
+        backend.prepare_instance(&id).await.unwrap();
+        backend.configure_instance_networks(&id, &[]).await.unwrap();
+
+        assert_eq!(
+            backend.inspect_instance(&id).await.unwrap().state.running,
+            Some(false)
+        );
+        assert_eq!(
+            backend
+                .network_attachment_target(&id, network)
+                .await
+                .unwrap(),
+            Some(RuntimeAttachmentTarget::NetworkNamespacePid(1000))
+        );
+
+        backend.start_instance(&id).await.unwrap();
+        assert_eq!(
+            backend.inspect_instance(&id).await.unwrap().state.running,
+            Some(true)
+        );
+
+        backend.stop_instance(&id, None).await.unwrap();
+        assert_eq!(
+            backend
+                .network_attachment_target(&id, network)
+                .await
+                .unwrap(),
+            None
+        );
+    }
 
     /// Workload repair must keep stopped owned instances while full inventory retains foreign users.
     #[tokio::test]

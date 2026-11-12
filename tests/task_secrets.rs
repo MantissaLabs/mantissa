@@ -13,7 +13,8 @@ use mantissa::runtime::registry_auth::RegistryAuth;
 use mantissa::runtime::set::RuntimeSet;
 use mantissa::runtime::testing::IN_MEMORY_RUNTIME_BACKEND_KIND;
 use mantissa::runtime::types::{
-    RuntimeBackend, RuntimeCreateRequest, RuntimeError, RuntimeInfo, RuntimeListScope,
+    RuntimeAttachmentTarget, RuntimeBackend, RuntimeCreateRequest, RuntimeError, RuntimeInfo,
+    RuntimeListScope, RuntimeNetworkConfig, RuntimeResult,
 };
 use mantissa::scheduler::Scheduler;
 use mantissa::scheduler::{SlotCapacity, SlotSpec};
@@ -142,7 +143,37 @@ impl RuntimeBackend for RecordingRuntimeBackend {
         Ok(Uuid::new_v4().to_string())
     }
 
-    async fn start_instance(&self, _container_id: &str) -> Result<(), RuntimeError> {
+    /// Prepares this test runtime before the manager provisions workload attachments.
+    async fn prepare_instance(&self, _container_id: &str) -> Result<(), RuntimeError> {
+        Ok(())
+    }
+
+    /// Completes synthetic startup after the manager configures the workload networks.
+    async fn start_instance(&self, _runtime_id: &str) -> RuntimeResult<()> {
+        Ok(())
+    }
+
+    /// Supplies the synthetic namespace used by the attachment provisioner in these tests.
+    async fn network_attachment_target(
+        &self,
+        runtime_id: &str,
+        _network_id: uuid::Uuid,
+    ) -> RuntimeResult<Option<RuntimeAttachmentTarget>> {
+        let info = self.inspect_instance(runtime_id).await?;
+        Ok(info
+            .state
+            .pid
+            .filter(|pid| *pid > 0)
+            .and_then(|pid| i32::try_from(pid).ok())
+            .map(RuntimeAttachmentTarget::NetworkNamespacePid))
+    }
+
+    /// Accepts network configuration without changing host devices in this test backend.
+    async fn configure_instance_networks(
+        &self,
+        _runtime_id: &str,
+        _networks: &[RuntimeNetworkConfig],
+    ) -> RuntimeResult<()> {
         Ok(())
     }
 

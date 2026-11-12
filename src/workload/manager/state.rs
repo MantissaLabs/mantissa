@@ -15,7 +15,9 @@ use uuid::Uuid;
 use crate::gossip::Message;
 use crate::network::types::{NetworkAttachmentState, NetworkAttachmentValue};
 use crate::runtime::set::RuntimeDiscoveredInstance;
-use crate::runtime::types::{RuntimeError, RuntimeInfo, RuntimeInstanceRef, RuntimeListScope};
+use crate::runtime::types::{
+    RuntimeError, RuntimeInfo, RuntimeInstanceRef, RuntimeListScope, RuntimeSupportContract,
+};
 use crate::scheduler::{
     GpuReservationRequest, LeaseReservation, SchedulerError, SlotId, SlotReservationRequest,
     SlotState,
@@ -23,10 +25,10 @@ use crate::scheduler::{
 use crate::services::types::compute_service_id;
 use crate::volumes::VolumeAccessError;
 use crate::workload::model::{
-    ExecutionPlatform, IsolationMode, ServiceGenerationProgressRecord, WorkloadAdmissionGroupPhase,
-    WorkloadAdmissionGroupRecord, WorkloadAdmissionState, WorkloadEvent, WorkloadOwner,
-    WorkloadPhase, WorkloadRemoval, WorkloadSecretReference, WorkloadServiceMetadata, WorkloadSpec,
-    WorkloadStoreValue, WorkloadValue, compute_service_generation_progress_id,
+    ServiceGenerationProgressRecord, WorkloadAdmissionGroupPhase, WorkloadAdmissionGroupRecord,
+    WorkloadAdmissionState, WorkloadEvent, WorkloadOwner, WorkloadPhase, WorkloadRemoval,
+    WorkloadSecretReference, WorkloadServiceMetadata, WorkloadSpec, WorkloadStoreValue,
+    WorkloadValue, compute_service_generation_progress_id,
     parse_workload_timestamp as parse_task_timestamp, select_best_admission_group_record,
     select_best_workload_value, select_removed_task_epoch, workload_event_id,
 };
@@ -1267,9 +1269,7 @@ impl WorkloadManager {
         &self,
         task_id: Uuid,
         image: &str,
-        execution_platform: ExecutionPlatform,
-        isolation_mode: IsolationMode,
-        isolation_profile: Option<&str>,
+        requirements: &RuntimeSupportContract,
         registry_auth: Option<&WorkloadSecretReference>,
     ) -> Result<(), anyhow::Error> {
         // Validate the registry_auth secret before checking the image cache so a cached image
@@ -1279,7 +1279,7 @@ impl WorkloadManager {
         match self
             .runtime
             .runtime_set
-            .image_present(image, execution_platform, isolation_mode, isolation_profile)
+            .image_present(image, requirements)
             .await
         {
             Ok(true) => {
@@ -1330,13 +1330,9 @@ impl WorkloadManager {
 
             match timeout(
                 IMAGE_PULL_TIMEOUT,
-                self.runtime.runtime_set.pull_image(
-                    image,
-                    execution_platform,
-                    isolation_mode,
-                    isolation_profile,
-                    auth.as_ref(),
-                ),
+                self.runtime
+                    .runtime_set
+                    .pull_image(image, requirements, auth.as_ref()),
             )
             .await
             {
@@ -2169,12 +2165,7 @@ impl WorkloadManager {
             None => {
                 let instance_name = format!("mantissa-{id}");
                 match self
-                    .resolve_existing_runtime_instance(
-                        &instance_name,
-                        spec.execution_platform,
-                        spec.isolation_mode,
-                        spec.isolation_profile.as_deref(),
-                    )
+                    .resolve_existing_runtime_instance(&instance_name, &runtime_requirements(spec))
                     .await
                 {
                     Ok(runtime) => runtime,
@@ -2847,12 +2838,7 @@ impl WorkloadManager {
                 let discovered = self
                     .runtime
                     .runtime_set
-                    .inspect_named_instance(
-                        &desired_name,
-                        spec.execution_platform,
-                        spec.isolation_mode,
-                        spec.isolation_profile.as_deref(),
-                    )
+                    .inspect_named_instance(&desired_name, &runtime_requirements(spec))
                     .await?;
                 Ok(discovered
                     .and_then(|instance| resolve_live_runtime_ref(instance.runtime, instance.info)))
@@ -2883,12 +2869,7 @@ impl WorkloadManager {
         match self
             .runtime
             .runtime_set
-            .inspect_named_instance(
-                &desired_name,
-                spec.execution_platform,
-                spec.isolation_mode,
-                spec.isolation_profile.as_deref(),
-            )
+            .inspect_named_instance(&desired_name, &runtime_requirements(spec))
             .await
         {
             Ok(Some(discovered)) => Ok(Some(canonicalize_runtime_ref(
@@ -2957,9 +2938,7 @@ impl WorkloadManager {
             .pull_image_for_task(
                 working.id,
                 &working.image,
-                working.execution_platform,
-                working.isolation_mode,
-                working.isolation_profile.as_deref(),
+                &runtime_requirements(&working),
                 working.registry_auth.as_ref(),
             )
             .await
@@ -3036,6 +3015,7 @@ impl WorkloadManager {
                 execution_platform: working.execution_platform,
                 isolation_mode: working.isolation_mode,
                 isolation_profile: working.isolation_profile.as_deref(),
+                required_features: &runtime_requirements(&working).feature_flags,
                 command: &working.command,
                 tty: working.tty,
                 cpu_millis: working.cpu_millis,
@@ -3067,20 +3047,6 @@ impl WorkloadManager {
         {
             let mut guard = self.local_state.local_instances.lock().await;
             guard.insert(working.id, instance_id.clone());
-        }
-
-        if let Err(err) = self
-            .ensure_runtime_attachments_or_rollback(
-                working.id,
-                &working.name,
-                &instance_id,
-                &working.networks,
-                working.service_owner(),
-            )
-            .await
-        {
-            let err = self.mark_task_failed(working, err).await;
-            return Err(err);
         }
 
         // Stop-path updates may race with launch while create/start/attach is in-flight.
@@ -3200,41 +3166,6 @@ impl WorkloadManager {
         }
     }
 
-    /// Ensures runtime attachments exist for one launched task or rolls back the runtime instance.
-    pub(super) async fn ensure_runtime_attachments_or_rollback(
-        &self,
-        task_id: Uuid,
-        task_name: &str,
-        instance_id: &RuntimeInstanceRef,
-        networks: &[Uuid],
-        service_meta: Option<&WorkloadServiceMetadata>,
-    ) -> Result<(), anyhow::Error> {
-        if let Err(err) = self
-            .ensure_runtime_attachments(task_id, instance_id, networks, service_meta)
-            .await
-        {
-            let err = err.context(format!(
-                "failed to configure runtime network attachments for task {}",
-                task_name
-            ));
-            if let Err(teardown_err) = self
-                .teardown_runtime_attachments(task_id, HashSet::new(), false)
-                .await
-            {
-                warn!(
-                    target: "task",
-                    "failed to cleanup partial attachments for task {}: {teardown_err}",
-                    task_id
-                );
-            }
-            self.rollback_instance_launch(instance_id, "attachment setup failure")
-                .await;
-            return Err(err);
-        }
-
-        Ok(())
-    }
-
     /// Stops and removes a launched runtime instance best-effort when one launch stage must roll back.
     pub(super) async fn rollback_instance_launch(
         &self,
@@ -3285,18 +3216,11 @@ impl WorkloadManager {
     pub(super) async fn resolve_existing_runtime_instance(
         &self,
         instance_name: &str,
-        execution_platform: ExecutionPlatform,
-        isolation_mode: IsolationMode,
-        isolation_profile: Option<&str>,
+        requirements: &RuntimeSupportContract,
     ) -> Result<Option<RuntimeInstanceRef>, RuntimeError> {
         self.runtime
             .runtime_set
-            .inspect_named_instance(
-                instance_name,
-                execution_platform,
-                isolation_mode,
-                isolation_profile,
-            )
+            .inspect_named_instance(instance_name, requirements)
             .await
             .map(|runtime| {
                 runtime.map(|discovered| {
@@ -3320,12 +3244,7 @@ impl WorkloadManager {
             // before declaring the task instance-less.
             let instance_name = format!("mantissa-{}", spec.id);
             match self
-                .resolve_existing_runtime_instance(
-                    &instance_name,
-                    spec.execution_platform,
-                    spec.isolation_mode,
-                    spec.isolation_profile.as_deref(),
-                )
+                .resolve_existing_runtime_instance(&instance_name, &runtime_requirements(&spec))
                 .await
             {
                 Ok(Some(runtime)) => {
@@ -5048,6 +4967,20 @@ fn http_host_literal(ip: IpAddr) -> String {
         IpAddr::V4(ip) => ip.to_string(),
         IpAddr::V6(ip) => format!("[{ip}]"),
     }
+}
+
+/// Uses the same required features for image selection, runtime adoption, and creation
+/// so every stage chooses a backend that can run the workload.
+pub(super) fn runtime_requirements(spec: &WorkloadSpec) -> RuntimeSupportContract {
+    RuntimeSupportContract::new(
+        spec.execution_platform,
+        spec.isolation_mode,
+        spec.isolation_profile.as_deref(),
+    )
+    .with_features(super::planner::required_runtime_features(
+        spec.pre_stop_command.as_ref(),
+        spec.liveness.as_ref(),
+    ))
 }
 
 #[cfg(test)]
