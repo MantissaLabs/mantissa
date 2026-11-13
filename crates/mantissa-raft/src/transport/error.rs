@@ -151,16 +151,9 @@ pub enum TransportError {
 }
 
 impl TransportError {
-    /// Preserves shared connections when a peer rejects an individual request.
+    /// Replaces an unresponsive connection when a local RPC deadline expires.
+    /// Cap'n Proto driver completion handles connection errors separately.
     pub(super) fn requires_reconnect(&self) -> bool {
-        !matches!(
-            self,
-            Self::Rpc(capnp::Error {
-                kind: capnp::ErrorKind::Failed
-                    | capnp::ErrorKind::Overloaded
-                    | capnp::ErrorKind::Unimplemented,
-                ..
-            })
-        )
+        matches!(self, Self::OperationTimeout { .. })
     }
 }

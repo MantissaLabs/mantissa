@@ -8,10 +8,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use capnp_rpc::{RpcSystem, VatNetwork, rpc_capnp, rpc_twoparty_capnp, twoparty};
 use futures::future::BoxFuture;
-use mantissa_net::noise::NoiseKeys;
+use mantissa_net::noise::{
+    NoiseKeys, NoisePeerVerifier, read_framed_len, server_handshake_peer_with_first_frame,
+};
 use mantissa_protocol::health::health;
-use mantissa_protocol::raft::{node_id, raft_application_command, raft_group_id};
+use mantissa_protocol::raft::{
+    node_id, raft, raft_application_command, raft_group_id, raft_transport,
+};
 use mantissa_raft::catalog::{GroupActivation, GroupCatalog, GroupIdAdapter};
 use mantissa_raft::durable_log::{
     EncryptedLog, EncryptedLogSettings, GroupEncryptionKey, GroupKeyProvider, LogLimitSettings,
@@ -38,7 +43,10 @@ use openraft::{
 };
 use parking_lot::RwLock;
 use thiserror::Error;
+use tokio::io::AsyncReadExt;
 use tokio::sync::{Notify, oneshot};
+use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
+use tokio_util::task::AbortOnDropHandle;
 
 const KIB: usize = 1024;
 const GROUP_WAIT: Duration = Duration::from_secs(5);
@@ -615,6 +623,222 @@ async fn call_health(transport: &TestTransport, target: u64) -> Result<u64, Tran
             })
         })
         .await
+}
+
+struct TestPeerVerifier([u8; 32]);
+
+#[async_trait::async_trait(?Send)]
+impl NoisePeerVerifier for TestPeerVerifier {
+    /// Keeps the fault-injection peer restricted to this test's authenticated client.
+    async fn is_allowed(&self, remote_static: &[u8]) -> std::io::Result<bool> {
+        Ok(remote_static == self.0)
+    }
+}
+
+struct TestRpcPeer {
+    application: health::Client,
+}
+
+impl raft_transport::Server for TestRpcPeer {
+    /// Supplies a vote service so the real transport can establish and reuse its connection.
+    async fn get_raft(
+        self: Rc<Self>,
+        _params: raft_transport::GetRaftParams,
+        mut results: raft_transport::GetRaftResults,
+    ) -> Result<(), capnp::Error> {
+        let client: raft::Client = capnp_rpc::new_client(TestVoteService);
+        results.get().set_service(client);
+        Ok(())
+    }
+
+    /// Shares the test health service with Raft on the same authenticated connection.
+    async fn get_application(
+        self: Rc<Self>,
+        _params: raft_transport::GetApplicationParams,
+        mut results: raft_transport::GetApplicationResults,
+    ) -> Result<(), capnp::Error> {
+        results
+            .get()
+            .init_service()
+            .set_as_capability(self.application.client.hook.add_ref());
+        Ok(())
+    }
+}
+
+struct TestVoteService;
+
+impl raft::Server for TestVoteService {
+    /// Echoes a granted vote so recovery proves that the cached Raft client was replaced.
+    async fn request_vote(
+        self: Rc<Self>,
+        params: raft::RequestVoteParams,
+        mut results: raft::RequestVoteResults,
+    ) -> Result<(), capnp::Error> {
+        let vote = params.get()?.get_request()?.get_vote()?;
+        let mut response = results.get().init_response();
+        response.reborrow().set_vote(vote)?;
+        response.set_granted(true);
+        Ok(())
+    }
+}
+
+/// Aborts an established RPC connection over Noise, then serves its replacement.
+async fn verify_terminal_rpc_reconnect(kind: rpc_capnp::exception::Type) {
+    let peers = Arc::new(TestPeers::default());
+    let first_keys = noise_keys(1);
+    let second_keys = noise_keys(2);
+    let first = start_transport(
+        1,
+        Arc::clone(&first_keys),
+        Arc::clone(&peers),
+        protocol_limits(16),
+        TransportLimits::new(TransportLimitSettings {
+            max_connections: 1,
+            ..transport_limits().settings()
+        })
+        .expect("one connection slot should be valid"),
+    );
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("fault-injection peer should bind");
+    peers.insert(RaftPeer {
+        node_id: 2,
+        address: listener.local_addr().expect("peer listener address"),
+        noise_public_key: second_keys.public_bytes(),
+    });
+    let peer = tokio::task::spawn_local(async move {
+        for attempt in 0..2 {
+            let (tcp, _) = listener
+                .accept()
+                .await
+                .expect("peer should accept a connection");
+            let (mut reader, writer) = tcp.into_split();
+            let mut frame = vec![0_u8; u16::MAX as usize];
+            let length = read_framed_len(&mut reader, &mut frame)
+                .await
+                .expect("peer should receive the Noise handshake");
+            let mut stream = server_handshake_peer_with_first_frame(
+                reader,
+                writer,
+                second_keys.as_ref(),
+                &frame[..length],
+                Rc::new(TestPeerVerifier(first_keys.public_bytes())),
+            )
+            .await
+            .expect("peer should authenticate the client");
+            let mut connection_kind = [0_u8; 8];
+            stream
+                .read_exact(&mut connection_kind)
+                .await
+                .expect("RPC stream selection");
+            assert_eq!(&connection_kind, b"MNTRPC01");
+
+            let (reader, writer) = stream.into_split();
+            let mut network = twoparty::VatNetwork::new(
+                futures::io::BufReader::new(reader.compat()),
+                futures::io::BufWriter::new(writer.compat_write()),
+                rpc_twoparty_capnp::Side::Server,
+                capnp::message::ReaderOptions::new(),
+            );
+            // Keep an outgoing handle only while injecting the first connection's abort.
+            let mut abort_connection = (attempt == 0).then(|| {
+                network
+                    .connect(rpc_twoparty_capnp::Side::Client)
+                    .expect("connected client")
+            });
+            let started = Arc::new(Notify::new());
+            let application: health::Client = capnp_rpc::new_client(TestHealth {
+                peer: 1,
+                callers: Arc::new(parking_lot::Mutex::new(Vec::new())),
+                wait_started: (attempt == 0).then(|| Arc::clone(&started)),
+                allow_reply: (attempt == 0).then(|| Arc::new(Notify::new())),
+            });
+            let service: raft_transport::Client =
+                capnp_rpc::new_client(TestRpcPeer { application });
+            let rpc = RpcSystem::new(Box::new(network), Some(service.client));
+            let rpc_task = AbortOnDropHandle::new(tokio::task::spawn_local(rpc));
+
+            if let Some(connection) = abort_connection.as_mut() {
+                started.notified().await;
+                let mut message = connection.new_outgoing_message(32);
+                {
+                    let mut abort = message
+                        .get_body()
+                        .expect("abort message body")
+                        .init_as::<rpc_capnp::message::Builder<'_>>()
+                        .init_abort();
+                    abort.set_type(kind);
+                    abort.set_reason("test connection aborted");
+                }
+                message
+                    .send()
+                    .0
+                    .await
+                    .expect("peer should send the RPC abort");
+                drop(abort_connection);
+            } else {
+                rpc_task
+                    .await
+                    .expect("peer RPC task should finish")
+                    .expect("peer should close");
+            }
+        }
+    });
+
+    let mut client = network_client(first.as_ref(), TestGroupId(24), 1, 2).await;
+    let request = VoteRequest::new(Vote::new(1, 1), None);
+    assert!(
+        client
+            .vote(request.clone(), RPCOption::new(RPC_WAIT))
+            .await
+            .expect("initial vote")
+            .vote_granted
+    );
+    assert_eq!(first.metrics().connection_attempts, 1);
+
+    let error = call_health(first.as_ref(), 2)
+        .await
+        .expect_err("the RPC abort must fail the pending call");
+    let expected_kind = match kind {
+        rpc_capnp::exception::Type::Failed => capnp::ErrorKind::Failed,
+        rpc_capnp::exception::Type::Overloaded => capnp::ErrorKind::Overloaded,
+        rpc_capnp::exception::Type::Unimplemented => capnp::ErrorKind::Unimplemented,
+        rpc_capnp::exception::Type::Disconnected => capnp::ErrorKind::Disconnected,
+    };
+    assert!(matches!(error, TransportError::Rpc(error) if error.kind == expected_kind));
+
+    // Driver shutdown can finish after the failed call is delivered. Retry through
+    // the public client until it observes termination and opens a fresh connection.
+    let response = tokio::time::timeout(GROUP_WAIT, async {
+        loop {
+            if let Ok(response) = client.vote(request.clone(), RPCOption::new(RPC_WAIT)).await {
+                break response;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("Raft must reconnect after the RPC abort");
+    assert!(response.vote_granted);
+    assert_eq!(
+        call_health(first.as_ref(), 2)
+            .await
+            .expect("application RPC must recover"),
+        1
+    );
+    assert_eq!(first.metrics().connection_attempts, 2);
+    assert_eq!(first.metrics().active_connections, 1);
+    assert_eq!(first.metrics().peak_connections, 1);
+
+    first
+        .shutdown()
+        .await
+        .expect("client transport should stop");
+    assert_eq!(first.metrics().active_connections, 0);
+    tokio::time::timeout(RPC_WAIT, peer)
+        .await
+        .expect("peer should stop")
+        .expect("peer task should finish");
 }
 
 /// Creates one direct client without starting an OpenRaft node.
@@ -1724,6 +1948,23 @@ async fn slow_application_stream_does_not_delay_control_calls() {
         .expect("second transport should stop");
 }
 
+/// Every terminal RPC exception must release cached clients and allow a fresh connection.
+#[tokio::test]
+async fn terminal_rpc_errors_reconnect_shared_peer_connection() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            for kind in [
+                rpc_capnp::exception::Type::Failed,
+                rpc_capnp::exception::Type::Overloaded,
+                rpc_capnp::exception::Type::Unimplemented,
+                rpc_capnp::exception::Type::Disconnected,
+            ] {
+                verify_terminal_rpc_reconnect(kind).await;
+            }
+        })
+        .await;
+}
+
 /// Rejecting an idle Raft group must leave application calls on its shared connection alive.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rejected_raft_call_preserves_pending_application_call() {
@@ -1889,8 +2130,9 @@ async fn application_call_timeout_is_bounded() {
         .expect("second transport should stop");
 }
 
+/// A stopped peer must report a bounded failure and become reachable again after restart.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn application_call_reports_peer_disconnect() {
+async fn application_call_recovers_after_peer_restart() {
     let peers = Arc::new(TestPeers::default());
     let first_keys = noise_keys(1);
     let second_keys = noise_keys(2);
@@ -1927,7 +2169,39 @@ async fn application_call_reports_peer_disconnect() {
     assert!(result.is_err(), "a stopped peer cannot answer a data call");
     wait_for_no_active_calls(first.as_ref()).await;
 
+    let application: Arc<dyn AuthenticatedApplication<u64>> = Arc::new(TestHealthFactory {
+        callers: Arc::new(parking_lot::Mutex::new(Vec::new())),
+        wait_started: None,
+        allow_reply: None,
+    });
+    let restarted = start_transport_with_application(
+        2,
+        Arc::clone(&second_keys),
+        Arc::clone(&peers),
+        protocol_limits(16),
+        transport_limits(),
+        Some(application),
+    );
+    add_peer(peers.as_ref(), 2, second_keys.as_ref(), restarted.as_ref());
+
+    let response = tokio::time::timeout(GROUP_WAIT, async {
+        loop {
+            if let Ok(response) = call_health(first.as_ref(), 2).await {
+                break response;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the restarted peer must become reachable again");
+    assert_eq!(response, 1);
+    assert_eq!(first.metrics().active_connections, 1);
+
     first.shutdown().await.expect("first transport should stop");
+    restarted
+        .shutdown()
+        .await
+        .expect("restarted peer should stop");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

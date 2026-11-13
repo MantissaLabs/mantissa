@@ -65,7 +65,7 @@ where
 
 struct ClientConnection {
     clients: PeerClients,
-    _rpc_task: AbortOnDropHandle<()>,
+    rpc_task: AbortOnDropHandle<()>,
     _permit: OwnedSemaphorePermit,
     _metrics: ConnectionMetricGuard,
 }
@@ -402,12 +402,16 @@ where
         connection.failed_attempts = 0;
         return Err(TransportError::WrongPeer);
     }
-    if let Some(clients) = connection
-        .client
-        .as_ref()
-        .map(|connection| connection.clients.clone())
-    {
-        return Ok(clients);
+    if let Some(client) = &connection.client {
+        if !client.rpc_task.is_finished() {
+            return Ok(client.clients.clone());
+        }
+
+        // An RPC exception can reject one request or terminate the connection.
+        // Reuse clients only while Cap'n Proto's connection driver is still running.
+        connection.client = None;
+        connection.last_failed_attempt = Some(Instant::now());
+        connection.failed_attempts = connection.failed_attempts.saturating_add(1);
     }
     if let Some(last_failed_attempt) = connection.last_failed_attempt {
         // Waiting here keeps OpenRaft's retry task asleep instead of returning another immediate
@@ -531,7 +535,7 @@ where
             raft: client,
             transport,
         },
-        _rpc_task: rpc_task,
+        rpc_task,
         _permit: permit,
         _metrics: ConnectionMetricGuard::new(Arc::clone(&context.shared.metrics)),
     })
