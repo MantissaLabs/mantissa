@@ -2028,8 +2028,38 @@ async fn rejected_raft_call_preserves_pending_application_call() {
         .expect("second transport should stop");
 }
 
+/// Abandoned callers retain capacity until their RPC finishes, preserving write queue bounds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cancelled_application_call_releases_its_transport_slot() {
+async fn cancelled_application_call_retains_capacity_until_completion() {
+    verify_cancelled_application_call_retains_capacity(
+        TransportLimits::new(TransportLimitSettings {
+            max_calls_per_peer: 2,
+            reserved_vote_and_heartbeat_calls_per_peer: 1,
+            queue_timeout: Duration::from_millis(100),
+            ..transport_limits().settings()
+        })
+        .expect("one application call slot should be valid"),
+    )
+    .await;
+}
+
+/// Byte capacity must remain reserved even if another application call slot is available.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_application_call_retains_bytes_until_completion() {
+    verify_cancelled_application_call_retains_capacity(
+        TransportLimits::new(TransportLimitSettings {
+            max_queued_bytes: 64,
+            reserved_vote_and_heartbeat_queue_bytes: 16,
+            queue_timeout: Duration::from_millis(100),
+            ..transport_limits().settings()
+        })
+        .expect("one application's byte reservation should fit"),
+    )
+    .await;
+}
+
+/// Blocks one application RPC so abandoning its caller cannot permit more uncounted work.
+async fn verify_cancelled_application_call_retains_capacity(limits: TransportLimits) {
     let peers = Arc::new(TestPeers::default());
     let first_keys = noise_keys(1);
     let second_keys = noise_keys(2);
@@ -2040,7 +2070,7 @@ async fn cancelled_application_call_releases_its_transport_slot() {
         Arc::clone(&first_keys),
         Arc::clone(&peers),
         protocol_limits(16),
-        transport_limits(),
+        limits,
     );
     let application: Arc<dyn AuthenticatedApplication<u64>> = Arc::new(TestHealthFactory {
         callers: Arc::new(parking_lot::Mutex::new(Vec::new())),
@@ -2067,8 +2097,14 @@ async fn cancelled_application_call_releases_its_transport_slot() {
         .expect("application call should reach the remote service");
     caller.abort();
     let _ = caller.await;
-    wait_for_no_active_calls(first.as_ref()).await;
+    let result = call_health(first.as_ref(), 2).await;
+    assert!(
+        matches!(result, Err(TransportError::CapacityTimeout { .. })),
+        "unfinished RPC work must retain its reserved capacity"
+    );
     allow_reply.notify_waiters();
+    wait_for_no_active_calls(first.as_ref()).await;
+    assert_eq!(first.metrics().connection_attempts, 1);
 
     first.shutdown().await.expect("first transport should stop");
     second

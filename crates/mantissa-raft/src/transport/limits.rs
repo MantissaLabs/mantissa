@@ -11,7 +11,7 @@ pub struct TransportLimitSettings {
     /// Largest number of queued calls in each priority queue.
     pub max_queued_calls: usize,
 
-    /// Largest combined byte size of calls waiting to be sent.
+    /// Largest combined byte size of queued and running outgoing calls.
     pub max_queued_bytes: usize,
 
     /// Queue bytes kept available for votes and heartbeats.
@@ -32,7 +32,7 @@ pub struct TransportLimitSettings {
     /// Time allowed to finish a Noise handshake.
     pub handshake_timeout: Duration,
 
-    /// Time allowed for one Raft RPC call.
+    /// Time allowed for connection setup and one outgoing RPC after dequeueing.
     pub call_timeout: Duration,
 
     /// Time allowed to wait for queue space or a per-peer work slot.
@@ -124,7 +124,7 @@ impl TransportLimits {
         self.settings.max_queued_calls
     }
 
-    /// Returns the combined queued-byte limit.
+    /// Returns the combined byte limit for queued and running outgoing calls.
     #[must_use]
     pub const fn max_queued_bytes(self) -> usize {
         self.settings.max_queued_bytes

@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::net::{SocketAddr, TcpListener as StandardTcpListener};
+use std::rc::Rc;
 use std::sync::{Arc, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -30,9 +31,11 @@ use crate::{ApplicationSnapshot, RaftApplication, TypeConfig};
 use super::metrics::MetricState;
 use super::{TransportError, TransportLimits, TransportMetrics};
 
+mod connection;
 mod server;
 mod worker;
 
+use connection::RpcConnection;
 use server::OpenRaftHandler;
 use worker::run_transport_thread;
 
@@ -1092,18 +1095,12 @@ where
 }
 
 trait QueuedApplicationCall: Send {
-    /// Returns whether the caller stopped waiting before this call started.
-    fn is_cancelled(&self) -> bool;
-
-    /// Runs the typed call on the transport thread and reports whether the connection is usable.
+    /// Shares the Raft request lifetime rules so cancellation cannot leave uncounted writes.
     fn run(
         self: Box<Self>,
-        transport: raft_transport::Client,
+        connection: LocalBoxFuture<'static, Result<Rc<RpcConnection>, TransportError>>,
         timeout: std::time::Duration,
-    ) -> LocalBoxFuture<'static, bool>;
-
-    /// Returns a connection failure without starting the typed call.
-    fn fail(self: Box<Self>, error: TransportError);
+    ) -> LocalBoxFuture<'static, ()>;
 }
 
 struct TypedApplicationCall<T, F> {
@@ -1118,45 +1115,27 @@ where
         + Send
         + 'static,
 {
-    /// Avoids opening a peer connection for a caller that already went away.
-    fn is_cancelled(&self) -> bool {
-        self.response.is_closed()
-    }
-
-    /// Applies the configured call deadline without moving Cap'n Proto clients across threads.
+    /// Uses the connection's deadline while retaining worker capacity after caller cancellation.
     fn run(
         self: Box<Self>,
-        transport: raft_transport::Client,
+        connection: LocalBoxFuture<'static, Result<Rc<RpcConnection>, TransportError>>,
         timeout: std::time::Duration,
-    ) -> LocalBoxFuture<'static, bool> {
+    ) -> LocalBoxFuture<'static, ()> {
         Box::pin(async move {
-            let Self { call, mut response } = *self;
-            let request = call(transport);
-            tokio::pin!(request);
-            let result = tokio::select! {
-                _ = response.closed() => return true,
-                result = tokio::time::timeout(timeout, request.as_mut()) => {
-                    result
-                        .map_err(|_| TransportError::OperationTimeout {
-                            operation: "application RPC",
-                            timeout,
-                        })
-                        .and_then(|result| result.map_err(TransportError::Rpc))
-                }
-            };
-            let connection_usable = result
-                .as_ref()
-                .err()
-                .is_none_or(|error| !error.requires_reconnect());
-            let _ = response.send(result);
-            connection_usable
+            let Self { call, response } = *self;
+            worker::run_call(
+                response,
+                connection,
+                timeout,
+                "application RPC",
+                |connection| async move {
+                    call(connection.clients()?.transport)
+                        .await
+                        .map_err(TransportError::Rpc)
+                },
+            )
+            .await;
         })
-    }
-
-    /// Completes the caller when the shared connection cannot be opened.
-    fn fail(self: Box<Self>, error: TransportError) {
-        let Self { response, .. } = *self;
-        let _ = response.send(Err(error));
     }
 }
 
@@ -1208,7 +1187,7 @@ struct QueueByteLimits {
 }
 
 impl QueueByteLimits {
-    /// Creates the total and data-only queue byte counters.
+    /// Creates byte budgets retained until queued or running RPC work finishes.
     fn new(limits: TransportLimits) -> Self {
         let maximum = limits.max_queued_bytes();
         let reserved = limits.reserved_vote_and_heartbeat_queue_bytes();

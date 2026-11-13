@@ -149,11 +149,3 @@ pub enum TransportError {
     #[error("Raft request size cannot fit the queued-byte counter")]
     RequestSizeOverflow,
 }
-
-impl TransportError {
-    /// Replaces an unresponsive connection when a local RPC deadline expires.
-    /// Cap'n Proto driver completion handles connection errors separately.
-    pub(super) fn requires_reconnect(&self) -> bool {
-        matches!(self, Self::OperationTimeout { .. })
-    }
-}
