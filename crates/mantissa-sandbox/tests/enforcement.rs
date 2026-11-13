@@ -290,6 +290,8 @@ async fn docker_enforces_policy_after_backend_restart() {
         };
         let id = backend.create_instance(request).await.unwrap();
         fixture.containers.push(id.clone());
+
+        backend.prepare_instance(&id).await.unwrap();
         backend.start_instance(&id).await.unwrap();
 
         let (tx, mut rx) = tokio::sync::mpsc::channel(16);
