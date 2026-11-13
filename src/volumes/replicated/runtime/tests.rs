@@ -2,16 +2,17 @@
 
 use super::{
     ReplicaCapacityStatus, SavedAttachmentMountAction, WriterReplicaRecoveryRequired,
-    all_copies_serve_capacity, raft_group_idle_timeout, replacement_capacity_can_converge,
-    replacement_voter_hint_is_valid, saved_attachment_mount_action, stale_replacement_learners,
+    all_copies_serve_capacity, mounted_writer_is_authorized, raft_group_idle_timeout,
+    replacement_capacity_can_converge, replacement_voter_hint_is_valid,
+    saved_attachment_mount_action, stale_replacement_learners,
     validate_replacement_rollback_voters, validate_replacement_target_reset,
     writer_fence_install_generation, writer_path_failure_requires_recovery,
 };
 use mantissa_volume::catalog::SavedMountState;
 use mantissa_volume::control_state::{
-    BeginReplicaReplacement, BeginVolumeRecovery, ExpectedVolumeRevision, InitializeVolume,
-    RecoveryGrant, ReplacementGrant, RevokeVolumeRecovery, VolumeCommand, VolumeControlState,
-    WriterGrant,
+    AdoptReplicaReplacement, BeginReplicaReplacement, BeginVolumeRecovery, ExpectedVolumeRevision,
+    FenceVolumeWriter, GrantVolumeWriter, InitializeVolume, RecoveryGrant, ReplacementGrant,
+    RevokeVolumeRecovery, VolumeCommand, VolumeControlState, WriterGrant,
 };
 use mantissa_volume::{
     DriverSessionId, FenceEpoch, RecoveryId, ReplacementId, VolumeBlockSizes, VolumeCapacity,
@@ -192,6 +193,132 @@ fn mount_retry_preserves_exact_writer_handoff() {
         ),
         SavedAttachmentMountAction::WaitForFenceHandoff
     );
+}
+
+/// Replacement adoption must not restart a paused consumer before its driver catches up.
+/// The same mount must stop being available if Raft revokes that writer session.
+#[test]
+fn mounted_writer_stays_available_during_replacement_fence_handoff() {
+    let descriptor = VolumeDescriptor::new(
+        VolumeId::new(Uuid::from_u128(10)).expect("test volume ID"),
+        VolumeGeneration::new(1).expect("test volume generation"),
+        64 << 20,
+        VolumeBlockSizes::supported(),
+    )
+    .expect("test volume descriptor");
+    let generation = descriptor.generation();
+    let initial = apply(
+        &VolumeControlState::default(),
+        VolumeCommand::Initialize(InitializeVolume {
+            descriptor,
+            initial_copies: [volume_node(1), volume_node(2), volume_node(3)]
+                .into_iter()
+                .collect(),
+        }),
+    );
+    let writer = WriterGrant {
+        node_id: volume_node(1),
+        session_id: DriverSessionId::new(Uuid::from_u128(20)).expect("test writer session"),
+    };
+    let attached = apply(
+        &initial,
+        VolumeCommand::GrantWriter(GrantVolumeWriter {
+            expected: ExpectedVolumeRevision {
+                generation,
+                revision: initial.revision(),
+            },
+            writer,
+        }),
+    );
+    let saved_fence = attached.data().expect("attached data").fence;
+    let replacement_id = ReplacementId::new(Uuid::from_u128(30)).expect("test replacement ID");
+    let replacing = apply(
+        &attached,
+        VolumeCommand::BeginReplacement(BeginReplicaReplacement {
+            expected: ExpectedVolumeRevision {
+                generation,
+                revision: attached.revision(),
+            },
+            replacement: ReplacementGrant {
+                id: replacement_id,
+                coordinator_node_id: writer.node_id,
+                source_node_id: writer.node_id,
+                old_node_id: Some(volume_node(3)),
+                new_node_id: volume_node(4),
+            },
+        }),
+    );
+    let adopted = apply(
+        &replacing,
+        VolumeCommand::AdoptReplacement(AdoptReplicaReplacement {
+            expected: ExpectedVolumeRevision {
+                generation,
+                revision: replacing.revision(),
+            },
+            replacement_id,
+            new_copies: [volume_node(1), volume_node(2), volume_node(4)]
+                .into_iter()
+                .collect(),
+            expected_writer: Some(writer),
+        }),
+    );
+
+    assert!(mounted_writer_is_authorized(
+        &adopted,
+        writer.node_id,
+        writer.session_id,
+        saved_fence,
+        true,
+    ));
+    assert!(!mounted_writer_is_authorized(
+        &adopted,
+        writer.node_id,
+        writer.session_id,
+        saved_fence,
+        false,
+    ));
+
+    let adopted_fence = adopted.data().expect("adopted data").fence;
+    assert!(mounted_writer_is_authorized(
+        &adopted,
+        writer.node_id,
+        writer.session_id,
+        adopted_fence,
+        false,
+    ));
+    assert!(!mounted_writer_is_authorized(
+        &adopted,
+        writer.node_id,
+        writer.session_id,
+        FenceEpoch::new(adopted_fence.get() + 1).expect("future fence"),
+        true,
+    ));
+    assert!(!mounted_writer_is_authorized(
+        &adopted,
+        writer.node_id,
+        DriverSessionId::new(Uuid::from_u128(21)).expect("another writer session"),
+        saved_fence,
+        true,
+    ));
+
+    let revoked = apply(
+        &adopted,
+        VolumeCommand::FenceWriter(FenceVolumeWriter {
+            expected: ExpectedVolumeRevision {
+                generation,
+                revision: adopted.revision(),
+            },
+            writer,
+        }),
+    );
+
+    assert!(!mounted_writer_is_authorized(
+        &revoked,
+        writer.node_id,
+        writer.session_id,
+        adopted_fence,
+        true,
+    ));
 }
 
 /// Local ownership and transport failures do not invent recovery grant.

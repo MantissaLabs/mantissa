@@ -293,6 +293,10 @@ pub(crate) const REPLICATED_VOLUME_TEST_NODE_COUNT: usize = 5;
 pub(crate) const TEST_REPLICA_FAILURE_GRACE_MS: u64 = 15_000;
 pub(crate) const TEST_REPLICA_FAILURE_GRACE: Duration =
     Duration::from_millis(TEST_REPLICA_FAILURE_GRACE_MS);
+
+/// Shares the storage shutdown budget with the fixture's outer node deadline.
+const TEST_REPLICA_SHUTDOWN_TIMEOUT_MS: u64 = 60_000;
+
 /// Covers controller retries, Raft wake and election, proposal, and local application after grace.
 const TEST_REPLICA_RECOVERY_CONVERGENCE_AFTER_GRACE: Duration = Duration::from_secs(30);
 
@@ -750,7 +754,7 @@ pub(crate) fn replicated_volume_test_config_with_driver_limits(
         listen_address: storage_address.clone(),
         advertise_address: storage_address,
         startup_timeout_ms: 30_000,
-        shutdown_timeout_ms: 60_000,
+        shutdown_timeout_ms: TEST_REPLICA_SHUTDOWN_TIMEOUT_MS,
         operation_timeout_ms: 60_000,
         max_saved_replicas: 100,
         heartbeat_interval_ms: 100,
@@ -1068,50 +1072,51 @@ fn replicated_volume_test_storage_address_diagnostics(
         .join("; ")
 }
 
-/// Shuts down every storage node and reports the first cleanup error.
+/// Shuts down every fixture node and reports the first error after attempting all nodes.
 pub(crate) async fn shutdown_replicated_volume_test_cluster(
     mut cluster: Vec<TestNode>,
 ) -> anyhow::Result<()> {
-    const NODE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
-
     let mut first_error = None;
     while let Some(node) = cluster.pop() {
-        let node_id = node.id();
-        let result = tokio::time::timeout(NODE_SHUTDOWN_TIMEOUT, node.node.shutdown()).await;
-        let result = match result {
-            Ok(result) => result.map_err(anyhow::Error::from),
-            Err(_) => Err(anyhow::anyhow!(
-                "replicated-volume test node {node_id} shutdown exceeded {NODE_SHUTDOWN_TIMEOUT:?}"
-            )),
-        };
-        if let Err(error) = result {
-            eprintln!("failed to shut down replicated-volume test node: {error}");
+        if let Err(error) = shutdown_owned_replicated_volume_test_node(node).await {
+            eprintln!("failed to shut down replicated-volume test node: {error:#}");
             if first_error.is_none() {
                 first_error = Some(error);
             }
         }
     }
+
     match first_error {
         Some(error) => Err(error),
         None => Ok(()),
     }
 }
 
-/// Stops one complete test node within the caller's shutdown deadline.
+/// Allows the runtime to finish its shutdown attempt before enforcing a fixture deadline.
+async fn shutdown_owned_replicated_volume_test_node(node: TestNode) -> anyhow::Result<()> {
+    let node_id = node.id();
+    // Leave time for the runtime's deadline error to reach the test before cancelling it.
+    let timeout = Duration::from_millis(TEST_REPLICA_SHUTDOWN_TIMEOUT_MS) + Duration::from_secs(5);
+
+    tokio::time::timeout(timeout, node.node.shutdown())
+        .await
+        .with_context(|| {
+            format!("replicated-volume test node {node_id} shutdown exceeded {timeout:?}")
+        })?
+        .with_context(|| format!("shut down replicated-volume test node {node_id}"))
+}
+
+/// Stops one fixture node with the runtime budget and releases its cached peer services.
 pub(crate) async fn shutdown_replicated_volume_test_node(
     cluster: &mut Vec<TestNode>,
     node_id: Uuid,
-    timeout: Duration,
 ) -> anyhow::Result<()> {
     let index = cluster
         .iter()
         .position(|node| node.id() == node_id)
         .context("test cluster does not contain the requested node")?;
     let node = cluster.remove(index);
-    tokio::time::timeout(timeout, node.node.shutdown())
-        .await
-        .context("replicated-volume test node shutdown timed out")?
-        .context("shut down replicated-volume test node")?;
+    shutdown_owned_replicated_volume_test_node(node).await?;
 
     // In-process Cap'n Proto sessions own the stopped node's service objects. A real process
     // exit drops those objects with the process, so mirror that boundary before reopening the
@@ -1165,7 +1170,7 @@ pub(crate) async fn restart_replicated_volume_test_view(
     expected_view: mantissa::cluster::ClusterViewId,
 ) -> anyhow::Result<()> {
     for node_id in view_node_ids {
-        shutdown_replicated_volume_test_node(cluster, *node_id, Duration::from_secs(15))
+        shutdown_replicated_volume_test_node(cluster, *node_id)
             .await
             .with_context(|| format!("shut down split-child node {node_id}"))?;
     }
@@ -1274,7 +1279,7 @@ pub(crate) async fn restart_volume_copies_with_delayed_peers(
     replica_node_ids: [Uuid; 3],
 ) -> anyhow::Result<()> {
     for node_id in replica_node_ids {
-        shutdown_replicated_volume_test_node(cluster, node_id, Duration::from_secs(15))
+        shutdown_replicated_volume_test_node(cluster, node_id)
             .await
             .with_context(|| format!("shut down replicated-volume copy {node_id}"))?;
     }
@@ -3252,7 +3257,7 @@ async fn expand_after_missing_copy_restarts(
         .copied()
         .find(|node_id| *node_id != attached_node_id)
         .context("online expansion has no follower to stop")?;
-    shutdown_replicated_volume_test_node(cluster, missing_node_id, Duration::from_secs(10))
+    shutdown_replicated_volume_test_node(cluster, missing_node_id)
         .await
         .context("stop one copy before online expansion")?;
     let client = cluster
@@ -3543,7 +3548,7 @@ pub(crate) async fn run_replicated_volume_public_flow(
         .copied()
         .find(|node_id| *node_id != attached_node_id)
         .context("replicated volume has no follower to restart")?;
-    shutdown_replicated_volume_test_node(cluster, restarted_follower_id, Duration::from_secs(10))
+    shutdown_replicated_volume_test_node(cluster, restarted_follower_id)
         .await
         .context("shut down one volume follower")?;
     wait_for_failed_copy_recovery(
@@ -3643,7 +3648,7 @@ pub(crate) async fn run_replicated_volume_public_flow(
     started_rx
         .await
         .context("volume writer stopped before the replica failure")?;
-    shutdown_replicated_volume_test_node(cluster, failed_node_id, Duration::from_secs(10))
+    shutdown_replicated_volume_test_node(cluster, failed_node_id)
         .await
         .context("shut down one active volume copy")?;
     wait_for_failed_copy_recovery(cluster, volume_id, failed_node_id, &replicas_before_failure)
@@ -3860,7 +3865,7 @@ pub(crate) async fn run_replicated_volume_public_flow(
         anyhow::bail!("attached replicated volume does not have two remote copies");
     }
     for node_id in remote_replicas {
-        shutdown_replicated_volume_test_node(cluster, node_id, Duration::from_secs(10))
+        shutdown_replicated_volume_test_node(cluster, node_id)
             .await
             .context("shut down remote copy before lost-quorum service stop")?;
     }
@@ -3895,8 +3900,7 @@ pub(crate) async fn run_replicated_volume_public_flow(
         expected_node_count,
     )
     .await?;
-    shutdown_replicated_volume_test_node(cluster, attached_node_id, Duration::from_secs(15))
-        .await?;
+    shutdown_replicated_volume_test_node(cluster, attached_node_id).await?;
     Ok(())
 }
 

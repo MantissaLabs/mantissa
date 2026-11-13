@@ -61,8 +61,8 @@ enum BootstrapReplicaFailure {
     FilePreparation,
 }
 
-/// Runs the real storage fixture and removes its private pool mount before
-/// shutting down nodes, including when the recovery assertions fail.
+/// Runs bootstrap repair and always attempts pool cleanup and node shutdown.
+/// Reports every result together so cleanup failures cannot hide a repair error.
 async fn verify_bootstrap_replica_repair(failure: BootstrapReplicaFailure) {
     if !replicated_volume_tests_enabled() {
         return;
@@ -89,9 +89,13 @@ async fn verify_bootstrap_replica_repair(failure: BootstrapReplicaFailure) {
     };
     let shutdown = shutdown_replicated_volume_test_cluster(cluster).await;
 
-    cleanup.expect("remove missing-bootstrap-replica pool limit");
-    shutdown.expect("shut down missing-bootstrap-replica cluster");
-    result.expect("rebuild a voter whose bootstrap replica was never prepared");
+    assert!(
+        result.is_ok() && cleanup.is_ok() && shutdown.is_ok(),
+        "bootstrap replica test failed\n\
+         repair: {result:#?}\n\
+         pool cleanup: {cleanup:#?}\n\
+         node shutdown: {shutdown:#?}"
+    );
 }
 
 /// Restores normal free space after a controlled failure in one private replica pool.
@@ -413,7 +417,7 @@ async fn run_recovery_benchmark(
         .await
         .context("recovery benchmark writer stopped before repair")?;
     let recovery = async {
-        shutdown_replicated_volume_test_node(cluster, failed_node_id, Duration::from_secs(10))
+        shutdown_replicated_volume_test_node(cluster, failed_node_id)
             .await
             .context("stop one replica during the recovery benchmark")?;
         wait_for_failed_copy_recovery(cluster, volume_id, failed_node_id, &previous_copies)
@@ -469,7 +473,7 @@ async fn run_recovery_benchmark(
     let resources = clock.finish(states, rebuild_data_bytes)?;
 
     let restart_started = Instant::now();
-    shutdown_replicated_volume_test_node(cluster, attached_node_id, Duration::from_secs(15))
+    shutdown_replicated_volume_test_node(cluster, attached_node_id)
         .await
         .context("stop the attached node during the recovery benchmark")?;
     restart_replicated_volume_test_node(cluster, states, attached_node_id)

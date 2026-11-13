@@ -1724,6 +1724,69 @@ async fn slow_application_stream_does_not_delay_control_calls() {
         .expect("second transport should stop");
 }
 
+/// Rejecting an idle Raft group must leave application calls on its shared connection alive.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rejected_raft_call_preserves_pending_application_call() {
+    let peers = Arc::new(TestPeers::default());
+    let first_keys = noise_keys(1);
+    let second_keys = noise_keys(2);
+    let wait_started = Arc::new(Notify::new());
+    let allow_reply = Arc::new(Notify::new());
+    let first = start_transport(
+        1,
+        Arc::clone(&first_keys),
+        Arc::clone(&peers),
+        protocol_limits(16),
+        transport_limits(),
+    );
+    let application: Arc<dyn AuthenticatedApplication<u64>> = Arc::new(TestHealthFactory {
+        callers: Arc::new(parking_lot::Mutex::new(Vec::new())),
+        wait_started: Some(Arc::clone(&wait_started)),
+        allow_reply: Some(Arc::clone(&allow_reply)),
+    });
+    let second = start_transport_with_application(
+        2,
+        Arc::clone(&second_keys),
+        Arc::clone(&peers),
+        protocol_limits(16),
+        transport_limits(),
+        Some(application),
+    );
+    add_peer(peers.as_ref(), 1, first_keys.as_ref(), first.as_ref());
+    add_peer(peers.as_ref(), 2, second_keys.as_ref(), second.as_ref());
+
+    let caller = {
+        let first = Arc::clone(&first);
+        tokio::spawn(async move { call_health(first.as_ref(), 2).await })
+    };
+    tokio::time::timeout(RPC_WAIT, wait_started.notified())
+        .await
+        .expect("application call should reach the remote service");
+    let mut client = network_client(first.as_ref(), TestGroupId(24), 1, 2).await;
+    let result = client
+        .vote(
+            VoteRequest::new(Vote::new(1, 1), None),
+            RPCOption::new(RPC_WAIT),
+        )
+        .await;
+    assert!(result.is_err(), "the idle group must reject the vote");
+    allow_reply.notify_one();
+
+    let response = tokio::time::timeout(RPC_WAIT, caller)
+        .await
+        .expect("application reply must survive another call's rejection")
+        .expect("application caller should finish")
+        .expect("application request should succeed");
+    assert_eq!(response, 1);
+    assert_eq!(first.metrics().connection_attempts, 1);
+
+    first.shutdown().await.expect("first transport should stop");
+    second
+        .shutdown()
+        .await
+        .expect("second transport should stop");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancelled_application_call_releases_its_transport_slot() {
     let peers = Arc::new(TestPeers::default());

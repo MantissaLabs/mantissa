@@ -5,8 +5,8 @@ use super::{
     ExpectedVolumeRevision, FenceVolumeWriter, GrantVolumeWriter, LocalAttachmentRecord,
     MappedVolumeLayout, PathBuf, ReplicaKey, ReplicaRecord, ReplicaState, ReplicatedVolumeRuntime,
     Result, SavedAttachmentMountAction, SavedMountState, SavedVolumeMount, Uuid, VolumeCommand,
-    VolumeControlState, WriterGrant, require_command_postcondition, saved_attachment_mount_action,
-    validate_mount_eligibility, validate_saved_writer, volume_filesystem, warn,
+    VolumeControlState, WriterGrant, mounted_writer_is_authorized, require_command_postcondition,
+    saved_attachment_mount_action, validate_mount_eligibility, volume_filesystem, warn,
     writer_path_failure_requires_recovery,
 };
 
@@ -22,7 +22,7 @@ impl ReplicatedVolumeRuntime {
         self.volume_is_mounted_locked(key).await
     }
 
-    /// Checks one mount while its local lifecycle facts cannot be mid-transition.
+    /// Checks the saved mount and driver without interrupting a planned writer fence handoff.
     pub(super) async fn volume_is_mounted_locked(&self, key: ReplicaKey) -> Result<bool> {
         if !self.generation_is_desired(key) {
             return Ok(false);
@@ -44,18 +44,11 @@ impl ReplicatedVolumeRuntime {
         let Some(applied_state) = self.applied_state(key)? else {
             return Ok(false);
         };
-        if validate_saved_writer(
-            &applied_state,
-            self.volume_node_id,
-            saved.session_id(),
-            fence,
-        )
-        .is_err()
-            || !self
-                .gates
-                .read()
-                .get(&key)
-                .is_some_and(|gate| gate.is_enabled())
+        if !self
+            .gates
+            .read()
+            .get(&key)
+            .is_some_and(|gate| gate.is_enabled())
         {
             return Ok(false);
         }
@@ -69,7 +62,16 @@ impl ReplicatedVolumeRuntime {
             session_id: saved.session_id(),
         };
         let driver = driver.lock().await;
-        if driver.attachment() != expected || !driver.is_available() {
+        if driver.attachment() != expected
+            || !driver.is_available()
+            || !mounted_writer_is_authorized(
+                &applied_state,
+                self.volume_node_id,
+                saved.session_id(),
+                fence,
+                driver.is_io_paused(),
+            )
+        {
             return Ok(false);
         }
         let ublk_device_path = driver.ublk_device_path()?.to_path_buf();

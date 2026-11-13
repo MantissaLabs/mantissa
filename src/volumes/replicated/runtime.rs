@@ -658,6 +658,20 @@ fn validate_saved_writer(
     Ok(())
 }
 
+/// Keeps a mounted writer available while its paused driver adopts a newer fence.
+/// A revoked session or a fence moving backwards must still reject the mount.
+fn mounted_writer_is_authorized(
+    state: &VolumeControlState,
+    local_node: VolumeNodeId,
+    session_id: mantissa_volume::DriverSessionId,
+    saved_fence: FenceEpoch,
+    io_paused: bool,
+) -> bool {
+    saved_writer_fence(state, local_node, session_id).is_ok_and(|current_fence| {
+        current_fence == saved_fence || (io_paused && saved_fence < current_fence)
+    })
+}
+
 /// Returns the current fence owned by one exact saved local writer session.
 fn saved_writer_fence(
     state: &VolumeControlState,

@@ -853,13 +853,18 @@ impl HeadlessNode {
     /// model a real daemon exit. The method stops peer loops, drops cached peer
     /// sessions, stops the exported transport, tears down local networking, and
     /// then aborts the long-running runtime actors started during boot.
+    /// Reports the active task cleanup step and last error if its deadline expires.
     pub async fn shutdown(mut self: Box<Self>) -> io::Result<()> {
         self.stop().await?;
+
         let replicated_shutdown_deadline =
             if let Some(storage) = self.lifecycle.replicated_volumes.as_ref() {
                 let deadline = tokio::time::Instant::now() + storage.shutdown_attempt_timeout();
+                let mut shutdown_step = "waiting for accepted workload launches";
+                let mut last_quiescence_error = None;
                 tokio::time::timeout_at(deadline, async {
                     self.controllers.workloads.begin_shutdown().await;
+                    shutdown_step = "stopping tasks that use replicated storage";
                     loop {
                         match self
                             .controllers
@@ -868,16 +873,25 @@ impl HeadlessNode {
                             .await
                         {
                             Ok(_) => break,
-                            Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+                            Err(error) => {
+                                last_quiescence_error = Some(error);
+                                tokio::time::sleep(Duration::from_millis(100)).await;
+                            }
                         }
                     }
                 })
                 .await
                 .map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "headless replicated-volume task shutdown did not become safe",
-                    )
+                    let message = match last_quiescence_error {
+                        Some(error) => format!(
+                            "headless replicated-volume shutdown timed out while {shutdown_step}: \
+                             last task cleanup error: {error:#}"
+                        ),
+                        None => format!(
+                            "headless replicated-volume shutdown timed out while {shutdown_step}"
+                        ),
+                    };
+                    io::Error::new(io::ErrorKind::TimedOut, message)
                 })?;
                 let _ = self
                     .controllers

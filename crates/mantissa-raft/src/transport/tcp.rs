@@ -1144,7 +1144,10 @@ where
                         .and_then(|result| result.map_err(TransportError::Rpc))
                 }
             };
-            let connection_usable = result.is_ok();
+            let connection_usable = result
+                .as_ref()
+                .err()
+                .is_none_or(|error| !error.requires_reconnect());
             let _ = response.send(result);
             connection_usable
         })

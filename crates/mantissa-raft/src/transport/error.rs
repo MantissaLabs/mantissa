@@ -149,3 +149,18 @@ pub enum TransportError {
     #[error("Raft request size cannot fit the queued-byte counter")]
     RequestSizeOverflow,
 }
+
+impl TransportError {
+    /// Preserves shared connections when a peer rejects an individual request.
+    pub(super) fn requires_reconnect(&self) -> bool {
+        !matches!(
+            self,
+            Self::Rpc(capnp::Error {
+                kind: capnp::ErrorKind::Failed
+                    | capnp::ErrorKind::Overloaded
+                    | capnp::ErrorKind::Unimplemented,
+                ..
+            })
+        )
+    }
+}

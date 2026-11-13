@@ -21,8 +21,8 @@ use openraft::raft::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
-use tokio::task::JoinHandle as TokioJoinHandle;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
+use tokio_util::task::AbortOnDropHandle;
 
 use crate::catalog::GroupIdAdapter;
 use crate::protocol::rpc::{
@@ -65,7 +65,7 @@ where
 
 struct ClientConnection {
     clients: PeerClients,
-    rpc_task: TokioJoinHandle<()>,
+    _rpc_task: AbortOnDropHandle<()>,
     _permit: OwnedSemaphorePermit,
     _metrics: ConnectionMetricGuard,
 }
@@ -74,13 +74,6 @@ struct ClientConnection {
 struct PeerClients {
     raft: raft::Client,
     transport: raft_transport::Client,
-}
-
-impl Drop for ClientConnection {
-    /// Stops the local RPC driver before closing its socket and permit.
-    fn drop(&mut self) {
-        self.rpc_task.abort();
-    }
 }
 
 struct ConnectionMetricGuard {
@@ -203,6 +196,7 @@ async fn run_worker<A, GID, G, N, C, D>(
     }
 }
 
+/// Runs queued work while holding its bounded peer permit until completion or cancellation.
 fn start_call<A, GID, G, N, C, D>(
     context: Rc<WorkerContext<A, GID, G, N, C, D>>,
     call: OutboundCall<A, GID>,
@@ -231,8 +225,11 @@ fn start_call<A, GID, G, N, C, D>(
             } => {
                 drop(queue_bytes);
                 let _call_permit = call_permit;
-                let result = send_vote_call(Rc::clone(&context), group_id, target, request).await;
-                let _ = response.send(result);
+                run_raft_call(
+                    response,
+                    send_vote_call(Rc::clone(&context), group_id, target, request),
+                )
+                .await;
             }
             OutboundCall::Append {
                 group_id,
@@ -245,8 +242,11 @@ fn start_call<A, GID, G, N, C, D>(
             } => {
                 drop(queue_bytes);
                 let _call_permit = call_permit;
-                let result = send_append_call(Rc::clone(&context), group_id, target, request).await;
-                let _ = response.send(result);
+                run_raft_call(
+                    response,
+                    send_append_call(Rc::clone(&context), group_id, target, request),
+                )
+                .await;
             }
             OutboundCall::Snapshot {
                 group_id,
@@ -259,9 +259,11 @@ fn start_call<A, GID, G, N, C, D>(
             } => {
                 drop(queue_bytes);
                 let _call_permit = call_permit;
-                let result =
-                    send_snapshot_call(Rc::clone(&context), group_id, target, request).await;
-                let _ = response.send(result);
+                run_raft_call(
+                    response,
+                    send_snapshot_call(Rc::clone(&context), group_id, target, request),
+                )
+                .await;
             }
             OutboundCall::StartElection {
                 group_id,
@@ -273,8 +275,11 @@ fn start_call<A, GID, G, N, C, D>(
             } => {
                 drop(queue_bytes);
                 let _call_permit = call_permit;
-                let result = send_start_election_call(Rc::clone(&context), group_id, target).await;
-                let _ = response.send(result);
+                run_raft_call(
+                    response,
+                    send_start_election_call(Rc::clone(&context), group_id, target),
+                )
+                .await;
             }
             OutboundCall::RequestLeadership {
                 group_id,
@@ -286,9 +291,11 @@ fn start_call<A, GID, G, N, C, D>(
             } => {
                 drop(queue_bytes);
                 let _call_permit = call_permit;
-                let result =
-                    send_request_leadership_call(Rc::clone(&context), group_id, target).await;
-                let _ = response.send(result);
+                run_raft_call(
+                    response,
+                    send_request_leadership_call(Rc::clone(&context), group_id, target),
+                )
+                .await;
             }
             OutboundCall::StartGroup {
                 group_id,
@@ -300,8 +307,11 @@ fn start_call<A, GID, G, N, C, D>(
             } => {
                 drop(queue_bytes);
                 let _call_permit = call_permit;
-                let result = send_start_group_call(Rc::clone(&context), group_id, target).await;
-                let _ = response.send(result);
+                run_raft_call(
+                    response,
+                    send_start_group_call(Rc::clone(&context), group_id, target),
+                )
+                .await;
             }
             OutboundCall::Application {
                 target,
@@ -329,6 +339,22 @@ fn start_call<A, GID, G, N, C, D>(
             }
         }
     }));
+}
+
+/// Releases the request and its peer call permit when the Raft caller stops waiting.
+async fn run_raft_call<T>(
+    mut response: oneshot::Sender<Result<T, TransportError>>,
+    request: impl Future<Output = Result<T, TransportError>>,
+) {
+    if response.is_closed() {
+        return;
+    }
+
+    let result = tokio::select! {
+        _ = response.closed() => return,
+        result = request => result,
+    };
+    let _ = response.send(result);
 }
 
 /// Returns the Raft client while keeping application access on the same connection.
@@ -414,6 +440,7 @@ where
     }
 }
 
+/// Opens an authenticated peer connection whose RPC driver stops if setup is cancelled.
 async fn connect_peer<A, GID, G, N, C, D>(
     context: Rc<WorkerContext<A, GID, G, N, C, D>>,
     peer: RaftPeer<A::NodeId>,
@@ -476,9 +503,11 @@ where
     );
     let mut rpc = RpcSystem::new(Box::new(network), None);
     let transport: raft_transport::Client = rpc.bootstrap(rpc_twoparty_capnp::Side::Server);
-    let rpc_task = tokio::task::spawn_local(async move {
+    // A caller can leave during service lookup before the connection is cached.
+    // Stop the RPC driver on every exit so its socket cannot outlive that attempt.
+    let rpc_task = AbortOnDropHandle::new(tokio::task::spawn_local(async move {
         let _ = rpc.await;
-    });
+    }));
     let service_timeout = context.shared.limits.call_timeout();
     let client =
         match tokio::time::timeout(service_timeout, transport.get_raft_request().send().promise)
@@ -502,12 +531,13 @@ where
             raft: client,
             transport,
         },
-        rpc_task,
+        _rpc_task: rpc_task,
         _permit: permit,
         _metrics: ConnectionMetricGuard::new(Arc::clone(&context.shared.metrics)),
     })
 }
 
+/// Sends a vote request while preserving shared RPC work when the peer rejects it.
 async fn send_vote_call<A, GID, G, N, C, D>(
     context: Rc<WorkerContext<A, GID, G, N, C, D>>,
     group_id: GID,
@@ -542,12 +572,15 @@ where
             context.shared.node_ids.as_ref(),
         )?),
         Err(error) => {
-            invalidate_connection(&context, &target).await;
+            if error.requires_reconnect() {
+                invalidate_connection(&context, &target).await;
+            }
             Err(error)
         }
     }
 }
 
+/// Replicates entries or heartbeats without closing the connection for an idle group.
 async fn send_append_call<A, GID, G, N, C, D>(
     context: Rc<WorkerContext<A, GID, G, N, C, D>>,
     group_id: GID,
@@ -585,12 +618,15 @@ where
             context.shared.node_ids.as_ref(),
         )?),
         Err(error) => {
-            invalidate_connection(&context, &target).await;
+            if error.requires_reconnect() {
+                invalidate_connection(&context, &target).await;
+            }
             Err(error)
         }
     }
 }
 
+/// Sends one snapshot part while keeping peer request errors local to this call.
 async fn send_snapshot_call<A, GID, G, N, C, D>(
     context: Rc<WorkerContext<A, GID, G, N, C, D>>,
     group_id: GID,
@@ -626,13 +662,15 @@ where
             context.shared.node_ids.as_ref(),
         )?),
         Err(error) => {
-            invalidate_connection(&context, &target).await;
+            if error.requires_reconnect() {
+                invalidate_connection(&context, &target).await;
+            }
             Err(error)
         }
     }
 }
 
-/// Sends one planned-election request over the authenticated Raft connection.
+/// Requests an election without interrupting unrelated calls if the peer rejects it.
 async fn send_start_election_call<A, GID, G, N, C, D>(
     context: Rc<WorkerContext<A, GID, G, N, C, D>>,
     group_id: GID,
@@ -653,13 +691,15 @@ where
     match await_rpc(call.send().promise, context.shared.limits.call_timeout()).await {
         Ok(_) => Ok(()),
         Err(error) => {
-            invalidate_connection(&context, &target).await;
+            if error.requires_reconnect() {
+                invalidate_connection(&context, &target).await;
+            }
             Err(error)
         }
     }
 }
 
-/// Asks the known leader to move leadership to this authenticated member.
+/// Asks the leader to move leadership here and reconnects only on transport failure.
 async fn send_request_leadership_call<A, GID, G, N, C, D>(
     context: Rc<WorkerContext<A, GID, G, N, C, D>>,
     group_id: GID,
@@ -680,13 +720,15 @@ where
     match await_rpc(call.send().promise, context.shared.limits.call_timeout()).await {
         Ok(_) => Ok(()),
         Err(error) => {
-            invalidate_connection(&context, &target).await;
+            if error.requires_reconnect() {
+                invalidate_connection(&context, &target).await;
+            }
             Err(error)
         }
     }
 }
 
-/// Asks one peer to start a saved group before normal Raft traffic resumes.
+/// Wakes one saved group while preserving the connection when activation is rejected.
 async fn send_start_group_call<A, GID, G, N, C, D>(
     context: Rc<WorkerContext<A, GID, G, N, C, D>>,
     group_id: GID,
@@ -707,7 +749,9 @@ where
     match await_rpc(call.send().promise, context.shared.limits.call_timeout()).await {
         Ok(_) => Ok(()),
         Err(error) => {
-            invalidate_connection(&context, &target).await;
+            if error.requires_reconnect() {
+                invalidate_connection(&context, &target).await;
+            }
             Err(error)
         }
     }
@@ -944,5 +988,59 @@ fn peer_handshake_error(error: PeerHandshakeError) -> TransportError {
         )),
         PeerHandshakeError::UnknownPeer => TransportError::UnknownPeer,
         PeerHandshakeError::Io(error) => TransportError::Serve(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::pending;
+    use std::time::Duration;
+
+    use tokio::sync::oneshot;
+
+    use super::{TransportError, run_raft_call};
+
+    /// A cancelled Raft caller must release its pending request before the transport timeout.
+    #[tokio::test]
+    async fn cancelled_raft_call_drops_pending_request() {
+        let (response, receiver) = oneshot::channel::<Result<(), TransportError>>();
+        let (started, wait_started) = oneshot::channel();
+        let (lifetime, dropped) = oneshot::channel::<()>();
+        let task = tokio::spawn(run_raft_call(response, async move {
+            let _lifetime = lifetime;
+            let _ = started.send(());
+            pending().await
+        }));
+
+        wait_started.await.expect("request started");
+        drop(receiver);
+
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("cancelled request should stop without the transport timeout")
+            .expect("request worker should finish");
+        assert!(dropped.await.is_err(), "pending request should be dropped");
+    }
+
+    /// Requests abandoned in the queue must not start network work after dequeueing.
+    #[tokio::test]
+    async fn cancelled_raft_call_does_not_start_request() {
+        let (response, receiver) = oneshot::channel::<Result<(), TransportError>>();
+        drop(receiver);
+
+        run_raft_call(response, async {
+            panic!("an abandoned request must not be polled");
+        })
+        .await;
+    }
+
+    /// Active Raft callers still receive the completed transport result.
+    #[tokio::test]
+    async fn active_raft_call_returns_response() {
+        let (response, receiver) = oneshot::channel::<Result<u64, TransportError>>();
+
+        run_raft_call(response, async { Ok(42) }).await;
+
+        assert_eq!(receiver.await.expect("response delivered").unwrap(), 42);
     }
 }
