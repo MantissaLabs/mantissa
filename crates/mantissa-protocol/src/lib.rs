@@ -9,6 +9,7 @@ capnp::generated_code!(pub mod workload_capnp);
 capnp::generated_code!(pub mod info_capnp);
 capnp::generated_code!(pub mod sync_capnp);
 capnp::generated_code!(pub mod health_capnp);
+capnp::generated_code!(pub mod guest_capnp);
 capnp::generated_code!(pub mod task_capnp);
 capnp::generated_code!(pub mod jobs_capnp);
 capnp::generated_code!(pub mod agents_capnp);
@@ -132,6 +133,10 @@ pub mod volumes {
 
 pub mod raft {
     pub use super::raft_capnp::*;
+}
+
+pub mod guest {
+    pub use super::guest_capnp::*;
 }
 
 pub mod rest {

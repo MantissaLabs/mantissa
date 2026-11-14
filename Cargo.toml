@@ -12,6 +12,7 @@ rust-version = "1.98"
 
 [workspace]
 members = [
+    "crates/mantissa-guest",
     "crates/mantissa-sandbox",
     "crates/mantissa-store",
     "crates/mantissa-protocol",
@@ -71,6 +72,7 @@ mantissa-client = { path = "crates/mantissa-client" }
 mantissa-health = { path = "crates/mantissa-health" }
 mantissa-raft = { path = "crates/mantissa-raft" }
 mantissa-volume = { path = "crates/mantissa-volume" }
+mantissa-guest = { path = "crates/mantissa-guest" }
 
 # Error handling, async runtime, and shared state
 anyhow = "1"
@@ -195,6 +197,7 @@ nvml-wrapper = "0.10"
 anyhow = "1"
 aya-build = "0.2.1"
 cargo_metadata = "0.23"
+sha2 = "0.10.9"
 
 [features]
 default = []

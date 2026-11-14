@@ -250,13 +250,17 @@ EOF
       # Install development tools and the kernel package used by Mantissa.
       sudo apt-get install -y \
         bpftool \
+        bc \
+        bison \
         build-essential \
         ca-certificates \
         capnproto \
         curl \
         dmsetup \
         e2fsprogs \
+        flex \
         xfsprogs \
+        xz-utils \
         git \
         htop \
         iputils-ping \

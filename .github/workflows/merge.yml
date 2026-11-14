@@ -27,19 +27,23 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup update stable && rustup default stable
-      - name: Install eBPF toolchain
+      - name: Install runtime build tools
         run: |
           sudo apt-get update
           sudo apt-get install -y \
+            bc \
+            bison \
             ca-certificates \
             clang \
             curl \
+            flex \
             libclang-dev \
             libdevmapper-dev \
             libelf-dev \
             llvm \
             pkg-config \
             zlib1g-dev \
+            xz-utils \
             zstd
           rustup toolchain install nightly --component rust-src --component llvm-tools-preview
       - name: Cache Rust build artifacts

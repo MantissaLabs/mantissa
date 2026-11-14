@@ -3,12 +3,15 @@
   run: |
     sudo apt-get update
     sudo apt-get install -y --no-install-recommends \
+      bc \
+      bison \
       build-essential \
       ca-certificates \
       capnproto \
       clang \
       cmake \
       curl \
+      flex \
       git \
       libcapnp-dev \
       libclang-dev \
@@ -16,6 +19,7 @@
       lld \
       llvm \
       pkg-config \
+      xz-utils \
       zstd
 
 - name: Install Rust stable for release binaries

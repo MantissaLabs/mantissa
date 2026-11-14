@@ -3161,6 +3161,7 @@ dependencies = [
  "libc",
  "log",
  "mantissa-client",
+ "mantissa-guest",
  "mantissa-health",
  "mantissa-net",
  "mantissa-protocol",
@@ -3265,6 +3266,23 @@ name = "mantissa-ebpf"
 version = "0.6.0"
 dependencies = [
  "aya-ebpf",
+]
+
+[[package]]
+name = "mantissa-guest"
+version = "0.6.0"
+dependencies = [
+ "anyhow",
+ "capnp",
+ "capnp-rpc",
+ "futures",
+ "libc",
+ "mantissa-protocol",
+ "rtnetlink",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tokio-util",
 ]
 
 [[package]]

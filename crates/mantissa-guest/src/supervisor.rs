@@ -1,0 +1,548 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::os::fd::OwnedFd;
+use std::process::{Command, Stdio};
+use std::rc::Rc;
+use std::time::Duration;
+
+use anyhow::{Context, Result, ensure};
+use tokio::{
+    io::AsyncReadExt,
+    net::unix::pipe::Receiver,
+    signal::unix::{SignalKind, signal},
+    sync::{Mutex, Notify, Semaphore, watch},
+    time::Instant,
+};
+use tokio_util::task::AbortOnDropHandle;
+
+use crate::linux;
+use crate::logs::{CHUNK, Logs};
+use crate::model::{Configuration, ExecResult, LogBatch, Output, Phase, Status};
+
+const MAX_EXECS: usize = 16;
+const EXEC_OUTPUT: usize = 1024 * 1024;
+
+/// Retains one workload's configuration, child processes, and logs across
+/// host connections.
+#[derive(Clone)]
+pub struct Supervisor(Rc<Core>);
+
+struct Core {
+    state: RefCell<State>,
+    lifecycle: Mutex<()>,
+    logs: Logs,
+    guest: bool,
+    children_changed: Notify,
+    exec_slots: Semaphore,
+}
+
+struct State {
+    configuration: Option<Configuration>,
+    status: Status,
+    children: HashMap<i32, Child>,
+    // PID 1 must also wait for adopted descendants before flushing the workload disk.
+    reaped_all: bool,
+}
+
+struct Child {
+    exited: watch::Sender<Option<i32>>,
+    workload: bool,
+}
+
+struct Process {
+    pid: i32,
+    exited: watch::Receiver<Option<i32>>,
+    stdout: Receiver,
+    stderr: Receiver,
+}
+
+struct Capture {
+    output: Rc<RefCell<CapturedOutput>>,
+    task: AbortOnDropHandle<()>,
+}
+
+#[derive(Default)]
+struct CapturedOutput {
+    bytes: Vec<u8>,
+    truncated: bool,
+    timed_out: bool,
+}
+
+impl Supervisor {
+    /// Exercises child ownership in tests without mounting filesystems or entering chroot.
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Result<Self> {
+        Self::create(false)
+    }
+
+    /// Requires guest PID 1 so the supervisor owns all workload descendants it must reap.
+    pub fn new() -> Result<Self> {
+        ensure!(unsafe { libc::getpid() } == 1, "supervisor must own PID 1");
+
+        Self::create(true)
+    }
+
+    /// Creates one exit collector for workload, exec, and adopted children so no competing
+    /// wait call can consume another operation's exit status.
+    fn create(guest: bool) -> Result<Self> {
+        let mut children = signal(SignalKind::child())?;
+
+        let core = Rc::new(Core {
+            state: RefCell::new(State {
+                configuration: None,
+                status: Status {
+                    phase: Phase::AwaitingConfiguration,
+                    pid: 0,
+                    exit_code: 0,
+                },
+                children: HashMap::new(),
+                reaped_all: true,
+            }),
+            lifecycle: Mutex::new(()),
+            logs: Logs::default(),
+            guest,
+            children_changed: Notify::new(),
+            exec_slots: Semaphore::new(MAX_EXECS),
+        });
+
+        let weak = Rc::downgrade(&core);
+        tokio::task::spawn_local(async move {
+            while children.recv().await.is_some() {
+                let Some(core) = weak.upgrade() else {
+                    break;
+                };
+                core.reap();
+            }
+        });
+
+        Ok(Self(core))
+    }
+
+    /// Applies one immutable workload configuration before start is allowed.
+    /// Retrying the same configuration completes any interrupted guest setup.
+    pub async fn configure(&self, configuration: Configuration) -> Result<()> {
+        linux::validate(&configuration)?;
+
+        let _guard = self.0.lifecycle.lock().await;
+
+        {
+            let mut state = self.0.state.borrow_mut();
+            if let Some(existing) = &state.configuration {
+                ensure!(
+                    existing == &configuration,
+                    "guest already has a different configuration"
+                );
+                if state.status.phase != Phase::AwaitingConfiguration {
+                    return Ok(());
+                }
+            } else {
+                ensure!(
+                    state.status.phase != Phase::Exited,
+                    "guest has already stopped"
+                );
+                state.configuration = Some(configuration.clone());
+            }
+        }
+
+        if self.0.guest {
+            linux::configure(&configuration).await?;
+        }
+        self.0.state.borrow_mut().status.phase = Phase::Configured;
+
+        Ok(())
+    }
+
+    /// Starts at most one workload for this boot and keeps its output readable
+    /// after exit. Repeated start calls report the existing workload state.
+    pub async fn start(&self) -> Result<Status> {
+        let _guard = self.0.lifecycle.lock().await;
+        let status = self.inspect();
+        if matches!(status.phase, Phase::Running | Phase::Exited) {
+            return Ok(status);
+        }
+        ensure!(status.phase == Phase::Configured, "guest is not configured");
+
+        let configuration = self
+            .0
+            .state
+            .borrow()
+            .configuration
+            .clone()
+            .context("missing guest configuration")?;
+        let process = self.0.spawn(&configuration.command, &configuration, true)?;
+
+        let pid = process.pid as u32;
+        self.0.state.borrow_mut().status = Status {
+            phase: Phase::Running,
+            pid,
+            exit_code: 0,
+        };
+
+        for (mut pipe, output) in [
+            (process.stdout, Output::Stdout),
+            (process.stderr, Output::Stderr),
+        ] {
+            let logs = self.0.logs.clone();
+            tokio::task::spawn_local(async move {
+                let mut bytes = vec![0; CHUNK];
+                while let Ok(count) = pipe.read(&mut bytes).await {
+                    if count == 0 {
+                        break;
+                    }
+                    logs.append(output, &bytes[..count]);
+                }
+                logs.close();
+            });
+        }
+
+        Ok(self.inspect())
+    }
+
+    /// Reports the retained workload status without probing a PID that could be reused.
+    pub fn inspect(&self) -> Status {
+        self.0.state.borrow().status
+    }
+
+    /// Completes descendant termination and disk flushing even if the host disconnects.
+    pub async fn stop(&self, grace: Duration) -> Result<Status> {
+        ensure!(
+            grace <= Duration::from_secs(300),
+            "stop grace exceeds five minutes"
+        );
+
+        let supervisor = self.clone();
+        tokio::task::spawn_local(async move {
+            let _guard = supervisor.0.lifecycle.lock().await;
+            let status = supervisor.inspect();
+
+            if status.phase == Phase::Running {
+                supervisor.0.state.borrow_mut().status.phase = Phase::Stopping;
+                let mut exited = supervisor
+                    .0
+                    .state
+                    .borrow()
+                    .children
+                    .get(&(status.pid as i32))
+                    .context("running workload is missing from reaper")?
+                    .exited
+                    .subscribe();
+
+                supervisor.0.signal_workload(libc::SIGTERM);
+                if tokio::time::timeout(grace, wait_exit(&mut exited))
+                    .await
+                    .is_err()
+                {
+                    supervisor.0.signal_workload(libc::SIGKILL);
+                    wait_exit(&mut exited).await?;
+                }
+            } else if status.phase != Phase::Exited {
+                supervisor.0.state.borrow_mut().status.phase = Phase::Exited;
+
+                // No workload pipes were created, so both log streams finish immediately.
+                supervisor.0.logs.close();
+                supervisor.0.logs.close();
+            }
+
+            supervisor.0.wait_for_children().await;
+            if supervisor.0.guest {
+                tokio::task::spawn_blocking(linux::sync_workload).await??;
+            }
+
+            Ok(supervisor.inspect())
+        })
+        .await?
+    }
+
+    /// Reads retained output across host reconnects without repeating earlier chunks.
+    pub async fn logs(&self, cursor: u64, follow: bool) -> Result<LogBatch> {
+        self.0.logs.read(cursor, follow).await
+    }
+
+    /// Runs a bounded noninteractive command with the workload's root and user settings.
+    /// The task owns its deadline even if the requesting RPC is cancelled.
+    pub async fn exec(&self, command: Vec<String>, timeout: Duration) -> Result<ExecResult> {
+        linux::validate_command(&command)?;
+        ensure!(
+            !timeout.is_zero() && timeout <= Duration::from_secs(300),
+            "exec timeout must be between 1ms and five minutes"
+        );
+
+        let supervisor = self.clone();
+        tokio::task::spawn_local(async move {
+            let _permit = supervisor
+                .0
+                .exec_slots
+                .try_acquire()
+                .context("too many guest exec requests")?;
+            let process = {
+                let state = supervisor.0.state.borrow();
+                ensure!(
+                    state.status.phase == Phase::Running,
+                    "workload is not running"
+                );
+                let configuration = state
+                    .configuration
+                    .clone()
+                    .context("missing workload configuration")?;
+                drop(state);
+                supervisor.0.spawn(&command, &configuration, false)?
+            };
+            let Process {
+                pid,
+                mut exited,
+                stdout,
+                stderr,
+            } = process;
+            let deadline = Instant::now() + timeout;
+            let stdout = Capture::start(stdout);
+            let stderr = Capture::start(stderr);
+
+            let timed_out = tokio::time::timeout_at(deadline, wait_exit(&mut exited))
+                .await
+                .is_err();
+            if timed_out {
+                signal_group(pid, libc::SIGKILL);
+            }
+            let exit_code = wait_exit(&mut exited).await?;
+
+            // Stop the exec process group after its leader exits. A detached child
+            // can still hold a pipe, so output draining shares the exec deadline.
+            signal_group(pid, libc::SIGKILL);
+            let (stdout, stderr) = futures::join!(stdout.finish(deadline), stderr.finish(deadline));
+
+            Ok(ExecResult {
+                exit_code,
+                timed_out: timed_out || stdout.timed_out || stderr.timed_out,
+                truncated: stdout.truncated || stderr.truncated,
+                stdout: stdout.bytes,
+                stderr: stderr.bytes,
+            })
+        })
+        .await?
+    }
+}
+
+impl Core {
+    /// Registers the child before another LocalSet task can collect its exit status.
+    fn spawn(
+        &self,
+        command: &[String],
+        configuration: &Configuration,
+        workload: bool,
+    ) -> Result<Process> {
+        let mut child = Command::new(&command[0]);
+        child
+            .args(&command[1..])
+            .env_clear()
+            .envs(configuration.environment.iter().cloned())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        linux::prepare_child(&mut child, configuration, self.guest)?;
+
+        let mut child = child.spawn().context("spawn guest command")?;
+        let pid = child.id() as i32;
+
+        let pipes = (|| -> Result<_> {
+            let stdout: OwnedFd = child.stdout.take().context("missing guest stdout")?.into();
+            let stderr: OwnedFd = child.stderr.take().context("missing guest stderr")?.into();
+            Ok((
+                Receiver::from_owned_fd(stdout)?,
+                Receiver::from_owned_fd(stderr)?,
+            ))
+        })();
+
+        let (stdout, stderr) = match pipes {
+            Ok(pipes) => pipes,
+            Err(error) => {
+                signal_group(pid, libc::SIGKILL);
+                let _ = child.wait();
+                return Err(error.context("register guest output pipes"));
+            }
+        };
+
+        let (exited, receiver) = watch::channel(None);
+
+        let mut state = self.state.borrow_mut();
+        state.children.insert(pid, Child { exited, workload });
+        state.reaped_all = false;
+        drop(state);
+        // Dropping Child leaves registered exits for Core::reap to consume.
+        drop(child);
+
+        Ok(Process {
+            pid,
+            exited: receiver,
+            stdout,
+            stderr,
+        })
+    }
+
+    /// Collects pending exits, including descendants adopted by guest PID 1.
+    fn reap(&self) {
+        if !self.guest {
+            let pids: Vec<_> = self.state.borrow().children.keys().copied().collect();
+            for pid in pids {
+                self.reap_pid(pid);
+            }
+            return;
+        }
+        self.reap_pid(-1);
+    }
+
+    /// Records child results for PID 1 or a test's selected PID without competing waits.
+    fn reap_pid(&self, selected: i32) {
+        loop {
+            let mut status = 0;
+            let pid = unsafe { libc::waitpid(selected, &mut status, libc::WNOHANG) };
+            if pid < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            if pid <= 0 {
+                if selected == -1 {
+                    self.state.borrow_mut().reaped_all = pid < 0
+                        && std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD);
+                }
+                break;
+            }
+
+            let exit_code = if libc::WIFEXITED(status) {
+                libc::WEXITSTATUS(status)
+            } else {
+                128 + libc::WTERMSIG(status)
+            };
+
+            let child = self.state.borrow_mut().children.remove(&pid);
+            if let Some(child) = child {
+                if child.workload {
+                    self.state.borrow_mut().status = Status {
+                        phase: Phase::Exited,
+                        pid: pid as u32,
+                        exit_code,
+                    };
+                    self.signal_workload(libc::SIGKILL);
+                }
+                let _ = child.exited.send(Some(exit_code));
+            }
+            if selected != -1 {
+                break;
+            }
+        }
+
+        self.children_changed.notify_waiters();
+    }
+
+    /// Waits for all descendants to exit before shutdown flushes their filesystem writes.
+    async fn wait_for_children(&self) {
+        loop {
+            let changed = self.children_changed.notified();
+            let empty = {
+                let state = self.state.borrow();
+                if self.guest {
+                    state.reaped_all
+                } else {
+                    state.children.is_empty()
+                }
+            };
+
+            if empty {
+                break;
+            }
+
+            changed.await;
+        }
+    }
+
+    /// Signals all guest descendants, including processes that detached
+    /// from their original process group. Tests only signal their own groups.
+    fn signal_workload(&self, signal: i32) {
+        if self.guest {
+            unsafe {
+                libc::kill(-1, signal);
+            }
+        } else {
+            signal_group(self.state.borrow().status.pid as i32, signal);
+            for pid in self.state.borrow().children.keys() {
+                signal_group(*pid, signal);
+            }
+        }
+    }
+}
+
+impl Drop for Core {
+    /// Terminates and reaps tracked children when their supervisor is dropped.
+    fn drop(&mut self) {
+        for pid in self.state.get_mut().children.keys() {
+            signal_group(*pid, libc::SIGKILL);
+            unsafe {
+                libc::waitpid(*pid, std::ptr::null_mut(), 0);
+            }
+        }
+    }
+}
+
+/// Reads retained exit data so a caller cannot miss an already completed child.
+async fn wait_exit(exited: &mut watch::Receiver<Option<i32>>) -> Result<i32> {
+    loop {
+        if let Some(code) = *exited.borrow() {
+            return Ok(code);
+        }
+
+        exited
+            .changed()
+            .await
+            .context("guest reaper stopped before child exit")?;
+    }
+}
+
+/// Signals a child's process group so its shell grandchildren share the same deadline.
+fn signal_group(pid: i32, signal: i32) {
+    if pid > 0 {
+        unsafe {
+            libc::kill(-pid, signal);
+        }
+    }
+}
+
+impl Capture {
+    /// Drains an exec pipe after its retention limit so output cannot block the command.
+    fn start(mut pipe: Receiver) -> Self {
+        let output = Rc::new(RefCell::new(CapturedOutput::default()));
+        let captured = output.clone();
+
+        let task = tokio::task::spawn_local(async move {
+            let mut bytes = vec![0; CHUNK];
+            loop {
+                let count = match pipe.read(&mut bytes).await {
+                    Ok(0) => break,
+                    Ok(count) => count,
+                    Err(_) => {
+                        captured.borrow_mut().truncated = true;
+                        break;
+                    }
+                };
+                let mut output = captured.borrow_mut();
+                let keep = count.min(EXEC_OUTPUT - output.bytes.len());
+                output.bytes.extend_from_slice(&bytes[..keep]);
+                output.truncated |= keep < count;
+            }
+        });
+
+        Self {
+            output,
+            task: AbortOnDropHandle::new(task),
+        }
+    }
+
+    /// Returns partial exec output if descendants keep its pipe open past the deadline.
+    async fn finish(mut self, deadline: Instant) -> CapturedOutput {
+        let result = tokio::time::timeout_at(deadline, &mut self.task).await;
+        self.task.abort();
+
+        let mut output = std::mem::take(&mut *self.output.borrow_mut());
+        output.timed_out = result.is_err();
+        output.truncated |= !matches!(result, Ok(Ok(())));
+
+        output
+    }
+}
