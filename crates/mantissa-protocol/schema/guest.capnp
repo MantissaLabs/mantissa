@@ -28,7 +28,7 @@ interface Session {
 
   exec @5 (command :List(Text), timeoutMillis :UInt32) -> (result :ExecResult);
   # Run noninteractive arguments with a deadline between 1ms and five minutes.
-  # The deadline also bounds output draining if a child keeps a pipe open.
+  # Terminate all exec descendants before returning, including detached children.
 }
 
 # Exact protocol and guest build expected by the host for one VM boot.

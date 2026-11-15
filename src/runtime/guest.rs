@@ -1,15 +1,11 @@
-//! Embedded boot artifacts for the Firecracker backend. The guest init is built
-//! from this checkout and the kernel is built from pinned, verified source.
+//! Guest executable built from this checkout for use with a separately supplied kernel.
 
 pub use mantissa_guest::{BUILD, PORT, PROTOCOL, boot_arguments, client, model};
 
-/// Matching kernel and initramfs bytes generated for the host runtime and release bundle.
-pub struct GuestBundle {
-    pub kernel: &'static [u8],
-    pub initramfs: &'static [u8],
-    pub kernel_version: &'static str,
-    pub kernel_sha256: &'static str,
-    pub init_sha256: &'static str,
+/// Static guest executable and its digest, used when preparing a microVM filesystem.
+pub struct GuestProgram {
+    pub bytes: &'static [u8],
+    pub sha256: &'static str,
 }
 
 include!(concat!(env!("OUT_DIR"), "/embedded_guest.rs"));

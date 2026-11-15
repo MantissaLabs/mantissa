@@ -2,16 +2,14 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Result, ensure};
-use capnp_rpc::{RpcSystem, rpc_twoparty_capnp::Side, twoparty};
+use capnp_rpc::rpc_twoparty_capnp::Side;
 use mantissa_protocol::guest::{guest, session};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio_util::{
-    compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt},
-    task::AbortOnDropHandle,
-};
+use tokio_util::task::AbortOnDropHandle;
 
+use crate::connection::Connection;
 use crate::model::{Configuration, ExecResult, Identity, LogBatch, Status};
-use crate::{codec, rpc::reader_options, transport};
+use crate::{codec, transport};
 
 /// One validated guest session, driven on the host's Tokio LocalSet.
 /// Dropping the client closes its RPC driver while the guest workload keeps running.
@@ -36,17 +34,10 @@ impl Client {
     where
         T: AsyncRead + AsyncWrite + Unpin + 'static,
     {
-        let (reader, writer) = tokio::io::split(stream);
-        let network = twoparty::VatNetwork::new(
-            reader.compat(),
-            writer.compat_write(),
-            Side::Client,
-            reader_options(),
-        );
-        let mut rpc = RpcSystem::new(Box::new(network), None);
-        let guest: guest::Client = rpc.bootstrap(Side::Server);
+        let mut connection = Connection::new(stream, Side::Client, None);
+        let guest: guest::Client = connection.rpc.bootstrap(Side::Server);
         let driver = AbortOnDropHandle::new(tokio::task::spawn_local(async move {
-            let _ = rpc.await;
+            let _ = connection.run().await;
         }));
 
         let mut request = guest.handshake_request();

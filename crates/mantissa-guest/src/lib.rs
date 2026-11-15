@@ -4,8 +4,10 @@
 #![cfg(target_os = "linux")]
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 
+mod cgroup;
 pub mod client;
 mod codec;
+mod connection;
 mod linux;
 mod logs;
 pub mod model;

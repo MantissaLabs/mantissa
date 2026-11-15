@@ -27,19 +27,15 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            bc \
-            bison \
             ca-certificates \
             clang \
             curl \
-            flex \
             libclang-dev \
             libdevmapper-dev \
             libelf-dev \
             llvm \
             pkg-config \
             zlib1g-dev \
-            xz-utils \
             zstd
           rustup toolchain install nightly --component rust-src --component llvm-tools-preview
       - name: Install bpf-linker

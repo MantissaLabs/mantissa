@@ -7,11 +7,16 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use mantissa::runtime::guest::{
-    BUNDLE, boot_arguments,
+    PROGRAM, boot_arguments,
     client::Client,
     model::{Configuration, Identity, Network, Phase},
 };
 use tempfile::TempDir;
+
+#[path = "guest/initramfs.rs"]
+mod initramfs;
+#[path = "guest/kernel.rs"]
+mod kernel;
 
 struct Vm {
     process: Child,
@@ -20,57 +25,6 @@ struct Vm {
 }
 
 struct Tap(String);
-
-/// Build and packaging must expose identical bytes and identities, including
-/// source information needed to reproduce the kernel shipped in a release.
-#[test]
-fn guest_bundle_export_matches_embedded_artifacts() -> Result<()> {
-    let executable = std::env::current_exe()?;
-    let profile = executable
-        .parent()
-        .and_then(Path::parent)
-        .context("test profile directory")?;
-    let bundle = profile.join("mantissa-guest");
-
-    ensure!(
-        fs::read(bundle.join("kernel"))? == BUNDLE.kernel,
-        "exported guest kernel differs from embedded kernel"
-    );
-    ensure!(
-        fs::read(bundle.join("initramfs.cpio"))? == BUNDLE.initramfs,
-        "exported guest initramfs differs from embedded initramfs"
-    );
-
-    let manifest = fs::read_to_string(bundle.join("manifest"))?;
-    for (name, value) in [
-        ("protocol", mantissa::runtime::guest::PROTOCOL),
-        ("build", mantissa::runtime::guest::BUILD),
-        ("kernel_sha256", BUNDLE.kernel_sha256),
-        ("init_sha256", BUNDLE.init_sha256),
-    ] {
-        ensure!(
-            manifest
-                .lines()
-                .any(|line| line == format!("{name}={value}")),
-            "guest bundle manifest has incorrect {name}"
-        );
-    }
-
-    for file in [
-        "kernel.config",
-        "NOTICE",
-        "COPYING",
-        "LICENSES/preferred/GPL-2.0",
-        "LICENSES/exceptions/Linux-syscall-note",
-    ] {
-        ensure!(
-            bundle.join(file).is_file(),
-            "guest bundle is missing {file}"
-        );
-    }
-
-    Ok(())
-}
 
 impl Tap {
     /// Creates a uniquely named TAP so the guest network test does not reuse host links.
@@ -113,8 +67,9 @@ impl Drop for Vm {
     }
 }
 
-/// Boots the generated kernel and initramfs with a test-built workload disk.
+/// Boots the embedded guest executable with a separate test kernel and workload disk.
 fn boot(tap: Option<&Tap>) -> Result<(Vm, Identity)> {
+    let kernel = kernel::image()?;
     let directory = tempfile::tempdir()?;
     let root = directory.path().join("root");
     fs::create_dir_all(root.join("etc"))?;
@@ -145,10 +100,8 @@ fn boot(tap: Option<&Tap>) -> Result<(Vm, Identity)> {
         .status()?;
     ensure!(status.success(), "create guest test disk");
 
-    let kernel = directory.path().join("kernel");
     let initramfs = directory.path().join("initramfs.cpio");
-    fs::write(&kernel, BUNDLE.kernel)?;
-    fs::write(&initramfs, BUNDLE.initramfs)?;
+    fs::write(&initramfs, initramfs::bytes(PROGRAM.bytes))?;
 
     let socket = directory.path().join("vsock.sock");
     let identity = Identity::current(uuid::Uuid::new_v4().to_string());
@@ -236,10 +189,10 @@ async fn ready(vm: &mut Vm, identity: &Identity) -> Result<Client> {
     )
 }
 
-/// Boot the packaged artifacts and exercise control before and after a host
-/// reconnect, including workload exit and draining the final output.
+/// Exercises the embedded supervisor across host reconnects and child exits.
+/// The kernel and boot filesystem belong to this test, independently of packaging.
 #[tokio::test(flavor = "current_thread")]
-async fn guest_boot_bundle_runs_the_workload_protocol() -> Result<()> {
+async fn guest_boots_with_the_embedded_program() -> Result<()> {
     if std::env::var_os("MANTISSA_RUN_GUEST_TESTS").is_none() {
         eprintln!(
             "skipping Firecracker guest boot test because MANTISSA_RUN_GUEST_TESTS is not set"
@@ -354,16 +307,46 @@ async fn guest_boot_bundle_runs_the_workload_protocol() -> Result<()> {
                 );
             }
 
-            let output = client
+            for mode in ["detached", "detached-wait"] {
+                let timeout = if mode == "detached-wait" {
+                    Duration::from_secs(1)
+                } else {
+                    Duration::from_secs(3)
+                };
+                let output = client
+                    .exec(&["/payload".into(), mode.into()], timeout)
+                    .await?;
+                let pid = std::str::from_utf8(&output.stdout)?.trim().to_owned();
+
+                ensure!(pid.parse::<u32>().is_ok(), "missing detached child PID");
+                ensure!(
+                    output.timed_out == (mode == "detached-wait"),
+                    "unexpected detached exec deadline result: {output:?}"
+                );
+
+                let probe = client
+                    .exec(
+                        &["/payload".into(), "check-dead".into(), pid],
+                        Duration::from_secs(2),
+                    )
+                    .await?;
+
+                ensure!(
+                    probe.exit_code == 0,
+                    "exec returned with a running detached child: {probe:?}"
+                );
+            }
+
+            let groups = client
                 .exec(
-                    &["/payload".into(), "detached".into()],
-                    Duration::from_millis(100),
+                    &["/payload".into(), "check-groups".into()],
+                    Duration::from_secs(2),
                 )
                 .await?;
 
             ensure!(
-                output.timed_out && output.truncated,
-                "detached exec child escaped output deadline"
+                groups.exit_code == 0,
+                "exec cgroups were retained: {groups:?}"
             );
 
             let output = client

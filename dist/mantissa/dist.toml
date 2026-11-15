@@ -10,6 +10,3 @@ license-files = ["LICENSE"]
 binaries = ["mantissa", "mantissa-sandbox-init"]
 out-dir = "../../target/dist/mantissa"
 build-command = ["../../scripts/dist-build.sh"]
-
-[dist]
-include = ["../../target/dist/mantissa/guest"]

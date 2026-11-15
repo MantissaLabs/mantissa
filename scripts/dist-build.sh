@@ -21,8 +21,3 @@ cargo +stable build \
 mkdir -p "$out_dir"
 install -m 0755 "$release_dir/mantissa" "$out_dir/mantissa"
 install -m 0755 "$release_dir/mantissa-sandbox-init" "$out_dir/mantissa-sandbox-init"
-
-# Package the generated guest bundle alongside the host binaries. The kernel and
-# initramfs come from the same build that produced the embedded runtime module.
-mkdir -p "$out_dir/guest"
-cp -R "$release_dir/mantissa-guest/." "$out_dir/guest/"

@@ -162,6 +162,15 @@ pub(crate) fn initialize() -> Result<()> {
         std::os::unix::fs::symlink(target, format!("/dev/{name}"))?;
     }
 
+    fs::create_dir_all("/sys/fs/cgroup")?;
+    mount(
+        "cgroup2",
+        "/sys/fs/cgroup",
+        "cgroup2",
+        libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+        "",
+    )?;
+
     fs::create_dir_all("/workload")?;
 
     Ok(())

@@ -3,15 +3,12 @@
   run: |
     sudo apt-get update
     sudo apt-get install -y --no-install-recommends \
-      bc \
-      bison \
       build-essential \
       ca-certificates \
       capnproto \
       clang \
       cmake \
       curl \
-      flex \
       git \
       libcapnp-dev \
       libclang-dev \

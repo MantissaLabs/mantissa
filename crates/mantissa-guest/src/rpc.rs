@@ -2,11 +2,11 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use anyhow::Result;
-use capnp_rpc::{RpcSystem, rpc_twoparty_capnp::Side, twoparty};
+use capnp_rpc::rpc_twoparty_capnp::Side;
 use mantissa_protocol::guest::{guest, session};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
+use crate::connection::Connection;
 use crate::{Supervisor, codec, model::Identity};
 
 struct Bootstrap {
@@ -16,33 +16,19 @@ struct Bootstrap {
 
 struct Session(Supervisor);
 
-/// Bounds message traversal and nesting for both ends of the guest RPC connection.
-pub(crate) fn reader_options() -> capnp::message::ReaderOptions {
-    let mut options = capnp::message::ReaderOptions::new();
-    options.traversal_limit_in_words(Some(1024 * 1024));
-    options.nesting_limit(32);
-
-    options
-}
-
 /// Serves one host connection using workload state retained by the guest supervisor.
 pub async fn serve<T>(stream: T, identity: Identity, supervisor: Supervisor) -> Result<()>
 where
     T: AsyncRead + AsyncWrite + Unpin + 'static,
 {
-    let (reader, writer) = tokio::io::split(stream);
-    let network = twoparty::VatNetwork::new(
-        reader.compat(),
-        writer.compat_write(),
-        Side::Server,
-        reader_options(),
-    );
     let bootstrap: guest::Client = capnp_rpc::new_client(Bootstrap {
         identity,
         supervisor,
     });
 
-    RpcSystem::new(Box::new(network), Some(bootstrap.client)).await?;
+    Connection::new(stream, Side::Server, Some(bootstrap.client))
+        .run()
+        .await?;
 
     Ok(())
 }

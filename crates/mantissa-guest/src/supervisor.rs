@@ -15,6 +15,7 @@ use tokio::{
 };
 use tokio_util::task::AbortOnDropHandle;
 
+use crate::cgroup::ExecGroup;
 use crate::linux;
 use crate::logs::{CHUNK, Logs};
 use crate::model::{Configuration, ExecResult, LogBatch, Output, Phase, Status};
@@ -42,6 +43,7 @@ struct State {
     children: HashMap<i32, Child>,
     // PID 1 must also wait for adopted descendants before flushing the workload disk.
     reaped_all: bool,
+    next_exec: u64,
 }
 
 struct Child {
@@ -54,6 +56,7 @@ struct Process {
     exited: watch::Receiver<Option<i32>>,
     stdout: Receiver,
     stderr: Receiver,
+    group: Option<ExecGroup>,
 }
 
 struct Capture {
@@ -97,6 +100,7 @@ impl Supervisor {
                 },
                 children: HashMap::new(),
                 reaped_all: true,
+                next_exec: 0,
             }),
             lifecycle: Mutex::new(()),
             logs: Logs::default(),
@@ -292,6 +296,7 @@ impl Supervisor {
                 mut exited,
                 stdout,
                 stderr,
+                group,
             } = process;
             let deadline = Instant::now() + timeout;
             let stdout = Capture::start(stdout);
@@ -301,13 +306,15 @@ impl Supervisor {
                 .await
                 .is_err();
             if timed_out {
-                signal_group(pid, libc::SIGKILL);
+                supervisor.0.kill_exec(pid, group.as_ref())?;
             }
             let exit_code = wait_exit(&mut exited).await?;
 
-            // Stop the exec process group after its leader exits. A detached child
-            // can still hold a pipe, so output draining shares the exec deadline.
-            signal_group(pid, libc::SIGKILL);
+            if let Some(group) = &group {
+                group.kill()?;
+                group.wait_empty().await?;
+            }
+
             let (stdout, stderr) = futures::join!(stdout.finish(deadline), stderr.finish(deadline));
 
             Ok(ExecResult {
@@ -338,6 +345,22 @@ impl Core {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+
+        let group = if self.guest && !workload {
+            let mut state = self.state.borrow_mut();
+            let id = state.next_exec;
+            state.next_exec = id
+                .checked_add(1)
+                .context("guest exec cgroup IDs exhausted")?;
+
+            let group = ExecGroup::create(id)?;
+            group.prepare(&mut child)?;
+
+            Some(group)
+        } else {
+            None
+        };
+
         linux::prepare_child(&mut child, configuration, self.guest)?;
 
         let mut child = child.spawn().context("spawn guest command")?;
@@ -355,7 +378,11 @@ impl Core {
         let (stdout, stderr) = match pipes {
             Ok(pipes) => pipes,
             Err(error) => {
-                signal_group(pid, libc::SIGKILL);
+                if let Some(group) = &group {
+                    let _ = group.kill();
+                } else {
+                    signal_group(pid, libc::SIGKILL);
+                }
                 let _ = child.wait();
                 return Err(error.context("register guest output pipes"));
             }
@@ -375,7 +402,20 @@ impl Core {
             exited: receiver,
             stdout,
             stderr,
+            group,
         })
+    }
+
+    /// Uses cgroup ownership in the guest. Host tests only signal a process
+    /// group while its tracked child still reserves the leader's PID.
+    fn kill_exec(&self, pid: i32, group: Option<&ExecGroup>) -> Result<()> {
+        if let Some(group) = group {
+            group.kill()?;
+        } else if self.state.borrow().children.contains_key(&pid) {
+            signal_group(pid, libc::SIGKILL);
+        }
+
+        Ok(())
     }
 
     /// Collects pending exits, including descendants adopted by guest PID 1.
