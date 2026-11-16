@@ -417,11 +417,43 @@ impl Scheduler {
             let mut failed_tasks = Vec::new();
 
             for intent in &intents {
+                let runtime_set = self.runtime_set.read().clone();
+                if let Some(runtimes) = runtime_set {
+                    let valid = match &intent.execution_assignment {
+                        Some(assignment) => {
+                            assignment.resources.application_cpu_millis == intent.cpu_millis
+                                && assignment.resources.application_memory_bytes
+                                    == intent.memory_bytes
+                                && runtimes.validate_assignment(assignment).is_ok()
+                        }
+                        None => runtimes.advertised_support().supports_execution_platform(
+                            crate::workload::model::ExecutionPlatform::Oci,
+                        ),
+                    };
+                    if !valid {
+                        return Err(SchedulerError::RuntimeUnavailable {
+                            task_id: intent.task_id,
+                            snapshot: current.snapshot.clone(),
+                        });
+                    }
+                }
+                let cpu_millis = intent
+                    .execution_assignment
+                    .as_ref()
+                    .map_or(intent.cpu_millis, |assignment| {
+                        assignment.resources.reserved_cpu_millis
+                    });
+                let memory_bytes = intent
+                    .execution_assignment
+                    .as_ref()
+                    .map_or(intent.memory_bytes, |assignment| {
+                        assignment.resources.reserved_memory_bytes
+                    });
                 let Some(slot_indices) = Self::select_slot_indices(
                     &new_snapshot,
                     &free_slot_indices,
-                    intent.cpu_millis,
-                    intent.memory_bytes,
+                    cpu_millis,
+                    memory_bytes,
                 ) else {
                     failed_tasks.push(intent.task_id);
                     let error = SchedulerError::InsufficientResources {

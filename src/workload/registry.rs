@@ -88,6 +88,9 @@ mod tests {
     /// Builds one minimal workload row for the provided node and phase.
     fn workload_value(node_id: Uuid, name: &str, state: WorkloadPhase) -> WorkloadValue {
         WorkloadValue::new(WorkloadValueDraft {
+            resolved_execution: None,
+            sandbox_policy: None,
+            execution_assignment: None,
             id: Uuid::new_v4(),
             name: name.to_string(),
             image: "ghcr.io/demo/workload:latest".to_string(),

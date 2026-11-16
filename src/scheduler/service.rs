@@ -217,6 +217,10 @@ impl SchedulerService {
         SchedulerError,
     > {
         match err {
+            SchedulerError::RuntimeUnavailable { snapshot, .. } => Ok((
+                scheduling::PrepareLeasesRejectionReason::RuntimeUnavailable,
+                SchedulerDigestValue::from_snapshot(self.node_id, &snapshot),
+            )),
             SchedulerError::InsufficientResources { snapshot, .. } => Ok((
                 scheduling::PrepareLeasesRejectionReason::InsufficientResources,
                 SchedulerDigestValue::from_snapshot(self.node_id, &snapshot),
@@ -356,6 +360,14 @@ impl scheduler::Server for SchedulerService {
                 intent.get_dependencies()?,
             )?);
             reservations.push(TaskLeaseIntent {
+                execution_assignment: intent
+                    .has_execution_assignment()
+                    .then(|| {
+                        crate::workload::execution::codec::read_assignment(
+                            intent.get_execution_assignment()?,
+                        )
+                    })
+                    .transpose()?,
                 task_id,
                 cpu_millis: intent.get_cpu_millis(),
                 memory_bytes: intent.get_memory_bytes(),
@@ -447,6 +459,14 @@ impl scheduler::Server for SchedulerService {
                 intent.get_dependencies()?,
             )?);
             reservations.push(TaskLeaseIntent {
+                execution_assignment: intent
+                    .has_execution_assignment()
+                    .then(|| {
+                        crate::workload::execution::codec::read_assignment(
+                            intent.get_execution_assignment()?,
+                        )
+                    })
+                    .transpose()?,
                 task_id,
                 cpu_millis: intent.get_cpu_millis(),
                 memory_bytes: intent.get_memory_bytes(),

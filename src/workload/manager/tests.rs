@@ -212,7 +212,7 @@ struct MockRuntimeBackend {
     remove_delay: Arc<AsyncMutex<Option<std::time::Duration>>>,
     open_stdin: Arc<AsyncMutex<Vec<bool>>>,
     limits: Arc<AsyncMutex<Vec<ResourceLimits>>>,
-    volume_mounts: Arc<AsyncMutex<Vec<Vec<String>>>>,
+    volume_mounts: Arc<AsyncMutex<Vec<Vec<crate::runtime::records::RuntimeAttachment>>>>,
     inspect: Arc<AsyncMutex<HashMap<String, RuntimeInfo>>>,
     inspect_calls: Arc<AsyncMutex<Vec<String>>>,
     listed: Arc<AsyncMutex<Vec<RuntimeInfo>>>,
@@ -317,7 +317,7 @@ impl RuntimeBackend for MockRuntimeBackend {
         self.launch_stages.lock().await.push("create");
         self.create_requests.lock().await.push(request.clone());
         let resource_limits = request.resource_limits;
-        let volumes = request.volumes.unwrap_or_default();
+        let volumes = request.attachments;
         self.open_stdin.lock().await.push(request.open_stdin);
         let mut guard = self.created.lock().await;
         let id = format!("container-{}", guard.len());
@@ -329,7 +329,7 @@ impl RuntimeBackend for MockRuntimeBackend {
         let response = RuntimeInfo {
             id: id.clone(),
             name: request.name.clone(),
-            image: request.image,
+            image: request.image.reference().to_string(),
             status: "created".to_string(),
             state: RuntimeStateInfo {
                 raw_status: Some("created".to_string()),
@@ -673,7 +673,15 @@ impl RuntimeBackend for MockRuntimeBackend {
                     Some("nono-default"),
                 ),
             ],
-            self.capabilities().feature_flags(),
+            self.capabilities()
+                .feature_flags()
+                .into_iter()
+                .chain(
+                    crate::runtime::support::OCI_EXECUTION_FEATURES
+                        .iter()
+                        .map(|feature| (*feature).to_owned()),
+                )
+                .chain(["sandbox-policy".to_owned()]),
         )
     }
 }
@@ -1327,6 +1335,9 @@ async fn local_agent_launch_builds_runtime_sandbox_policy() {
 
     manager
         .launch_task_instance(&super::launch::InstanceLaunchRequest {
+            selected_runtime: None,
+            sandbox_policy: None,
+            execution_assignment: None,
             task_id,
             task_name: "demo-agent",
             instance_name: "mantissa-demo-agent",
@@ -1639,6 +1650,9 @@ async fn create_ready_replicated_volume(manager: &WorkloadManager, name: &str) -
 /// Builds one minimal task spec used by cache and store-view tests.
 fn test_task_spec(manager: &WorkloadManager, name: &str) -> WorkloadSpec {
     WorkloadSpec {
+        resolved_execution: None,
+        sandbox_policy: None,
+        execution_assignment: None,
         id: Uuid::new_v4(),
         name: name.to_string(),
         image: "img".to_string(),
@@ -2037,6 +2051,9 @@ async fn materialize_remote_specs_persists_for_sync_repair_without_gossip() {
     let peer_id = Uuid::new_v4();
     let task_id = Uuid::new_v4();
     let plan = super::planner::PreparedRemoteStartPlan {
+        resolved_execution: None,
+        sandbox_policy: None,
+        execution_assignment: None,
         index: 0,
         id: task_id,
         lease_id: Uuid::new_v4(),
@@ -2097,6 +2114,8 @@ async fn materialize_remote_specs_persists_for_sync_repair_without_gossip() {
 /// override relevant fields.
 fn empty_resolved_execution(image: &str) -> ResolvedExecutionSpec {
     ResolvedExecutionSpec {
+        resolved_execution: None,
+        sandbox_policy: None,
         image: image.to_string(),
         command: Vec::new(),
         tty: false,
@@ -2122,6 +2141,8 @@ fn networked_service_template(name: &str, network_id: Uuid) -> TaskTemplateSpecV
     TaskTemplateSpecValue {
         name: name.to_string(),
         execution: ExecutionSpec {
+            resolved_execution: None,
+            sandbox_policy: None,
             image: "img".to_string(),
             command: Vec::new(),
             tty: false,
@@ -2149,6 +2170,62 @@ fn networked_service_template(name: &str, network_id: Uuid) -> TaskTemplateSpecV
         placement_preferences: Vec::new(),
         autoscale: None,
     }
+}
+
+/// MicroVM admission rejects unsupported host resources before a scheduler reservation exists.
+#[test]
+fn build_start_intents_normalizes_microvm_profile_and_rejects_host_resources() {
+    let request = WorkloadStartRequest {
+        name: "guest".into(),
+        execution: empty_resolved_execution("img"),
+        execution_platform: ExecutionPlatform::MicroVm,
+        isolation_mode: crate::workload::model::IsolationMode::Standard,
+        isolation_profile: None,
+        gpu_device_ids: Vec::new(),
+        id: None,
+        slot_ids: Vec::new(),
+        owner: None,
+        dependency_requirements: Vec::new(),
+        service_placement_preferences: Vec::new(),
+        target_node: None,
+    };
+    let accepted = WorkloadManager::build_start_intents(vec![request.clone()])
+        .expect("normalize guest request");
+
+    assert_eq!(
+        accepted[0].isolation_profile.as_deref(),
+        Some("firecracker")
+    );
+
+    let mut gpu_request = request.clone();
+    gpu_request.execution.gpu_count = 1;
+    assert!(WorkloadManager::build_start_intents(vec![gpu_request]).is_err());
+
+    let mut port_request = request;
+    port_request.execution.ports = vec![crate::workload::types::WorkloadPortBinding {
+        name: "http".into(),
+        target_port: 80,
+        host_port: 8080,
+        host_ip: "127.0.0.1".into(),
+        protocol: crate::workload::types::WorkloadPortProtocol::Tcp,
+    }];
+    assert!(WorkloadManager::build_start_intents(vec![port_request]).is_err());
+}
+
+/// Resolving network references must not discard artifact choices or a typed sandbox policy.
+#[test]
+fn network_mapping_preserves_immutable_execution_metadata() {
+    let mut execution = empty_resolved_execution("img");
+    let (resolved, policy, _) = crate::workload::execution::test_execution_metadata();
+    execution.resolved_execution = Some(resolved.clone());
+    execution.sandbox_policy = Some(policy.clone());
+    execution.networks = vec![Uuid::new_v4()];
+
+    let mapped = execution.map_networks(ToString::to_string);
+
+    assert_eq!(mapped.resolved_execution, Some(resolved));
+    assert_eq!(mapped.sandbox_policy, Some(policy));
+    assert_eq!(mapped.networks, vec![execution.networks[0].to_string()]);
 }
 
 #[test]
@@ -2240,9 +2317,8 @@ async fn start_workload_reserves_slot_and_records_resources() {
     let limits = mock_cm.limits.lock().await.clone();
     assert_eq!(limits.len(), 1);
     let recorded = limits[0];
-    assert_eq!(recorded.memory_bytes, Some((64 * 1_024 * 1_024) as i64));
-    assert_eq!(recorded.nano_cpus, Some(200_000_000));
-    assert_eq!(recorded.cpu_shares, Some(204));
+    assert_eq!(recorded.memory_bytes, Some(64 * 1_024 * 1_024));
+    assert_eq!(recorded.cpu_millis, Some(200));
     assert_eq!(mock_cm.open_stdin.lock().await.as_slice(), &[true]);
 }
 
@@ -2252,6 +2328,9 @@ async fn running_service_task_on_draining_node_marks_failed_instead_of_restart_p
     set_local_drain_requested(&manager, true, None).await;
 
     let spec = WorkloadSpec {
+        resolved_execution: None,
+        sandbox_policy: None,
+        execution_assignment: None,
         id: Uuid::new_v4(),
         name: "svc-api-1".to_string(),
         image: "ghcr.io/demo/api:latest".to_string(),
@@ -2329,6 +2408,9 @@ async fn pending_service_task_on_draining_node_does_not_launch_locally() {
     set_local_drain_requested(&manager, true, None).await;
 
     let spec = WorkloadSpec {
+        resolved_execution: None,
+        sandbox_policy: None,
+        execution_assignment: None,
         id: Uuid::new_v4(),
         name: "svc-api-1".to_string(),
         image: "ghcr.io/demo/api:latest".to_string(),
@@ -2405,6 +2487,9 @@ async fn pull_image_for_task_retries_and_tracks_phase_progress() {
     let (manager, _scheduler, mock_cm, _network_registry) = setup_manager().await;
 
     let spec = WorkloadSpec {
+        resolved_execution: None,
+        sandbox_policy: None,
+        execution_assignment: None,
         id: Uuid::new_v4(),
         name: "pull-retry".into(),
         image: "img".into(),
@@ -2488,6 +2573,9 @@ async fn same_state_pulling_progress_stays_local_only() {
     let (manager, _scheduler, _mock_cm, _network_registry) = setup_manager().await;
 
     let spec = WorkloadSpec {
+        resolved_execution: None,
+        sandbox_policy: None,
+        execution_assignment: None,
         id: Uuid::new_v4(),
         name: "pull-local-only".into(),
         image: "img".into(),
@@ -2707,6 +2795,9 @@ async fn pull_image_for_task_skips_pull_when_image_exists_locally() {
     let (manager, _scheduler, mock_cm, _network_registry) = setup_manager().await;
 
     let spec = WorkloadSpec {
+        resolved_execution: None,
+        sandbox_policy: None,
+        execution_assignment: None,
         id: Uuid::new_v4(),
         name: "pull-skip".into(),
         image: "img".into(),
@@ -2786,6 +2877,9 @@ async fn reconcile_rejects_missing_slot_assignments() {
     let (manager, _scheduler, _mock_cm, _network_registry) = setup_manager().await;
 
     let spec = WorkloadSpec {
+        resolved_execution: None,
+        sandbox_policy: None,
+        execution_assignment: None,
         id: Uuid::new_v4(),
         name: "orphan".into(),
         image: "img".into(),
@@ -2850,6 +2944,9 @@ async fn reconcile_pending_task_reserves_assigned_slots_before_launch() {
         .expect("init slots");
 
     let spec = WorkloadSpec {
+        resolved_execution: None,
+        sandbox_policy: None,
+        execution_assignment: None,
         id: Uuid::new_v4(),
         name: "slot-guard".into(),
         image: "img".into(),
@@ -2986,6 +3083,7 @@ async fn expired_pending_group_workload_rows_are_aborted_and_removed() {
             group_id,
             DEFAULT_PREPARED_LEASE_TTL_MS,
             vec![TaskLeaseIntent {
+                execution_assignment: None,
                 task_id,
                 cpu_millis: 100,
                 memory_bytes: 64 * 1_024 * 1_024,
@@ -3056,6 +3154,7 @@ async fn committed_group_workload_rows_become_adoptable() {
             group_id,
             DEFAULT_PREPARED_LEASE_TTL_MS,
             vec![TaskLeaseIntent {
+                execution_assignment: None,
                 task_id,
                 cpu_millis: 100,
                 memory_bytes: 64 * 1_024 * 1_024,
@@ -3212,6 +3311,7 @@ async fn pending_group_with_commit_decision_is_promoted_and_started() {
             group_id,
             DEFAULT_PREPARED_LEASE_TTL_MS,
             vec![TaskLeaseIntent {
+                execution_assignment: None,
                 task_id,
                 cpu_millis: 100,
                 memory_bytes: 64 * 1_024 * 1_024,
@@ -3283,6 +3383,7 @@ async fn expired_preparing_admission_group_aborts_member_and_releases_lease() {
             group_id,
             DEFAULT_PREPARED_LEASE_TTL_MS,
             vec![TaskLeaseIntent {
+                execution_assignment: None,
                 task_id,
                 cpu_millis: 100,
                 memory_bytes: 64 * 1_024 * 1_024,
@@ -3360,6 +3461,7 @@ async fn abort_decision_removes_committed_member_and_releases_reservation() {
             group_id,
             DEFAULT_PREPARED_LEASE_TTL_MS,
             vec![TaskLeaseIntent {
+                execution_assignment: None,
                 task_id,
                 cpu_millis: 100,
                 memory_bytes: 64 * 1_024 * 1_024,
@@ -3424,6 +3526,9 @@ async fn reconcile_uses_latest_persisted_slot_assignment() {
         .expect("init slots");
 
     let mut stale_argument = WorkloadSpec {
+        resolved_execution: None,
+        sandbox_policy: None,
+        execution_assignment: None,
         id: Uuid::new_v4(),
         name: "stale-assignment".into(),
         image: "img".into(),
@@ -3552,6 +3657,9 @@ async fn update_task_phase_ignores_stale_regression_from_creating_to_pulling() {
     let (manager, _scheduler, _mock_cm, _network_registry) = setup_manager().await;
 
     let spec = WorkloadSpec {
+        resolved_execution: None,
+        sandbox_policy: None,
+        execution_assignment: None,
         id: Uuid::new_v4(),
         name: "phase-order".into(),
         image: "img".into(),
@@ -3626,6 +3734,9 @@ fn compare_task_causality_prefers_epoch_then_phase_version() {
     let node_b = Uuid::new_v4();
 
     let current = WorkloadValue::new(WorkloadValueDraft {
+        resolved_execution: None,
+        sandbox_policy: None,
+        execution_assignment: None,
         id,
         name: "task".to_string(),
         image: "img".to_string(),
@@ -3665,6 +3776,9 @@ fn compare_task_causality_prefers_epoch_then_phase_version() {
     });
 
     let lower_epoch = WorkloadValue::new(WorkloadValueDraft {
+        resolved_execution: None,
+        sandbox_policy: None,
+        execution_assignment: None,
         id,
         name: "task".to_string(),
         image: "img".to_string(),
@@ -3708,6 +3822,9 @@ fn compare_task_causality_prefers_epoch_then_phase_version() {
     );
 
     let same_epoch_lower_phase = WorkloadValue::new(WorkloadValueDraft {
+        resolved_execution: None,
+        sandbox_policy: None,
+        execution_assignment: None,
         id,
         name: "task".to_string(),
         image: "img".to_string(),
@@ -3751,6 +3868,9 @@ fn compare_task_causality_prefers_epoch_then_phase_version() {
     );
 
     let higher_epoch = WorkloadValue::new(WorkloadValueDraft {
+        resolved_execution: None,
+        sandbox_policy: None,
+        execution_assignment: None,
         id,
         name: "task".to_string(),
         image: "img".to_string(),
@@ -3801,6 +3921,9 @@ fn select_best_workload_value_ignores_stale_timestamp_when_phase_is_older() {
     let node = Uuid::new_v4();
 
     let running_newer_phase = WorkloadValue::new(WorkloadValueDraft {
+        resolved_execution: None,
+        sandbox_policy: None,
+        execution_assignment: None,
         id,
         name: "task".to_string(),
         image: "img".to_string(),
@@ -3840,6 +3963,9 @@ fn select_best_workload_value_ignores_stale_timestamp_when_phase_is_older() {
     });
 
     let stale_pending_later_timestamp = WorkloadValue::new(WorkloadValueDraft {
+        resolved_execution: None,
+        sandbox_policy: None,
+        execution_assignment: None,
         id,
         name: "task".to_string(),
         image: "img".to_string(),
@@ -5070,6 +5196,9 @@ async fn reconcile_local_slot_reservations_demotes_conflicting_local_task_claims
     let now = Utc::now().to_rfc3339();
     let loser_id = Uuid::new_v4();
     let loser = WorkloadSpec {
+        resolved_execution: None,
+        sandbox_policy: None,
+        execution_assignment: None,
         id: loser_id,
         name: "svc-loser".to_string(),
         image: "img".to_string(),
@@ -5426,6 +5555,65 @@ async fn reconcile_inventory_uses_drain_stop_timeout_for_unowned_runtime() {
     let stop_timeouts = mock_cm.stop_timeouts.lock().await.clone();
     assert_eq!(stop_timeouts.len(), 1);
     assert_eq!(stop_timeouts[0], Some(std::time::Duration::from_secs(4)));
+}
+
+/// A duplicate label on another backend cannot replace the instance owned by the saved assignment.
+#[tokio::test]
+async fn reconcile_inventory_preserves_the_assigned_backend() {
+    let (mut manager, _scheduler, expected, _network_registry) = setup_manager().await;
+    let other = Arc::new(MockRuntimeBackend::default());
+    manager.runtime.runtime_set = RuntimeSet::new([
+        (
+            "mock",
+            expected.clone() as Arc<dyn RuntimeBackend + Send + Sync>,
+        ),
+        (
+            "other",
+            other.clone() as Arc<dyn RuntimeBackend + Send + Sync>,
+        ),
+    ])
+    .expect("register independent drivers");
+    let mut spec = test_task_spec(&manager, "assigned-backend");
+    let (_, _, mut assignment) = crate::workload::execution::test_execution_metadata();
+    assignment.platform = None;
+    assignment.contract.backend_kind = "mock".into();
+    assignment.resources = assignment
+        .contract
+        .overhead
+        .reserve(spec.cpu_millis, spec.memory_bytes, false)
+        .expect("reserve test resources");
+    spec.execution_assignment = Some(assignment);
+    spec.state = WorkloadPhase::Running;
+    manager
+        .persist_spec(&spec)
+        .await
+        .expect("persist assigned workload");
+    let name = format!("mantissa-{}", spec.id);
+    expected
+        .listed
+        .lock()
+        .await
+        .push(running_runtime_info("expected", &name, &spec.image));
+    other
+        .listed
+        .lock()
+        .await
+        .push(running_runtime_info("unexpected", &name, &spec.image));
+
+    manager
+        .reconcile_local_runtime_inventory()
+        .await
+        .expect("recover assigned runtime");
+
+    assert_eq!(
+        manager
+            .local_state
+            .local_instances
+            .lock()
+            .await
+            .get(&spec.id),
+        Some(&RuntimeInstanceRef::new("mock", "expected"))
+    );
 }
 
 /// Inventory adoption must not race a task workflow that is stopping or replacing its runtime.
@@ -6362,6 +6550,7 @@ async fn rollback_committed_gang_group_releases_local_reservation_and_rows() {
             group_id,
             DEFAULT_PREPARED_LEASE_TTL_MS,
             vec![TaskLeaseIntent {
+                execution_assignment: None,
                 task_id,
                 cpu_millis: 100,
                 memory_bytes: 64 * 1_024 * 1_024,
@@ -6431,6 +6620,9 @@ async fn task_owned_locally_detects_remote_entries() {
 
     let remote_id = Uuid::new_v4();
     let remote_value = WorkloadValue::new(WorkloadValueDraft {
+        resolved_execution: None,
+        sandbox_policy: None,
+        execution_assignment: None,
         id: remote_id,
         name: "remote".to_string(),
         image: "img".to_string(),
@@ -6489,6 +6681,9 @@ async fn stream_local_task_logs_forwards_frames_and_options() {
 
     let task_id = Uuid::new_v4();
     let spec = WorkloadSpec {
+        resolved_execution: None,
+        sandbox_policy: None,
+        execution_assignment: None,
         id: task_id,
         name: "loggable".to_string(),
         image: "img".to_string(),
@@ -6603,6 +6798,9 @@ async fn attach_local_task_forwards_input_output_and_options() {
 
     let task_id = Uuid::new_v4();
     let spec = WorkloadSpec {
+        resolved_execution: None,
+        sandbox_policy: None,
+        execution_assignment: None,
         id: task_id,
         name: "attachable".to_string(),
         image: "img".to_string(),
@@ -6740,6 +6938,9 @@ async fn attach_local_task_uses_runtime_tty_when_persisted_spec_is_stale() {
     let (manager, _scheduler, mock_cm, _network_registry) = setup_manager().await;
     let task_id = Uuid::new_v4();
     let spec = WorkloadSpec {
+        resolved_execution: None,
+        sandbox_policy: None,
+        execution_assignment: None,
         id: task_id,
         name: "demo-task".to_string(),
         image: "demo:latest".to_string(),
@@ -6839,6 +7040,9 @@ async fn exec_local_task_forwards_input_output_and_options() {
 
     let task_id = Uuid::new_v4();
     let spec = WorkloadSpec {
+        resolved_execution: None,
+        sandbox_policy: None,
+        execution_assignment: None,
         id: task_id,
         name: "execable".to_string(),
         image: "img".to_string(),
@@ -7326,6 +7530,9 @@ async fn set_task_traffic_published_reports_missing_attachments() {
     let network_id = Uuid::new_v4();
     let now = Utc::now().to_rfc3339();
     let value = WorkloadValue::new(WorkloadValueDraft {
+        resolved_execution: None,
+        sandbox_policy: None,
+        execution_assignment: None,
         id: task_id,
         name: "service-task".to_string(),
         image: "img".to_string(),
@@ -7413,6 +7620,9 @@ async fn publish_task_traffic_when_ready_waits_for_ready_late_attachment() {
     let task_id = Uuid::new_v4();
     let now = Utc::now().to_rfc3339();
     let value = WorkloadValue::new(WorkloadValueDraft {
+        resolved_execution: None,
+        sandbox_policy: None,
+        execution_assignment: None,
         id: task_id,
         name: "service-task".to_string(),
         image: "img".to_string(),
@@ -7554,6 +7764,9 @@ async fn ensure_task_service_traffic_ready_requires_local_network_readiness() {
     let task_id = Uuid::new_v4();
     let now = Utc::now().to_rfc3339();
     let value = WorkloadValue::new(WorkloadValueDraft {
+        resolved_execution: None,
+        sandbox_policy: None,
+        execution_assignment: None,
         id: task_id,
         name: "service-task".to_string(),
         image: "img".to_string(),
@@ -7876,6 +8089,9 @@ async fn ensure_task_service_traffic_ready_uses_attachment_node_peer_readiness()
     let task_id = Uuid::new_v4();
     let now = Utc::now().to_rfc3339();
     let value = WorkloadValue::new(WorkloadValueDraft {
+        resolved_execution: None,
+        sandbox_policy: None,
+        execution_assignment: None,
         id: task_id,
         name: "remote-service-task".to_string(),
         image: "img".to_string(),
@@ -9298,6 +9514,9 @@ async fn stale_delta_after_durable_remove_does_not_recreate_row() {
 
     let remote_node = Uuid::new_v4();
     let stale_delta = WorkloadValue::new(WorkloadValueDraft {
+        resolved_execution: None,
+        sandbox_policy: None,
+        execution_assignment: None,
         id: original.id,
         name: original.name.clone(),
         image: original.image.clone(),
@@ -9447,6 +9666,9 @@ fn build_remote_task_spec(
     updated_at: String,
 ) -> WorkloadSpec {
     WorkloadSpec {
+        resolved_execution: None,
+        sandbox_policy: None,
+        execution_assignment: None,
         id,
         name: "remote-task".to_string(),
         image: "img".to_string(),
@@ -10322,6 +10544,9 @@ async fn stale_delta_write_does_not_override_newer_gossip_upsert() {
         .expect("apply newer gossip upsert");
 
     let stale_delta = WorkloadValue::new(WorkloadValueDraft {
+        resolved_execution: None,
+        sandbox_policy: None,
+        execution_assignment: None,
         id: task_id,
         name: "remote-task".to_string(),
         image: "img".to_string(),
@@ -10467,6 +10692,9 @@ async fn repair_runtime_attachments_purges_unowned_local_rows() {
     let now = Utc::now().to_rfc3339();
 
     let remote_value = WorkloadValue::new(WorkloadValueDraft {
+        resolved_execution: None,
+        sandbox_policy: None,
+        execution_assignment: None,
         id: task_id,
         name: "remote-task".to_string(),
         image: "img".to_string(),
@@ -10554,6 +10782,9 @@ async fn repair_runtime_attachments_purges_rows_without_a_runtime_instance() {
     let network_id = Uuid::new_v4();
     let now = Utc::now().to_rfc3339();
     let local_value = WorkloadValue::new(WorkloadValueDraft {
+        resolved_execution: None,
+        sandbox_policy: None,
+        execution_assignment: None,
         id: task_id,
         name: "stopped-local-task".to_string(),
         image: "img".to_string(),
@@ -11019,6 +11250,9 @@ async fn runtime_attachments_real_provisioning_runs_when_enabled() {
 #[test]
 fn scheduling_retry_budget_stays_wide_for_untargeted_starts() {
     let intents = vec![StartIntent {
+        resolved_execution: None,
+        sandbox_policy: None,
+        execution_assignment: None,
         index: 0,
         id: Uuid::new_v4(),
         name: "untargeted".into(),
@@ -11058,6 +11292,9 @@ fn scheduling_retry_budget_stays_wide_for_untargeted_starts() {
 #[test]
 fn scheduling_retry_budget_is_shorter_for_targeted_starts() {
     let intents = vec![StartIntent {
+        resolved_execution: None,
+        sandbox_policy: None,
+        execution_assignment: None,
         index: 0,
         id: Uuid::new_v4(),
         name: "targeted".into(),
@@ -11565,10 +11802,13 @@ async fn local_volume_wait_for_first_consumer_binds_on_first_start() {
 
     let volume_mounts = mock_cm.volume_mounts.lock().await.clone();
     assert_eq!(volume_mounts.len(), 1, "expected one container create call");
+    assert_eq!(volume_mounts[0].len(), 1);
     assert_eq!(
-        volume_mounts[0],
-        vec![format!("{}:/var/lib/data:rw", expected_path.display())]
+        volume_mounts[0][0].source,
+        crate::runtime::records::RuntimeAttachmentSource::HostPath(expected_path)
     );
+    assert_eq!(volume_mounts[0][0].target, PathBuf::from("/var/lib/data"));
+    assert!(!volume_mounts[0][0].read_only);
 }
 
 #[tokio::test]
@@ -11657,6 +11897,9 @@ async fn drained_replicated_binding_moves_to_an_active_copy_before_reservation()
         read_only: false,
     };
     let intent = StartIntent {
+        resolved_execution: None,
+        sandbox_policy: None,
+        execution_assignment: None,
         index: 0,
         id: task_id,
         name: "rebound-consumer".to_string(),
@@ -11693,6 +11936,9 @@ async fn drained_replicated_binding_moves_to_an_active_copy_before_reservation()
         local_version: 0,
         local: Vec::new(),
         remote: vec![RemoteStartPlan {
+            resolved_execution: None,
+            sandbox_policy: None,
+            execution_assignment: None,
             index: 0,
             id: task_id,
             name: "rebound-consumer".to_string(),
@@ -11780,10 +12026,14 @@ async fn replicated_volume_detaches_after_its_last_local_task() {
         .resolve_runtime_volume_mounts(first_task, &mounts)
         .await
         .expect("resolve replicated mount");
+    assert_eq!(resolved.len(), 1);
+    assert_eq!(resolved[0].id, volume.id);
     assert_eq!(
-        resolved,
-        vec![format!("{}:/data:rw", mount_root.path().display())]
+        resolved[0].source,
+        crate::runtime::records::RuntimeAttachmentSource::HostPath(mount_root.path().into())
     );
+    assert_eq!(resolved[0].target, PathBuf::from("/data"));
+    assert!(!resolved[0].read_only);
     let readiness_checks = runtime.ready_calls.load(Ordering::Acquire);
     runtime.ready.store(false, Ordering::Release);
     manager

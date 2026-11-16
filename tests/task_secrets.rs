@@ -110,7 +110,7 @@ struct RecordingRuntimeBackend {
     cached_image: AtomicBool,
     created: Arc<AsyncMutex<Vec<String>>>,
     envs: Arc<AsyncMutex<Vec<Vec<String>>>>,
-    volumes: Arc<AsyncMutex<Vec<Vec<String>>>>,
+    volumes: Arc<AsyncMutex<Vec<Vec<mantissa::runtime::records::RuntimeAttachment>>>>,
 }
 
 impl RecordingRuntimeBackend {
@@ -118,7 +118,7 @@ impl RecordingRuntimeBackend {
         self.envs.lock().await.last().cloned()
     }
 
-    async fn last_volumes(&self) -> Option<Vec<String>> {
+    async fn last_volumes(&self) -> Option<Vec<mantissa::runtime::records::RuntimeAttachment>> {
         self.volumes.lock().await.last().cloned()
     }
 
@@ -133,13 +133,13 @@ impl RuntimeBackend for RecordingRuntimeBackend {
         let RuntimeCreateRequest {
             name,
             env_vars,
-            volumes,
+            attachments,
             ..
         } = request;
 
         self.created.lock().await.push(name);
         self.envs.lock().await.push(env_vars.unwrap_or_default());
-        self.volumes.lock().await.push(volumes.unwrap_or_default());
+        self.volumes.lock().await.push(attachments);
         Ok(Uuid::new_v4().to_string())
     }
 
@@ -580,6 +580,8 @@ local_test!(workload_manager_stages_secret_env_and_files, {
     let request = WorkloadStartRequest {
         name: "with-secrets".into(),
         execution: ResolvedExecutionSpec {
+            resolved_execution: None,
+            sandbox_policy: None,
             image: "busybox:latest".into(),
             command: vec!["/bin/true".into()],
             tty: false,
@@ -657,19 +659,12 @@ local_test!(workload_manager_stages_secret_env_and_files, {
         .expect("captured volume mounts");
     assert_eq!(mounts.len(), 1);
     let mount = &mounts[0];
-    assert!(
-        mount.ends_with(":ro"),
-        "mount should be read-only but was {mount}"
-    );
-    let without_flag = &mount[..mount.len() - 3];
-    let split_at = without_flag
-        .rfind(':')
-        .expect("mount string to contain container separator");
-    let (host_part, container_part) = without_flag.split_at(split_at);
-    let container_path = &container_part[1..];
-    assert_eq!(container_path, "/run/secrets/db-password");
-
-    let host_path = PathBuf::from(host_part);
+    assert!(mount.read_only);
+    assert_eq!(mount.target, PathBuf::from("/run/secrets/db-password"));
+    let mantissa::runtime::records::RuntimeAttachmentSource::HostPath(host_path) = &mount.source
+    else {
+        panic!("secret must be staged as a host file");
+    };
     assert!(
         host_path.exists(),
         "staged secret should exist at {}",
@@ -759,6 +754,8 @@ local_test!(workload_manager_rejects_missing_secret_reference, {
     let request = WorkloadStartRequest {
         name: "missing-secret".into(),
         execution: ResolvedExecutionSpec {
+            resolved_execution: None,
+            sandbox_policy: None,
             image: "busybox:latest".into(),
             command: vec!["/bin/false".into()],
             tty: false,
@@ -1227,6 +1224,8 @@ fn registry_auth_request(name: &str, version_id: Option<Uuid>) -> WorkloadStartR
     WorkloadStartRequest {
         name: name.to_string(),
         execution: ResolvedExecutionSpec {
+            resolved_execution: None,
+            sandbox_policy: None,
             image: "registry.example/team/api:1".to_string(),
             command: vec!["/bin/true".to_string()],
             tty: false,

@@ -45,6 +45,7 @@ fn current_unix_ms() -> u64 {
 /// Scheduler maintains a local in-memory view of slots together with a CRDT-backed snapshot
 /// that is ready to be gossiped to other peers.
 pub struct Scheduler {
+    runtime_set: SyncRwLock<Option<crate::runtime::set::RuntimeSet>>,
     store: SchedulerStore,
     store_key: UuidKey,
     state: Arc<ArcSwapOption<SchedulerState>>, // stores Option<Arc<SchedulerState>>
@@ -74,6 +75,7 @@ impl Scheduler {
         let state = Arc::new(ArcSwapOption::new(initial_state));
 
         Ok(Self {
+            runtime_set: SyncRwLock::new(None),
             store,
             store_key,
             state,
@@ -83,6 +85,11 @@ impl Scheduler {
             digest_publisher: SyncRwLock::new(None),
             digest_registry: SyncRwLock::new(None),
         })
+    }
+
+    /// Connects local lease admission to live backend health rather than gossip observations.
+    pub fn set_runtime_set(&self, runtimes: crate::runtime::set::RuntimeSet) {
+        *self.runtime_set.write() = Some(runtimes);
     }
 
     /// Returns the next scheduler snapshot version without panicking on counter exhaustion.

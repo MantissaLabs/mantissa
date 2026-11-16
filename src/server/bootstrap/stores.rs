@@ -55,6 +55,7 @@ fn store_error(context: &str, error: impl std::fmt::Display) -> Box<dyn std::err
 /// This groups the persistent state needed by topology, scheduling, secrets,
 /// services, networks, and volumes before the runtime actors are assembled.
 pub struct BootstrapStores {
+    pub runtime_instances: crate::store::local::runtime::RuntimeInstanceStore,
     pub peers: PeersStore,
     pub cluster_operations: ClusterOperationStore,
     pub cluster_view: ClusterViewStore,
@@ -192,6 +193,9 @@ impl BootstrapStores {
         ingress_pools.rebuild_mst_from_disk().await?;
 
         Ok(Self {
+            runtime_instances: crate::store::local::runtime::RuntimeInstanceStore::new(
+                ctx.db.clone(),
+            )?,
             peers,
             cluster_operations,
             cluster_view,

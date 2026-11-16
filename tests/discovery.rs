@@ -203,6 +203,9 @@ async fn test_ingress_pool_registry(actor: Uuid) -> IngressPoolRegistry {
 fn running_task(task_id: Uuid, node_id: Uuid, service_name: &str, network_id: Uuid) -> TaskValue {
     let now = chrono::Utc::now().to_rfc3339();
     TaskValue::new(TaskValueDraft {
+        resolved_execution: None,
+        sandbox_policy: None,
+        execution_assignment: None,
         id: task_id,
         name: "backend".to_string(),
         image: "hashicorp/http-echo:1.0.0".to_string(),
@@ -339,6 +342,8 @@ async fn upsert_service_with_readiness(
         vec![TaskTemplateSpecValue {
             name: "backend".to_string(),
             execution: ExecutionSpec {
+                resolved_execution: None,
+                sandbox_policy: None,
                 image: "hashicorp/http-echo:1.0.0".to_string(),
                 command: Vec::new(),
                 tty: false,
@@ -387,6 +392,8 @@ async fn upsert_public_service(
         vec![TaskTemplateSpecValue {
             name: "backend".to_string(),
             execution: ExecutionSpec {
+                resolved_execution: None,
+                sandbox_policy: None,
                 image: "hashicorp/http-echo:1.0.0".to_string(),
                 command: Vec::new(),
                 tty: false,

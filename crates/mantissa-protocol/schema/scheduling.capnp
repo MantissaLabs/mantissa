@@ -1,5 +1,7 @@
 @0x8923d9579cd1b4be;
 
+using Workload = import "workload.capnp";
+
 interface Scheduler {
   summary @0 (request :SummaryRequest) -> (summary :Summary);
   # Fetch a scheduling summary for a node, optionally with details.
@@ -310,6 +312,9 @@ struct LeaseIntent {
 
   dependencies @5 :List(ServiceDependencyRequirement);
   # Service-template backends that must be visible through local discovery after network admission.
+
+  executionAssignment @6 :Workload.ExecutionAssignment;
+  # Frozen backend contract and charged totals checked against live local support.
 }
 
 struct ServiceDependencyRequirement {
@@ -374,6 +379,9 @@ enum PrepareLeasesRejectionReason {
 
   networkUnavailable @2;
   # The target node could not realize one or more required local networks.
+
+  runtimeUnavailable @3;
+  # The target runtime withdrew the requested contract or changed its allowance.
 }
 
 struct PrepareLeasesRejected {

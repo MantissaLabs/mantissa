@@ -1,0 +1,221 @@
+use std::io;
+use std::sync::Arc;
+
+use mantissa_store::database::Database;
+use redb::{ReadableTable, TableDefinition};
+use uuid::Uuid;
+
+use crate::runtime::records::RuntimeInstanceRecord;
+use crate::store::tx::{into_io, with_read_tx, with_write_tx};
+
+mod codec;
+
+const INSTANCES: TableDefinition<[u8; 16], &'static [u8]> =
+    TableDefinition::new("runtime_instances_local");
+const GENERATION: TableDefinition<&'static str, u64> =
+    TableDefinition::new("runtime_publication_local");
+
+/// Advances the local owner's durable publication order before support is advertised.
+/// Malformed or exhausted counters fail startup rather than reviving an older advertisement.
+pub fn next_runtime_publication_generation(db: &Database) -> io::Result<u64> {
+    with_write_tx(db, |tx| {
+        let mut table = tx.open_table(GENERATION).map_err(into_io)?;
+        let current = table
+            .get("generation")
+            .map_err(into_io)?
+            .map(|value| value.value())
+            .unwrap_or_default();
+        let next = current
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("runtime publication generation exhausted"))?;
+        table.insert("generation", next).map_err(into_io)?;
+
+        Ok(next)
+    })
+}
+
+/// Records a backend before its first healthy advertisement can admit workloads.
+pub fn remember_runtime_backend(db: &Database, kind: &str) -> io::Result<()> {
+    with_write_tx(db, |tx| {
+        tx.open_table(GENERATION)
+            .map_err(into_io)?
+            .insert(format!("backend:{kind}").as_str(), 1)
+            .map_err(into_io)?;
+        Ok(())
+    })
+}
+
+/// Keeps a previously enabled backend registered for cleanup after configuration disables it.
+pub fn runtime_backend_known(db: &Database, kind: &str) -> io::Result<bool> {
+    with_write_tx(db, |tx| {
+        let table = tx.open_table(GENERATION).map_err(into_io)?;
+        Ok(table
+            .get(format!("backend:{kind}").as_str())
+            .map_err(into_io)?
+            .is_some())
+    })
+}
+
+/// Local instance ownership that survives daemon restart without entering gossip.
+#[derive(Clone)]
+pub struct RuntimeInstanceStore {
+    db: Arc<Database>,
+}
+
+impl RuntimeInstanceStore {
+    /// Opens the local instance table before runtime recovery starts.
+    pub fn new(db: Arc<Database>) -> io::Result<Self> {
+        with_write_tx(&db, |tx| {
+            tx.open_table(INSTANCES).map_err(into_io)?;
+            Ok(())
+        })?;
+
+        Ok(Self { db })
+    }
+
+    /// Saves ownership before the runtime exposes a newly acquired process or attachment.
+    pub fn put(&self, record: &RuntimeInstanceRecord) -> io::Result<()> {
+        let bytes = codec::encode(record);
+        with_write_tx(&self.db, |tx| {
+            tx.open_table(INSTANCES)
+                .map_err(into_io)?
+                .insert(*record.workload_id.as_bytes(), bytes.as_slice())
+                .map_err(into_io)?;
+            Ok(())
+        })
+    }
+
+    /// Returns saved ownership so recovery can distinguish an old process from PID reuse.
+    pub fn get(&self, workload_id: Uuid) -> io::Result<Option<RuntimeInstanceRecord>> {
+        with_read_tx(&self.db, |tx| {
+            let table = tx.open_table(INSTANCES).map_err(into_io)?;
+            table
+                .get(*workload_id.as_bytes())
+                .map_err(into_io)?
+                .map(|value| {
+                    let record = codec::decode(value.value())?;
+                    if record.workload_id != workload_id {
+                        return Err(io::Error::other(
+                            "runtime instance ownership key does not match its record",
+                        ));
+                    }
+
+                    Ok(record)
+                })
+                .transpose()
+        })
+    }
+
+    /// Lists all saved ownership, including instances whose workloads have been deleted.
+    pub fn list(&self) -> io::Result<Vec<RuntimeInstanceRecord>> {
+        with_read_tx(&self.db, |tx| {
+            let table = tx.open_table(INSTANCES).map_err(into_io)?;
+            let mut instances = Vec::new();
+            for row in table.iter().map_err(into_io)? {
+                let (key, value) = row.map_err(into_io)?;
+                let record: RuntimeInstanceRecord = codec::decode(value.value())?;
+                if record.workload_id.as_bytes() != &key.value() {
+                    return Err(io::Error::other(
+                        "runtime instance ownership key does not match its record",
+                    ));
+                }
+                instances.push(record);
+            }
+
+            Ok(instances)
+        })
+    }
+
+    /// Drops ownership only after runtime and attachment cleanup has completed.
+    pub fn remove(&self, workload_id: Uuid) -> io::Result<()> {
+        with_write_tx(&self.db, |tx| {
+            tx.open_table(INSTANCES)
+                .map_err(into_io)?
+                .remove(*workload_id.as_bytes())
+                .map_err(into_io)?;
+            Ok(())
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::resources::RuntimeOverhead;
+    use crate::runtime::types::RuntimeInstanceRef;
+
+    /// Publications and instance ownership remain local and survive reopening the database.
+    #[test]
+    fn runtime_ownership_and_publication_order_survive_restart() {
+        let directory = tempfile::tempdir().expect("runtime store directory");
+        let path = directory.path().join("state.redb");
+        let workload_id = Uuid::new_v4();
+        let record = RuntimeInstanceRecord {
+            workload_id,
+            task_epoch: 7,
+            launch_id: Uuid::new_v4(),
+            runtime: RuntimeInstanceRef::new("firecracker", "instance"),
+            boot_generation: 2,
+            process: Some(crate::runtime::records::RuntimeProcessIdentity {
+                pid: 100,
+                start_time_ticks: 200,
+            }),
+            owned_paths: vec!["/var/lib/mantissa/microvm/instance".into()],
+            attachments: vec![
+                crate::runtime::records::RuntimeAttachment {
+                    id: Uuid::new_v4(),
+                    source: crate::runtime::records::RuntimeAttachmentSource::HostPath(
+                        "/host/data".into(),
+                    ),
+                    target: "/data".into(),
+                    read_only: true,
+                },
+                crate::runtime::records::RuntimeAttachment {
+                    id: Uuid::new_v4(),
+                    source: crate::runtime::records::RuntimeAttachmentSource::BlockDevice(
+                        "/dev/ublkb0".into(),
+                    ),
+                    target: "/storage".into(),
+                    read_only: false,
+                },
+            ],
+            slot_ids: vec![1, 2],
+            gpu_device_ids: Vec::new(),
+            resources: RuntimeOverhead::default()
+                .reserve(1000, 1024, false)
+                .expect("reserve test resources"),
+            reserved_storage_bytes: 4096,
+        };
+
+        {
+            let database =
+                Arc::new(Database::create(&path).expect("create local runtime database"));
+            let store = RuntimeInstanceStore::new(database.clone()).expect("open runtime store");
+            assert_eq!(
+                next_runtime_publication_generation(&database).expect("first publication"),
+                1
+            );
+            remember_runtime_backend(&database, "firecracker").expect("remember backend");
+            store.put(&record).expect("save instance ownership");
+        }
+
+        let database = Arc::new(Database::create(&path).expect("reopen local runtime database"));
+        let store = RuntimeInstanceStore::new(database.clone()).expect("reopen runtime store");
+
+        assert_eq!(
+            next_runtime_publication_generation(&database).expect("next publication"),
+            2
+        );
+        assert!(runtime_backend_known(&database, "firecracker").expect("saved backend"));
+        assert_eq!(
+            store.get(workload_id).expect("read instance"),
+            Some(record.clone())
+        );
+        assert_eq!(store.list().expect("list instance ownership"), vec![record]);
+
+        store.remove(workload_id).expect("remove cleaned instance");
+        store.remove(workload_id).expect("repeat completed cleanup");
+
+        assert!(store.list().expect("list after cleanup").is_empty());
+    }
+}

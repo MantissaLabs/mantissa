@@ -1132,6 +1132,9 @@ async fn mark_workload_phase_with_created_at(
 /// Rebuilds one workload-store value from the current task spec so tests can inject state transitions.
 fn task_spec_to_value(spec: &WorkloadSpec) -> TaskValue {
     TaskValue {
+        resolved_execution: spec.resolved_execution.clone(),
+        sandbox_policy: spec.sandbox_policy.clone(),
+        execution_assignment: spec.execution_assignment.clone(),
         id: spec.id,
         name: spec.name.clone(),
         image: spec.image.clone(),

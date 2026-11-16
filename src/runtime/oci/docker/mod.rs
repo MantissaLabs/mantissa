@@ -48,7 +48,7 @@ pub(super) const SANDBOX_CHECK_LABEL: &str = "mantissa.sandbox.check";
 #[derive(Clone)]
 pub struct DockerRuntimeBackend {
     docker: Docker,
-    nono_helper_host_path: Option<PathBuf>,
+    nono_helper_host_path: std::sync::Arc<parking_lot::RwLock<Option<PathBuf>>>,
     docker_config_path: Option<PathBuf>,
 }
 
@@ -71,7 +71,20 @@ impl DockerRuntimeBackend {
 
         Ok(Self {
             docker,
-            nono_helper_host_path,
+            nono_helper_host_path: std::sync::Arc::new(parking_lot::RwLock::new(
+                nono_helper_host_path,
+            )),
+            docker_config_path: credentials::docker_config_path(),
+        })
+    }
+
+    /// Retains Docker's client during daemon downtime so health recovery can restore admission.
+    pub async fn register() -> RuntimeResult<Self> {
+        let (docker, _) =
+            Self::connect().map_err(|error| RuntimeError::OperationFailed(error.to_string()))?;
+        Ok(Self {
+            docker,
+            nono_helper_host_path: std::sync::Arc::new(parking_lot::RwLock::new(None)),
             docker_config_path: credentials::docker_config_path(),
         })
     }

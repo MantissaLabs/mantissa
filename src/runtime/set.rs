@@ -26,17 +26,37 @@ pub struct RuntimeDiscoveredInstance {
 #[derive(Clone)]
 struct RuntimeSetEntry {
     kind: String,
-    backend: SharedRuntimeBackend,
-    capabilities: RuntimeCapabilities,
-    support: RuntimeSupportProfile,
+    backend: Option<SharedRuntimeBackend>,
+    unavailable: Arc<parking_lot::RwLock<Option<String>>>,
+    disabled: Option<String>,
+}
+
+impl RuntimeSetEntry {
+    /// Keeps unavailable registrations addressable without inventing an operational backend.
+    fn backend(&self) -> RuntimeResult<&SharedRuntimeBackend> {
+        self.backend.as_ref().ok_or_else(|| {
+            RuntimeError::OperationFailed(format!(
+                "runtime '{}' is unavailable: {}",
+                self.kind,
+                self.unavailable
+                    .read()
+                    .as_deref()
+                    .unwrap_or("backend is not installed")
+            ))
+        })
+    }
+}
+
+/// Inventory preserves per-backend failures so one backend cannot hide healthy instances.
+pub struct RuntimeInventorySnapshot {
+    pub instances: Vec<RuntimeDiscoveredInstance>,
+    pub failed_backends: std::collections::BTreeMap<String, RuntimeError>,
 }
 
 /// Node-local runtime registry used to expose and route multiple backend implementations.
 #[derive(Clone)]
 pub struct RuntimeSet {
     entries: Arc<Vec<RuntimeSetEntry>>,
-    capabilities: RuntimeCapabilities,
-    advertised_support: RuntimeSupportProfile,
 }
 
 impl RuntimeSet {
@@ -64,31 +84,46 @@ impl RuntimeSet {
             }
 
             entries.push(RuntimeSetEntry {
-                support: backend.advertised_support(),
-                capabilities: backend.capabilities(),
-                backend,
+                unavailable: Arc::new(parking_lot::RwLock::new(None)),
+                disabled: None,
+                backend: Some(backend),
                 kind,
             });
         }
 
-        if entries.is_empty() {
-            return Err(RuntimeError::OperationFailed(
-                "runtime set must contain at least one backend".to_string(),
-            ));
-        }
-
-        let mut capabilities = RuntimeCapabilities::default();
-        let mut exact_contracts = Vec::new();
-        for entry in &entries {
-            capabilities = capabilities.merged(entry.capabilities);
-            exact_contracts.extend(entry.support.contracts.iter().cloned());
-        }
-
         Ok(Self {
             entries: Arc::new(entries),
-            capabilities,
-            advertised_support: RuntimeSupportProfile::from_contracts(exact_contracts),
         })
+    }
+
+    /// Retains a configured backend's identity and failure reason when it cannot be constructed.
+    pub fn with_unavailable(mut self, kind: &str, reason: String) -> RuntimeResult<Self> {
+        if kind.is_empty() || self.entry_by_kind(kind).is_some() {
+            return Err(RuntimeError::OperationFailed(
+                "unavailable runtime registration has an empty or duplicate kind".into(),
+            ));
+        }
+        Arc::make_mut(&mut self.entries).push(RuntimeSetEntry {
+            kind: kind.into(),
+            backend: None,
+            disabled: None,
+            unavailable: Arc::new(parking_lot::RwLock::new(Some(reason))),
+        });
+
+        Ok(self)
+    }
+
+    /// Disables admission while preserving the backend needed to clean up existing instances.
+    pub fn with_disabled(mut self, kind: &str, reason: String) -> RuntimeResult<Self> {
+        let entry = Arc::make_mut(&mut self.entries)
+            .iter_mut()
+            .find(|entry| entry.kind == kind)
+            .ok_or_else(|| {
+                RuntimeError::OperationFailed(format!("runtime '{kind}' is not registered"))
+            })?;
+        entry.disabled = Some(reason);
+
+        Ok(self)
     }
 
     /// Builds one runtime set containing exactly one backend registration.
@@ -96,14 +131,158 @@ impl RuntimeSet {
         Self::new([(kind.into(), backend)]).expect("runtime set singleton should be valid")
     }
 
+    /// Simulates health publication races without requiring an actual runtime daemon failure.
+    #[cfg(test)]
+    pub(crate) fn set_unavailable(&self, kind: &str, reason: Option<String>) -> RuntimeResult<()> {
+        let entry = self.entry_by_kind(kind).ok_or_else(|| {
+            RuntimeError::OperationFailed(format!("unknown runtime backend '{kind}'"))
+        })?;
+        *entry.unavailable.write() = reason;
+
+        Ok(())
+    }
+
+    /// Checks each backend independently before publishing the current admission contracts.
+    pub async fn refresh_health(&self) {
+        for entry in self.entries.iter() {
+            let Some(backend) = entry.backend.as_ref() else {
+                continue;
+            };
+            let result = tokio::time::timeout(Duration::from_secs(5), backend.check_health()).await;
+            let unavailable = match result {
+                Ok(Ok(())) => None,
+                Ok(Err(error)) => Some(error.to_string()),
+                Err(_) => Some("runtime health check timed out".into()),
+            };
+            let mut current = entry.unavailable.write();
+            if *current != unavailable {
+                match &unavailable {
+                    Some(reason) => {
+                        warn!(target: "task", backend = entry.kind, "runtime unavailable: {reason}")
+                    }
+                    None => {
+                        tracing::info!(target: "task", backend = entry.kind, "runtime health recovered")
+                    }
+                }
+                *current = unavailable;
+            }
+        }
+    }
+
+    /// Rechecks current local capabilities and the exact allowance used by remote admission.
+    pub fn validate_assignment(
+        &self,
+        assignment: &crate::workload::execution::ExecutionAssignment,
+    ) -> RuntimeResult<()> {
+        let expected = &assignment.contract;
+        if let Some(platform) = &assignment.platform {
+            platform
+                .validate(expected.execution_platform == ExecutionPlatform::MicroVm)
+                .map_err(|error| RuntimeError::OperationFailed(error.to_string()))?;
+            if !platform.matches_architecture(std::env::consts::ARCH) {
+                return Err(RuntimeError::OperationFailed(
+                    "saved platform architecture differs from the executing node".into(),
+                ));
+            }
+        }
+
+        let valid = self.advertised_support().contracts.iter().any(|current| {
+            (expected.backend_kind.is_empty() || current.backend_kind == expected.backend_kind)
+                && current.overhead == expected.overhead
+                && current.supports(
+                    expected.execution_platform,
+                    expected.isolation_mode,
+                    expected.isolation_profile.as_deref(),
+                    &expected.feature_flags,
+                )
+        });
+        if !valid {
+            return Err(RuntimeError::OperationFailed(
+                "assigned runtime contract is unavailable on this node".into(),
+            ));
+        }
+        let resources = expected.overhead.reserve(
+            assignment.resources.application_cpu_millis,
+            assignment.resources.application_memory_bytes,
+            expected.execution_platform == ExecutionPlatform::MicroVm,
+        )?;
+        if resources != assignment.resources {
+            return Err(RuntimeError::OperationFailed(
+                "assigned runtime resource totals do not match their allowance".into(),
+            ));
+        }
+
+        Ok(())
+    }
+
+    /// Exposes why one registered backend cannot admit work without hiding its inventory.
+    pub fn unavailable_reason(&self, kind: &str) -> Option<String> {
+        self.entry_by_kind(kind).and_then(|entry| {
+            entry
+                .disabled
+                .clone()
+                .or_else(|| entry.unavailable.read().clone())
+        })
+    }
+
+    /// Freezes backend ownership before image preparation so health changes cannot reroute creation.
+    pub fn select(&self, requirements: &RuntimeSupportContract) -> RuntimeResult<RuntimeSelection> {
+        let entry = if requirements.backend_kind.is_empty() {
+            self.select_backend_for_requirements(
+                requirements.execution_platform,
+                requirements.isolation_mode,
+                requirements.isolation_profile.as_deref(),
+                &requirements.feature_flags,
+            )?
+        } else {
+            self.entry_by_kind(&requirements.backend_kind)
+                .ok_or_else(|| {
+                    RuntimeError::OperationFailed(
+                        "assigned runtime backend is not registered".into(),
+                    )
+                })?
+        };
+
+        let selected = RuntimeSelection {
+            registry: self.clone(),
+            kind: entry.kind.clone(),
+            requirements: requirements.clone(),
+        };
+        selected.entry()?;
+
+        Ok(selected)
+    }
+
     /// Returns the aggregated runtime support advertised by this node.
     pub fn advertised_support(&self) -> RuntimeSupportProfile {
-        self.advertised_support.clone()
+        RuntimeSupportProfile::from_contracts(
+            self.entries
+                .iter()
+                .filter(|entry| entry.disabled.is_none() && entry.unavailable.read().is_none())
+                .flat_map(|entry| {
+                    entry
+                        .backend
+                        .iter()
+                        .flat_map(|backend| backend.advertised_support().contracts)
+                        .map(|mut contract| {
+                            contract.backend_kind = entry.kind.clone();
+                            contract
+                        })
+                }),
+        )
     }
 
     /// Returns the union of runtime capabilities exposed by the registered backend set.
     pub fn capabilities(&self) -> RuntimeCapabilities {
-        self.capabilities
+        self.entries
+            .iter()
+            .filter(|entry| entry.disabled.is_none() && entry.unavailable.read().is_none())
+            .fold(RuntimeCapabilities::default(), |current, entry| {
+                entry
+                    .backend
+                    .as_ref()
+                    .map_or(current, |backend| current.merged(backend.capabilities()))
+            })
     }
 
     /// Returns the backend capabilities used for the provided execution requirements.
@@ -121,7 +300,7 @@ impl RuntimeSet {
             feature_flags,
         )
         .ok()
-        .map(|entry| entry.capabilities)
+        .and_then(|entry| entry.backend.as_ref().map(|backend| backend.capabilities()))
     }
 
     /// Returns the backend capabilities for one runtime reference, if the backend is registered.
@@ -130,7 +309,7 @@ impl RuntimeSet {
         runtime: &RuntimeInstanceRef,
     ) -> Option<RuntimeCapabilities> {
         self.entry_by_kind(&runtime.backend_kind)
-            .map(|entry| entry.capabilities)
+            .and_then(|entry| entry.backend.as_ref().map(|backend| backend.capabilities()))
     }
 
     /// Creates one runtime instance on the backend selected by the requested execution contract.
@@ -138,20 +317,16 @@ impl RuntimeSet {
         &self,
         request: RuntimeCreateRequest,
     ) -> RuntimeResult<RuntimeInstanceRef> {
-        let entry = match self.select_backend_for_request(&request) {
-            Ok(entry) => entry,
-            Err(error) => {
-                crate::observability::metrics::record_runtime_failure("create", &error);
-                return Err(error);
-            }
-        };
-        match entry.backend.create_instance(request).await {
-            Ok(handle) => Ok(RuntimeInstanceRef::new(entry.kind.clone(), handle)),
-            Err(error) => {
-                crate::observability::metrics::record_runtime_failure("create", &error);
-                Err(error)
-            }
-        }
+        let requirements = RuntimeSupportContract::new(
+            request.execution_platform,
+            request.isolation_mode,
+            request.isolation_profile.as_deref(),
+        )
+        .with_features(request.required_features.iter().cloned());
+        let mut request = request;
+        request.isolation_profile = requirements.isolation_profile.clone();
+        request.required_features = requirements.feature_flags.clone();
+        self.select(&requirements)?.create_instance(request).await
     }
 
     /// Prepares the selected backend's devices before the network layer attaches host links.
@@ -371,6 +546,12 @@ impl RuntimeSet {
         name: &str,
         requirements: &RuntimeSupportContract,
     ) -> RuntimeResult<Option<RuntimeDiscoveredInstance>> {
+        if !requirements.backend_kind.is_empty() {
+            return self
+                .find_instance_on_backend(&requirements.backend_kind, name)
+                .await;
+        }
+
         let entries = self.matching_backends(
             requirements.execution_platform,
             requirements.isolation_mode,
@@ -383,7 +564,7 @@ impl RuntimeSet {
 
         let mut last_error = None;
         for entry in entries {
-            match entry.backend.inspect_instance(name).await {
+            match entry.backend()?.inspect_instance(name).await {
                 Ok(info) => {
                     let handle = if info.id.is_empty() {
                         name.to_string()
@@ -411,7 +592,7 @@ impl RuntimeSet {
                 &requirements.feature_flags,
             ) {
                 let listed = entry
-                    .backend
+                    .backend()?
                     .list_instances(RuntimeListScope::Workloads)
                     .await?;
                 if let Some(info) = listed
@@ -437,6 +618,40 @@ impl RuntimeSet {
         }
     }
 
+    /// Resolves a saved backend's instance without consulting another backend after a restart.
+    /// Listing handles backends which accept opaque IDs but cannot inspect by name directly.
+    async fn find_instance_on_backend(
+        &self,
+        kind: &str,
+        name: &str,
+    ) -> RuntimeResult<Option<RuntimeDiscoveredInstance>> {
+        let entry = self.entry_by_kind(kind).ok_or_else(|| {
+            RuntimeError::OperationFailed(format!("runtime '{kind}' is not registered"))
+        })?;
+        let backend = entry.backend()?;
+        let info = match backend.inspect_instance(name).await {
+            Ok(info) => Some(info),
+            Err(RuntimeError::NotFound(_)) => backend
+                .list_instances(RuntimeListScope::Workloads)
+                .await?
+                .into_iter()
+                .find(|info| info.name == name || info.id == name),
+            Err(error) => return Err(error),
+        };
+
+        Ok(info.map(|info| {
+            let handle = if info.id.is_empty() {
+                name.to_string()
+            } else {
+                info.id.clone()
+            };
+            RuntimeDiscoveredInstance {
+                runtime: RuntimeInstanceRef::new(kind, handle),
+                info,
+            }
+        }))
+    }
+
     /// Builds one backend-qualified runtime reference from a deterministic instance name.
     ///
     /// This preserves name-addressable workflows such as log streaming after daemon restarts
@@ -444,16 +659,22 @@ impl RuntimeSet {
     pub fn named_runtime_ref(
         &self,
         name: &str,
-        execution_platform: ExecutionPlatform,
-        isolation_mode: IsolationMode,
-        isolation_profile: Option<&str>,
-        feature_flags: &[String],
+        requirements: &RuntimeSupportContract,
     ) -> RuntimeResult<RuntimeInstanceRef> {
+        if !requirements.backend_kind.is_empty() {
+            self.entry_by_kind(&requirements.backend_kind)
+                .ok_or_else(|| {
+                    RuntimeError::OperationFailed(
+                        "assigned runtime backend is not registered".into(),
+                    )
+                })?;
+            return Ok(RuntimeInstanceRef::new(&requirements.backend_kind, name));
+        }
         let entry = self.select_backend_for_requirements(
-            execution_platform,
-            isolation_mode,
-            isolation_profile,
-            feature_flags,
+            requirements.execution_platform,
+            requirements.isolation_mode,
+            requirements.isolation_profile.as_deref(),
+            &requirements.feature_flags,
         )?;
         Ok(RuntimeInstanceRef::new(
             entry.kind.clone(),
@@ -461,33 +682,55 @@ impl RuntimeSet {
         ))
     }
 
-    /// Lists runtime inventory across every registered backend.
+    /// Requires a complete inventory for operations such as shared volume cleanup.
     pub async fn list_instances(
         &self,
         scope: RuntimeListScope,
     ) -> RuntimeResult<Vec<RuntimeDiscoveredInstance>> {
-        let mut instances = Vec::new();
+        let inventory = self.inventory(scope).await;
+        if let Some(error) = inventory.failed_backends.into_values().next() {
+            return Err(error);
+        }
+
+        Ok(inventory.instances)
+    }
+
+    /// Lists each backend independently without treating a failed listing as an empty backend.
+    pub async fn inventory(&self, scope: RuntimeListScope) -> RuntimeInventorySnapshot {
+        let mut inventory = RuntimeInventorySnapshot {
+            instances: Vec::new(),
+            failed_backends: Default::default(),
+        };
         for entry in self.entries.iter() {
-            let listed = match entry.backend.list_instances(scope).await {
-                Ok(listed) => listed,
-                Err(error) => {
-                    crate::observability::metrics::record_runtime_failure("list", &error);
-                    return Err(error);
+            let listed = match entry.backend() {
+                Ok(backend) => {
+                    tokio::time::timeout(Duration::from_secs(5), backend.list_instances(scope))
+                        .await
+                        .unwrap_or(Err(RuntimeError::Timeout))
                 }
+                Err(error) => Err(error),
             };
-            for info in listed {
-                let handle = if info.id.is_empty() {
-                    info.name.clone()
-                } else {
-                    info.id.clone()
-                };
-                instances.push(RuntimeDiscoveredInstance {
-                    runtime: RuntimeInstanceRef::new(entry.kind.clone(), handle),
-                    info,
-                });
+            match listed {
+                Ok(instances) => inventory
+                    .instances
+                    .extend(instances.into_iter().map(|info| {
+                        let handle = if info.id.is_empty() {
+                            info.name.clone()
+                        } else {
+                            info.id.clone()
+                        };
+                        RuntimeDiscoveredInstance {
+                            runtime: RuntimeInstanceRef::new(&entry.kind, handle),
+                            info,
+                        }
+                    })),
+                Err(error) => {
+                    inventory.failed_backends.insert(entry.kind.clone(), error);
+                }
             }
         }
-        Ok(instances)
+
+        inventory
     }
 
     /// Returns whether the named image already exists in the selected backend image store.
@@ -496,15 +739,7 @@ impl RuntimeSet {
         image: &str,
         requirements: &RuntimeSupportContract,
     ) -> RuntimeResult<bool> {
-        self.select_backend_for_requirements(
-            requirements.execution_platform,
-            requirements.isolation_mode,
-            requirements.isolation_profile.as_deref(),
-            &requirements.feature_flags,
-        )?
-        .backend
-        .image_present(image)
-        .await
+        self.select(requirements)?.image_present(image).await
     }
 
     /// Checks that credentials match the image before pulling it through the selected backend.
@@ -514,62 +749,64 @@ impl RuntimeSet {
         requirements: &RuntimeSupportContract,
         registry_auth: Option<&RegistryAuth>,
     ) -> RuntimeResult<()> {
-        if let Some(auth) = registry_auth {
-            auth.validate_image(image)?;
-        }
-
-        self.select_backend_for_requirements(
-            requirements.execution_platform,
-            requirements.isolation_mode,
-            requirements.isolation_profile.as_deref(),
-            &requirements.feature_flags,
-        )?
-        .backend
-        .pull_image(image, registry_auth)
-        .await
+        self.select(requirements)?
+            .pull_image(image, registry_auth)
+            .await
     }
 
-    /// Starts lifecycle event watchers across the registered backend set.
+    /// Keeps event recovery active for registered drivers even when they start unavailable.
+    pub fn has_lifecycle_events(&self) -> bool {
+        self.entries.iter().any(|entry| {
+            entry
+                .backend
+                .as_ref()
+                .is_some_and(|backend| backend.capabilities().lifecycle_events)
+        })
+    }
+
+    /// Owns per-backend event streams through downtime and stops them when the manager closes.
     pub async fn watch_runtime_events(
         &self,
         events_tx: UnboundedSender<RuntimeEvent>,
     ) -> RuntimeResult<()> {
-        let mut entries = self.entries.iter();
-        let Some(primary) = entries.next() else {
-            return Ok(());
-        };
-
-        for entry in entries {
-            let backend = entry.backend.clone();
+        let mut watchers = tokio::task::JoinSet::new();
+        for entry in self.entries.iter() {
+            let Some(backend) = &entry.backend else {
+                continue;
+            };
+            if !backend.capabilities().lifecycle_events {
+                continue;
+            }
+            let backend = backend.clone();
+            let availability = entry.unavailable.clone();
             let events_tx = events_tx.clone();
-            tokio::spawn(async move {
-                if let Err(error) = backend.watch_runtime_events(events_tx).await {
-                    warn!(target: "task", "secondary runtime event watcher exited: {error}");
+            watchers.spawn(async move {
+                tokio::select! {
+                    _ = events_tx.closed() => {}
+                    _ = async {
+                        loop {
+                            // Release the health lock before waiting on a stream that may stay open.
+                            let available = availability.read().is_none();
+                            if available && let Err(error) = backend.watch_runtime_events(events_tx.clone()).await {
+                                warn!(target: "task", "runtime event watcher disconnected: {error}");
+                            }
+                            tokio::time::sleep(Duration::from_secs(5)).await;
+                        }
+                    } => {}
                 }
             });
         }
+        while watchers.join_next().await.is_some() {}
 
-        primary.backend.watch_runtime_events(events_tx).await
+        Ok(())
     }
 
     /// Returns the runtime contracts supported by the currently registered backend set.
     pub fn supported_contracts(&self) -> Vec<RuntimeSupportContract> {
-        self.advertised_support.contracts.clone()
+        self.advertised_support().contracts
     }
 
-    /// Keeps creation on a backend that satisfies the same features used for image selection.
-    fn select_backend_for_request(
-        &self,
-        request: &RuntimeCreateRequest,
-    ) -> RuntimeResult<&RuntimeSetEntry> {
-        self.select_backend_for_requirements(
-            request.execution_platform,
-            request.isolation_mode,
-            request.isolation_profile.as_deref(),
-            &request.required_features,
-        )
-    }
-
+    /// Chooses the first healthy driver whose complete contract satisfies this launch.
     fn select_backend_for_requirements(
         &self,
         execution_platform: ExecutionPlatform,
@@ -595,6 +832,7 @@ impl RuntimeSet {
         })
     }
 
+    /// Filters registrations without combining features from different drivers.
     fn matching_backends(
         &self,
         execution_platform: ExecutionPlatform,
@@ -605,32 +843,190 @@ impl RuntimeSet {
         self.entries
             .iter()
             .filter(|entry| {
-                entry.support.supports_requirements(
-                    execution_platform,
-                    isolation_mode,
-                    isolation_profile,
-                    feature_flags,
-                )
+                entry.disabled.is_none()
+                    && entry.unavailable.read().is_none()
+                    && entry.backend.as_ref().is_some_and(|backend| {
+                        backend.advertised_support().supports_requirements(
+                            execution_platform,
+                            isolation_mode,
+                            isolation_profile,
+                            feature_flags,
+                        )
+                    })
             })
             .collect()
     }
 
+    /// Routes existing instance operations to their owner even during admission withdrawal.
     fn backend_for_runtime(
         &self,
         runtime: &RuntimeInstanceRef,
     ) -> RuntimeResult<&SharedRuntimeBackend> {
         self.entry_by_kind(&runtime.backend_kind)
-            .map(|entry| &entry.backend)
             .ok_or_else(|| {
                 RuntimeError::OperationFailed(format!(
                     "runtime backend '{}' is not registered on this node",
                     runtime.backend_kind
                 ))
-            })
+            })?
+            .backend()
     }
 
+    /// Looks up saved backend identity for launch recovery and instance cleanup.
     fn entry_by_kind(&self, kind: &str) -> Option<&RuntimeSetEntry> {
         self.entries.iter().find(|entry| entry.kind == kind)
+    }
+}
+
+/// Backend ownership retained by a launch from image inspection through instance creation.
+#[derive(Clone)]
+pub struct RuntimeSelection {
+    registry: RuntimeSet,
+    kind: String,
+    requirements: RuntimeSupportContract,
+}
+
+impl RuntimeSelection {
+    /// Identifies the selected backend for local launch recovery records.
+    pub fn backend_kind(&self) -> &str {
+        &self.kind
+    }
+
+    /// Rechecks this backend's current support without selecting a replacement.
+    fn entry(&self) -> RuntimeResult<&RuntimeSetEntry> {
+        let entry = self
+            .registry
+            .entry_by_kind(&self.kind)
+            .ok_or_else(|| RuntimeError::OperationFailed("selected runtime was removed".into()))?;
+        if let Some(reason) = entry.disabled.as_ref() {
+            return Err(RuntimeError::OperationFailed(reason.clone()));
+        }
+        if let Some(reason) = entry.unavailable.read().as_ref() {
+            return Err(RuntimeError::OperationFailed(format!(
+                "runtime '{}' is unavailable: {reason}",
+                self.kind
+            )));
+        }
+        if !entry.backend()?.advertised_support().supports_requirements(
+            self.requirements.execution_platform,
+            self.requirements.isolation_mode,
+            self.requirements.isolation_profile.as_deref(),
+            &self.requirements.feature_flags,
+        ) {
+            return Err(RuntimeError::OperationFailed(
+                "selected runtime withdrew the launch contract".into(),
+            ));
+        }
+
+        Ok(entry)
+    }
+
+    /// Checks only the selected backend's image store, preserving launch ownership.
+    pub async fn image_present(&self, image: &str) -> RuntimeResult<bool> {
+        self.entry()?.backend()?.image_present(image).await
+    }
+
+    /// Pulls into the selected backend even if another registered backend later becomes preferable.
+    pub async fn pull_image(&self, image: &str, auth: Option<&RegistryAuth>) -> RuntimeResult<()> {
+        if let Some(auth) = auth {
+            auth.validate_image(image)?;
+        }
+        self.entry()?.backend()?.pull_image(image, auth).await
+    }
+
+    /// Adopts a named instance only on the backend frozen by this launch.
+    pub async fn find_instance_by_name(
+        &self,
+        name: &str,
+    ) -> RuntimeResult<Option<RuntimeInstanceRef>> {
+        Ok(self
+            .registry
+            .find_instance_on_backend(&self.kind, name)
+            .await?
+            .map(|instance| instance.runtime))
+    }
+
+    /// Creates on the same backend that prepared the image, or fails after withdrawal.
+    pub async fn create_instance(
+        &self,
+        request: RuntimeCreateRequest,
+    ) -> RuntimeResult<RuntimeInstanceRef> {
+        match (&request.image, request.execution_platform) {
+            (super::records::RuntimeImage::Oci(_), ExecutionPlatform::Oci) => {}
+            (super::records::RuntimeImage::Prepared(image), ExecutionPlatform::MicroVm) => {
+                if !request.ports.is_empty()
+                    || request
+                        .gpu_device_ids
+                        .as_ref()
+                        .is_some_and(|devices| !devices.is_empty())
+                {
+                    return Err(RuntimeError::OperationFailed(
+                        "microVM execution cannot use direct host ports or GPUs".into(),
+                    ));
+                }
+
+                if request.reservation.is_none()
+                    || request.attachments.iter().any(|attachment| {
+                        matches!(
+                            attachment.source,
+                            super::records::RuntimeAttachmentSource::HostPath(_)
+                        )
+                    })
+                {
+                    return Err(RuntimeError::OperationFailed("microVM creation requires an admitted resource reservation and block attachments".into()));
+                }
+                if image.architecture != std::env::consts::ARCH {
+                    return Err(RuntimeError::OperationFailed(
+                        "prepared image architecture differs from the executing node".into(),
+                    ));
+                }
+            }
+            _ => {
+                return Err(RuntimeError::OperationFailed(
+                    "runtime image preparation does not match the selected backend".into(),
+                ));
+            }
+        }
+
+        if let Some(resources) = request.reservation {
+            let mut contract = self.requirements.clone();
+            contract.backend_kind = self.kind.clone();
+            contract.overhead = resources.overhead;
+            self.registry.validate_assignment(
+                &crate::workload::execution::ExecutionAssignment {
+                    platform: None,
+                    contract,
+                    resources,
+                },
+            )?;
+            if request.resource_limits.cpu_millis != Some(resources.application_cpu_millis)
+                || request.resource_limits.memory_bytes != Some(resources.application_memory_bytes)
+            {
+                return Err(RuntimeError::OperationFailed(
+                    "runtime application limits differ from the admitted reservation".into(),
+                ));
+            }
+        }
+
+        let entry = self.entry()?;
+        if request.execution_platform != self.requirements.execution_platform
+            || request.isolation_mode != self.requirements.isolation_mode
+            || request.isolation_profile != self.requirements.isolation_profile
+            || request.required_features != self.requirements.feature_flags
+        {
+            return Err(RuntimeError::OperationFailed(
+                "launch request changed after backend selection".into(),
+            ));
+        }
+        let handle = entry
+            .backend()?
+            .create_instance(request)
+            .await
+            .inspect_err(|error| {
+                crate::observability::metrics::record_runtime_failure("create", error);
+            })?;
+
+        Ok(RuntimeInstanceRef::new(self.kind.clone(), handle))
     }
 }
 
@@ -642,8 +1038,225 @@ mod tests {
 
     const SANDBOXED_OCI_PROFILE: &str = "sandboxed-oci";
 
+    /// Backend downtime cannot move creation away from the backend which already pulled the image.
+    #[tokio::test]
+    async fn selected_backend_withdrawal_does_not_fall_back() {
+        let first = Arc::new(StubRuntimeBackend::default());
+        let second = Arc::new(StubRuntimeBackend::default());
+        let runtimes = RuntimeSet::new([
+            ("first", first.clone() as SharedRuntimeBackend),
+            ("second", second.clone() as SharedRuntimeBackend),
+        ])
+        .expect("runtime registry");
+        let requirements =
+            RuntimeSupportContract::new(ExecutionPlatform::Oci, IsolationMode::Standard, None);
+        let selected = runtimes.select(&requirements).expect("select backend");
+
+        selected
+            .pull_image("image", None)
+            .await
+            .expect("pull image");
+        runtimes
+            .set_unavailable("first", Some("daemon unavailable".into()))
+            .expect("withdraw first");
+        let result = selected
+            .create_instance(RuntimeCreateRequest {
+                name: "workload".into(),
+                image: "image".to_string().into(),
+                ..Default::default()
+            })
+            .await;
+
+        assert!(result.is_err());
+        assert_eq!(first.pulled.lock().await.as_slice(), &["image"]);
+        assert!(first.created.lock().await.is_empty());
+        assert!(second.created.lock().await.is_empty());
+        assert!(
+            runtimes
+                .advertised_support()
+                .supports_execution_platform(ExecutionPlatform::Oci)
+        );
+
+        runtimes
+            .set_unavailable("first", None)
+            .expect("restore first");
+        assert!(
+            selected
+                .create_instance(RuntimeCreateRequest {
+                    name: "workload".into(),
+                    image: "image".to_string().into(),
+                    ..Default::default()
+                })
+                .await
+                .is_ok()
+        );
+    }
+
+    /// Disabled or missing backends remain addressable without hiding healthy inventory.
+    #[tokio::test]
+    async fn unavailable_registration_preserves_inventory_failures() {
+        let backend = Arc::new(StubRuntimeBackend::default());
+        let runtimes = RuntimeSet::singleton("docker", backend)
+            .with_unavailable("firecracker", "backend not installed".into())
+            .expect("unavailable registration")
+            .with_disabled("docker", "operator disabled admission".into())
+            .expect("disable admission");
+
+        assert!(runtimes.advertised_support().contracts.is_empty());
+        assert!(
+            runtimes
+                .inspect_instance(&RuntimeInstanceRef::new("docker", "existing"))
+                .await
+                .is_ok()
+        );
+        let inventory = runtimes.inventory(RuntimeListScope::All).await;
+
+        assert!(inventory.failed_backends.contains_key("firecracker"));
+        assert!(!inventory.failed_backends.contains_key("docker"));
+        assert!(
+            runtimes
+                .list_instances(RuntimeListScope::All)
+                .await
+                .is_err()
+        );
+    }
+
+    /// Docker downtime leaves the independent Firecracker contract available on the same node.
+    #[tokio::test]
+    async fn backend_health_is_independent_for_oci_and_microvm() {
+        let overhead = super::super::resources::RuntimeOverhead {
+            generation: 1,
+            max_vcpus: 32,
+            ..Default::default()
+        };
+        let support = RuntimeSupportProfile::from_firecracker_contracts(overhead, ["logs"], false);
+        let runtimes = RuntimeSet::new([
+            (
+                "docker",
+                Arc::new(StubRuntimeBackend::default()) as SharedRuntimeBackend,
+            ),
+            (
+                "firecracker",
+                Arc::new(StubRuntimeBackend::with_support(support)) as SharedRuntimeBackend,
+            ),
+        ])
+        .expect("mixed runtime registry");
+        runtimes
+            .set_unavailable("docker", Some("daemon stopped".into()))
+            .expect("withdraw Docker");
+
+        let profile = runtimes.advertised_support();
+        let selected = runtimes
+            .select(&RuntimeSupportContract::new(
+                ExecutionPlatform::MicroVm,
+                IsolationMode::Standard,
+                None,
+            ))
+            .expect("select healthy Firecracker");
+
+        assert!(!profile.supports_execution_platform(ExecutionPlatform::Oci));
+        assert_eq!(selected.backend_kind(), "firecracker");
+        assert!(profile.supports_execution_platform(ExecutionPlatform::MicroVm));
+    }
+
+    /// A host directory cannot cross the typed boundary into a guest disk launch.
+    #[tokio::test]
+    async fn microvm_rejects_host_directory_attachments_before_creation() {
+        use super::super::records::{
+            PreparedImage, RuntimeAttachment, RuntimeAttachmentSource, RuntimeImage,
+        };
+        use super::super::resources::{RuntimeOverhead, RuntimeStorageBudget};
+
+        let overhead = RuntimeOverhead {
+            generation: 1,
+            max_vcpus: 32,
+            ..Default::default()
+        };
+        let support =
+            RuntimeSupportProfile::from_firecracker_contracts(overhead, ["mounts"], false);
+        let backend = Arc::new(StubRuntimeBackend::with_support(support));
+        let runtimes = RuntimeSet::singleton("firecracker", backend.clone());
+        let storage = RuntimeStorageBudget::new(4096)
+            .reserve(4096)
+            .expect("reserve image bytes");
+        let image = PreparedImage::new(
+            "sha256:test".into(),
+            std::env::consts::ARCH.into(),
+            "/cache/root.ext4".into(),
+            4096,
+            "test".into(),
+            storage,
+        );
+
+        let result = runtimes
+            .create_instance(RuntimeCreateRequest {
+                image: RuntimeImage::Prepared(image),
+                execution_platform: ExecutionPlatform::MicroVm,
+                isolation_profile: Some("firecracker".into()),
+                reservation: Some(
+                    overhead
+                        .reserve(1000, 1024 * 1024, true)
+                        .expect("reserve guest"),
+                ),
+                attachments: vec![RuntimeAttachment {
+                    id: uuid::Uuid::new_v4(),
+                    source: RuntimeAttachmentSource::HostPath("/host".into()),
+                    target: "/guest".into(),
+                    read_only: true,
+                }],
+                ..Default::default()
+            })
+            .await;
+
+        assert!(result.is_err());
+        assert!(backend.created.lock().await.is_empty());
+    }
+
+    /// A node can bootstrap without Docker while admitting no work until a backend is healthy.
+    #[test]
+    fn empty_registry_has_no_implicit_oci_support() {
+        let runtimes =
+            RuntimeSet::new(Vec::<(String, SharedRuntimeBackend)>::new()).expect("empty registry");
+
+        assert!(runtimes.advertised_support().contracts.is_empty());
+        assert!(
+            runtimes
+                .select(&RuntimeSupportContract::new(
+                    ExecutionPlatform::Oci,
+                    IsolationMode::Standard,
+                    None
+                ))
+                .is_err()
+        );
+    }
+
+    /// An unavailable driver must not leave retry tasks alive after workload management stops.
+    #[tokio::test]
+    async fn event_watchers_stop_when_the_receiver_closes() {
+        let backend = Arc::new(StubRuntimeBackend {
+            lifecycle_events: true,
+            ..Default::default()
+        });
+        let runtimes = RuntimeSet::singleton("test", backend);
+        runtimes
+            .set_unavailable("test", Some("backend stopped".into()))
+            .expect("withdraw driver");
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        drop(receiver);
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            runtimes.watch_runtime_events(sender),
+        )
+        .await;
+
+        assert!(result.expect("watcher shutdown deadline").is_ok());
+        assert!(runtimes.has_lifecycle_events());
+    }
+
     #[derive(Default)]
     struct StubRuntimeBackend {
+        lifecycle_events: bool,
         support: Option<RuntimeSupportProfile>,
         created: tokio::sync::Mutex<Vec<RuntimeCreateRequest>>,
         pulled: tokio::sync::Mutex<Vec<String>>,
@@ -653,6 +1266,7 @@ mod tests {
         /// Assigns concrete contracts so routing tests can distinguish backend capabilities.
         fn with_support(support: RuntimeSupportProfile) -> Self {
             Self {
+                lifecycle_events: false,
                 support: Some(support),
                 created: tokio::sync::Mutex::new(Vec::new()),
                 pulled: tokio::sync::Mutex::new(Vec::new()),
@@ -662,6 +1276,14 @@ mod tests {
 
     #[async_trait]
     impl RuntimeBackend for StubRuntimeBackend {
+        /// Enables event recovery fixtures without requiring a running container daemon.
+        fn capabilities(&self) -> RuntimeCapabilities {
+            RuntimeCapabilities {
+                lifecycle_events: self.lifecycle_events,
+                ..Default::default()
+            }
+        }
+
         async fn create_instance(&self, request: RuntimeCreateRequest) -> RuntimeResult<String> {
             self.created.lock().await.push(request.clone());
             Ok(format!("{}-instance", request.name))
@@ -880,7 +1502,7 @@ mod tests {
         let docker_runtime = runtime_set
             .create_instance(RuntimeCreateRequest {
                 name: "oci".to_string(),
-                image: "img".to_string(),
+                image: "img".to_string().into(),
                 execution_platform: ExecutionPlatform::Oci,
                 isolation_mode: IsolationMode::Standard,
                 ..Default::default()
@@ -890,7 +1512,7 @@ mod tests {
         let sandboxed_runtime = runtime_set
             .create_instance(RuntimeCreateRequest {
                 name: "sandboxed".to_string(),
-                image: "img".to_string(),
+                image: "img".to_string().into(),
                 execution_platform: ExecutionPlatform::Oci,
                 isolation_mode: IsolationMode::Sandboxed,
                 isolation_profile: Some(SANDBOXED_OCI_PROFILE.to_string()),

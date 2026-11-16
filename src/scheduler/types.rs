@@ -171,6 +171,7 @@ pub struct GpuReservationRequest {
 /// Resource-vector lease intent used when the target node chooses exact bindings locally.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TaskLeaseIntent {
+    pub execution_assignment: Option<crate::workload::execution::ExecutionAssignment>,
     pub task_id: Uuid,
     pub cpu_millis: u64,
     pub memory_bytes: u64,
@@ -210,6 +211,11 @@ pub struct AbortTaskLeaseIntent {
 
 #[derive(Debug, Error)]
 pub enum SchedulerError {
+    #[error("runtime requirements are unavailable for task {task_id}")]
+    RuntimeUnavailable {
+        task_id: Uuid,
+        snapshot: SchedulerSnapshot,
+    },
     #[error("scheduler store error: {0}")]
     Store(#[from] Box<mantissa_store::error::Error>),
 

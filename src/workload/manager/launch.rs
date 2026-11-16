@@ -8,18 +8,15 @@ use crate::agents::types::{
     AGENT_ALLOW_NETWORK_ENV_VAR, AGENT_ALLOW_WRITE_ENV_VAR, AGENT_WORKDIR_ENV_VAR,
 };
 use crate::runtime::types::{
-    ResourceLimits, RestartPolicyConfig, RestartPolicyType, RuntimeCreateRequest,
-    RuntimeInstanceRef, RuntimeNetworkConfig, RuntimePortBinding, RuntimePortProtocol,
-    RuntimeSandboxAccessMode, RuntimeSandboxNetworkMode, RuntimeSandboxPathRule,
-    RuntimeSandboxPolicy, RuntimeSupportContract,
+    ResourceLimits, RuntimeCreateRequest, RuntimeInstanceRef, RuntimeNetworkConfig,
+    RuntimePortBinding, RuntimePortProtocol, RuntimeSandboxAccessMode, RuntimeSandboxNetworkMode,
+    RuntimeSandboxPathRule, RuntimeSandboxPolicy, RuntimeSupportContract,
 };
 use crate::workload::model::{
     ExecutionPlatform, IsolationMode, WorkloadEnvironmentVariable as TaskEnvironmentVariable,
     WorkloadOwner, WorkloadSecretFile, WorkloadVolumeMount as TaskVolumeMount,
 };
-use crate::workload::types::{
-    WorkloadPortBinding, WorkloadPortProtocol, WorkloadRestartPolicy, WorkloadRestartPolicyKind,
-};
+use crate::workload::types::{WorkloadPortBinding, WorkloadPortProtocol, WorkloadRestartPolicy};
 
 use super::secrets::ResolvedTaskSecrets;
 use super::{
@@ -29,6 +26,9 @@ use super::{
 
 /// Shared launch inputs used by single-task and batch local startup paths.
 pub(super) struct InstanceLaunchRequest<'a> {
+    pub sandbox_policy: Option<&'a RuntimeSandboxPolicy>,
+    pub execution_assignment: Option<&'a crate::workload::execution::ExecutionAssignment>,
+    pub selected_runtime: Option<&'a crate::runtime::set::RuntimeSelection>,
     pub task_id: Uuid,
     pub task_name: &'a str,
     pub instance_name: &'a str,
@@ -63,6 +63,49 @@ impl WorkloadManager {
         &self,
         request: &InstanceLaunchRequest<'_>,
     ) -> Result<RuntimeInstanceRef, anyhow::Error> {
+        anyhow::ensure!(
+            request.cpu_millis > 0 && request.memory_bytes > 0,
+            "launch requires nonzero application CPU and memory budgets"
+        );
+        if let (Some(explicit), Some(agent_policy)) = (
+            request.sandbox_policy,
+            build_runtime_sandbox_policy(request),
+        ) {
+            anyhow::ensure!(
+                *explicit == agent_policy,
+                "explicit agent policy conflicts with its declared tool permissions"
+            );
+        }
+
+        let requirements = request
+            .execution_assignment
+            .map(|assignment| assignment.contract.clone())
+            .unwrap_or_else(|| {
+                RuntimeSupportContract::new(
+                    request.execution_platform,
+                    request.isolation_mode,
+                    request.isolation_profile,
+                )
+                .with_features(request.required_features.iter().cloned())
+            });
+        if let Some(assignment) = request.execution_assignment {
+            self.runtime.runtime_set.validate_assignment(assignment)?;
+            anyhow::ensure!(
+                assignment.resources.application_cpu_millis == request.cpu_millis
+                    && assignment.resources.application_memory_bytes == request.memory_bytes,
+                "launch limits differ from the saved resource assignment"
+            );
+        } else {
+            anyhow::ensure!(
+                request.execution_platform != ExecutionPlatform::MicroVm,
+                "microVM launch requires a saved resource assignment"
+            );
+        }
+        let selected = match request.selected_runtime {
+            Some(selected) => selected.clone(),
+            None => self.runtime.runtime_set.select(&requirements)?,
+        };
+
         let result = async {
             let networks = self
                 .plan_runtime_networks(
@@ -72,7 +115,8 @@ impl WorkloadManager {
                     request.owner.and_then(WorkloadOwner::as_service_replica),
                 )
                 .await?;
-            self.launch_prepared_task_instance(request, networks).await
+            self.launch_prepared_task_instance(request, networks, &selected)
+                .await
         }
         .await;
 
@@ -97,8 +141,9 @@ impl WorkloadManager {
         &self,
         request: &InstanceLaunchRequest<'_>,
         networks: Vec<RuntimeNetworkConfig>,
+        selected_runtime: &crate::runtime::set::RuntimeSelection,
     ) -> Result<RuntimeInstanceRef, anyhow::Error> {
-        let restart_policy = request.restart_policy.map(restart_policy_to_config);
+        let restart_policy = request.restart_policy.cloned();
         let resource_limits =
             ResourceLimits::from_requests(request.cpu_millis, request.memory_bytes);
 
@@ -125,23 +170,11 @@ impl WorkloadManager {
         } else {
             Some(resolved.env.clone())
         };
-        let volumes = if resolved.mounts.is_empty() {
-            None
-        } else {
-            Some(resolved.mounts.clone())
-        };
+        let mut attachments = resolved.mounts.clone();
         let volume_mounts = self
             .resolve_runtime_volume_mounts(request.task_id, request.volume_mounts)
             .await?;
-        let volumes = match (volumes, volume_mounts.is_empty()) {
-            (Some(mut mounts), false) => {
-                mounts.extend(volume_mounts);
-                Some(mounts)
-            }
-            (Some(mounts), true) => Some(mounts),
-            (None, false) => Some(volume_mounts),
-            (None, true) => None,
-        };
+        attachments.extend(volume_mounts);
 
         let gpu_device_ids = if request.gpu_count > 0 {
             let mut ids = request.gpu_device_ids.to_vec();
@@ -195,12 +228,15 @@ impl WorkloadManager {
         }
         let create_request = RuntimeCreateRequest {
             name: request.instance_name.to_string(),
-            image: request.image.to_string(),
+            image: request.image.to_string().into(),
             execution_platform: request.execution_platform,
             isolation_mode: request.isolation_mode,
             isolation_profile: request.isolation_profile.map(str::to_string),
             required_features: request.required_features.to_vec(),
-            sandbox_policy: build_runtime_sandbox_policy(request),
+            sandbox_policy: request
+                .sandbox_policy
+                .cloned()
+                .or_else(|| build_runtime_sandbox_policy(request)),
             labels: Some(labels),
             command: if request.command.is_empty() {
                 None
@@ -210,39 +246,30 @@ impl WorkloadManager {
             tty: request.tty,
             // Keep stdin open so later `tasks attach` sessions can forward input into shells and
             // other interactive entrypoints after the runtime instance has already been started.
-            open_stdin: true,
+            open_stdin: request.execution_platform == ExecutionPlatform::Oci,
             env_vars,
             ports: request
                 .ports
                 .iter()
                 .map(runtime_port_binding_from_workload)
                 .collect(),
-            volumes,
+            attachments,
             restart_policy,
             resource_limits,
+            reservation: request
+                .execution_assignment
+                .map(|assignment| assignment.resources),
             dns_servers,
             gpu_device_ids,
             networks: networks.clone(),
         };
         let retry_create_request = create_request.clone();
-        let requirements = RuntimeSupportContract::new(
-            request.execution_platform,
-            request.isolation_mode,
-            request.isolation_profile,
-        )
-        .with_features(request.required_features.iter().cloned());
-
-        let instance_id = match self
-            .runtime
-            .runtime_set
-            .create_instance(create_request)
-            .await
-        {
+        let instance_id = match selected_runtime.create_instance(create_request).await {
             Ok(id) => id,
             Err(err) => {
                 if is_name_conflict(&err) {
-                    match self
-                        .resolve_existing_runtime_instance(request.instance_name, &requirements)
+                    match selected_runtime
+                        .find_instance_by_name(request.instance_name)
                         .await
                     {
                         Ok(Some(existing_id)) => existing_id,
@@ -253,12 +280,7 @@ impl WorkloadManager {
                                 instance = %request.instance_name,
                                 "name conflict had no resolvable existing instance, retrying create once"
                             );
-                            match self
-                                .runtime
-                                .runtime_set
-                                .create_instance(retry_create_request)
-                                .await
-                            {
+                            match selected_runtime.create_instance(retry_create_request).await {
                                 Ok(id) => id,
                                 Err(retry_err) => {
                                     cleanup_launch_artifacts(
@@ -484,19 +506,6 @@ fn runtime_port_binding_from_workload(binding: &WorkloadPortBinding) -> RuntimeP
             WorkloadPortProtocol::Tcp => RuntimePortProtocol::Tcp,
             WorkloadPortProtocol::Udp => RuntimePortProtocol::Udp,
         },
-    }
-}
-
-/// Maps a task restart policy into the runtime restart-policy payload.
-fn restart_policy_to_config(policy: &WorkloadRestartPolicy) -> RestartPolicyConfig {
-    RestartPolicyConfig {
-        name: match policy.name {
-            WorkloadRestartPolicyKind::No => RestartPolicyType::No,
-            WorkloadRestartPolicyKind::Always => RestartPolicyType::Always,
-            WorkloadRestartPolicyKind::OnFailure => RestartPolicyType::OnFailure,
-            WorkloadRestartPolicyKind::UnlessStopped => RestartPolicyType::UnlessStopped,
-        },
-        max_retry_count: policy.max_retry_count,
     }
 }
 

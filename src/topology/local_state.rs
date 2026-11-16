@@ -85,7 +85,7 @@ pub(super) struct LocalNodeState {
     pub(super) signing_key: SigningKey,
 
     /// Cluster-visible runtime support metadata published for this node.
-    pub(super) runtime_support: RuntimeSupportProfile,
+    pub(super) runtime_support: std::sync::Arc<parking_lot::RwLock<RuntimeSupportProfile>>,
 
     /// Replicated-volume listener and pool status published for this node.
     pub(super) replicated_volume_support: ReplicatedVolumeSupport,

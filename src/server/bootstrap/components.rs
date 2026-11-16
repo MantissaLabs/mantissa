@@ -89,6 +89,8 @@ pub(super) async fn build_runtime_components(
     });
 
     let components = RuntimeComponents {
+        runtime_set: cluster.runtime_set.clone(),
+        runtime_db: ctx.db.clone(),
         clients,
         controllers: RuntimeControllers {
             topology: cluster.topology,

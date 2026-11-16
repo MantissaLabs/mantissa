@@ -60,6 +60,7 @@ pub(super) struct RemoteGroupReservation {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum RemotePrepareRejectionReason {
+    RuntimeUnavailable,
     InsufficientResources,
     Uninitialized,
     NetworkUnavailable,
@@ -101,6 +102,9 @@ fn parse_prepare_rejection(
     reader: scheduling::prepare_leases_rejected::Reader<'_>,
 ) -> Result<RemotePrepareRejection, anyhow::Error> {
     let reason = match reader.get_reason()? {
+        scheduling::PrepareLeasesRejectionReason::RuntimeUnavailable => {
+            RemotePrepareRejectionReason::RuntimeUnavailable
+        }
         scheduling::PrepareLeasesRejectionReason::InsufficientResources => {
             RemotePrepareRejectionReason::InsufficientResources
         }
@@ -132,6 +136,7 @@ fn remote_prepare_rejection_message(
     rejection: &RemotePrepareRejection,
 ) -> String {
     let reason = match rejection.reason {
+        RemotePrepareRejectionReason::RuntimeUnavailable => "runtime contract unavailable",
         RemotePrepareRejectionReason::InsufficientResources => "not enough slots or resources",
         RemotePrepareRejectionReason::Uninitialized => "scheduler uninitialized",
         RemotePrepareRejectionReason::NetworkUnavailable => "network realization unavailable",
@@ -443,6 +448,7 @@ impl WorkloadManager {
             });
         }
 
+        self.validate_batch_runtime_assignments(plans)?;
         self.ensure_local_networks_ready_for_plans(plans).await?;
         self.ensure_local_dependencies_ready_for_plans(plans)
             .await?;
@@ -572,6 +578,36 @@ impl WorkloadManager {
         );
     }
 
+    /// Rechecks saved contracts before either direct or gang reservations acquire local slots.
+    fn validate_batch_runtime_assignments(
+        &self,
+        plans: &[BatchStartPlan],
+    ) -> Result<(), ExecutionError> {
+        for plan in plans {
+            if let Some(assignment) = &plan.execution_assignment {
+                if assignment.resources.application_cpu_millis != plan.requested_cpu_millis
+                    || assignment.resources.application_memory_bytes != plan.requested_memory_bytes
+                {
+                    return Err(ExecutionError::Fatal(anyhow::anyhow!(
+                        "saved runtime assignment does not match application resources"
+                    )));
+                }
+
+                self.runtime
+                    .runtime_set
+                    .validate_assignment(assignment)
+                    .map_err(|error| ExecutionError::Fatal(anyhow::Error::new(error)))?;
+            } else if plan.execution_platform == crate::workload::model::ExecutionPlatform::MicroVm
+            {
+                return Err(ExecutionError::Fatal(anyhow::anyhow!(
+                    "microVM launch requires a saved runtime resource assignment"
+                )));
+            }
+        }
+
+        Ok(())
+    }
+
     /// Prepares exact local leases for one gang admission group without making rows runnable.
     pub(super) async fn prepare_local_lease_group(
         &self,
@@ -584,6 +620,7 @@ impl WorkloadManager {
             return Ok(PreparedTaskLeaseBatch { leases: Vec::new() });
         }
 
+        self.validate_batch_runtime_assignments(plans)?;
         self.ensure_local_networks_ready_for_plans(plans).await?;
         self.ensure_local_dependencies_ready_for_plans(plans)
             .await?;
@@ -1007,6 +1044,12 @@ impl WorkloadManager {
             for (idx, plan) in peer_plans.iter().enumerate() {
                 let mut entry = intents_builder.reborrow().get(idx as u32);
                 entry.set_task_id(plan.id.as_bytes());
+                if let Some(assignment) = &plan.execution_assignment {
+                    crate::workload::execution::codec::write_assignment(
+                        assignment,
+                        entry.reborrow().init_execution_assignment(),
+                    );
+                }
                 entry.set_cpu_millis(plan.cpu_millis);
                 entry.set_memory_bytes(plan.memory_bytes);
                 entry.set_gpu_count(plan.gpu_count);
@@ -1053,6 +1096,12 @@ impl WorkloadManager {
             for (idx, plan) in peer_plans.iter().enumerate() {
                 let mut entry = intents_builder.reborrow().get(idx as u32);
                 entry.set_task_id(plan.id.as_bytes());
+                if let Some(assignment) = &plan.execution_assignment {
+                    crate::workload::execution::codec::write_assignment(
+                        assignment,
+                        entry.reborrow().init_execution_assignment(),
+                    );
+                }
                 entry.set_cpu_millis(plan.cpu_millis);
                 entry.set_memory_bytes(plan.memory_bytes);
                 entry.set_gpu_count(plan.gpu_count);
@@ -1123,6 +1172,9 @@ impl WorkloadManager {
                 task_id: plan.id,
             });
             prepared_plans.push(PreparedRemoteStartPlan {
+                resolved_execution: plan.resolved_execution.clone(),
+                sandbox_policy: plan.sandbox_policy.clone(),
+                execution_assignment: plan.execution_assignment.clone(),
                 index: plan.index,
                 id: plan.id,
                 lease_id: binding.lease_id,
@@ -1562,6 +1614,9 @@ impl WorkloadManager {
                 .map_err(ExecutionError::Fatal)?;
 
             let spec = WorkloadSpec {
+                resolved_execution: plan.resolved_execution.clone(),
+                sandbox_policy: plan.sandbox_policy.clone(),
+                execution_assignment: plan.execution_assignment.clone(),
                 id: plan.id,
                 name: plan.name.clone(),
                 image: plan.image.clone(),

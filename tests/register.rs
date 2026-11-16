@@ -78,6 +78,9 @@ fn churn_cluster_config() -> ClusterConfig {
 fn bootstrap_workload_value(id: Uuid, node_id: Uuid, index: u64) -> WorkloadValue {
     let payload = "x".repeat(4096);
     WorkloadValue::new(WorkloadValueDraft {
+        resolved_execution: None,
+        sandbox_policy: None,
+        execution_assignment: None,
         id,
         name: format!("bootstrap-sync-{index}-{payload}"),
         image: format!("example/bootstrap-sync:{index}-{payload}"),

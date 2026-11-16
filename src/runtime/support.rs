@@ -1,7 +1,30 @@
 use serde::{Deserialize, Serialize};
 
+use super::resources::RuntimeOverhead;
 use super::types::RuntimeCapabilities;
 use crate::workload::model::{ExecutionPlatform, IsolationMode};
+
+/// Launch inputs shared by the OCI drivers, separate from optional process operations.
+pub const OCI_EXECUTION_FEATURES: &[&str] = &[
+    "mounts",
+    "tty",
+    "network-attachments",
+    "secret-files",
+    "host-ports",
+    "gpu",
+];
+
+/// Resolves omitted microVM profiles consistently before matching or saving a launch.
+pub(crate) fn default_isolation_profile(
+    platform: ExecutionPlatform,
+    isolation: IsolationMode,
+) -> Option<&'static str> {
+    match (platform, isolation) {
+        (ExecutionPlatform::MicroVm, IsolationMode::Standard) => Some("firecracker"),
+        (ExecutionPlatform::MicroVm, IsolationMode::Sandboxed) => Some("firecracker-nono"),
+        _ => None,
+    }
+}
 
 /// Execution selectors and features provided together by one runtime backend.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -10,9 +33,59 @@ pub struct RuntimeSupportContract {
     pub isolation_mode: IsolationMode,
     pub isolation_profile: Option<String>,
     pub feature_flags: Vec<String>,
+    pub overhead: RuntimeOverhead,
+    pub backend_kind: String,
 }
 
 impl RuntimeSupportContract {
+    /// Encodes a complete backend contract so peer and assignment records cannot diverge.
+    pub(crate) fn write_capnp(
+        &self,
+        mut target: mantissa_protocol::topology::runtime_support_contract::Builder<'_>,
+    ) {
+        target.set_execution_platform(self.execution_platform.as_str());
+        target.set_isolation_mode(self.isolation_mode.as_str());
+        target.set_isolation_profile(self.isolation_profile.as_deref().unwrap_or_default());
+        target.set_backend_kind(&self.backend_kind);
+        self.overhead.write_capnp(target.reborrow().init_overhead());
+
+        let mut features = target.init_feature_flags(self.feature_flags.len() as u32);
+        for (index, feature) in self.feature_flags.iter().enumerate() {
+            features.set(index as u32, feature);
+        }
+    }
+
+    /// Decodes one indivisible contract, retaining its backend identity and allowance generation.
+    pub(crate) fn read_capnp(
+        reader: mantissa_protocol::topology::runtime_support_contract::Reader<'_>,
+    ) -> capnp::Result<Self> {
+        let platform = reader
+            .get_execution_platform()?
+            .to_str()?
+            .parse()
+            .map_err(|_| capnp::Error::failed("invalid runtime execution platform".into()))?;
+        let isolation = reader
+            .get_isolation_mode()?
+            .to_str()?
+            .parse()
+            .map_err(|_| capnp::Error::failed("invalid runtime isolation mode".into()))?;
+        let mut contract = Self::new(
+            platform,
+            isolation,
+            Some(reader.get_isolation_profile()?.to_str()?),
+        );
+        contract.backend_kind = reader.get_backend_kind()?.to_str()?.to_string();
+        let features = reader
+            .get_feature_flags()?
+            .iter()
+            .map(|value| Ok(value?.to_str()?.to_string()))
+            .collect::<capnp::Result<Vec<_>>>()?;
+        contract = contract.with_features(features);
+        contract.overhead = RuntimeOverhead::read_capnp(reader.get_overhead()?);
+
+        Ok(contract)
+    }
+
     /// Defines one backend's execution selectors before its features are attached.
     pub fn new(
         execution_platform: ExecutionPlatform,
@@ -25,8 +98,11 @@ impl RuntimeSupportContract {
             isolation_profile: isolation_profile
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
+                .or_else(|| default_isolation_profile(execution_platform, isolation_mode))
                 .map(ToOwned::to_owned),
             feature_flags: Vec::new(),
+            overhead: RuntimeOverhead::default(),
+            backend_kind: String::new(),
         }
     }
 
@@ -48,7 +124,7 @@ impl RuntimeSupportContract {
     }
 
     /// Requires all requested selectors and features to be provided by this same backend.
-    fn supports(
+    pub(crate) fn supports(
         &self,
         execution_platform: ExecutionPlatform,
         isolation_mode: IsolationMode,
@@ -57,7 +133,8 @@ impl RuntimeSupportContract {
     ) -> bool {
         let isolation_profile = isolation_profile
             .map(str::trim)
-            .filter(|value| !value.is_empty());
+            .filter(|value| !value.is_empty())
+            .or_else(|| default_isolation_profile(execution_platform, isolation_mode));
         self.execution_platform == execution_platform
             && self.isolation_mode == isolation_mode
             && self.isolation_profile.as_deref() == isolation_profile
@@ -70,6 +147,7 @@ impl RuntimeSupportContract {
 /// Backend contracts advertised by a node for distributed workload placement.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize, Hash)]
 pub struct RuntimeSupportProfile {
+    pub generation: u64,
     pub contracts: Vec<RuntimeSupportContract>,
 }
 
@@ -87,6 +165,40 @@ impl Default for RuntimeSupportProfile {
 }
 
 impl RuntimeSupportProfile {
+    /// Defines only the Firecracker combinations backed by a measured release allowance.
+    /// The backend calls this after verifying its bundle and optional sandbox helper.
+    pub fn from_firecracker_contracts<I, S>(
+        overhead: RuntimeOverhead,
+        features: I,
+        sandbox_available: bool,
+    ) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        if overhead.generation == 0 {
+            return Self::from_contracts([]);
+        }
+        let features: Vec<String> = features.into_iter().map(Into::into).collect();
+        let mut standard =
+            RuntimeSupportContract::new(ExecutionPlatform::MicroVm, IsolationMode::Standard, None)
+                .with_features(features.clone());
+        standard.overhead = overhead;
+        let mut contracts = vec![standard];
+        if sandbox_available {
+            let mut sandbox = RuntimeSupportContract::new(
+                ExecutionPlatform::MicroVm,
+                IsolationMode::Sandboxed,
+                None,
+            )
+            .with_features(features.into_iter().chain(["sandbox-policy".to_string()]));
+            sandbox.overhead = overhead;
+            contracts.push(sandbox);
+        }
+
+        Self::from_contracts(contracts)
+    }
+
     /// Describes a backend that supports every combination of the supplied selectors.
     pub fn new<I, J, K, L>(
         execution_platforms: I,
@@ -127,7 +239,11 @@ impl RuntimeSupportProfile {
                 IsolationMode::Standard,
                 None,
             )],
-            capabilities.feature_flags(),
+            capabilities.feature_flags().into_iter().chain(
+                OCI_EXECUTION_FEATURES
+                    .iter()
+                    .map(|value| (*value).to_string()),
+            ),
         )
     }
 
@@ -158,7 +274,10 @@ impl RuntimeSupportProfile {
         }
         contracts.sort_unstable();
         contracts.dedup();
-        Self { contracts }
+        Self {
+            generation: 0,
+            contracts,
+        }
     }
 
     /// Accepts placement only when one advertised backend satisfies the complete request.
@@ -186,13 +305,11 @@ impl RuntimeSupportProfile {
             .any(|contract| contract.execution_platform == platform)
     }
 
-    /// Selects a deterministic profile when peer values contain concurrent support observations.
+    /// Chooses the owner publication with the newest durable generation, including withdrawals.
     pub fn preferred(left: Option<&Self>, right: Option<&Self>) -> Option<Self> {
         match (left, right) {
             (Some(left), Some(right)) => Some(
-                if (left.contracts.len(), &left.contracts)
-                    >= (right.contracts.len(), &right.contracts)
-                {
+                if (left.generation, &left.contracts) >= (right.generation, &right.contracts) {
                     left.clone()
                 } else {
                     right.clone()
@@ -201,5 +318,76 @@ impl RuntimeSupportProfile {
             (Some(value), None) | (None, Some(value)) => Some(value.clone()),
             (None, None) => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An owner withdrawal must win over a larger stale contract set in either merge order.
+    #[test]
+    fn newer_empty_publication_withdraws_all_contracts() {
+        let old = RuntimeSupportProfile {
+            generation: 10,
+            ..Default::default()
+        };
+        let mut withdrawn = RuntimeSupportProfile::from_contracts([]);
+        withdrawn.generation = 11;
+
+        assert_eq!(
+            RuntimeSupportProfile::preferred(Some(&old), Some(&withdrawn)),
+            Some(withdrawn.clone())
+        );
+        assert_eq!(
+            RuntimeSupportProfile::preferred(Some(&withdrawn), Some(&old)),
+            Some(withdrawn)
+        );
+    }
+
+    /// Measured Firecracker profiles never imply other isolation/profile combinations.
+    #[test]
+    fn firecracker_profiles_are_exact_and_require_measured_allowances() {
+        let overhead = RuntimeOverhead {
+            generation: 1,
+            max_vcpus: 32,
+            ..Default::default()
+        };
+        let profile = RuntimeSupportProfile::from_firecracker_contracts(overhead, ["exec"], true);
+
+        assert_eq!(profile.contracts.len(), 2);
+        assert!(profile.supports_requirements(
+            ExecutionPlatform::MicroVm,
+            IsolationMode::Standard,
+            None,
+            &["exec".into()]
+        ));
+        assert!(profile.supports_requirements(
+            ExecutionPlatform::MicroVm,
+            IsolationMode::Sandboxed,
+            None,
+            &["sandbox-policy".into()]
+        ));
+        assert!(!profile.supports_requirements(
+            ExecutionPlatform::MicroVm,
+            IsolationMode::Standard,
+            Some("firecracker-nono"),
+            &[]
+        ));
+        assert!(!profile.supports_requirements(
+            ExecutionPlatform::MicroVm,
+            IsolationMode::Sandboxed,
+            Some("firecracker"),
+            &[]
+        ));
+        assert!(
+            RuntimeSupportProfile::from_firecracker_contracts(
+                RuntimeOverhead::default(),
+                ["exec"],
+                true
+            )
+            .contracts
+            .is_empty()
+        );
     }
 }

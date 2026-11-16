@@ -100,6 +100,12 @@ pub(super) async fn spawn_runtime_tasks(
     let mut tasks = Vec::new();
 
     tasks.extend(spawn_metrics(components));
+    tasks.push(spawn_local(run_runtime_health(
+        components.runtime_set.clone(),
+        components.controllers.topology.clone(),
+        components.runtime_db.clone(),
+    )));
+
     spawn_workload_controllers(components, &mut tasks);
     spawn_replication_tasks(
         actors.secrets,
@@ -269,5 +275,48 @@ async fn resume_cluster_participation(
                 error!(target: "server", "Startup connect failed: {error}");
             }
         }));
+    }
+}
+
+/// Replaces only this node's runtime advertisement when driver health or features change.
+/// The durable counter is advanced before publication so a restart cannot revive stale support.
+async fn run_runtime_health(
+    runtimes: crate::runtime::set::RuntimeSet,
+    topology: Topology,
+    database: std::sync::Arc<mantissa_store::database::Database>,
+) {
+    let mut tick = tokio::time::interval(Duration::from_secs(5));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut published = runtimes.advertised_support().contracts;
+
+    loop {
+        tick.tick().await;
+        runtimes.refresh_health().await;
+        let mut support = runtimes.advertised_support();
+        if support.contracts == published {
+            continue;
+        }
+
+        let result = async {
+            for kind in support
+                .contracts
+                .iter()
+                .map(|contract| contract.backend_kind.as_str())
+                .collect::<std::collections::BTreeSet<_>>()
+            {
+                crate::store::local::runtime::remember_runtime_backend(&database, kind)?;
+            }
+            support.generation =
+                crate::store::local::runtime::next_runtime_publication_generation(&database)?;
+            topology.publish_runtime_support(support.clone()).await
+        }
+        .await;
+
+        match result {
+            Ok(()) => published = support.contracts,
+            Err(error) => {
+                tracing::warn!(target: "task", "failed to publish runtime support change: {error}")
+            }
+        }
     }
 }

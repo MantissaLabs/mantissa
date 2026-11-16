@@ -340,7 +340,9 @@ mod tests {
         let backend = DockerRuntimeBackend {
             docker: Docker::connect_with_http(&endpoint, 120, bollard::API_DEFAULT_VERSION)
                 .unwrap(),
-            nono_helper_host_path: Some("/host/mantissa-sandbox-init".into()),
+            nono_helper_host_path: std::sync::Arc::new(parking_lot::RwLock::new(Some(
+                "/host/mantissa-sandbox-init".into(),
+            ))),
             docker_config_path: None,
         };
 
@@ -356,7 +358,7 @@ mod tests {
                 backend
                     .create_instance(RuntimeCreateRequest {
                         name: "must-not-launch".to_string(),
-                        image: "test-image".to_string(),
+                        image: "test-image".to_string().into(),
                         isolation_mode: IsolationMode::Sandboxed,
                         sandbox_policy: Some(RuntimeSandboxPolicy::default()),
                         command: Some(vec!["/bin/tool".to_string()]),
@@ -410,7 +412,9 @@ mod tests {
                 bollard::API_DEFAULT_VERSION,
             )
             .unwrap(),
-            nono_helper_host_path: Some("/host/helper".into()),
+            nono_helper_host_path: std::sync::Arc::new(parking_lot::RwLock::new(Some(
+                "/host/helper".into(),
+            ))),
             docker_config_path: None,
         };
         let error = backend

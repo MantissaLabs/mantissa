@@ -292,6 +292,9 @@ pub(super) fn seeded_task_value(
     phase: WorkloadPhase,
 ) -> TaskValue {
     TaskValue::new(TaskValueDraft {
+        resolved_execution: None,
+        sandbox_policy: None,
+        execution_assignment: None,
         id: task_id,
         name: name.to_string(),
         image: "alpine:3.20".to_string(),

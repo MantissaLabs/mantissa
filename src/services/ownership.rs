@@ -955,6 +955,8 @@ mod tests {
         TaskTemplateSpecValue {
             name: name.to_string(),
             execution: ExecutionSpec {
+                resolved_execution: None,
+                sandbox_policy: None,
                 image: "ghcr.io/example/backend:latest".to_string(),
                 command: Vec::new(),
                 tty: false,

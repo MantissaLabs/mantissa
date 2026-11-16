@@ -123,6 +123,8 @@ fn make_public_template(
     TaskTemplateSpecValue {
         name: name.to_string(),
         execution: ExecutionSpec {
+            resolved_execution: None,
+            sandbox_policy: None,
             image: "ghcr.io/demo/web:latest".to_string(),
             command: Vec::new(),
             tty: false,
@@ -432,6 +434,8 @@ fn make_template_network(name: &str, network_id: Uuid) -> TaskTemplateNetworkReq
 /// Builds one default resolved execution spec for test request setup.
 fn empty_resolved_execution(image: &str) -> ResolvedExecutionSpec {
     ResolvedExecutionSpec {
+        resolved_execution: None,
+        sandbox_policy: None,
         image: image.to_string(),
         command: Vec::new(),
         tty: false,
@@ -455,6 +459,8 @@ fn empty_resolved_execution(image: &str) -> ResolvedExecutionSpec {
 /// Builds one default service execution spec so test task templates only override meaningful fields.
 fn empty_service_execution(image: &str) -> ExecutionSpec<TaskTemplateNetworkRequirement> {
     ExecutionSpec {
+        resolved_execution: None,
+        sandbox_policy: None,
         image: image.to_string(),
         command: Vec::new(),
         tty: false,
@@ -533,6 +539,9 @@ fn make_task(
     state: WorkloadPhase,
 ) -> WorkloadSpec {
     WorkloadSpec {
+        resolved_execution: None,
+        sandbox_policy: None,
+        execution_assignment: None,
         id,
         name: format!("{service_name}-{template}-1-test"),
         image: "ghcr.io/demo/app:latest".to_string(),

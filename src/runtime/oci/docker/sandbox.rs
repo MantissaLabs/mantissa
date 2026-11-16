@@ -114,7 +114,7 @@ impl DockerRuntimeBackend {
             )),
             volumes: Some(merge_bind_mount(
                 volumes.unwrap_or_default(),
-                helper_path,
+                &helper_path,
                 MANTISSA_SANDBOX_HELPER_PATH,
             )?),
         })
@@ -152,8 +152,8 @@ impl DockerRuntimeBackend {
     }
 
     /// Returns the helper bind mount source path or a clear operator-facing error when it is missing.
-    fn ensure_nono_helper_host_path(&self) -> RuntimeResult<&Path> {
-        self.nono_helper_host_path.as_deref().ok_or_else(|| {
+    fn ensure_nono_helper_host_path(&self) -> RuntimeResult<PathBuf> {
+        self.nono_helper_host_path.read().clone().ok_or_else(|| {
             RuntimeError::OperationFailed(format!(
                 "sandboxed docker backend requires helper binary {}; set {} or place it next to the mantissa executable",
                 MANTISSA_SANDBOX_HELPER_BINARY_NAME,

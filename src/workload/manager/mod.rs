@@ -271,7 +271,9 @@ fn validate_existing_service_shard_execution(
     } else {
         execution.gpu_count
     };
-    let mismatched = spec.name != request.name
+    let mismatched = spec.resolved_execution != execution.resolved_execution
+        || spec.sandbox_policy != execution.sandbox_policy
+        || spec.name != request.name
         || spec.image != execution.image
         || spec.command != execution.command
         || spec.tty != execution.tty
@@ -280,7 +282,13 @@ fn validate_existing_service_shard_execution(
         || spec.gpu_count != requested_gpu_count
         || spec.execution_platform != request.execution_platform
         || spec.isolation_mode != request.isolation_mode
-        || spec.isolation_profile != request.isolation_profile
+        || spec.isolation_profile.as_deref()
+            != request.isolation_profile.as_deref().or_else(|| {
+                crate::runtime::support::default_isolation_profile(
+                    request.execution_platform,
+                    request.isolation_mode,
+                )
+            })
         || spec.restart_policy != execution.restart_policy
         || spec.termination_grace_period_secs != execution.termination_grace_period_secs
         || spec.pre_stop_command != execution.pre_stop_command
@@ -1020,6 +1028,8 @@ impl WorkloadManager {
         let request = WorkloadStartRequest {
             name: name.into(),
             execution: ResolvedExecutionSpec {
+                resolved_execution: None,
+                sandbox_policy: None,
                 image: image.into(),
                 command,
                 tty: false,
@@ -2400,10 +2410,7 @@ impl WorkloadManager {
             .runtime_set
             .named_runtime_ref(
                 &format!("mantissa-{}", spec.id),
-                spec.execution_platform,
-                spec.isolation_mode,
-                spec.isolation_profile.as_deref(),
-                &state::runtime_requirements(spec).feature_flags,
+                &state::runtime_requirements(spec),
             )
             .map_err(|err| anyhow!("failed to resolve runtime backend for {}: {err}", spec.id))
     }

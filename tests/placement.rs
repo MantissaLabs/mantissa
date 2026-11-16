@@ -1468,6 +1468,8 @@ local_test!(
 /// Builds an execution shape shared by the placement-focused service templates in this test file.
 fn empty_service_execution(image: &str) -> ExecutionSpec<TaskTemplateNetworkRequirement> {
     ExecutionSpec {
+        resolved_execution: None,
+        sandbox_policy: None,
         image: image.to_string(),
         command: Vec::new(),
         tty: false,
@@ -1491,6 +1493,8 @@ fn empty_service_execution(image: &str) -> ExecutionSpec<TaskTemplateNetworkRequ
 /// Builds a resolved execution shape shared by untargeted standalone workload requests.
 fn empty_workload_execution(image: &str) -> ResolvedExecutionSpec {
     ResolvedExecutionSpec {
+        resolved_execution: None,
+        sandbox_policy: None,
         image: image.to_string(),
         command: Vec::new(),
         tty: false,

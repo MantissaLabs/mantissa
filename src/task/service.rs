@@ -75,6 +75,12 @@ pub fn write_spec(mut builder: task_spec::Builder, spec: &TaskSpec) {
     builder.set_id(spec.id.as_bytes());
     builder.set_name(&spec.name);
     builder.set_image(&spec.image);
+    crate::workload::execution::codec::write_metadata(
+        spec.resolved_execution.as_ref(),
+        spec.sandbox_policy.as_ref(),
+        spec.execution_assignment.as_ref(),
+        builder.reborrow().init_execution_metadata(),
+    );
     builder.set_state(state_to_str(&spec.state));
     builder.set_created_at(&spec.created_at);
     builder.set_updated_at(&spec.updated_at);
@@ -164,6 +170,9 @@ pub fn write_spec(mut builder: task_spec::Builder, spec: &TaskSpec) {
 }
 
 pub fn read_spec(reader: task_spec::Reader) -> Result<TaskSpec, Error> {
+    let execution_metadata =
+        crate::workload::execution::codec::read_metadata(reader.get_execution_metadata()?)?;
+
     let id = read_spec_id(reader)?;
     let name = reader.get_name()?.to_str()?.to_string();
     let image = reader.get_image()?.to_str()?.to_string();
@@ -278,6 +287,9 @@ pub fn read_spec(reader: task_spec::Reader) -> Result<TaskSpec, Error> {
     };
 
     Ok(TaskSpec {
+        resolved_execution: execution_metadata.resolved_execution,
+        sandbox_policy: execution_metadata.sandbox_policy,
+        execution_assignment: execution_metadata.execution_assignment,
         id,
         name,
         image,
@@ -1073,6 +1085,9 @@ fn read_optional_text(reader: capnp::text::Reader<'_>) -> Option<String> {
 fn read_task_start_request(
     reader: task_start_request::Reader<'_>,
 ) -> Result<WorkloadStartRequest, Error> {
+    let execution_metadata =
+        crate::workload::execution::codec::read_metadata(reader.get_execution_metadata()?)?;
+
     let name = reader.get_name()?.to_str()?.to_string();
     let image = reader.get_image()?.to_str()?.to_string();
     let cpu_millis = reader.get_cpu_millis();
@@ -1158,6 +1173,8 @@ fn read_task_start_request(
     Ok(WorkloadStartRequest {
         name,
         execution: ResolvedExecutionSpec {
+            resolved_execution: execution_metadata.resolved_execution,
+            sandbox_policy: execution_metadata.sandbox_policy,
             image,
             command,
             tty: false,

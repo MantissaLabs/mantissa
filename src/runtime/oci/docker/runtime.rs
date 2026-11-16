@@ -27,11 +27,11 @@ use tokio::sync::mpsc::{Receiver as MpscReceiver, Sender as MpscSender, Unbounde
 use crate::runtime::registry_auth::RegistryAuth;
 use crate::runtime::types::RuntimeSupportContract;
 use crate::runtime::types::{
-    RestartPolicyType, RuntimeAttachOptions, RuntimeAttachmentTarget, RuntimeBackend,
-    RuntimeCapabilities, RuntimeCreateRequest, RuntimeError, RuntimeEvent, RuntimeExecOptions,
-    RuntimeExecResult, RuntimeInfo, RuntimeListScope, RuntimeLogFrame, RuntimeLogsOptions,
-    RuntimeNetworkConfig, RuntimePortBinding, RuntimeResult, RuntimeSupportProfile,
-    RuntimeUsageSample,
+    RuntimeAttachOptions, RuntimeAttachmentTarget, RuntimeBackend, RuntimeCapabilities,
+    RuntimeCreateRequest, RuntimeError, RuntimeEvent, RuntimeExecOptions, RuntimeExecResult,
+    RuntimeInfo, RuntimeListScope, RuntimeLogFrame, RuntimeLogsOptions, RuntimeNetworkConfig,
+    RuntimePortBinding, RuntimeResult, RuntimeSupportProfile, RuntimeUsageSample,
+    WorkloadRestartPolicyKind,
 };
 use crate::workload::model::{ExecutionPlatform, IsolationMode};
 
@@ -64,13 +64,19 @@ impl RuntimeBackend for DockerRuntimeBackend {
             open_stdin,
             env_vars,
             ports,
-            volumes,
+            attachments,
             restart_policy,
             resource_limits,
+            reservation: _,
             dns_servers,
             gpu_device_ids,
             networks: _,
         } = request;
+        let crate::runtime::records::RuntimeImage::Oci(image) = image else {
+            return Err(RuntimeError::OperationFailed(
+                "Docker requires an OCI reference rather than a prepared guest disk".into(),
+            ));
+        };
         let sandbox_policy = match isolation_mode {
             IsolationMode::Standard => None,
             IsolationMode::Sandboxed => Some(sandbox_policy.ok_or_else(|| {
@@ -79,6 +85,7 @@ impl RuntimeBackend for DockerRuntimeBackend {
                 )
             })?),
         };
+        let volumes = super::conversions::docker_bind_mounts(&attachments)?;
         let prepared_launch = self
             .prepare_sandboxed_create(&image, command, env_vars, labels, volumes, sandbox_policy)
             .await?;
@@ -89,10 +96,10 @@ impl RuntimeBackend for DockerRuntimeBackend {
         // Set restart policy if provided
         if let Some(policy) = restart_policy {
             let name = match policy.name {
-                RestartPolicyType::No => RestartPolicyNameEnum::NO,
-                RestartPolicyType::Always => RestartPolicyNameEnum::ALWAYS,
-                RestartPolicyType::OnFailure => RestartPolicyNameEnum::ON_FAILURE,
-                RestartPolicyType::UnlessStopped => RestartPolicyNameEnum::UNLESS_STOPPED,
+                WorkloadRestartPolicyKind::No => RestartPolicyNameEnum::NO,
+                WorkloadRestartPolicyKind::Always => RestartPolicyNameEnum::ALWAYS,
+                WorkloadRestartPolicyKind::OnFailure => RestartPolicyNameEnum::ON_FAILURE,
+                WorkloadRestartPolicyKind::UnlessStopped => RestartPolicyNameEnum::UNLESS_STOPPED,
             };
 
             host_config.restart_policy = Some(RestartPolicy {
@@ -101,18 +108,7 @@ impl RuntimeBackend for DockerRuntimeBackend {
             });
         }
 
-        if let Some(memory) = resource_limits.memory_bytes {
-            host_config.memory = Some(memory);
-            host_config.memory_swap = Some(-1);
-        }
-
-        if let Some(nano_cpus) = resource_limits.nano_cpus {
-            host_config.nano_cpus = Some(nano_cpus);
-        }
-
-        if let Some(cpu_shares) = resource_limits.cpu_shares {
-            host_config.cpu_shares = Some(cpu_shares);
-        }
+        super::conversions::apply_resource_limits(&mut host_config, &resource_limits)?;
 
         if let Some(device_ids) = gpu_device_ids
             && !device_ids.is_empty()
@@ -602,7 +598,19 @@ impl RuntimeBackend for DockerRuntimeBackend {
         }
     }
 
-    /// Advertises both execution modes through one daemon without inventing profile combinations.
+    /// Refreshes optional helper support when Docker recovers without replacing its registration.
+    async fn check_health(&self) -> RuntimeResult<()> {
+        self.docker
+            .ping()
+            .await
+            .map_err(|error| classify_runtime_error("docker", error))?;
+        let helper = Self::find_sandbox_helper(&self.docker).await.ok();
+        *self.nono_helper_host_path.write() = helper;
+
+        Ok(())
+    }
+
+    /// Publishes only execution combinations that the current Docker helper can enforce.
     fn advertised_support(&self) -> RuntimeSupportProfile {
         let mut contracts = vec![
             RuntimeSupportContract::new(ExecutionPlatform::Oci, IsolationMode::Standard, None),
@@ -612,7 +620,7 @@ impl RuntimeBackend for DockerRuntimeBackend {
                 Some(DOCKER_STANDARD_PROFILE),
             ),
         ];
-        if self.nono_helper_host_path.is_some() {
+        if self.nono_helper_host_path.read().is_some() {
             contracts.extend([
                 RuntimeSupportContract::new(ExecutionPlatform::Oci, IsolationMode::Sandboxed, None),
                 RuntimeSupportContract::new(
@@ -628,7 +636,25 @@ impl RuntimeBackend for DockerRuntimeBackend {
             ]);
         }
 
-        RuntimeSupportProfile::from_exact_contracts(contracts, self.capabilities().feature_flags())
+        let features = self
+            .capabilities()
+            .feature_flags()
+            .into_iter()
+            .chain(
+                crate::runtime::support::OCI_EXECUTION_FEATURES
+                    .iter()
+                    .map(|value| (*value).to_string()),
+            )
+            .collect::<Vec<_>>();
+        RuntimeSupportProfile::from_contracts(contracts.into_iter().map(|contract| {
+            let sandboxed = contract.isolation_mode == IsolationMode::Sandboxed;
+            contract.with_features(
+                features
+                    .iter()
+                    .cloned()
+                    .chain(sandboxed.then(|| "sandbox-policy".to_string())),
+            )
+        }))
     }
 
     /// Reports workload exits and lifecycle changes so their owners can reconcile them.

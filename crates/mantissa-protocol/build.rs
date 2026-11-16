@@ -9,6 +9,7 @@ fn main() {
         .file("schema/scheduling.capnp")
         .file("schema/task.capnp")
         .file("schema/workload.capnp")
+        .file("schema/runtime.capnp")
         .file("schema/jobs.capnp")
         .file("schema/agents.capnp")
         .file("schema/services.capnp")

@@ -260,7 +260,7 @@ impl Topology {
             scheduling: self.current_scheduling_state(),
             readiness: self.current_readiness_state(),
             labels: self.current_label_state(),
-            runtime_support: self.local.runtime_support.clone(),
+            runtime_support: self.local.runtime_support.read().clone(),
             replicated_volumes: self.local.replicated_volume_support.clone(),
             root_schema: self.root_schema_info(),
         })

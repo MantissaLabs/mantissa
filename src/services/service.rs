@@ -1201,7 +1201,11 @@ fn read_autoscale_signal(
     })
 }
 
+/// Restores one service template with the immutable image choices used by its replicas.
 fn read_task_template(reader: task_template::Reader<'_>) -> Result<TaskTemplateSpecValue, Error> {
+    let execution_metadata =
+        crate::workload::execution::codec::read_metadata(reader.get_execution_metadata()?)?;
+
     let command_reader = reader.get_command()?;
     let mut command = Vec::with_capacity(command_reader.len() as usize);
     for arg in command_reader.iter() {
@@ -1348,6 +1352,8 @@ fn read_task_template(reader: task_template::Reader<'_>) -> Result<TaskTemplateS
     Ok(TaskTemplateSpecValue {
         name,
         execution: ExecutionSpec {
+            resolved_execution: execution_metadata.resolved_execution,
+            sandbox_policy: execution_metadata.sandbox_policy,
             image: reader.get_image()?.to_str()?.to_string(),
             command,
             tty: reader.get_tty(),
@@ -1609,6 +1615,12 @@ fn write_task_template(
 ) -> Result<(), Error> {
     builder.set_name(&template.name);
     builder.set_image(&template.image);
+    crate::workload::execution::codec::write_metadata(
+        template.resolved_execution.as_ref(),
+        template.sandbox_policy.as_ref(),
+        None,
+        builder.reborrow().init_execution_metadata(),
+    );
     builder.set_replicas(template.replicas);
     builder.set_cpu_millis(template.cpu_millis);
     builder.set_memory_bytes(template.memory_bytes);
@@ -1796,6 +1808,8 @@ mod tests {
             vec![TaskTemplateSpecValue {
                 name: "web".to_string(),
                 execution: ExecutionSpec {
+                    resolved_execution: None,
+                    sandbox_policy: None,
                     image: "ghcr.io/demo/web:v1".to_string(),
                     command: vec![
                         "serve".to_string(),
@@ -1844,6 +1858,8 @@ mod tests {
         let template = TaskTemplateSpecValue {
             name: "backend".to_string(),
             execution: ExecutionSpec {
+                resolved_execution: None,
+                sandbox_policy: None,
                 image: "ghcr.io/example/backend:latest".to_string(),
                 command: Vec::new(),
                 tty: false,
@@ -1936,6 +1952,8 @@ mod tests {
         let template = TaskTemplateSpecValue {
             name: "frontend".to_string(),
             execution: ExecutionSpec {
+                resolved_execution: None,
+                sandbox_policy: None,
                 image: "ghcr.io/example/frontend:v2".to_string(),
                 command: vec![
                     "serve".to_string(),
@@ -2028,6 +2046,8 @@ mod tests {
             vec![TaskTemplateSpecValue {
                 name: "backend".to_string(),
                 execution: ExecutionSpec {
+                    resolved_execution: None,
+                    sandbox_policy: None,
                     image: "ghcr.io/example/backend:v1".to_string(),
                     command: vec!["serve".to_string()],
                     tty: false,
@@ -2150,7 +2170,12 @@ mod tests {
     /// Service spec values should round-trip through the Cap'n Proto store-value codec.
     #[test]
     fn store_value_codec_roundtrips_service_spec() {
-        let spec = sample_service_spec();
+        let mut spec = sample_service_spec();
+        let (resolved, policy, _) = crate::workload::execution::test_execution_metadata();
+        for template in &mut spec.task_templates {
+            template.execution.resolved_execution = Some(resolved.clone());
+            template.execution.sandbox_policy = Some(policy.clone());
+        }
 
         let encoded = spec
             .encode_store_value()

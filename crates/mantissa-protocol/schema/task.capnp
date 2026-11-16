@@ -299,6 +299,9 @@ struct TaskSpec {
   registryAuth @35 :Workload.SecretRef;
   # Name and optional version of the secret used to authenticate image pulls.
   # When unset, use node credentials or anonymous access.
+
+  executionMetadata @36 :Workload.ExecutionMetadata;
+  # Immutable execution choices and assignment metadata retained across retries.
 }
 
 struct TaskStartRequest {
@@ -367,6 +370,9 @@ struct TaskStartRequest {
   registryAuth @20 :Workload.SecretRef;
   # Name and optional version of the secret used to authenticate image pulls.
   # When unset, use node credentials or anonymous access.
+
+  executionMetadata @21 :Workload.ExecutionMetadata;
+  # Immutable execution choices and assignment metadata retained across retries.
 }
 
 struct TaskStopRequest {

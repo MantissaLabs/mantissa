@@ -18,6 +18,7 @@ use uuid::Uuid;
 struct CommitFailureBackend {
     bytes: Arc<InMemoryBackend>,
     fail_next_sync: Arc<AtomicBool>,
+    header_written: Arc<AtomicBool>,
 }
 
 impl StorageBackend for CommitFailureBackend {
@@ -36,18 +37,25 @@ impl StorageBackend for CommitFailureBackend {
         self.bytes.set_len(len)
     }
 
-    /// Injects exactly one commit failure without disrupting the following reopen.
+    /// Fails after commit writes reach storage, leaving file-growth synchronization intact.
     fn sync_data(&self) -> io::Result<()> {
-        if self.fail_next_sync.swap(false, Ordering::AcqRel) {
+        let header_written = self.header_written.swap(false, Ordering::AcqRel);
+        if header_written && self.fail_next_sync.swap(false, Ordering::AcqRel) {
             return Err(io::Error::other("injected node commit failure"));
         }
 
         self.bytes.sync_data()
     }
 
-    /// Preserves partial commit writes so Redb must resolve them during recovery.
+    /// Tracks Redb's header at offset zero so file-growth synchronization cannot consume
+    /// the fault intended for commit synchronization.
     fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
-        self.bytes.write(offset, data)
+        self.bytes.write(offset, data)?;
+        if offset == 0 {
+            self.header_written.store(true, Ordering::Release);
+        }
+
+        Ok(())
     }
 }
 
@@ -63,6 +71,7 @@ async fn start_node_with_commit_failures() -> NodeRecoveryFixture {
     let bytes = Arc::new(InMemoryBackend::default());
     let fail_next_sync = Arc::new(AtomicBool::new(false));
     let backend_fault = fail_next_sync.clone();
+    let header_written = Arc::new(AtomicBool::new(false));
     let open_attempts = Arc::new(AtomicUsize::new(0));
     let backend_open_attempts = open_attempts.clone();
     let database = Arc::new(
@@ -72,6 +81,7 @@ async fn start_node_with_commit_failures() -> NodeRecoveryFixture {
                 Ok(CommitFailureBackend {
                     bytes: bytes.clone(),
                     fail_next_sync: backend_fault.clone(),
+                    header_written: header_written.clone(),
                 })
             },
             1 << 20,
@@ -211,7 +221,8 @@ local_test!(
             fail_next_sync,
             open_attempts,
         } = start_node_with_commit_failures().await;
-        let result = verify_reservations_after_commit_failure(&node, &database, &fail_next_sync).await;
+        let result =
+            verify_reservations_after_commit_failure(&node, &database, &fail_next_sync).await;
         let shutdown = node.shutdown().await;
 
         result.expect("recover scheduler reservations after an uncertain commit");

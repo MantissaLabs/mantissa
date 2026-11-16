@@ -147,7 +147,16 @@ local_test!(local_volume_wait_for_first_consumer_binds_on_first_start, {
 
     let mounts = runtime.volume_mounts().await;
     assert_eq!(mounts.len(), 1);
-    assert_eq!(mounts[0], vec![format!("{local_path}:/var/lib/data:rw")]);
+    assert_eq!(mounts[0].len(), 1);
+    assert_eq!(
+        mounts[0][0].source,
+        mantissa::runtime::records::RuntimeAttachmentSource::HostPath(local_path.into())
+    );
+    assert_eq!(
+        mounts[0][0].target,
+        std::path::PathBuf::from("/var/lib/data")
+    );
+    assert!(!mounts[0][0].read_only);
 });
 
 local_test!(task_restart_preserves_local_volume_mount, {
@@ -248,6 +257,8 @@ local_test!(multi_volume_bound_node_conflict_rejected, {
         .start_workloads_batch(vec![WorkloadStartRequest {
             name: "conflict".into(),
             execution: ResolvedExecutionSpec {
+                resolved_execution: None,
+                sandbox_policy: None,
                 image: "busybox:latest".into(),
                 command: vec!["/bin/true".into()],
                 tty: false,

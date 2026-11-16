@@ -68,6 +68,9 @@ struct JobExecution {
   registryAuth @15 :Workload.SecretRef;
   # Name and optional version of the secret used to authenticate image pulls.
   # When unset, use node credentials or anonymous access.
+
+  executionMetadata @16 :Workload.ExecutionMetadata;
+  # Saved image choices and sandbox restrictions inherited by controller attempts.
 }
 
 struct JobRetryPolicy {

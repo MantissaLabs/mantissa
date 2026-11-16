@@ -204,6 +204,12 @@ fn write_job_execution(
     execution: &ResolvedExecutionSpec,
 ) -> Result<(), Error> {
     builder.set_image(&execution.image);
+    crate::workload::execution::codec::write_metadata(
+        execution.resolved_execution.as_ref(),
+        execution.sandbox_policy.as_ref(),
+        None,
+        builder.reborrow().init_execution_metadata(),
+    );
 
     let mut command = builder
         .reborrow()
@@ -261,6 +267,9 @@ fn write_job_execution(
 
 /// Decodes one shared execution template from the jobs wire payload.
 fn read_job_execution(reader: job_execution::Reader<'_>) -> Result<ResolvedExecutionSpec, Error> {
+    let execution_metadata =
+        crate::workload::execution::codec::read_metadata(reader.get_execution_metadata()?)?;
+
     let mut command = Vec::new();
     for arg in reader.get_command()?.iter() {
         command.push(arg?.to_str()?.to_string());
@@ -297,6 +306,8 @@ fn read_job_execution(reader: job_execution::Reader<'_>) -> Result<ResolvedExecu
     let placement = decode_placement_policy(reader.get_placement()?)?;
 
     Ok(ResolvedExecutionSpec {
+        resolved_execution: execution_metadata.resolved_execution,
+        sandbox_policy: execution_metadata.sandbox_policy,
         image: reader.get_image()?.to_str()?.to_string(),
         command,
         tty: reader.get_tty(),
@@ -722,6 +733,8 @@ mod tests {
     /// Builds one deterministic resolved execution spec used by job store tests.
     fn sample_execution() -> ResolvedExecutionSpec {
         ResolvedExecutionSpec {
+            resolved_execution: None,
+            sandbox_policy: None,
             image: "ghcr.io/demo/job:v1".to_string(),
             command: vec!["run".to_string()],
             tty: false,
@@ -788,7 +801,10 @@ mod tests {
     /// Job specs should round-trip through the Cap'n Proto store-value codec.
     #[test]
     fn store_value_codec_roundtrips_job_spec() {
-        let job = sample_job();
+        let mut job = sample_job();
+        let (resolved, policy, _) = crate::workload::execution::test_execution_metadata();
+        job.execution.resolved_execution = Some(resolved);
+        job.execution.sandbox_policy = Some(policy);
 
         let encoded = job.encode_store_value().expect("encode job store value");
         let decoded = JobSpecValue::decode_store_value(&encoded).expect("decode job store value");

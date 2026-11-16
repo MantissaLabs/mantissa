@@ -153,6 +153,9 @@ fn coalesce_pending_messages_keeps_newest_task_upsert() {
     let now = Utc::now();
 
     let newer = WorkloadSpec {
+        resolved_execution: None,
+        sandbox_policy: None,
+        execution_assignment: None,
         id: task_id,
         name: "task".to_string(),
         image: "img".to_string(),
@@ -196,6 +199,9 @@ fn coalesce_pending_messages_keeps_newest_task_upsert() {
     };
 
     let stale = WorkloadSpec {
+        resolved_execution: None,
+        sandbox_policy: None,
+        execution_assignment: None,
         id: task_id,
         name: "task".to_string(),
         image: "img".to_string(),
@@ -270,6 +276,9 @@ fn coalesce_pending_messages_prefers_task_remove() {
     let task_id = Uuid::new_v4();
     let now = Utc::now();
     let upsert = WorkloadSpec {
+        resolved_execution: None,
+        sandbox_policy: None,
+        execution_assignment: None,
         id: task_id,
         name: "task".to_string(),
         image: "img".to_string(),
@@ -358,6 +367,9 @@ fn coalesce_pending_messages_collapses_many_task_phase_updates() {
         };
 
         let spec = WorkloadSpec {
+            resolved_execution: None,
+            sandbox_policy: None,
+            execution_assignment: None,
             id: task_id,
             name: "task".to_string(),
             image: "img".to_string(),

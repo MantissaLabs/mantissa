@@ -633,18 +633,13 @@ pub(crate) fn write_peer(mut builder: peer_capnp::Builder<'_>, value: &PeerValue
     builder.set_labels_updated_at_unix_ms(value.labels.updated_at_unix_ms);
     builder.set_labels_actor_node_id(value.labels.actor_node_id.as_bytes());
 
+    builder.set_runtime_publication_generation(value.runtime_support.generation);
+
     let mut contracts = builder
         .reborrow()
         .init_runtime_contracts(value.runtime_support.contracts.len() as u32);
     for (index, contract) in value.runtime_support.contracts.iter().enumerate() {
-        let mut target = contracts.reborrow().get(index as u32);
-        target.set_execution_platform(contract.execution_platform.as_str());
-        target.set_isolation_mode(contract.isolation_mode.as_str());
-        target.set_isolation_profile(contract.isolation_profile.as_deref().unwrap_or_default());
-        let mut features = target.init_feature_flags(contract.feature_flags.len() as u32);
-        for (index, feature) in contract.feature_flags.iter().enumerate() {
-            features.set(index as u32, feature);
-        }
+        contract.write_capnp(contracts.reborrow().get(index as u32));
     }
 
     builder.set_minimum_root_schema_version(value.root_schema.minimum_supported_version);
@@ -716,24 +711,12 @@ pub(crate) fn read_peer(reader: peer_capnp::Reader<'_>) -> Result<PeerValue, Cap
 
     let mut contracts = Vec::new();
     for contract in reader.get_runtime_contracts()? {
-        let platform = contract
-            .get_execution_platform()?
-            .to_str()?
-            .parse()
-            .map_err(|_| CapnpError::failed("invalid runtime execution platform".to_string()))?;
-        let isolation = contract
-            .get_isolation_mode()?
-            .to_str()?
-            .parse()
-            .map_err(|_| CapnpError::failed("invalid runtime isolation mode".to_string()))?;
-        let profile = contract.get_isolation_profile()?.to_str()?;
-        let features = read_text_list(contract.get_feature_flags()?)?;
-        contracts.push(
-            crate::runtime::types::RuntimeSupportContract::new(platform, isolation, Some(profile))
-                .with_features(features),
-        );
+        contracts.push(crate::runtime::types::RuntimeSupportContract::read_capnp(
+            contract,
+        )?);
     }
-    let runtime_support = RuntimeSupportProfile::from_contracts(contracts);
+    let mut runtime_support = RuntimeSupportProfile::from_contracts(contracts);
+    runtime_support.generation = reader.get_runtime_publication_generation();
 
     let root_schema = RootSchemaInfo::with_publication_generation(
         reader.get_minimum_root_schema_version(),
@@ -1588,18 +1571,31 @@ mod tests {
 
         let before = PeerRootSnapshot::from(&peer);
         let mut updated = peer.clone();
-        updated.runtime_support = RuntimeSupportProfile::default();
+        updated.runtime_support = RuntimeSupportProfile::from_contracts([]);
+        updated.runtime_support.generation = peer.runtime_support.generation + 1;
         let after = PeerRootSnapshot::from(&updated);
 
         assert_eq!(before.runtime_support, peer.runtime_support);
         assert_ne!(before, after);
+        assert_eq!(
+            PeerValue::select(&[peer.clone(), updated.clone()])
+                .expect("merge withdrawal")
+                .runtime_support,
+            updated.runtime_support
+        );
+        assert_eq!(
+            PeerValue::select(&[updated.clone(), peer])
+                .expect("merge stale support")
+                .runtime_support,
+            updated.runtime_support
+        );
     }
 
     /// Peer store values must preserve every replicated field through Cap'n Proto.
     #[test]
     fn peer_value_codec_roundtrips_peer_values() {
         let actor = Uuid::from_bytes([9u8; 16]);
-        let peer = PeerValue {
+        let mut peer = PeerValue {
             address: "10.0.0.8:6578".to_string(),
             hostname: "node-store".to_string(),
             platform_os: "linux".to_string(),
@@ -1661,6 +1657,16 @@ mod tests {
                 .expect("root schema"),
             membership: super::PeerMembership::left(44),
         };
+
+        peer.runtime_support.generation = 12;
+        peer.runtime_support.contracts[1].overhead = crate::runtime::resources::RuntimeOverhead {
+            generation: 2,
+            guest_memory_bytes: 32 * 1024 * 1024,
+            host_memory_bytes: 8 * 1024 * 1024,
+            cpu_millis: 50,
+            max_vcpus: 32,
+        };
+        peer.runtime_support.contracts[1].backend_kind = "firecracker".into();
 
         let encoded =
             <PeerValue as mantissa_store::codec::StoreValueCodec>::encode_store_value(&peer)

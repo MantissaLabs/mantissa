@@ -46,11 +46,14 @@ use super::{
 pub(super) struct RuntimeInventory {
     task_instances: HashMap<Uuid, RuntimeInstanceRef>,
     instance_ids: HashSet<RuntimeInstanceRef>,
+    unavailable_backends: HashSet<String>,
 }
 
 impl RuntimeInventory {
     /// Indexes one fresh listing for running-task repair without another runtime request.
-    fn from_instances(instances: &[RuntimeDiscoveredInstance]) -> Self {
+    fn from_instances<'a>(
+        instances: impl IntoIterator<Item = &'a RuntimeDiscoveredInstance>,
+    ) -> Self {
         let mut task_instances = HashMap::new();
         let mut instance_ids = HashSet::new();
         for instance in instances {
@@ -65,9 +68,23 @@ impl RuntimeInventory {
         }
 
         Self {
+            unavailable_backends: HashSet::new(),
             task_instances,
             instance_ids,
         }
+    }
+
+    /// Excludes another driver's instance when recovery already has a saved backend owner.
+    fn matches_assignment(
+        instance: &RuntimeDiscoveredInstance,
+        workload: Option<&WorkloadValue>,
+    ) -> bool {
+        workload
+            .and_then(|value| value.execution_assignment.as_ref())
+            .is_none_or(|assignment| {
+                assignment.contract.backend_kind.is_empty()
+                    || assignment.contract.backend_kind == instance.runtime.backend_kind
+            })
     }
 
     /// Excludes an instance being removed so later repair cannot adopt its old running state.
@@ -870,6 +887,7 @@ impl WorkloadManager {
         self.clear_task_lease_metadata(spec).await
     }
 
+    /// Verifies recovered slot ownership and its full host budget before restarting a workload.
     async fn ensure_task_slot_reservations(
         &self,
         spec: &WorkloadSpec,
@@ -902,6 +920,31 @@ impl WorkloadManager {
                 .snapshot()
                 .await?
                 .ok_or_else(|| anyhow!("scheduler snapshot unavailable"))?;
+
+            if let Some(assignment) = &spec.execution_assignment {
+                self.runtime.runtime_set.validate_assignment(assignment)?;
+                anyhow::ensure!(
+                    assignment.resources.application_cpu_millis == spec.cpu_millis
+                        && assignment.resources.application_memory_bytes == spec.memory_bytes,
+                    "saved execution assignment has different application limits"
+                );
+                let capacity = snapshot
+                    .slots
+                    .iter()
+                    .filter(|slot| spec.slot_ids.contains(&slot.slot_id))
+                    .try_fold((0u64, 0u64), |(cpu, memory), slot| {
+                        Some((
+                            cpu.checked_add(slot.capacity.cpu_millis)?,
+                            memory.checked_add(slot.capacity.memory_bytes)?,
+                        ))
+                    })
+                    .ok_or_else(|| anyhow!("assigned slot capacity overflow"))?;
+                anyhow::ensure!(
+                    capacity.0 >= assignment.resources.reserved_cpu_millis
+                        && capacity.1 >= assignment.resources.reserved_memory_bytes,
+                    "assigned slots do not cover the saved runtime reservation"
+                );
+            }
 
             let mut requests = Vec::new();
             for slot_id in &spec.slot_ids {
@@ -1271,17 +1314,14 @@ impl WorkloadManager {
         image: &str,
         requirements: &RuntimeSupportContract,
         registry_auth: Option<&WorkloadSecretReference>,
-    ) -> Result<(), anyhow::Error> {
+    ) -> Result<crate::runtime::set::RuntimeSelection, anyhow::Error> {
+        let selected = self.runtime.runtime_set.select(requirements)?;
+
         // Validate the registry_auth secret before checking the image cache so a cached image
         // cannot hide a missing secret or invalid registry credential configuration.
         let mut auth = self.resolve_registry_auth(registry_auth, image).await?;
 
-        match self
-            .runtime
-            .runtime_set
-            .image_present(image, requirements)
-            .await
-        {
+        match selected.image_present(image).await {
             Ok(true) => {
                 debug!(
                     target: "task",
@@ -1289,7 +1329,7 @@ impl WorkloadManager {
                     image,
                     "skipping image pull because image already exists locally"
                 );
-                return Ok(());
+                return Ok(selected);
             }
             Ok(false) => {}
             Err(err) => {
@@ -1330,13 +1370,11 @@ impl WorkloadManager {
 
             match timeout(
                 IMAGE_PULL_TIMEOUT,
-                self.runtime
-                    .runtime_set
-                    .pull_image(image, requirements, auth.as_ref()),
+                selected.pull_image(image, auth.as_ref()),
             )
             .await
             {
-                Ok(Ok(())) => return Ok(()),
+                Ok(Ok(())) => return Ok(selected),
                 Ok(Err(err)) => {
                     last_error = Some(anyhow::Error::new(err));
                 }
@@ -2934,18 +2972,23 @@ impl WorkloadManager {
         working = self.ensure_task_lease_commit(&working).await?;
         self.ensure_task_slot_reservations(&working).await?;
 
-        if let Err(err) = self
+        let runtime_image = working
+            .resolved_execution
+            .as_ref()
+            .map(|resolved| resolved.runtime_image(working.execution_assignment.as_ref()))
+            .unwrap_or_else(|| working.image.clone());
+        let selected_runtime = match self
             .pull_image_for_task(
                 working.id,
-                &working.image,
+                &runtime_image,
                 &runtime_requirements(&working),
                 working.registry_auth.as_ref(),
             )
             .await
         {
-            let err = self.mark_task_failed(working, err).await;
-            return Err(err);
-        }
+            Ok(selected) => selected,
+            Err(error) => return Err(self.mark_task_failed(working, error).await),
+        };
 
         // Drive a single state transition to `Creating` once image pull has completed.
         working = self.try_load_spec(working.id).await?.unwrap_or(working);
@@ -3008,10 +3051,17 @@ impl WorkloadManager {
         let instance_name = format!("mantissa-{}", working.id);
         let instance_id = match self
             .launch_task_instance(&InstanceLaunchRequest {
+                selected_runtime: Some(&selected_runtime),
+                sandbox_policy: working
+                    .resolved_execution
+                    .as_ref()
+                    .and_then(|resolved| resolved.sandbox_policy.as_ref())
+                    .or(working.sandbox_policy.as_ref()),
+                execution_assignment: working.execution_assignment.as_ref(),
                 task_id: working.id,
                 task_name: &working.name,
                 instance_name: &instance_name,
-                image: &working.image,
+                image: &runtime_image,
                 execution_platform: working.execution_platform,
                 isolation_mode: working.isolation_mode,
                 isolation_profile: working.isolation_profile.as_deref(),
@@ -3716,13 +3766,19 @@ impl WorkloadManager {
     ) -> Result<RuntimeInventory, anyhow::Error> {
         const UNOWNED_TASK_GRACE_SECS: i64 = 5;
 
-        let instances = self
+        let snapshot = self
             .runtime
             .runtime_set
-            .list_instances(RuntimeListScope::Workloads)
-            .await?;
-        let mut inventory = RuntimeInventory::from_instances(&instances);
+            .inventory(RuntimeListScope::Workloads)
+            .await;
+        let instances = snapshot.instances;
         let task_index = self.load_workload_value_index().await?;
+        let mut inventory = RuntimeInventory::from_instances(instances.iter().filter(|instance| {
+            let workload =
+                Self::runtime_workload_id(&instance.info).and_then(|id| task_index.get(&id));
+            RuntimeInventory::matches_assignment(instance, workload)
+        }));
+        inventory.unavailable_backends = snapshot.failed_backends.into_keys().collect();
 
         for instance in instances {
             let Some(task_id) = Self::runtime_workload_id(&instance.info) else {
@@ -3738,6 +3794,11 @@ impl WorkloadManager {
                     .await;
                 continue;
             };
+
+            if !RuntimeInventory::matches_assignment(&instance, Some(&value)) {
+                warn!(target: "task", task = %task_id, backend = instance.runtime.backend_kind, "ignoring runtime instance on a backend outside its saved assignment");
+                continue;
+            }
 
             if value.node_id != self.local_node_id {
                 if workload_value_recent(&value, UNOWNED_TASK_GRACE_SECS) {
@@ -4137,6 +4198,30 @@ impl WorkloadManager {
             return false;
         };
 
+        let cached = self
+            .local_state
+            .local_instances
+            .lock()
+            .await
+            .get(&spec.id)
+            .cloned();
+        let backend_kind = spec
+            .execution_assignment
+            .as_ref()
+            .map(|assignment| assignment.contract.backend_kind.as_str())
+            .or_else(|| {
+                cached
+                    .as_ref()
+                    .map(|instance| instance.backend_kind.as_str())
+            });
+        if backend_kind.map_or(!runtime_inventory.unavailable_backends.is_empty(), |kind| {
+            runtime_inventory.unavailable_backends.contains(kind)
+        }) {
+            // A failed listing does not prove that the instance exited. Keep its ownership
+            // and reservations until that backend can report its inventory again.
+            return true;
+        }
+
         if let Some(instance_id) = runtime_inventory.task_instances.get(&spec.id).cloned() {
             let mut guard = self.local_state.local_instances.lock().await;
             guard.insert(spec.id, instance_id);
@@ -4152,10 +4237,6 @@ impl WorkloadManager {
             return true;
         }
 
-        let cached = {
-            let guard = self.local_state.local_instances.lock().await;
-            guard.get(&spec.id).cloned()
-        };
         if let Some(instance_id) = cached
             && runtime_inventory.instance_ids.contains(&instance_id)
         {
@@ -4972,6 +5053,10 @@ fn http_host_literal(ip: IpAddr) -> String {
 /// Uses the same required features for image selection, runtime adoption, and creation
 /// so every stage chooses a backend that can run the workload.
 pub(super) fn runtime_requirements(spec: &WorkloadSpec) -> RuntimeSupportContract {
+    if let Some(assignment) = &spec.execution_assignment {
+        return assignment.contract.clone();
+    }
+
     RuntimeSupportContract::new(
         spec.execution_platform,
         spec.isolation_mode,
@@ -4980,6 +5065,19 @@ pub(super) fn runtime_requirements(spec: &WorkloadSpec) -> RuntimeSupportContrac
     .with_features(super::planner::required_runtime_features(
         spec.pre_stop_command.as_ref(),
         spec.liveness.as_ref(),
+        super::planner::ExecutionFeatures {
+            tty: spec.tty,
+            mounts: !spec.volumes.is_empty(),
+            networks: !spec.networks.is_empty(),
+            secret_files: !spec.secret_files.is_empty(),
+            policy: spec.sandbox_policy.is_some()
+                || spec
+                    .resolved_execution
+                    .as_ref()
+                    .is_some_and(|resolved| resolved.sandbox_policy.is_some()),
+            ports: !spec.ports.is_empty(),
+            gpu: spec.gpu_count > 0,
+        },
     ))
 }
 

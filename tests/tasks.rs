@@ -18,6 +18,9 @@ use uuid::Uuid;
 /// Builds one replicated service-owned task value for the public task RPC regression test.
 fn replicated_service_task_value(task_id: Uuid, owner_id: Uuid, owner_name: &str) -> TaskValue {
     TaskValue::new(TaskValueDraft {
+        resolved_execution: None,
+        sandbox_policy: None,
+        execution_assignment: None,
         id: task_id,
         name: "service-backend".to_string(),
         image: "ghcr.io/mantissa/demo:latest".to_string(),

@@ -138,6 +138,8 @@ mod tests {
             vec![TaskTemplateSpecValue {
                 name: "web".into(),
                 execution: ExecutionSpec {
+                    resolved_execution: None,
+                    sandbox_policy: None,
                     image: "ghcr.io/demo/web:latest".into(),
                     command: vec!["--port".into(), "8080".into()],
                     tty: false,
@@ -205,6 +207,8 @@ mod tests {
             vec![TaskTemplateSpecValue {
                 name: "web".into(),
                 execution: ExecutionSpec {
+                    resolved_execution: None,
+                    sandbox_policy: None,
                     image: "ghcr.io/demo/web:v2".into(),
                     command: vec![],
                     tty: false,
@@ -253,6 +257,8 @@ mod tests {
         let task_templates = vec![TaskTemplateSpecValue {
             name: "api".into(),
             execution: ExecutionSpec {
+                resolved_execution: None,
+                sandbox_policy: None,
                 image: "ghcr.io/demo/api:latest".into(),
                 command: Vec::new(),
                 tty: false,

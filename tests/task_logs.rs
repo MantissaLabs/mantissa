@@ -211,6 +211,9 @@ impl task_log_sink::Server for CollectingTaskLogSink {
 /// Builds a stable replicated task value owned by `owner_id` for RPC relay tests.
 fn replicated_task_value(task_id: Uuid, owner_id: Uuid, owner_name: &str) -> TaskValue {
     TaskValue::new(TaskValueDraft {
+        resolved_execution: None,
+        sandbox_policy: None,
+        execution_assignment: None,
         id: task_id,
         name: "demo-task".to_string(),
         image: "img".to_string(),

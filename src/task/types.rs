@@ -31,6 +31,9 @@ pub type TaskStateKind = WorkloadStateKind;
 /// Task projection returned by the public task API.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TaskSpec {
+    pub resolved_execution: Option<crate::workload::execution::ResolvedExecution>,
+    pub sandbox_policy: Option<crate::runtime::types::RuntimeSandboxPolicy>,
+    pub execution_assignment: Option<crate::workload::execution::ExecutionAssignment>,
     pub id: Uuid,
     pub name: String,
     pub image: String,
@@ -101,6 +104,9 @@ impl TaskSpec {
     /// Projects one shared workload row into the public task view.
     pub fn from_workload_spec(spec: &WorkloadSpec) -> Self {
         Self {
+            resolved_execution: spec.resolved_execution.clone(),
+            sandbox_policy: spec.sandbox_policy.clone(),
+            execution_assignment: spec.execution_assignment.clone(),
             id: spec.id,
             name: spec.name.clone(),
             image: spec.image.clone(),

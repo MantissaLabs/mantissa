@@ -497,6 +497,9 @@ fn crash_scenario_workload_value(
 ) -> WorkloadValue {
     let now = Utc::now().to_rfc3339();
     let mut value = WorkloadValue::new(WorkloadValueDraft {
+        resolved_execution: None,
+        sandbox_policy: None,
+        execution_assignment: None,
         id: task_id,
         name: name.to_string(),
         image: "hashicorp/http-echo:1.0.0".to_string(),
@@ -561,6 +564,7 @@ async fn prepare_crash_scenario_group_member(
             group_id,
             CRASH_SCENARIO_LEASE_TTL_MS,
             vec![TaskLeaseIntent {
+                execution_assignment: None,
                 task_id,
                 cpu_millis: CRASH_SCENARIO_CPU_MILLIS,
                 memory_bytes: CRASH_SCENARIO_MEMORY_BYTES,

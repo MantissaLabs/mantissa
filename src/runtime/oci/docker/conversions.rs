@@ -169,9 +169,136 @@ pub(super) fn runtime_info_from_list_entry(
     }
 }
 
+/// Converts granted host paths only at Docker's API boundary.
+/// Block devices require a backend-specific attachment path and cannot become bind strings.
+pub(super) fn docker_bind_mounts(
+    attachments: &[crate::runtime::records::RuntimeAttachment],
+) -> crate::runtime::types::RuntimeResult<Option<Vec<String>>> {
+    use crate::runtime::records::RuntimeAttachmentSource;
+    use crate::runtime::types::RuntimeError;
+
+    if attachments.is_empty() {
+        return Ok(None);
+    }
+
+    let mut binds = Vec::with_capacity(attachments.len());
+    for attachment in attachments {
+        let RuntimeAttachmentSource::HostPath(source) = &attachment.source else {
+            return Err(RuntimeError::OperationFailed(
+                "Docker cannot bind a raw block attachment".into(),
+            ));
+        };
+        let source = source.to_str().ok_or_else(|| {
+            RuntimeError::OperationFailed("Docker attachment path is not UTF-8".into())
+        })?;
+        let target = attachment.target.to_str().ok_or_else(|| {
+            RuntimeError::OperationFailed("Docker attachment target is not UTF-8".into())
+        })?;
+        if !std::path::Path::new(source).is_absolute()
+            || !attachment.target.is_absolute()
+            || source.contains([':', '\0'])
+            || target.contains([':', '\0'])
+        {
+            return Err(RuntimeError::OperationFailed(
+                "Docker attachment paths must be absolute and cannot contain colons or NUL bytes"
+                    .into(),
+            ));
+        }
+
+        let access = if attachment.read_only { "ro" } else { "rw" };
+        binds.push(format!("{source}:{target}:{access}"));
+    }
+
+    Ok(Some(binds))
+}
+
+/// Converts application limits at the Docker boundary, leaving scheduler overhead out of cgroups.
+pub(super) fn apply_resource_limits(
+    host_config: &mut bollard::models::HostConfig,
+    resource_limits: &crate::runtime::types::ResourceLimits,
+) -> crate::runtime::types::RuntimeResult<()> {
+    if let Some(memory) = resource_limits.memory_bytes {
+        host_config.memory =
+            Some(i64::try_from(memory).map_err(|_| {
+                RuntimeError::OperationFailed("Docker memory limit overflow".into())
+            })?);
+        host_config.memory_swap = Some(-1);
+    }
+
+    if let Some(cpu_millis) = resource_limits.cpu_millis {
+        host_config.nano_cpus = Some(
+            cpu_millis
+                .checked_mul(1_000_000)
+                .and_then(|value| i64::try_from(value).ok())
+                .ok_or_else(|| RuntimeError::OperationFailed("Docker CPU limit overflow".into()))?,
+        );
+        host_config.cpu_shares =
+            Some(((u128::from(cpu_millis) * 1024 / 1000).clamp(2, 262_144)) as i64);
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Shared milliunits become Docker quotas without charging runtime allowances to the app.
+    #[test]
+    fn docker_limits_use_application_units_and_check_overflow() {
+        use crate::runtime::types::ResourceLimits;
+
+        let mut config = bollard::models::HostConfig::default();
+        let limits = ResourceLimits::from_requests(250, 128 * 1024 * 1024);
+        apply_resource_limits(&mut config, &limits).expect("convert application limits");
+
+        assert_eq!(config.nano_cpus, Some(250_000_000));
+        assert_eq!(config.cpu_shares, Some(256));
+        assert_eq!(config.memory, Some(128 * 1024 * 1024));
+        assert!(
+            apply_resource_limits(
+                &mut config,
+                &ResourceLimits {
+                    cpu_millis: Some(u64::MAX),
+                    memory_bytes: None
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            apply_resource_limits(
+                &mut config,
+                &ResourceLimits {
+                    cpu_millis: None,
+                    memory_bytes: Some(u64::MAX)
+                }
+            )
+            .is_err()
+        );
+    }
+
+    /// Typed attachment paths cannot inject Docker bind options or pass raw block devices.
+    #[test]
+    fn docker_bind_conversion_rejects_ambiguous_paths_and_block_devices() {
+        use crate::runtime::records::{RuntimeAttachment, RuntimeAttachmentSource};
+
+        let mut attachment = RuntimeAttachment {
+            id: uuid::Uuid::new_v4(),
+            source: RuntimeAttachmentSource::HostPath("/host/data".into()),
+            target: "/data".into(),
+            read_only: true,
+        };
+
+        assert_eq!(
+            docker_bind_mounts(&[attachment.clone()]).expect("convert host path"),
+            Some(vec!["/host/data:/data:ro".into()])
+        );
+        attachment.target = "/data:rw".into();
+        assert!(docker_bind_mounts(&[attachment.clone()]).is_err());
+        attachment.target = "/data".into();
+        attachment.source = RuntimeAttachmentSource::BlockDevice("/dev/ublkb0".into());
+        assert!(docker_bind_mounts(&[attachment]).is_err());
+    }
 
     #[test]
     fn docker_mount_paths_are_kept_in_runtime_info() {

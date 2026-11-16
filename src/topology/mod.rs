@@ -221,7 +221,7 @@ impl Topology {
                 server_handle: Rc::new(std::cell::OnceCell::new()),
                 public_key: noise_public_key,
                 signing_key,
-                runtime_support,
+                runtime_support: std::sync::Arc::new(parking_lot::RwLock::new(runtime_support)),
                 replicated_volume_support,
             },
             stores,

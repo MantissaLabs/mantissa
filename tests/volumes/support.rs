@@ -53,7 +53,7 @@ pub(crate) struct RecordingRuntimeBackend {
     containers: Arc<AsyncMutex<HashMap<String, bool>>>,
     names: Arc<AsyncMutex<HashMap<String, String>>>,
     labels: Arc<AsyncMutex<HashMap<String, HashMap<String, String>>>>,
-    volumes: Arc<AsyncMutex<Vec<Vec<String>>>>,
+    volumes: Arc<AsyncMutex<Vec<Vec<mantissa::runtime::records::RuntimeAttachment>>>>,
 }
 
 impl RecordingRuntimeBackend {
@@ -62,7 +62,9 @@ impl RecordingRuntimeBackend {
         RuntimeError::backend(Some(409), format!("instance name '{name}' already in use"))
     }
 
-    pub(crate) async fn volume_mounts(&self) -> Vec<Vec<String>> {
+    pub(crate) async fn volume_mounts(
+        &self,
+    ) -> Vec<Vec<mantissa::runtime::records::RuntimeAttachment>> {
         self.volumes.lock().await.clone()
     }
 
@@ -91,7 +93,7 @@ impl RuntimeBackend for RecordingRuntimeBackend {
         let RuntimeCreateRequest {
             name,
             labels,
-            volumes,
+            attachments,
             ..
         } = request;
         {
@@ -102,7 +104,7 @@ impl RuntimeBackend for RecordingRuntimeBackend {
         }
 
         let id = Uuid::new_v4().to_string();
-        self.volumes.lock().await.push(volumes.unwrap_or_default());
+        self.volumes.lock().await.push(attachments);
         self.containers.lock().await.insert(id.clone(), false);
         self.labels
             .lock()
@@ -4457,6 +4459,8 @@ pub(crate) fn standalone_volume_task_request(
     WorkloadStartRequest {
         name: "standalone-volume-task".into(),
         execution: ResolvedExecutionSpec {
+            resolved_execution: None,
+            sandbox_policy: None,
             image: "busybox:latest".into(),
             command: vec!["/bin/true".into()],
             tty: false,

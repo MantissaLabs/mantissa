@@ -618,6 +618,9 @@ pub struct WorkloadSecretFile {
 /// scheduler, replication, and runtime layers operate directly on workload rows.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WorkloadSpec {
+    pub resolved_execution: Option<crate::workload::execution::ResolvedExecution>,
+    pub sandbox_policy: Option<crate::runtime::types::RuntimeSandboxPolicy>,
+    pub execution_assignment: Option<crate::workload::execution::ExecutionAssignment>,
     pub id: Uuid,
     pub name: String,
     pub image: String,
@@ -1002,6 +1005,9 @@ impl From<ServiceGenerationProgressRecord> for WorkloadStoreValue {
 /// job attempts, and agent-backed executions.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize, Hash)]
 pub struct WorkloadValue {
+    pub resolved_execution: Option<crate::workload::execution::ResolvedExecution>,
+    pub sandbox_policy: Option<crate::runtime::types::RuntimeSandboxPolicy>,
+    pub execution_assignment: Option<crate::workload::execution::ExecutionAssignment>,
     pub id: Uuid,
     pub name: String,
     pub image: String,
@@ -1079,6 +1085,9 @@ pub struct WorkloadValue {
 /// Draft used to construct one persisted workload value without repeating derived fields.
 #[derive(Clone, Debug)]
 pub struct WorkloadValueDraft {
+    pub resolved_execution: Option<crate::workload::execution::ResolvedExecution>,
+    pub sandbox_policy: Option<crate::runtime::types::RuntimeSandboxPolicy>,
+    pub execution_assignment: Option<crate::workload::execution::ExecutionAssignment>,
     pub id: Uuid,
     pub name: String,
     pub image: String,
@@ -1122,6 +1131,9 @@ impl WorkloadValue {
     pub fn new(draft: WorkloadValueDraft) -> Self {
         let slot_id = draft.slot_ids.first().copied();
         Self {
+            resolved_execution: draft.resolved_execution,
+            sandbox_policy: draft.sandbox_policy,
+            execution_assignment: draft.execution_assignment,
             id: draft.id,
             name: draft.name,
             image: draft.image,
@@ -1651,6 +1663,9 @@ pub(crate) fn should_accept_incoming_workload_value(
 /// semantic equality.
 #[derive(PartialEq)]
 struct WorkloadValueMatch<'a> {
+    resolved_execution: &'a Option<crate::workload::execution::ResolvedExecution>,
+    sandbox_policy: &'a Option<crate::runtime::types::RuntimeSandboxPolicy>,
+    execution_assignment: &'a Option<crate::workload::execution::ExecutionAssignment>,
     id: &'a Uuid,
     name: &'a String,
     image: &'a String,
@@ -1697,6 +1712,9 @@ impl<'a> From<&'a WorkloadValue> for WorkloadValueMatch<'a> {
     /// Builds the borrowed semantic projection while explicitly excluding `updated_at`.
     fn from(value: &'a WorkloadValue) -> Self {
         let WorkloadValue {
+            resolved_execution,
+            sandbox_policy,
+            execution_assignment,
             id,
             name,
             image,
@@ -1741,6 +1759,9 @@ impl<'a> From<&'a WorkloadValue> for WorkloadValueMatch<'a> {
         } = value;
 
         Self {
+            resolved_execution,
+            sandbox_policy,
+            execution_assignment,
             id,
             name,
             image,
@@ -1819,6 +1840,9 @@ pub(crate) fn value_to_spec(id: Uuid, value: WorkloadValue) -> WorkloadSpec {
     let slot_id = slot_ids.first().copied();
 
     WorkloadSpec {
+        resolved_execution: value.resolved_execution.clone(),
+        sandbox_policy: value.sandbox_policy.clone(),
+        execution_assignment: value.execution_assignment.clone(),
         id,
         name: value.name,
         image: value.image,
@@ -1896,6 +1920,9 @@ pub(crate) fn merge_status_into_value(
     }
 
     let mut placeholder = WorkloadValue::new(WorkloadValueDraft {
+        resolved_execution: None,
+        sandbox_policy: None,
+        execution_assignment: None,
         id: status.id,
         name: status.name.clone(),
         image: status.image.clone(),
@@ -1958,6 +1985,9 @@ pub(crate) fn merge_definition_into_value(
 /// Converts one workload specification into its persisted CRDT value representation.
 pub(crate) fn spec_to_value(spec: &WorkloadSpec) -> WorkloadValue {
     let mut value = WorkloadValue::new(WorkloadValueDraft {
+        resolved_execution: spec.resolved_execution.clone(),
+        sandbox_policy: spec.sandbox_policy.clone(),
+        execution_assignment: spec.execution_assignment.clone(),
         id: spec.id,
         name: spec.name.clone(),
         image: spec.image.clone(),
@@ -2020,6 +2050,9 @@ mod tests {
     fn compare_workload_spec_causality_breaks_ties_by_node_id() {
         let now = Utc::now().to_rfc3339();
         let current = WorkloadSpec {
+            resolved_execution: None,
+            sandbox_policy: None,
+            execution_assignment: None,
             id: Uuid::new_v4(),
             name: "task".to_string(),
             image: "img".to_string(),
@@ -2233,6 +2266,9 @@ mod tests {
     fn test_workload_spec(state: WorkloadPhase, owner: Option<WorkloadOwner>) -> WorkloadSpec {
         let now = Utc::now().to_rfc3339();
         WorkloadSpec {
+            resolved_execution: None,
+            sandbox_policy: None,
+            execution_assignment: None,
             id: Uuid::new_v4(),
             name: "task".to_string(),
             image: "img".to_string(),

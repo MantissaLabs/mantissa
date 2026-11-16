@@ -217,6 +217,9 @@ impl WorkloadManager {
                 .next_task_epoch_for_assignment(plan.id, self.local_node_id, &slot_ids)
                 .await?;
             let spec = WorkloadSpec {
+                resolved_execution: plan.resolved_execution.clone(),
+                sandbox_policy: plan.sandbox_policy.clone(),
+                execution_assignment: plan.execution_assignment.clone(),
                 id: plan.id,
                 name: plan.name.clone(),
                 image: plan.image.clone(),
@@ -335,37 +338,70 @@ impl WorkloadManager {
         Ok(blocked_specs)
     }
 
+    /// Pulls saved image identities and launches each batch member on its admitted backend.
     async fn launch_batch_instances(
         &self,
         plans: &mut [BatchStartPlan],
     ) -> Result<(), anyhow::Error> {
         for plan in plans.iter_mut() {
             let instance_name = format!("mantissa-{}", plan.id);
-            let requirements = RuntimeSupportContract::new(
-                plan.execution_platform,
-                plan.isolation_mode,
-                plan.isolation_profile.as_deref(),
-            )
-            .with_features(super::planner::required_runtime_features(
-                plan.pre_stop_command.as_ref(),
-                plan.liveness.as_ref(),
-            ));
-            self.pull_image_for_task(
-                plan.id,
-                &plan.image,
-                &requirements,
-                plan.registry_auth.as_ref(),
-            )
-            .await?;
+            let requirements = plan
+                .execution_assignment
+                .as_ref()
+                .map(|assignment| assignment.contract.clone())
+                .unwrap_or_else(|| {
+                    RuntimeSupportContract::new(
+                        plan.execution_platform,
+                        plan.isolation_mode,
+                        plan.isolation_profile.as_deref(),
+                    )
+                    .with_features(super::planner::required_runtime_features(
+                        plan.pre_stop_command.as_ref(),
+                        plan.liveness.as_ref(),
+                        super::planner::ExecutionFeatures {
+                            tty: plan.tty,
+                            mounts: !plan.volumes.is_empty(),
+                            networks: !plan.networks.is_empty(),
+                            secret_files: !plan.secret_files.is_empty(),
+                            policy: plan.sandbox_policy.is_some()
+                                || plan
+                                    .resolved_execution
+                                    .as_ref()
+                                    .is_some_and(|resolved| resolved.sandbox_policy.is_some()),
+                            ports: !plan.ports.is_empty(),
+                            gpu: plan.requested_gpu_count > 0,
+                        },
+                    ))
+                });
+            let runtime_image = plan
+                .resolved_execution
+                .as_ref()
+                .map(|resolved| resolved.runtime_image(plan.execution_assignment.as_ref()))
+                .unwrap_or_else(|| plan.image.clone());
+            let selected_runtime = self
+                .pull_image_for_task(
+                    plan.id,
+                    &runtime_image,
+                    &requirements,
+                    plan.registry_auth.as_ref(),
+                )
+                .await?;
             self.update_task_phase(plan.id, WorkloadPhase::Creating, None, None)
                 .await?;
 
             let instance_id = self
                 .launch_task_instance(&InstanceLaunchRequest {
+                    selected_runtime: Some(&selected_runtime),
+                    sandbox_policy: plan
+                        .resolved_execution
+                        .as_ref()
+                        .and_then(|resolved| resolved.sandbox_policy.as_ref())
+                        .or(plan.sandbox_policy.as_ref()),
+                    execution_assignment: plan.execution_assignment.as_ref(),
                     task_id: plan.id,
                     task_name: &plan.name,
                     instance_name: &instance_name,
-                    image: &plan.image,
+                    image: &runtime_image,
                     execution_platform: plan.execution_platform,
                     isolation_mode: plan.isolation_mode,
                     isolation_profile: plan.isolation_profile.as_deref(),
@@ -428,6 +464,9 @@ impl WorkloadManager {
                     None => (0, 1, 1, None),
                 };
             let spec = WorkloadSpec {
+                resolved_execution: plan.resolved_execution.clone(),
+                sandbox_policy: plan.sandbox_policy.clone(),
+                execution_assignment: plan.execution_assignment.clone(),
                 id: plan.id,
                 name: plan.name.clone(),
                 image: plan.image.clone(),

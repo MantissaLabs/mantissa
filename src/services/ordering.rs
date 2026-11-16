@@ -229,6 +229,8 @@ mod tests {
         let task_templates = vec![TaskTemplateSpecValue {
             name: "api".into(),
             execution: ExecutionSpec {
+                resolved_execution: None,
+                sandbox_policy: None,
                 image: "ghcr.io/demo/api:latest".into(),
                 command: Vec::new(),
                 tty: false,

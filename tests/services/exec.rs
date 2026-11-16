@@ -37,6 +37,9 @@ async fn seed_service(node: &TestNode, name: &str, templates: &[&str]) -> Uuid {
 /// Assigns fixture tasks to an absent node so the local runtime cannot change their observed state.
 fn backend_task(id: u128, replica: u16, generation: u64, state: WorkloadPhase) -> WorkloadValue {
     WorkloadValue::new(WorkloadValueDraft {
+        resolved_execution: None,
+        sandbox_policy: None,
+        execution_assignment: None,
         id: Uuid::from_u128(id),
         name: "demo-backend".into(),
         image: "busybox:1.36".into(),

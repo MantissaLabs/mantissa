@@ -478,6 +478,8 @@ mod tests {
         WorkloadStartRequest {
             name: format!("replica-{replica_index}"),
             execution: ResolvedExecutionSpec {
+                resolved_execution: None,
+                sandbox_policy: None,
                 image: "busybox:latest".to_string(),
                 command: Vec::new(),
                 tty: false,

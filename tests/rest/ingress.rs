@@ -202,6 +202,8 @@ fn rest_ingress_endpoint_service(network_id: Uuid) -> ServiceSpecValue {
     let template = TaskTemplateSpecValue {
         name: REST_INGRESS_TEMPLATE_NAME.to_string(),
         execution: ExecutionSpec {
+            resolved_execution: None,
+            sandbox_policy: None,
             image: "ghcr.io/mantissa/rest-ingress-test:latest".to_string(),
             command: Vec::new(),
             tty: false,

@@ -3,7 +3,6 @@ use std::net::IpAddr;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::mpsc::{Receiver as MpscReceiver, Sender as MpscSender, UnboundedSender};
 
@@ -208,10 +207,10 @@ impl Default for RuntimeExecOptions {
 }
 
 /// Parameters describing how one backend should create a runtime instance.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default)]
 pub struct RuntimeCreateRequest {
     pub name: String,
-    pub image: String,
+    pub image: super::records::RuntimeImage,
     pub execution_platform: ExecutionPlatform,
     pub isolation_mode: IsolationMode,
     pub isolation_profile: Option<String>,
@@ -223,9 +222,10 @@ pub struct RuntimeCreateRequest {
     pub open_stdin: bool,
     pub env_vars: Option<Vec<String>>,
     pub ports: Vec<RuntimePortBinding>,
-    pub volumes: Option<Vec<String>>,
-    pub restart_policy: Option<RestartPolicyConfig>,
+    pub attachments: Vec<super::records::RuntimeAttachment>,
+    pub restart_policy: Option<WorkloadRestartPolicy>,
     pub resource_limits: ResourceLimits,
+    pub reservation: Option<super::resources::RuntimeReservation>,
     pub dns_servers: Option<Vec<String>>,
     pub gpu_device_ids: Option<Vec<String>>,
     pub networks: Vec<RuntimeNetworkConfig>,
@@ -269,72 +269,36 @@ impl RuntimePortProtocol {
     }
 }
 
-/// Configuration for runtime restart policy.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct RestartPolicyConfig {
-    pub name: RestartPolicyType,
-    pub max_retry_count: Option<i32>,
-}
+pub use crate::workload::types::{WorkloadRestartPolicy, WorkloadRestartPolicyKind};
 
-/// Types of restart policies supported by OCI-like runtimes.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub enum RestartPolicyType {
-    No,
-    Always,
-    OnFailure,
-    UnlessStopped,
-}
-
-/// Resource limits that should be enforced by the runtime backend.
+/// Application limits kept separate from the scheduler's runtime allowance.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ResourceLimits {
-    pub memory_bytes: Option<i64>,
-    pub nano_cpus: Option<i64>,
-    pub cpu_shares: Option<i64>,
+    pub memory_bytes: Option<u64>,
+    pub cpu_millis: Option<u64>,
 }
 
 impl ResourceLimits {
-    const MIN_CPU_SHARES: i64 = 2;
-    const MAX_CPU_SHARES: i64 = 262_144;
-
-    /// Builds runtime limits from scheduler requests expressed in milli-CPU and bytes.
+    /// Retains application units so each backend performs its own API conversion.
     pub fn from_requests(cpu_millis: u64, memory_bytes: u64) -> Self {
-        let memory_bytes = if memory_bytes == 0 {
-            None
-        } else {
-            Some(Self::saturating_i64(memory_bytes as u128))
-        };
-
-        let nano_cpus = if cpu_millis == 0 {
-            None
-        } else {
-            let nanos = (cpu_millis as u128).saturating_mul(1_000_000u128);
-            Some(Self::saturating_i64(nanos))
-        };
-
-        let cpu_shares = if cpu_millis == 0 {
-            None
-        } else {
-            let shares = (cpu_millis as u128).saturating_mul(1024u128) / 1_000u128;
-            let shares = shares
-                .max(Self::MIN_CPU_SHARES as u128)
-                .min(Self::MAX_CPU_SHARES as u128);
-            Some(Self::saturating_i64(shares))
-        };
-
         Self {
-            memory_bytes,
-            nano_cpus,
-            cpu_shares,
+            memory_bytes: (memory_bytes != 0).then_some(memory_bytes),
+            cpu_millis: (cpu_millis != 0).then_some(cpu_millis),
         }
     }
+}
 
-    fn saturating_i64(value: u128) -> i64 {
-        if value > i64::MAX as u128 {
-            i64::MAX
-        } else {
-            value as i64
-        }
+impl std::fmt::Debug for RuntimeCreateRequest {
+    /// Reports launch identity without exposing decrypted environment variables.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RuntimeCreateRequest")
+            .field("name", &self.name)
+            .field("image", &self.image)
+            .field("execution_platform", &self.execution_platform)
+            .field("resource_limits", &self.resource_limits)
+            .field("attachments", &self.attachments)
+            .finish_non_exhaustive()
     }
 }
 
@@ -583,6 +547,11 @@ pub trait RuntimeBackend {
         image: &str,
         registry_auth: Option<&RegistryAuth>,
     ) -> RuntimeResult<()>;
+
+    /// Checks whether this backend can currently admit new instances.
+    async fn check_health(&self) -> RuntimeResult<()> {
+        Ok(())
+    }
 
     /// Reports the optional capabilities implemented by this runtime backend.
     fn capabilities(&self) -> RuntimeCapabilities {

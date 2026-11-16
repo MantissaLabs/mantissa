@@ -179,11 +179,29 @@ impl Topology {
             scheduling: self.current_scheduling_state(),
             readiness: self.current_readiness_state(),
             labels: self.current_label_state(),
-            runtime_support: self.local.runtime_support.clone(),
+            runtime_support: self.local.runtime_support.read().clone(),
             replicated_volumes: self.local.replicated_volume_support.clone(),
             root_schema: self.root_schema_info(),
             membership: PeerMembership::active(self.swim_local_incarnation()),
         })
+    }
+
+    /// Replaces only this node's runtime advertisement after its generation is durable.
+    pub async fn publish_runtime_support(
+        &self,
+        support: crate::runtime::types::RuntimeSupportProfile,
+    ) -> io::Result<()> {
+        {
+            let mut current = self.local.runtime_support.write();
+            if support.generation <= current.generation {
+                return Err(io::Error::other(
+                    "runtime publication generation must advance",
+                ));
+            }
+            *current = support;
+        }
+
+        self.refresh_local_peer_row().await
     }
 
     /// Computes what we publish in NodeInfo.addr / PeerValue.address.
@@ -354,7 +372,7 @@ impl Topology {
             scheduling,
             readiness,
             labels,
-            runtime_support: self.local.runtime_support.clone(),
+            runtime_support: self.local.runtime_support.read().clone(),
             replicated_volumes: self.local.replicated_volume_support.clone(),
             root_schema,
             membership: PeerMembership::active(self.swim_local_incarnation()),

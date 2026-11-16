@@ -314,7 +314,7 @@ impl WorkloadManager {
         let mut runtime_reconcile_pending = false;
         let mut gossip_flush_pending = false;
         let (runtime_events_tx, mut runtime_events_rx) = unbounded_channel();
-        let mut runtime_events_enabled = self.runtime.runtime_set.capabilities().lifecycle_events;
+        let mut runtime_events_enabled = self.runtime.runtime_set.has_lifecycle_events();
         if runtime_events_enabled {
             let manager = self.clone();
             tokio::task::spawn_local(async move {

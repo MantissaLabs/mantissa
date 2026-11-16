@@ -198,6 +198,8 @@ pub(crate) fn empty_service_execution(
     image: &str,
 ) -> ExecutionSpec<TaskTemplateNetworkRequirement> {
     ExecutionSpec {
+        resolved_execution: None,
+        sandbox_policy: None,
         image: image.to_string(),
         command: Vec::new(),
         tty: false,
@@ -1827,6 +1829,9 @@ pub(crate) async fn wait_for_reserved_slots(
 /// Converts a task spec into a replicated task value for store-level fault-injection tests.
 pub(crate) fn task_spec_to_value(spec: &WorkloadSpec) -> TaskValue {
     TaskValue {
+        resolved_execution: spec.resolved_execution.clone(),
+        sandbox_policy: spec.sandbox_policy.clone(),
+        execution_assignment: spec.execution_assignment.clone(),
         id: spec.id,
         name: spec.name.clone(),
         image: spec.image.clone(),
@@ -2234,6 +2239,8 @@ pub(crate) fn manifest_to_task_templates(manifest: &ServiceManifest) -> Vec<Task
             TaskTemplateSpecValue {
                 name: task.name.clone(),
                 execution: ExecutionSpec {
+                    resolved_execution: None,
+                    sandbox_policy: None,
                     image: task.image.clone(),
                     command: task.command.clone(),
                     tty: false,

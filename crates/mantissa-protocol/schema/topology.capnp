@@ -343,6 +343,9 @@ struct Peer {
 
   replicatedVolumeStorage @29 :ReplicatedVolumeStorageStatus;
   # Replicated-volume storage currently offered by this node.
+
+  runtimePublicationGeneration @30 :UInt64;
+  # Durable owner publication order, including empty runtime support sets.
 }
 
 struct RuntimeSupportContract {
@@ -357,6 +360,29 @@ struct RuntimeSupportContract {
 
   featureFlags @3 :List(Text);
   # Optional operations available with these same execution selectors.
+
+  overhead @4 :RuntimeOverhead;
+  # Measured runtime allowance used by admission and retained by the assignment.
+
+  backendKind @5 :Text;
+  # Node-local backend registration selected once for this execution.
+}
+
+struct RuntimeOverhead {
+  generation @0 :UInt64;
+  # Identifies the measured allowance used for this assignment.
+
+  guestMemoryBytes @1 :UInt64;
+  # Kernel and supervisor memory added to the application budget.
+
+  hostMemoryBytes @2 :UInt64;
+  # Host process memory added after guest RAM is rounded.
+
+  cpuMillis @3 :UInt64;
+  # Runtime CPU reservation above the application limit.
+
+  maxVcpus @4 :UInt32;
+  # Maximum supported guest CPU count on this architecture.
 }
 
 struct NodeList {

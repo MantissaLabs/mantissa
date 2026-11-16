@@ -64,6 +64,8 @@ fn privileged_nodeport_task_template(
     TaskTemplateSpecValue {
         name: template_name.to_string(),
         execution: ExecutionSpec {
+            resolved_execution: None,
+            sandbox_policy: None,
             image: "hashicorp/http-echo:1.0.0".to_string(),
             command: vec![
                 "-listen".to_string(),
@@ -118,6 +120,8 @@ fn privileged_nodeport_frontend_task_template(
     TaskTemplateSpecValue {
         name: "frontend".to_string(),
         execution: ExecutionSpec {
+            resolved_execution: None,
+            sandbox_policy: None,
             image: "busybox:1.36".to_string(),
             command: vec![
                 "sh".to_string(),
@@ -163,6 +167,8 @@ fn privileged_nodeport_udp_task_template(
     TaskTemplateSpecValue {
         name: template_name.to_string(),
         execution: ExecutionSpec {
+            resolved_execution: None,
+            sandbox_policy: None,
             image: "busybox:1.36".to_string(),
             command: vec![
                 "sh".to_string(),

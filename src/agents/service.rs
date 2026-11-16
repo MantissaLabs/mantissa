@@ -466,11 +466,18 @@ pub fn read_agent_run_spec(reader: agent_run_spec::Reader<'_>) -> Result<AgentRu
     Ok(value)
 }
 
+/// Saves the session template so later agent runs inherit its artifact choices and policy.
 fn write_session_execution(
     mut builder: agent_session_spec::Builder<'_>,
     execution: &ResolvedExecutionSpec,
 ) {
     builder.set_image(&execution.image);
+    crate::workload::execution::codec::write_metadata(
+        execution.resolved_execution.as_ref(),
+        execution.sandbox_policy.as_ref(),
+        None,
+        builder.reborrow().init_execution_metadata(),
+    );
     let mut command = builder
         .reborrow()
         .init_command(execution.command.len() as u32);
@@ -526,10 +533,16 @@ fn write_session_execution(
     encode_placement_policy(builder.reborrow().init_placement(), &execution.placement);
 }
 
+/// Restores the shared execution template when reading a saved or submitted agent session.
 fn read_session_execution(
     reader: agent_session_spec::Reader<'_>,
 ) -> Result<ResolvedExecutionSpec, Error> {
+    let execution_metadata =
+        crate::workload::execution::codec::read_metadata(reader.get_execution_metadata()?)?;
+
     Ok(ResolvedExecutionSpec {
+        resolved_execution: execution_metadata.resolved_execution,
+        sandbox_policy: execution_metadata.sandbox_policy,
         image: reader.get_image()?.to_str()?.to_string(),
         command: read_text_list(reader.get_command()?),
         tty: reader.get_tty(),
@@ -565,11 +578,18 @@ fn read_session_execution(
     })
 }
 
+/// Preserves the accepted session execution choices when encoding an agent run.
 fn write_run_execution(
     mut builder: agent_run_spec::Builder<'_>,
     execution: &ResolvedExecutionSpec,
 ) {
     builder.set_image(&execution.image);
+    crate::workload::execution::codec::write_metadata(
+        execution.resolved_execution.as_ref(),
+        execution.sandbox_policy.as_ref(),
+        None,
+        builder.reborrow().init_execution_metadata(),
+    );
     let mut command = builder
         .reborrow()
         .init_command(execution.command.len() as u32);
@@ -625,8 +645,14 @@ fn write_run_execution(
     encode_placement_policy(builder.reborrow().init_placement(), &execution.placement);
 }
 
+/// Restores run execution choices without resolving new image tags on a retry.
 fn read_run_execution(reader: agent_run_spec::Reader<'_>) -> Result<ResolvedExecutionSpec, Error> {
+    let execution_metadata =
+        crate::workload::execution::codec::read_metadata(reader.get_execution_metadata()?)?;
+
     Ok(ResolvedExecutionSpec {
+        resolved_execution: execution_metadata.resolved_execution,
+        sandbox_policy: execution_metadata.sandbox_policy,
         image: reader.get_image()?.to_str()?.to_string(),
         command: read_text_list(reader.get_command()?),
         tty: reader.get_tty(),
@@ -987,6 +1013,8 @@ mod tests {
     /// Builds one deterministic resolved execution spec used by agent store tests.
     fn sample_execution() -> ResolvedExecutionSpec {
         ResolvedExecutionSpec {
+            resolved_execution: None,
+            sandbox_policy: None,
             image: "ghcr.io/demo/agent:v1".to_string(),
             command: vec!["agent".to_string()],
             tty: true,
@@ -1072,8 +1100,13 @@ mod tests {
     /// Agent records should round-trip through the Cap'n Proto store-value codec.
     #[test]
     fn store_value_codec_roundtrips_agent_records() {
-        let session = sample_session();
-        let run = sample_run(&session);
+        let mut session = sample_session();
+        let (resolved, policy, _) = crate::workload::execution::test_execution_metadata();
+        session.execution.resolved_execution = Some(resolved.clone());
+        session.execution.sandbox_policy = Some(policy.clone());
+        let mut run = sample_run(&session);
+        run.execution.resolved_execution = Some(resolved);
+        run.execution.sandbox_policy = Some(policy);
         let records = [
             AgentRecordValue::Session(Box::new(session)),
             AgentRecordValue::Run(Box::new(run)),

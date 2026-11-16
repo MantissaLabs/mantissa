@@ -902,15 +902,115 @@ impl HealthConfig {
 pub struct RuntimeRegistryConfig {
     #[serde(default)]
     pub oci: OciRuntimeConfig,
+    #[serde(default)]
+    pub microvm: MicrovmRuntimeConfig,
 }
 
 /// # Description:
 ///
 /// OCI runtime configuration.
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct OciRuntimeConfig {
+    #[serde(default = "default_runtime_enabled")]
+    pub enabled: bool,
     #[serde(default)]
     pub host: Option<String>,
+}
+
+/// Boot artifact and bounded local worker settings for microVM execution.
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct MicrovmRuntimeConfig {
+    pub enabled: bool,
+    pub boot_bundle: Option<String>,
+    pub firecracker: std::path::PathBuf,
+    pub jailer: std::path::PathBuf,
+    pub state_root: std::path::PathBuf,
+    pub cache_root: std::path::PathBuf,
+    pub max_parallel_preparations: usize,
+    pub storage_limit_bytes: u64,
+    pub preparation_cpu_millis: u64,
+    pub preparation_memory_bytes: u64,
+}
+
+impl Default for MicrovmRuntimeConfig {
+    /// Leaves microVM execution unavailable until its approved release bundle is installed.
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            boot_bundle: None,
+            firecracker: "firecracker".into(),
+            jailer: "jailer".into(),
+            state_root: "/var/lib/mantissa/microvm".into(),
+            cache_root: "/var/cache/mantissa/microvm".into(),
+            max_parallel_preparations: 2,
+            storage_limit_bytes: 20 * 1024 * 1024 * 1024,
+            preparation_cpu_millis: 100,
+            preparation_memory_bytes: 128 * 1024 * 1024,
+        }
+    }
+}
+
+impl Default for OciRuntimeConfig {
+    /// Preserves Docker enablement unless the operator explicitly disables it.
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            host: None,
+        }
+    }
+}
+
+/// Enables the existing OCI backend when reading configurations without an explicit switch.
+fn default_runtime_enabled() -> bool {
+    true
+}
+
+impl RuntimeRegistryConfig {
+    /// Rejects unsafe runtime paths and unbounded preparation before any worker starts.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        let microvm = &self.microvm;
+        if !microvm.enabled {
+            return Ok(());
+        }
+
+        let bundle = microvm.boot_bundle.as_deref().ok_or_else(|| {
+            anyhow::anyhow!("runtimes.microvm.boot_bundle must select an approved bundle digest")
+        })?;
+        let digest = bundle.rsplit_once("@sha256:").map(|(_, digest)| digest);
+        anyhow::ensure!(
+            digest
+                .is_some_and(|digest| digest.len() == 64
+                    && digest.bytes().all(|byte| byte.is_ascii_hexdigit())),
+            "runtimes.microvm.boot_bundle must be pinned by SHA-256 digest"
+        );
+        anyhow::ensure!(
+            microvm.state_root.is_absolute() && microvm.cache_root.is_absolute(),
+            "microVM state and cache roots must be absolute"
+        );
+        anyhow::ensure!(
+            !microvm.state_root.starts_with(&microvm.cache_root)
+                && !microvm.cache_root.starts_with(&microvm.state_root),
+            "microVM state and cache roots must not overlap"
+        );
+        anyhow::ensure!(
+            microvm.max_parallel_preparations > 0
+                && microvm.storage_limit_bytes > 0
+                && microvm.preparation_cpu_millis > 0
+                && microvm.preparation_memory_bytes > 0,
+            "microVM worker and storage budgets must be nonzero"
+        );
+        anyhow::ensure!(
+            microvm.max_parallel_preparations <= tokio::sync::Semaphore::MAX_PERMITS,
+            "microVM preparation concurrency exceeds the worker limit"
+        );
+        anyhow::ensure!(
+            !microvm.firecracker.as_os_str().is_empty() && !microvm.jailer.as_os_str().is_empty(),
+            "microVM binary locations cannot be empty"
+        );
+
+        Ok(())
+    }
 }
 
 /// # Description:
@@ -1318,7 +1418,18 @@ pub fn nodeport_flow_capacity() -> usize {
 ///
 /// Resolve the scheduler reserve configuration used while deriving allocatable capacity.
 pub fn scheduler_runtime_config() -> RuntimeSchedulerConfig {
-    global_config().scheduler.as_runtime()
+    let configuration = global_config();
+    let mut scheduler = configuration.scheduler.as_runtime();
+    if configuration.runtimes.microvm.enabled {
+        scheduler.reserved_cpu_millis = scheduler
+            .reserved_cpu_millis
+            .saturating_add(configuration.runtimes.microvm.preparation_cpu_millis);
+        scheduler.reserved_memory_bytes = scheduler
+            .reserved_memory_bytes
+            .saturating_add(configuration.runtimes.microvm.preparation_memory_bytes);
+    }
+
+    scheduler
 }
 
 /// # Description:
@@ -2119,6 +2230,24 @@ impl Config {
             validate_advertise_addr(addr)?;
         }
 
+        self.runtimes.validate()?;
+        if self.runtimes.microvm.enabled {
+            anyhow::ensure!(
+                self.scheduler
+                    .reserved_cpu_millis
+                    .checked_add(self.runtimes.microvm.preparation_cpu_millis)
+                    .is_some(),
+                "combined scheduler and runtime CPU budget overflow"
+            );
+            anyhow::ensure!(
+                self.scheduler
+                    .reserved_memory_bytes
+                    .checked_add(self.runtimes.microvm.preparation_memory_bytes)
+                    .is_some(),
+                "combined scheduler and runtime memory budget overflow"
+            );
+        }
+
         if let Some(ref host) = self.runtimes.oci.host
             && host.trim().is_empty()
         {
@@ -2473,6 +2602,12 @@ fn should_reload_for_event(kind: &EventKind) -> bool {
 fn restart_required_changes(old: &Config, new: &Config) -> Vec<String> {
     let mut changes = Vec::new();
 
+    if old.runtimes.oci.enabled != new.runtimes.oci.enabled {
+        changes.push("runtimes.oci.enabled".to_string());
+    }
+    if old.runtimes.microvm != new.runtimes.microvm {
+        changes.push("runtimes.microvm".to_string());
+    }
     if old.runtimes.oci.host != new.runtimes.oci.host {
         changes.push("runtimes.oci.host".to_string());
     }
@@ -2690,6 +2825,34 @@ mod tests {
             PathBuf::from("/usr/sbin/mkfs.xfs"),
             PathBuf::from("/usr/sbin/xfs_growfs"),
         )
+    }
+
+    /// Enabled microVM preparation requires immutable inputs and bounded node-wide budgets.
+    #[test]
+    fn microvm_configuration_rejects_mutable_bundles_and_unbounded_budgets() {
+        let mut config = Config::default();
+        config.runtimes.microvm.enabled = true;
+
+        assert!(config.validate().is_err());
+        config.runtimes.microvm.boot_bundle = Some("registry.example/boot:latest".into());
+        assert!(config.validate().is_err());
+
+        config.runtimes.microvm.boot_bundle =
+            Some(format!("registry.example/boot@sha256:{}", "ab".repeat(32)));
+        assert!(config.validate().is_ok());
+
+        config.runtimes.microvm.max_parallel_preparations = 0;
+        assert!(config.validate().is_err());
+        config.runtimes.microvm.max_parallel_preparations = 2;
+        config.runtimes.microvm.cache_root = config.runtimes.microvm.state_root.join("cache");
+        assert!(config.validate().is_err());
+
+        config.runtimes.microvm.cache_root = "/var/cache/mantissa/microvm".into();
+        config.scheduler.reserved_cpu_millis = u64::MAX;
+        assert!(config.validate().is_err());
+        config.scheduler.reserved_cpu_millis = 100;
+        config.scheduler.reserved_memory_bytes = u64::MAX;
+        assert!(config.validate().is_err());
     }
 
     #[test]

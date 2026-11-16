@@ -58,7 +58,7 @@ fn standard_backend_advertises_only_standard_oci_contracts() {
     let manager = DockerRuntimeBackend {
         docker: Docker::connect_with_http("http://127.0.0.1:1", 120, bollard::API_DEFAULT_VERSION)
             .expect("construct docker http client"),
-        nono_helper_host_path: None,
+        nono_helper_host_path: std::sync::Arc::new(parking_lot::RwLock::new(None)),
         docker_config_path: None,
     };
     let support = manager.advertised_support();
@@ -88,7 +88,9 @@ fn docker_backend_with_helper_advertises_both_execution_modes() {
     let manager = DockerRuntimeBackend {
         docker: Docker::connect_with_http("http://127.0.0.1:1", 120, bollard::API_DEFAULT_VERSION)
             .expect("construct docker http client"),
-        nono_helper_host_path: Some("/tmp/mantissa-sandbox-init".into()),
+        nono_helper_host_path: std::sync::Arc::new(parking_lot::RwLock::new(Some(
+            "/tmp/mantissa-sandbox-init".into(),
+        ))),
         docker_config_path: None,
     };
     let support = manager.advertised_support();
@@ -171,7 +173,7 @@ async fn docker_inventory_scope_preserves_full_scans_and_filters_workloads() {
     let backend = DockerRuntimeBackend {
         docker: Docker::connect_with_http(&endpoint, 120, bollard::API_DEFAULT_VERSION)
             .expect("Docker client"),
-        nono_helper_host_path: None,
+        nono_helper_host_path: std::sync::Arc::new(parking_lot::RwLock::new(None)),
         docker_config_path: None,
     };
 
@@ -243,7 +245,7 @@ async fn sandbox_check_events_do_not_change_workload_state() {
     let backend = DockerRuntimeBackend {
         docker: Docker::connect_with_http(&endpoint, 120, bollard::API_DEFAULT_VERSION)
             .expect("Docker client"),
-        nono_helper_host_path: None,
+        nono_helper_host_path: std::sync::Arc::new(parking_lot::RwLock::new(None)),
         docker_config_path: None,
     };
     let (tx, mut rx) = mpsc::unbounded_channel();
@@ -291,7 +293,7 @@ async fn docker_exec_uses_each_containers_sandbox_metadata() {
     let backend = DockerRuntimeBackend {
         docker: Docker::connect_with_http(&endpoint, 120, bollard::API_DEFAULT_VERSION)
             .expect("Docker client"),
-        nono_helper_host_path: None,
+        nono_helper_host_path: std::sync::Arc::new(parking_lot::RwLock::new(None)),
         docker_config_path: None,
     };
     let command = vec!["/bin/tool".to_string()];
@@ -373,7 +375,9 @@ async fn docker_create_selects_sandboxing_from_each_request() {
     let backend = DockerRuntimeBackend {
         docker: Docker::connect_with_http(&endpoint, 120, bollard::API_DEFAULT_VERSION)
             .expect("Docker client"),
-        nono_helper_host_path: Some("/host/mantissa-sandbox-init".into()),
+        nono_helper_host_path: std::sync::Arc::new(parking_lot::RwLock::new(Some(
+            "/host/mantissa-sandbox-init".into(),
+        ))),
         docker_config_path: None,
     };
 
@@ -381,7 +385,7 @@ async fn docker_create_selects_sandboxing_from_each_request() {
         backend
             .create_instance(RuntimeCreateRequest {
                 name: isolation_mode.as_str().to_string(),
-                image: "test-image".to_string(),
+                image: "test-image".to_string().into(),
                 isolation_mode,
                 sandbox_policy: Some(RuntimeSandboxPolicy::default()),
                 command: Some(vec!["/bin/tool".to_string()]),
@@ -526,14 +530,14 @@ async fn create_instance_preserves_conflict_status_code() {
     let manager = DockerRuntimeBackend {
         docker: Docker::connect_with_http(&endpoint, 120, bollard::API_DEFAULT_VERSION)
             .expect("construct docker http client"),
-        nono_helper_host_path: None,
+        nono_helper_host_path: std::sync::Arc::new(parking_lot::RwLock::new(None)),
         docker_config_path: None,
     };
 
     let result = manager
         .create_instance(RuntimeCreateRequest {
             name: "mantissa-conflict".to_string(),
-            image: "busybox:1.36".to_string(),
+            image: "busybox:1.36".to_string().into(),
             ..Default::default()
         })
         .await;
@@ -633,7 +637,7 @@ async fn usage_sample_real_docker_reports_cpu_delta_and_memory() {
     let container_id = manager
         .create_instance(RuntimeCreateRequest {
             name: container_name,
-            image: "busybox:1.36".to_string(),
+            image: "busybox:1.36".to_string().into(),
             command: Some(vec![
                 "sh".to_string(),
                 "-c".to_string(),
@@ -777,7 +781,7 @@ async fn tty_attach_forwards_initial_prompt_without_waiting_for_newline() {
     let manager = DockerRuntimeBackend {
         docker: Docker::connect_with_http(&endpoint, 120, bollard::API_DEFAULT_VERSION)
             .expect("construct docker http client"),
-        nono_helper_host_path: None,
+        nono_helper_host_path: std::sync::Arc::new(parking_lot::RwLock::new(None)),
         docker_config_path: None,
     };
     let options = RuntimeAttachOptions {
@@ -825,7 +829,7 @@ async fn tty_attach_real_docker_emits_prompt_before_input() {
     let container_id = manager
         .create_instance(RuntimeCreateRequest {
             name: container_name.clone(),
-            image: "busybox:1.36".to_string(),
+            image: "busybox:1.36".to_string().into(),
             command: Some(vec!["sh".to_string(), "-i".to_string()]),
             tty: true,
             open_stdin: true,
@@ -895,7 +899,7 @@ async fn tty_attach_real_docker_reattach_redraws_prompt_after_disconnect() {
     let container_id = manager
         .create_instance(RuntimeCreateRequest {
             name: container_name.clone(),
-            image: "busybox:1.36".to_string(),
+            image: "busybox:1.36".to_string().into(),
             command: Some(vec!["sh".to_string(), "-i".to_string()]),
             tty: true,
             open_stdin: true,
@@ -999,7 +1003,7 @@ async fn tty_attach_rejects_exited_container() {
     let container_id = manager
         .create_instance(RuntimeCreateRequest {
             name: container_name,
-            image: "busybox:1.36".to_string(),
+            image: "busybox:1.36".to_string().into(),
             command: Some(vec!["/bin/true".to_string()]),
             tty: true,
             open_stdin: true,

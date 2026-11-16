@@ -78,6 +78,10 @@ pub struct WorkloadPortBinding {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[serde(bound(serialize = "N: Serialize", deserialize = "N: Deserialize<'de>"))]
 pub struct ExecutionSpec<N> {
+    #[serde(default)]
+    pub resolved_execution: Option<crate::workload::execution::ResolvedExecution>,
+    #[serde(default)]
+    pub sandbox_policy: Option<crate::runtime::types::RuntimeSandboxPolicy>,
     pub image: String,
     #[serde(default)]
     pub command: Vec<String>,
@@ -118,6 +122,8 @@ impl<N> ExecutionSpec<N> {
         F: FnMut(&N) -> M,
     {
         ExecutionSpec {
+            resolved_execution: self.resolved_execution.clone(),
+            sandbox_policy: self.sandbox_policy.clone(),
             image: self.image.clone(),
             command: self.command.clone(),
             tty: self.tty,

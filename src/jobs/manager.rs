@@ -930,6 +930,8 @@ mod tests {
             Uuid::new_v4(),
             "demo-job",
             ResolvedExecutionSpec {
+                resolved_execution: None,
+                sandbox_policy: None,
                 image: "ghcr.io/demo/job:latest".to_string(),
                 command: vec!["echo".to_string(), "hello".to_string()],
                 tty: false,

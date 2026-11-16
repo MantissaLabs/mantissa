@@ -1,5 +1,6 @@
 @0xbe8f6b7fd1e7ca42;
 
+using TopologySchema = import "topology.capnp";
 using VolumeSchema = import "volumes.capnp";
 using import "network.capnp".NetworkDriver;
 using import "network.capnp".NetworkRealizationSelection;
@@ -502,6 +503,9 @@ struct WorkloadSpec {
   registryAuth @38 :SecretRef;
   # Name and optional version of the secret used to authenticate image pulls.
   # When unset, use node credentials or anonymous access.
+
+  executionMetadata @39 :ExecutionMetadata;
+  # Immutable execution choices and assignment metadata retained across retries.
 }
 
 struct WorkloadStatus {
@@ -643,6 +647,9 @@ struct WorkloadStartRequest {
   registryAuth @26 :SecretRef;
   # Name and optional version of the secret used to authenticate image pulls.
   # When unset, use node credentials or anonymous access.
+
+  executionMetadata @27 :ExecutionMetadata;
+  # Immutable execution choices and assignment metadata retained across retries.
 }
 
 struct ServiceDependencyRequirement {
@@ -870,4 +877,111 @@ enum WorkloadStateFilter {
 
   unknown @9;
   # Unknown workload state.
+}
+
+# Shared execution metadata preserved across controller revisions and workload retries.
+struct ExecutionMetadata {
+  resolved @0 :ResolvedExecution;
+  # Immutable artifacts selected once for the controller revision.
+
+  sandboxPolicy @1 :SandboxPolicy;
+  # Requested filesystem and network restrictions, without decrypted values.
+
+  assignment @2 :ExecutionAssignment;
+  # Exact node runtime and resource charge retained before launch.
+}
+
+struct ResolvedExecution {
+  sourceReference @0 :Text;
+  # Original application image reference used for authorization.
+
+  imageDigest @1 :Text;
+  # Verified application index or manifest digest.
+
+  bootBundleDigest @2 :Text;
+  # Approved boot artifact digest, empty for OCI execution.
+
+  preparationFormat @3 :UInt32;
+  # Filesystem preparation format selected by this revision.
+
+  sandboxPolicy @4 :SandboxPolicy;
+  # Policy resolved for this immutable execution revision.
+}
+
+struct SandboxPolicy {
+  directory @0 :Data;
+  # Optional working directory inside the workload filesystem.
+
+  paths @1 :List(SandboxPathRule);
+  # Filesystem grants applied by the enforcement helper.
+
+  blockNetwork @2 :Bool;
+  # Blocks workload networking when set.
+
+  hasDirectory @3 :Bool;
+  # Distinguishes an absent working directory from a supplied empty path.
+}
+
+struct SandboxPathRule {
+  path @0 :Data;
+  # File or directory path inside the workload filesystem.
+
+  file @1 :Bool;
+  # Distinguishes a single file grant from a directory grant.
+
+  access @2 :SandboxAccess;
+  # Permitted operations at this path.
+}
+
+enum SandboxAccess {
+  read @0;
+  # Grants read access without write access.
+
+  write @1;
+  # Grants write access without read access.
+
+  readWrite @2;
+  # Grants both read and write access.
+}
+
+struct ExecutionAssignment {
+  platform @0 :SelectedExecutionPlatform;
+  # Platform manifests frozen before the first workload launch.
+
+  contract @1 :TopologySchema.RuntimeSupportContract;
+  # Exact backend capabilities and measured overhead accepted by admission.
+
+  resources @2 :RuntimeReservation;
+  # Application limits and reserved totals calculated using that overhead.
+}
+
+struct SelectedExecutionPlatform {
+  architecture @0 :Text;
+  # Linux CPU architecture selected for this workload.
+
+  imageManifestDigest @1 :Text;
+  # Application manifest selected from the saved image index.
+
+  bootManifestDigest @2 :Text;
+  # Matching boot manifest, empty for OCI execution.
+}
+
+struct RuntimeReservation {
+  applicationCpuMillis @0 :UInt64;
+  # CPU budget enforced for the application process.
+
+  applicationMemoryBytes @1 :UInt64;
+  # Memory budget enforced for the application process.
+
+  reservedCpuMillis @2 :UInt64;
+  # Host CPU reservation including measured runtime overhead.
+
+  reservedMemoryBytes @3 :UInt64;
+  # Host memory reservation including guest and host allowances.
+
+  guestMemoryBytes @4 :UInt64;
+  # Rounded guest RAM, zero for OCI execution.
+
+  vcpus @5 :UInt32;
+  # Guest CPU count, zero for OCI execution.
 }

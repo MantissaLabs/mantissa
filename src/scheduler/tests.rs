@@ -783,6 +783,70 @@ async fn reserve_slots_version_mismatch() {
     }
 }
 
+/// Stale peer support cannot reserve any slots after the local backend is withdrawn.
+#[tokio::test]
+async fn prepare_task_leases_rechecks_runtime_health_before_mutation() {
+    use crate::runtime::set::RuntimeSet;
+    use crate::runtime::testing::InMemoryRuntimeBackend;
+    use crate::runtime::types::RuntimeSupportContract;
+    use crate::workload::execution::ExecutionAssignment;
+    use crate::workload::model::{ExecutionPlatform, IsolationMode};
+
+    let (scheduler, _dir) = make_scheduler().await;
+    scheduler
+        .init_slots([SlotSpec::new(
+            1,
+            SlotCapacity::new(500, 512 * 1024 * 1024, 0),
+        )])
+        .await
+        .expect("init slots");
+    let runtimes = RuntimeSet::singleton("in-memory", Arc::new(InMemoryRuntimeBackend::default()));
+    scheduler.set_runtime_set(runtimes.clone());
+    let mut contract =
+        RuntimeSupportContract::new(ExecutionPlatform::Oci, IsolationMode::Standard, None);
+    contract.backend_kind = "in-memory".into();
+    let resources = contract
+        .overhead
+        .reserve(250, 128 * 1024 * 1024, false)
+        .expect("test reservation");
+    let intent = TaskLeaseIntent {
+        task_id: Uuid::new_v4(),
+        cpu_millis: 250,
+        memory_bytes: 128 * 1024 * 1024,
+        gpu_count: 0,
+        execution_assignment: Some(ExecutionAssignment {
+            platform: None,
+            contract,
+            resources,
+        }),
+    };
+    let before = scheduler
+        .snapshot()
+        .await
+        .expect("scheduler snapshot")
+        .expect("initialized scheduler");
+    runtimes
+        .set_unavailable("in-memory", Some("backend stopped".into()))
+        .expect("withdraw backend");
+
+    let result = scheduler
+        .prepare_task_leases(Uuid::new_v4(), 30_000, vec![intent])
+        .await;
+
+    assert!(matches!(
+        result,
+        Err(SchedulerError::RuntimeUnavailable { .. })
+    ));
+    assert_eq!(
+        scheduler
+            .snapshot()
+            .await
+            .expect("snapshot after rejection")
+            .expect("initialized scheduler"),
+        before
+    );
+}
+
 #[tokio::test]
 async fn prepare_task_leases_prepares_exact_bindings() {
     let (scheduler, _dir) = make_scheduler().await;
@@ -803,12 +867,14 @@ async fn prepare_task_leases_prepares_exact_bindings() {
             30_000,
             vec![
                 TaskLeaseIntent {
+                    execution_assignment: None,
                     task_id: task_a,
                     cpu_millis: 1_500,
                     memory_bytes: 1536 * 1024 * 1024,
                     gpu_count: 0,
                 },
                 TaskLeaseIntent {
+                    execution_assignment: None,
                     task_id: task_b,
                     cpu_millis: 500,
                     memory_bytes: 512 * 1024 * 1024,
@@ -852,12 +918,14 @@ async fn prepare_task_leases_is_atomic_on_failure() {
             30_000,
             vec![
                 TaskLeaseIntent {
+                    execution_assignment: None,
                     task_id: Uuid::new_v4(),
                     cpu_millis: 500,
                     memory_bytes: 512 * 1024 * 1024,
                     gpu_count: 0,
                 },
                 TaskLeaseIntent {
+                    execution_assignment: None,
                     task_id: Uuid::new_v4(),
                     cpu_millis: 1_500,
                     memory_bytes: 1536 * 1024 * 1024,
@@ -922,6 +990,7 @@ async fn prepare_task_leases_returns_gpu_bindings() {
             Uuid::new_v4(),
             30_000,
             vec![TaskLeaseIntent {
+                execution_assignment: None,
                 task_id,
                 cpu_millis: 100,
                 memory_bytes: 128 * 1024 * 1024,
@@ -964,6 +1033,7 @@ async fn prepare_task_leases_rejects_missing_resource_request() {
             Uuid::new_v4(),
             30_000,
             vec![TaskLeaseIntent {
+                execution_assignment: None,
                 task_id: Uuid::new_v4(),
                 cpu_millis: 0,
                 memory_bytes: 0,
@@ -1014,6 +1084,7 @@ async fn commit_task_lease_promotes_resources_to_reserved() {
             coordinator,
             30_000,
             vec![TaskLeaseIntent {
+                execution_assignment: None,
                 task_id,
                 cpu_millis: 500,
                 memory_bytes: 512 * 1024 * 1024,
@@ -1082,6 +1153,7 @@ async fn abort_task_leases_releases_prepared_resources() {
             coordinator,
             30_000,
             vec![TaskLeaseIntent {
+                execution_assignment: None,
                 task_id,
                 cpu_millis: 500,
                 memory_bytes: 512 * 1024 * 1024,
@@ -1138,12 +1210,14 @@ async fn prepare_task_lease_group_consumes_capacity() {
             30_000,
             vec![
                 TaskLeaseIntent {
+                    execution_assignment: None,
                     task_id: Uuid::new_v4(),
                     cpu_millis: 500,
                     memory_bytes: 512 * 1024 * 1024,
                     gpu_count: 0,
                 },
                 TaskLeaseIntent {
+                    execution_assignment: None,
                     task_id: Uuid::new_v4(),
                     cpu_millis: 500,
                     memory_bytes: 512 * 1024 * 1024,
@@ -1170,6 +1244,7 @@ async fn prepare_task_lease_group_consumes_capacity() {
             Uuid::new_v4(),
             30_000,
             vec![TaskLeaseIntent {
+                execution_assignment: None,
                 task_id: Uuid::new_v4(),
                 cpu_millis: 500,
                 memory_bytes: 512 * 1024 * 1024,
@@ -1217,6 +1292,7 @@ async fn prepare_task_lease_group_replaces_stale_same_group_leases() {
             group_id,
             30_000,
             vec![TaskLeaseIntent {
+                execution_assignment: None,
                 task_id: first_task,
                 cpu_millis: 500,
                 memory_bytes: 512 * 1024 * 1024,
@@ -1233,6 +1309,7 @@ async fn prepare_task_lease_group_replaces_stale_same_group_leases() {
             group_id,
             30_000,
             vec![TaskLeaseIntent {
+                execution_assignment: None,
                 task_id: second_task,
                 cpu_millis: 500,
                 memory_bytes: 512 * 1024 * 1024,
@@ -1391,6 +1468,7 @@ async fn abort_task_lease_group_releases_all_resources() {
             group_id,
             30_000,
             vec![TaskLeaseIntent {
+                execution_assignment: None,
                 task_id: Uuid::new_v4(),
                 cpu_millis: 500,
                 memory_bytes: 512 * 1024 * 1024,
@@ -1449,6 +1527,7 @@ async fn abort_task_lease_group_releases_committed_group_resources() {
             group_id,
             30_000,
             vec![TaskLeaseIntent {
+                execution_assignment: None,
                 task_id: Uuid::new_v4(),
                 cpu_millis: 500,
                 memory_bytes: 512 * 1024 * 1024,
@@ -1514,12 +1593,14 @@ async fn commit_task_lease_group_promotes_resources_to_group_reservations() {
             30_000,
             vec![
                 TaskLeaseIntent {
+                    execution_assignment: None,
                     task_id: cpu_task,
                     cpu_millis: 500,
                     memory_bytes: 512 * 1024 * 1024,
                     gpu_count: 0,
                 },
                 TaskLeaseIntent {
+                    execution_assignment: None,
                     task_id: gpu_task,
                     cpu_millis: 500,
                     memory_bytes: 512 * 1024 * 1024,
@@ -1578,12 +1659,14 @@ async fn commit_task_lease_group_rejects_partial_group() {
             30_000,
             vec![
                 TaskLeaseIntent {
+                    execution_assignment: None,
                     task_id: Uuid::new_v4(),
                     cpu_millis: 500,
                     memory_bytes: 512 * 1024 * 1024,
                     gpu_count: 0,
                 },
                 TaskLeaseIntent {
+                    execution_assignment: None,
                     task_id: Uuid::new_v4(),
                     cpu_millis: 500,
                     memory_bytes: 512 * 1024 * 1024,
@@ -1639,12 +1722,14 @@ async fn reap_expired_leases_releases_prepared_group() {
             0,
             vec![
                 TaskLeaseIntent {
+                    execution_assignment: None,
                     task_id: Uuid::new_v4(),
                     cpu_millis: 500,
                     memory_bytes: 512 * 1024 * 1024,
                     gpu_count: 0,
                 },
                 TaskLeaseIntent {
+                    execution_assignment: None,
                     task_id: Uuid::new_v4(),
                     cpu_millis: 500,
                     memory_bytes: 512 * 1024 * 1024,
@@ -1696,6 +1781,7 @@ async fn reap_expired_leases_keeps_committed_group_reservations() {
             group_id,
             30_000,
             vec![TaskLeaseIntent {
+                execution_assignment: None,
                 task_id,
                 cpu_millis: 500,
                 memory_bytes: 512 * 1024 * 1024,
@@ -1742,6 +1828,7 @@ async fn reap_expired_leases_releases_stale_capacity() {
             Uuid::new_v4(),
             1,
             vec![TaskLeaseIntent {
+                execution_assignment: None,
                 task_id: Uuid::new_v4(),
                 cpu_millis: 500,
                 memory_bytes: 512 * 1024 * 1024,

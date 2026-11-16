@@ -3,6 +3,7 @@
 pub mod credentials;
 pub mod peer_id;
 pub mod rest_token;
+pub mod runtime;
 pub mod secret_keyring;
 pub mod sessions;
 pub mod token;

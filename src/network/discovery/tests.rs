@@ -749,6 +749,9 @@ fn catalog_task(
 ) -> WorkloadValue {
     let now = chrono::Utc::now().to_rfc3339();
     WorkloadValue::new(WorkloadValueDraft {
+        resolved_execution: None,
+        sandbox_policy: None,
+        execution_assignment: None,
         id: task_id,
         name: "backend".to_string(),
         image: "hashicorp/http-echo:1.0.0".to_string(),
@@ -868,6 +871,8 @@ async fn upsert_catalog_service_with_public_port(
         vec![TaskTemplateSpecValue {
             name: "backend".to_string(),
             execution: ExecutionSpec {
+                resolved_execution: None,
+                sandbox_policy: None,
                 image: "hashicorp/http-echo:1.0.0".to_string(),
                 command: Vec::new(),
                 tty: false,

@@ -124,6 +124,9 @@ struct HostPortKey {
 /// Execution plan for a single local task launch, holding the target slots and runtime metadata.
 #[derive(Clone)]
 pub(super) struct BatchStartPlan {
+    pub(super) resolved_execution: Option<crate::workload::execution::ResolvedExecution>,
+    pub(super) sandbox_policy: Option<crate::runtime::types::RuntimeSandboxPolicy>,
+    pub(super) execution_assignment: Option<crate::workload::execution::ExecutionAssignment>,
     pub(super) id: Uuid,
     pub(super) name: String,
     pub(super) image: String,
@@ -166,6 +169,9 @@ impl BatchStartPlan {
 
 #[derive(Clone)]
 pub(super) struct StartIntent {
+    pub(super) resolved_execution: Option<crate::workload::execution::ResolvedExecution>,
+    pub(super) sandbox_policy: Option<crate::runtime::types::RuntimeSandboxPolicy>,
+    pub(super) execution_assignment: Option<crate::workload::execution::ExecutionAssignment>,
     pub(super) index: usize,
     pub(super) id: Uuid,
     pub(super) name: String,
@@ -202,12 +208,62 @@ pub(super) struct StartIntent {
 impl StartIntent {
     /// Returns true when one node runtime profile satisfies this intent's runtime requirements.
     fn runtime_requirements_met(&self, runtime_support: &RuntimeSupportProfile) -> bool {
-        runtime_support.supports_requirements(
-            self.execution_platform,
-            self.isolation_mode,
-            self.isolation_profile.as_deref(),
-            &self.required_runtime_features,
-        )
+        self.assignment_for(runtime_support).is_some()
+    }
+
+    /// Selects one complete advertised contract and retains its exact resource calculation.
+    fn assignment_for(
+        &self,
+        support: &RuntimeSupportProfile,
+    ) -> Option<crate::workload::execution::ExecutionAssignment> {
+        for contract in &support.contracts {
+            if !contract.supports(
+                self.execution_platform,
+                self.isolation_mode,
+                self.isolation_profile.as_deref(),
+                &self.required_runtime_features,
+            ) {
+                continue;
+            }
+            if let Some(saved) = &self.execution_assignment {
+                if (saved.contract.backend_kind.is_empty()
+                    || saved.contract.backend_kind == contract.backend_kind)
+                    && saved.contract.overhead == contract.overhead
+                    && saved.resources.application_cpu_millis == self.cpu_millis
+                    && saved.resources.application_memory_bytes == self.memory_bytes
+                    && saved.contract.supports(
+                        self.execution_platform,
+                        self.isolation_mode,
+                        self.isolation_profile.as_deref(),
+                        &self.required_runtime_features,
+                    )
+                    && contract.supports(
+                        saved.contract.execution_platform,
+                        saved.contract.isolation_mode,
+                        saved.contract.isolation_profile.as_deref(),
+                        &saved.contract.feature_flags,
+                    )
+                {
+                    return Some(saved.clone());
+                }
+                continue;
+            }
+            if let Ok(resources) = contract.overhead.reserve(
+                self.cpu_millis,
+                self.memory_bytes,
+                self.execution_platform == ExecutionPlatform::MicroVm,
+            ) {
+                return Some(crate::workload::execution::ExecutionAssignment {
+                    platform: None,
+                    contract: contract
+                        .clone()
+                        .with_features(self.required_runtime_features.clone()),
+                    resources,
+                });
+            }
+        }
+
+        None
     }
 
     /// Builds the scheduler-facing runtime rejection error for this intent.
@@ -257,6 +313,7 @@ pub(super) struct GpuChoice {
 
 #[derive(Clone)]
 pub(super) struct ResourceAllocation {
+    pub(super) execution_assignment: Option<crate::workload::execution::ExecutionAssignment>,
     pub(super) slots: Vec<SlotChoice>,
     pub(super) gpu_device_ids: Vec<String>,
 }
@@ -464,6 +521,7 @@ impl Candidate {
             .min(self.free_memory_bytes);
 
         Some(ResourceAllocation {
+            execution_assignment: None,
             slots: Vec::new(),
             gpu_device_ids: Vec::new(),
         })
@@ -562,6 +620,7 @@ impl Candidate {
         self.refresh_local_capacity();
 
         Some(ResourceAllocation {
+            execution_assignment: None,
             slots: allocated,
             gpu_device_ids: selected_gpu_ids,
         })
@@ -572,8 +631,21 @@ impl Candidate {
         if !self.can_bind_ports(&intent.ports) {
             return None;
         }
-        let allocation =
-            self.allocate_resources(intent.cpu_millis, intent.memory_bytes, intent.gpu_count)?;
+
+        let execution_assignment = intent.assignment_for(&self.runtime_support)?;
+        if let Some(platform) = &execution_assignment.platform
+            && !platform.matches_architecture(&self.placement.platform_arch)
+        {
+            return None;
+        }
+
+        let resources = execution_assignment.resources;
+        let mut allocation = self.allocate_resources(
+            resources.reserved_cpu_millis,
+            resources.reserved_memory_bytes,
+            intent.gpu_count,
+        )?;
+        allocation.execution_assignment = Some(execution_assignment);
         self.reserve_ports(&intent.ports);
         Some(allocation)
     }
@@ -629,8 +701,22 @@ impl WorkloadDemand {
         let mut demand = Self::default();
         for intent in intents {
             demand.task_count = demand.task_count.saturating_add(1);
-            demand.cpu_millis = demand.cpu_millis.saturating_add(intent.cpu_millis);
-            demand.memory_bytes = demand.memory_bytes.saturating_add(intent.memory_bytes);
+            demand.cpu_millis = demand.cpu_millis.saturating_add(
+                intent
+                    .execution_assignment
+                    .as_ref()
+                    .map_or(intent.cpu_millis, |assignment| {
+                        assignment.resources.reserved_cpu_millis
+                    }),
+            );
+            demand.memory_bytes = demand.memory_bytes.saturating_add(
+                intent
+                    .execution_assignment
+                    .as_ref()
+                    .map_or(intent.memory_bytes, |assignment| {
+                        assignment.resources.reserved_memory_bytes
+                    }),
+            );
             demand.gpu_count = demand.gpu_count.saturating_add(intent.gpu_count);
         }
         demand
@@ -1116,11 +1202,15 @@ fn digest_can_host_intent(
     runtime_support: &RuntimeSupportProfile,
     intent: &StartIntent,
 ) -> bool {
+    let Some(assignment) = intent.assignment_for(runtime_support) else {
+        return false;
+    };
+    let resources = assignment.resources;
     digest.free_slot_count > 0
         && intent.can_use_volumes_on(node_id)
         && intent.placement.matches(placement)
-        && digest.free_cpu_millis >= intent.cpu_millis
-        && digest.free_memory_bytes >= intent.memory_bytes
+        && digest.free_cpu_millis >= resources.reserved_cpu_millis
+        && digest.free_memory_bytes >= resources.reserved_memory_bytes
         && (intent.gpu_count == 0
             || (digest.gpu_runtime_ready && digest.free_gpu_count >= intent.gpu_count))
         && intent
@@ -1147,6 +1237,9 @@ fn missing_schedulable_networks<'a>(
 
 #[derive(Clone)]
 pub(super) struct RemoteStartPlan {
+    pub(super) resolved_execution: Option<crate::workload::execution::ResolvedExecution>,
+    pub(super) sandbox_policy: Option<crate::runtime::types::RuntimeSandboxPolicy>,
+    pub(super) execution_assignment: Option<crate::workload::execution::ExecutionAssignment>,
     pub(super) index: usize,
     pub(super) id: Uuid,
     pub(super) name: String,
@@ -1176,6 +1269,9 @@ pub(super) struct RemoteStartPlan {
 
 #[derive(Clone)]
 pub(super) struct PreparedRemoteStartPlan {
+    pub(super) resolved_execution: Option<crate::workload::execution::ResolvedExecution>,
+    pub(super) sandbox_policy: Option<crate::runtime::types::RuntimeSandboxPolicy>,
+    pub(super) execution_assignment: Option<crate::workload::execution::ExecutionAssignment>,
     pub(super) index: usize,
     pub(super) id: Uuid,
     pub(super) lease_id: Uuid,
@@ -1256,12 +1352,37 @@ fn gpu_runtime_preflight(snapshot: &SchedulerSnapshot) -> (bool, Option<String>)
     }
 }
 
+/// Optional execution inputs which require explicit support from the same backend.
+#[derive(Default)]
+pub(super) struct ExecutionFeatures {
+    pub tty: bool,
+    pub mounts: bool,
+    pub networks: bool,
+    pub secret_files: bool,
+    pub policy: bool,
+    pub ports: bool,
+    pub gpu: bool,
+}
+
 /// Derives the runtime feature flags required to execute one workload intent safely.
 pub(super) fn required_runtime_features(
     pre_stop_command: Option<&Vec<String>>,
     liveness: Option<&WorkloadLivenessProbe>,
+    requested: ExecutionFeatures,
 ) -> Vec<String> {
-    let mut features = Vec::new();
+    let mut features = [
+        (requested.tty, "tty"),
+        (requested.mounts, "mounts"),
+        (requested.networks, "network-attachments"),
+        (requested.secret_files, "secret-files"),
+        (requested.policy, "sandbox-policy"),
+        (requested.ports, "host-ports"),
+        (requested.gpu, "gpu"),
+    ]
+    .into_iter()
+    .filter(|(required, _)| *required)
+    .map(|(_, name)| name.to_string())
+    .collect::<Vec<_>>();
     if pre_stop_command.is_some() {
         features.push("exec".to_string());
     }
@@ -1337,9 +1458,34 @@ impl WorkloadManager {
                 ));
             }
 
+            if let Some(resolved) = &execution.resolved_execution {
+                resolved.validate(execution_platform == ExecutionPlatform::MicroVm)?;
+            }
             validate_workload_ports(&execution.ports, &name)?;
+            if execution_platform == ExecutionPlatform::MicroVm {
+                anyhow::ensure!(
+                    resolved_gpu_count == 0 && execution.ports.is_empty(),
+                    "microVM execution does not support GPU requests or direct host-port bindings"
+                );
+            }
+            if execution.sandbox_policy.is_some() {
+                anyhow::ensure!(
+                    isolation_mode == IsolationMode::Sandboxed,
+                    "an explicit sandbox policy requires sandboxed isolation"
+                );
+            }
+            let isolation_profile = isolation_profile.or_else(|| {
+                crate::runtime::support::default_isolation_profile(
+                    execution_platform,
+                    isolation_mode,
+                )
+                .map(str::to_string)
+            });
 
             intents.push(StartIntent {
+                resolved_execution: execution.resolved_execution.clone(),
+                sandbox_policy: execution.sandbox_policy.clone(),
+                execution_assignment: None,
                 index,
                 id: id.unwrap_or_else(Uuid::new_v4),
                 name,
@@ -1356,6 +1502,19 @@ impl WorkloadManager {
                 required_runtime_features: required_runtime_features(
                     execution.pre_stop_command.as_ref(),
                     execution.liveness.as_ref(),
+                    ExecutionFeatures {
+                        tty: execution.tty,
+                        mounts: !execution.volumes.is_empty(),
+                        networks: !execution.networks.is_empty(),
+                        secret_files: !execution.secret_files.is_empty(),
+                        policy: execution.sandbox_policy.is_some()
+                            || execution
+                                .resolved_execution
+                                .as_ref()
+                                .is_some_and(|resolved| resolved.sandbox_policy.is_some()),
+                        ports: !execution.ports.is_empty(),
+                        gpu: resolved_gpu_count > 0,
+                    },
                 ),
                 preassigned_slots: slot_ids,
                 restart_policy: execution.restart_policy,
@@ -1610,15 +1769,21 @@ impl WorkloadManager {
                 ));
             }
 
-            let total_cpu: u64 = chosen_slots
+            let (total_cpu, total_mem) = chosen_slots
                 .iter()
-                .map(|slot| slot.capacity.cpu_millis)
-                .sum();
-            let total_mem: u64 = chosen_slots
-                .iter()
-                .map(|slot| slot.capacity.memory_bytes)
-                .sum();
-            if intent.cpu_millis > total_cpu || intent.memory_bytes > total_mem {
+                .try_fold((0u64, 0u64), |(cpu, memory), slot| {
+                    Some((
+                        cpu.checked_add(slot.capacity.cpu_millis)?,
+                        memory.checked_add(slot.capacity.memory_bytes)?,
+                    ))
+                })
+                .ok_or_else(|| anyhow::anyhow!("preassigned slot capacity overflow"))?;
+            let execution_assignment = intent
+                .assignment_for(prereqs.runtime_support)
+                .ok_or_else(|| intent.runtime_requirements_error())?;
+            if execution_assignment.resources.reserved_cpu_millis > total_cpu
+                || execution_assignment.resources.reserved_memory_bytes > total_mem
+            {
                 return Err(anyhow::anyhow!(
                     "preassigned slots for task '{}' provide insufficient capacity",
                     intent.name
@@ -1677,6 +1842,9 @@ impl WorkloadManager {
 
             record_host_ports(local_ports, &intent.ports);
             local_plans.push(BatchStartPlan {
+                resolved_execution: intent.resolved_execution.clone(),
+                sandbox_policy: intent.sandbox_policy.clone(),
+                execution_assignment: Some(execution_assignment),
                 id: intent.id,
                 name: intent.name.clone(),
                 image: intent.image.clone(),
@@ -2354,6 +2522,9 @@ impl WorkloadManager {
         match location {
             CandidateLocation::Local => {
                 assignment.local.push(BatchStartPlan {
+                    resolved_execution: intent.resolved_execution.clone(),
+                    sandbox_policy: intent.sandbox_policy.clone(),
+                    execution_assignment: allocation.execution_assignment.clone(),
                     id: intent.id,
                     name: intent.name.clone(),
                     image: intent.image.clone(),
@@ -2387,6 +2558,9 @@ impl WorkloadManager {
             }
             CandidateLocation::Remote { peer_id } => {
                 assignment.remote.push(RemoteStartPlan {
+                    resolved_execution: intent.resolved_execution.clone(),
+                    sandbox_policy: intent.sandbox_policy.clone(),
+                    execution_assignment: allocation.execution_assignment.clone(),
                     index: intent.index,
                     id: intent.id,
                     name: intent.name.clone(),
@@ -2491,6 +2665,9 @@ mod tests {
     fn digest_hostability_honors_network_specs_and_gpu_runtime() {
         let required_network = Uuid::new_v4();
         let intent = StartIntent {
+            resolved_execution: None,
+            sandbox_policy: None,
+            execution_assignment: None,
             index: 0,
             id: Uuid::new_v4(),
             name: "gpu-task".into(),
@@ -2593,6 +2770,9 @@ mod tests {
     #[test]
     fn digest_hostability_honors_runtime_support_profile() {
         let intent = StartIntent {
+            resolved_execution: None,
+            sandbox_policy: None,
+            execution_assignment: None,
             index: 0,
             id: Uuid::new_v4(),
             name: "microvm-task".into(),
@@ -2643,12 +2823,19 @@ mod tests {
             Vec::<String>::new(),
             Vec::<String>::new(),
         );
-        let compatible = RuntimeSupportProfile::new(
-            [ExecutionPlatform::MicroVm],
-            [IsolationMode::Sandboxed],
-            ["vm-default"],
+        let mut compatible = RuntimeSupportProfile::from_exact_contracts(
+            [crate::runtime::types::RuntimeSupportContract::new(
+                ExecutionPlatform::MicroVm,
+                IsolationMode::Sandboxed,
+                Some("vm-default"),
+            )],
             ["exec"],
         );
+        compatible.contracts[0].overhead = crate::runtime::resources::RuntimeOverhead {
+            generation: 1,
+            max_vcpus: 32,
+            ..Default::default()
+        };
 
         assert!(!digest_can_host_intent(
             digest.node_id,
@@ -2666,6 +2853,24 @@ mod tests {
             &compatible,
             &intent
         ));
+
+        compatible.contracts[0].overhead.cpu_millis = 300;
+
+        assert!(!digest_can_host_intent(
+            digest.node_id,
+            &digest,
+            &Default::default(),
+            &HashSet::new(),
+            &compatible,
+            &intent
+        ));
+
+        let mut saved = intent.clone();
+        saved.execution_assignment = saved.assignment_for(&compatible);
+        let demand = WorkloadDemand::from_intents(&[&saved]);
+
+        assert_eq!(demand.cpu_millis, 550);
+        assert_eq!(saved.cpu_millis, 250);
     }
 
     /// Aggregate stop conditions should require slots, CPU, memory, and GPUs to be covered.
@@ -2721,6 +2926,8 @@ mod tests {
             vec![TaskTemplateSpecValue {
                 name: "api".to_string(),
                 execution: ExecutionSpec {
+                    resolved_execution: None,
+                    sandbox_policy: None,
                     image: "ghcr.io/demo/api:latest".to_string(),
                     command: Vec::new(),
                     tty: false,

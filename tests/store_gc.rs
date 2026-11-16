@@ -186,6 +186,9 @@ fn scheduler_digest_concurrent_register(
 /// Builds one workload value with deterministic fields for replicated GC tests.
 fn workload_value(id: Uuid, node_id: Uuid, version: u64) -> WorkloadValue {
     WorkloadValue::new(WorkloadValueDraft {
+        resolved_execution: None,
+        sandbox_policy: None,
+        execution_assignment: None,
         id,
         name: format!("gc-workload-{version}"),
         image: "example/gc-test:latest".to_string(),
@@ -228,6 +231,8 @@ fn workload_value(id: Uuid, node_id: Uuid, version: u64) -> WorkloadValue {
 /// Builds the minimal resolved execution spec needed by controller-level value fixtures.
 fn execution_spec() -> ResolvedExecutionSpec {
     ResolvedExecutionSpec {
+        resolved_execution: None,
+        sandbox_policy: None,
         image: "example/gc-test:latest".to_string(),
         command: Vec::new(),
         tty: false,

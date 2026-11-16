@@ -140,6 +140,9 @@ struct AgentSessionSpec {
   registryAuth @36 :Workload.SecretRef;
   # Name and optional version of the secret used to authenticate image pulls.
   # When unset, use node credentials or anonymous access.
+
+  executionMetadata @37 :Workload.ExecutionMetadata;
+  # Saved image choices and sandbox restrictions inherited by controller attempts.
 }
 
 struct AgentRunSpec {
@@ -248,6 +251,9 @@ struct AgentRunSpec {
   registryAuth @34 :Workload.SecretRef;
   # Name and optional version of the secret used to authenticate image pulls.
   # When unset, use node credentials or anonymous access.
+
+  executionMetadata @35 :Workload.ExecutionMetadata;
+  # Saved image choices and sandbox restrictions inherited by controller attempts.
 }
 
 struct AgentWorkspacePolicy {

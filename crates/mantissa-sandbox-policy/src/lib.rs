@@ -22,7 +22,7 @@ pub const MANTISSA_SANDBOX_HELPER_PATH: &str = "/mantissa-sandbox-init";
 pub const MANTISSA_SANDBOX_CHECK_ARGUMENT: &str = "--check";
 
 /// Filesystem access granted by a policy before the workload starts.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum RuntimeSandboxAccessMode {
     Read,
@@ -31,7 +31,9 @@ pub enum RuntimeSandboxAccessMode {
 }
 
 /// Distinguishes directory traversal grants from access to one file.
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(
+    Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum RuntimeSandboxPathKind {
     #[default]
@@ -40,7 +42,7 @@ pub enum RuntimeSandboxPathKind {
 }
 
 /// Filesystem grant resolved by the helper inside the workload's filesystem.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RuntimeSandboxPathRule {
     pub path: PathBuf,
     #[serde(default)]
@@ -69,7 +71,9 @@ impl RuntimeSandboxPathRule {
 }
 
 /// Selects whether the helper must block workload network access.
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(
+    Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum RuntimeSandboxNetworkMode {
     #[default]
@@ -78,7 +82,7 @@ pub enum RuntimeSandboxNetworkMode {
 }
 
 /// Restrictions passed unchanged from the runtime to the enforcement helper.
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RuntimeSandboxPolicy {
     #[serde(default)]
     pub working_directory: Option<PathBuf>,
@@ -102,7 +106,7 @@ impl RuntimeSandboxPolicy {
 }
 
 /// Errors returned while transporting one runtime sandbox policy through helper env vars.
-#[derive(Clone, Debug, Error, PartialEq, Eq)]
+#[derive(Clone, Debug, Error, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RuntimeSandboxPolicyCodecError {
     #[error("sandbox policy encode failed: {0}")]
     Encode(String),

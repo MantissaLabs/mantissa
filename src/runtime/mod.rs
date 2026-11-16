@@ -1,8 +1,10 @@
 #[cfg(target_os = "linux")]
 pub mod guest;
 pub mod oci;
+pub mod records;
 pub mod registry_auth;
+pub mod resources;
 pub mod set;
-mod support;
+pub(crate) mod support;
 pub mod testing;
 pub mod types;

@@ -7,3 +7,4 @@ pub mod service;
 pub mod types;
 
 pub use registry::WorkloadRegistry;
+pub mod execution;

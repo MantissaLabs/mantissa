@@ -564,6 +564,12 @@ pub fn write_spec(mut builder: workload_spec::Builder<'_>, spec: &WorkloadSpec) 
     builder.set_id(spec.id.as_bytes());
     builder.set_name(&spec.name);
     builder.set_image(&spec.image);
+    crate::workload::execution::codec::write_metadata(
+        spec.resolved_execution.as_ref(),
+        spec.sandbox_policy.as_ref(),
+        spec.execution_assignment.as_ref(),
+        builder.reborrow().init_execution_metadata(),
+    );
     builder.set_state(state_to_str(&spec.state));
     builder.set_created_at(&spec.created_at);
     builder.set_updated_at(&spec.updated_at);
@@ -667,6 +673,9 @@ pub fn write_spec(mut builder: workload_spec::Builder<'_>, spec: &WorkloadSpec) 
 
 /// Decodes one full workload row from the workload wire payload.
 pub fn read_spec(reader: workload_spec::Reader<'_>) -> Result<WorkloadSpec, Error> {
+    let execution_metadata =
+        crate::workload::execution::codec::read_metadata(reader.get_execution_metadata()?)?;
+
     let id = read_id_from_data(reader.get_id()?)?;
     let created_at = reader.get_created_at()?.to_str()?.to_string();
     let mut command = Vec::new();
@@ -723,6 +732,9 @@ pub fn read_spec(reader: workload_spec::Reader<'_>) -> Result<WorkloadSpec, Erro
     };
 
     Ok(WorkloadSpec {
+        resolved_execution: execution_metadata.resolved_execution,
+        sandbox_policy: execution_metadata.sandbox_policy,
+        execution_assignment: execution_metadata.execution_assignment,
         id,
         name: reader.get_name()?.to_str()?.to_string(),
         image: reader.get_image()?.to_str()?.to_string(),
@@ -800,6 +812,12 @@ pub(crate) fn write_start_request(
     }
     builder.set_name(&request.name);
     builder.set_image(&request.execution.image);
+    crate::workload::execution::codec::write_metadata(
+        request.execution.resolved_execution.as_ref(),
+        request.execution.sandbox_policy.as_ref(),
+        None,
+        builder.reborrow().init_execution_metadata(),
+    );
     builder.set_tty(request.execution.tty);
     builder.set_cpu_millis(request.execution.cpu_millis);
     builder.set_memory_bytes(request.execution.memory_bytes);
@@ -927,6 +945,9 @@ fn decode_dependency_requirements(
 fn read_start_request(
     reader: workload_start_request::Reader<'_>,
 ) -> Result<WorkloadStartRequest, Error> {
+    let execution_metadata =
+        crate::workload::execution::codec::read_metadata(reader.get_execution_metadata()?)?;
+
     let mut command = Vec::new();
     for arg in reader.get_command()?.iter() {
         command.push(arg?.to_str()?.to_string());
@@ -959,6 +980,8 @@ fn read_start_request(
     Ok(WorkloadStartRequest {
         name: reader.get_name()?.to_str()?.to_string(),
         execution: ResolvedExecutionSpec {
+            resolved_execution: execution_metadata.resolved_execution,
+            sandbox_policy: execution_metadata.sandbox_policy,
             image: reader.get_image()?.to_str()?.to_string(),
             command,
             tty: reader.get_tty(),
@@ -1497,6 +1520,9 @@ mod tests {
     fn sample_complete_workload_value() -> WorkloadValue {
         let id = Uuid::new_v4();
         let mut value = WorkloadValue::new(WorkloadValueDraft {
+            resolved_execution: None,
+            sandbox_policy: None,
+            execution_assignment: None,
             id,
             name: "ingest-worker".to_string(),
             image: "ghcr.io/demo/ingest:v1".to_string(),
@@ -1681,7 +1707,11 @@ mod tests {
     /// Workload values should round-trip through their Cap'n Proto store-value codec.
     #[test]
     fn store_value_codec_roundtrips_workload_values() {
-        let complete = sample_complete_workload_value();
+        let mut complete = sample_complete_workload_value();
+        let (resolved, policy, assignment) = crate::workload::execution::test_execution_metadata();
+        complete.resolved_execution = Some(resolved);
+        complete.sandbox_policy = Some(policy);
+        complete.execution_assignment = Some(assignment);
         let status_only = sample_status_only_workload_value();
 
         let encoded = complete

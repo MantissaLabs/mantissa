@@ -127,7 +127,10 @@ impl RuntimeBuilder<'_> {
 
         let scheduler = self.build_scheduler(registry.clone()).await?;
         let runtime_set = self.build_runtime_set().await?;
-        let runtime_support = runtime_set.advertised_support();
+        scheduler.set_runtime_set(runtime_set.clone());
+        let mut runtime_support = runtime_set.advertised_support();
+        runtime_support.generation =
+            crate::store::local::runtime::next_runtime_publication_generation(&self.ctx.db)?;
 
         let topology = Topology::new(TopologyConfig {
             addr: self.ctx.listen_addr.clone(),
@@ -246,11 +249,49 @@ impl RuntimeBuilder<'_> {
             ));
         }
 
-        let docker = DockerRuntimeBackend::new()
-            .await
-            .map_err(|error| -> Box<dyn std::error::Error> { Box::new(error) })?;
+        let configuration = config::global_config().runtimes;
+        configuration.validate()?;
+        let mut unavailable = Vec::new();
+        let mut registrations: Vec<(
+            &str,
+            Arc<dyn crate::runtime::types::RuntimeBackend + Send + Sync>,
+        )> = Vec::new();
+        let retain_docker = configuration.oci.enabled
+            || crate::store::local::runtime::runtime_backend_known(&self.ctx.db, "docker")?;
+        if retain_docker {
+            match DockerRuntimeBackend::register().await {
+                Ok(docker) => registrations.push(("docker", Arc::new(docker))),
+                Err(error) => unavailable.push(("docker", error.to_string())),
+            }
+        }
+        let retain_microvm = configuration.microvm.enabled
+            || crate::store::local::runtime::runtime_backend_known(&self.ctx.db, "firecracker")?;
+        if retain_microvm {
+            unavailable.push((
+                "firecracker",
+                "Firecracker backend is not installed in this binary".to_string(),
+            ));
+        }
 
-        Ok(RuntimeSet::singleton("docker", Arc::new(docker)))
+        let mut runtimes = RuntimeSet::new(registrations)?;
+        for (kind, reason) in unavailable {
+            tracing::warn!(target: "task", backend = kind, "runtime unavailable: {reason}");
+            runtimes = runtimes.with_unavailable(kind, reason)?;
+        }
+        runtimes.refresh_health().await;
+        for (kind, enabled, retained) in [
+            ("docker", configuration.oci.enabled, retain_docker),
+            ("firecracker", configuration.microvm.enabled, retain_microvm),
+        ] {
+            if enabled && runtimes.unavailable_reason(kind).is_none() {
+                crate::store::local::runtime::remember_runtime_backend(&self.ctx.db, kind)?;
+            } else if retained && !enabled {
+                runtimes = runtimes
+                    .with_disabled(kind, "backend disabled by runtime configuration".into())?;
+            }
+        }
+
+        Ok(runtimes)
     }
 }
 

@@ -1212,6 +1212,8 @@ mod tests {
 
     fn test_execution() -> ResolvedExecutionSpec {
         ResolvedExecutionSpec {
+            resolved_execution: None,
+            sandbox_policy: None,
             image: "ghcr.io/demo/agent:latest".to_string(),
             command: Vec::new(),
             tty: false,

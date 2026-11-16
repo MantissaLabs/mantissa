@@ -274,7 +274,7 @@ async fn docker_enforces_policy_after_backend_restart() {
                     .unwrap()
                     .to_string_lossy()
             ),
-            image: image.clone(),
+            image: image.clone().into(),
             isolation_mode: IsolationMode::Sandboxed,
             sandbox_policy: Some(Fixture::policy(Path::new("/"), network)),
             command: Some(vec![
@@ -283,10 +283,17 @@ async fn docker_enforces_policy_after_backend_restart() {
                 name.to_string(),
                 "hold".to_string(),
             ]),
-            volumes: Some(vec![
-                format!("{}:/workspace:rw", fixture.root.join("workspace").display()),
-                format!("{}:/readonly:rw", fixture.root.join("readonly").display()),
-            ]),
+            attachments: ["workspace", "readonly"]
+                .into_iter()
+                .map(|name| mantissa::runtime::records::RuntimeAttachment {
+                    id: Default::default(),
+                    source: mantissa::runtime::records::RuntimeAttachmentSource::HostPath(
+                        fixture.root.join(name),
+                    ),
+                    target: PathBuf::from(format!("/{name}")),
+                    read_only: false,
+                })
+                .collect(),
             ..Default::default()
         };
         let id = backend.create_instance(request).await.unwrap();

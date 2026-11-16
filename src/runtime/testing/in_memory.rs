@@ -99,7 +99,7 @@ impl RuntimeBackend for InMemoryRuntimeBackend {
         let entry = InMemoryRuntimeEntry {
             id: id.clone(),
             name: request.name.clone(),
-            image: request.image,
+            image: request.image.reference().to_string(),
             labels: request.labels.unwrap_or_default(),
             prepared: false,
             running: false,
@@ -419,7 +419,15 @@ impl RuntimeBackend for InMemoryRuntimeBackend {
                 crate::workload::model::IsolationMode::Sandboxed,
             ],
             ["default", "oci-default"],
-            self.capabilities().feature_flags(),
+            self.capabilities()
+                .feature_flags()
+                .into_iter()
+                .chain(
+                    crate::runtime::support::OCI_EXECUTION_FEATURES
+                        .iter()
+                        .map(|value| (*value).to_string()),
+                )
+                .chain(["sandbox-policy".to_string()]),
         )
     }
 

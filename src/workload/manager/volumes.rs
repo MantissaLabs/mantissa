@@ -1,3 +1,4 @@
+use crate::runtime::records::{RuntimeAttachment, RuntimeAttachmentSource};
 use crate::runtime::types::RuntimeListScope;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -123,6 +124,12 @@ impl WorkloadManager {
                             mount.volume_id
                         )
                     })?;
+                anyhow::ensure!(
+                    intent.execution_platform != crate::workload::model::ExecutionPlatform::MicroVm
+                        || !matches!(spec.driver, VolumeDriver::Local(_)),
+                    "microVM execution cannot attach host-directory volumes"
+                );
+
                 if spec.driver.is_replicated() {
                     needs_replicated_storage = true;
                     let plan_exists = self.volumes.volume_registry.get_plan(spec.id)?.is_some();
@@ -517,12 +524,12 @@ impl WorkloadManager {
         Ok(())
     }
 
-    /// Resolves concrete bind-mount descriptors for all local volume mounts on this node.
+    /// Grants typed local paths after the volume layer confirms ownership and readiness.
     pub(super) async fn resolve_runtime_volume_mounts(
         &self,
         task_id: Uuid,
         mounts: &[TaskVolumeMount],
-    ) -> Result<Vec<String>> {
+    ) -> Result<Vec<RuntimeAttachment>> {
         let mut resolved = Vec::with_capacity(mounts.len());
         for mount in mounts {
             let spec = self
@@ -587,8 +594,12 @@ impl WorkloadManager {
                     ));
                 }
             };
-            let access = if mount.read_only { "ro" } else { "rw" };
-            resolved.push(format!("{}:{}:{access}", path.display(), mount.target));
+            resolved.push(RuntimeAttachment {
+                id: mount.volume_id,
+                source: RuntimeAttachmentSource::HostPath(path),
+                target: PathBuf::from(&mount.target),
+                read_only: mount.read_only,
+            });
         }
 
         Ok(resolved)

@@ -127,6 +127,8 @@ pub(crate) struct RuntimeReplication {
 
 /// Completed subsystems retained after bootstrap for sessions and runtime shutdown.
 pub(crate) struct RuntimeComponents {
+    pub runtime_set: RuntimeSet,
+    pub runtime_db: Arc<mantissa_store::database::Database>,
     pub clients: ClusterSessionServices,
     pub controllers: RuntimeControllers,
     pub registries: RuntimeRegistries,

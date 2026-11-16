@@ -1,4 +1,5 @@
 use super::{WorkloadManager, WorkloadStartRequest};
+use crate::runtime::records::{RuntimeAttachment, RuntimeAttachmentSource};
 use crate::runtime::registry_auth::RegistryAuth;
 use crate::secrets::crypto::SecretKeyring;
 use crate::secrets::types::SecretValue;
@@ -41,7 +42,7 @@ impl TaskSecretArtifacts {
 /// Fully resolved secret metadata ready to be supplied to the runtime backend.
 pub(super) struct ResolvedTaskSecrets {
     pub env: Vec<String>,
-    pub mounts: Vec<String>,
+    pub mounts: Vec<RuntimeAttachment>,
     pub artifacts: Option<TaskSecretArtifacts>,
 }
 
@@ -249,7 +250,7 @@ impl WorkloadManager {
         Ok(format!("{name}={path}"))
     }
 
-    /// Stages secret file payloads on disk and builds the bind mount descriptors for Docker.
+    /// Stages secret files for host-path backends without leaking Docker bind syntax.
     async fn stage_secret_files(
         &self,
         task_id: Uuid,
@@ -257,7 +258,11 @@ impl WorkloadManager {
         value_cache: &mut HashMap<String, SecretValue>,
         plaintext_cache: &mut HashMap<Uuid, Arc<[u8]>>,
         keyring: &SecretKeyring,
-    ) -> Result<(Vec<String>, Vec<String>, Option<TaskSecretArtifacts>)> {
+    ) -> Result<(
+        Vec<RuntimeAttachment>,
+        Vec<String>,
+        Option<TaskSecretArtifacts>,
+    )> {
         if files.is_empty() {
             return Ok((Vec::new(), Vec::new(), None));
         }
@@ -396,18 +401,12 @@ impl WorkloadManager {
                 }
             }
 
-            let host = match host_path.to_str() {
-                Some(value) => value.to_string(),
-                None => {
-                    cleanup_dir_quietly(&root_dir).await;
-                    return Err(anyhow!(
-                        "secret staging path '{}' contains invalid UTF-8",
-                        host_path.display()
-                    ));
-                }
-            };
-
-            mounts.push(format!("{host}:{target}:ro"));
+            mounts.push(RuntimeAttachment {
+                id: Uuid::new_v4(),
+                source: RuntimeAttachmentSource::HostPath(host_path),
+                target: PathBuf::from(target),
+                read_only: true,
+            });
             if let Some(path_env_assignment) = path_env_assignment {
                 path_env.push(path_env_assignment);
             }
