@@ -7,16 +7,15 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use mantissa::runtime::guest::{
-    PROGRAM, boot_arguments,
+    boot_arguments,
     client::Client,
     model::{Configuration, Identity, Network, Phase},
 };
+use mantissa_guest_build::{Manifest, check_tool, release};
 use tempfile::TempDir;
 
 #[path = "guest/initramfs.rs"]
 mod initramfs;
-#[path = "guest/kernel.rs"]
-mod kernel;
 
 struct Vm {
     process: Child,
@@ -67,9 +66,27 @@ impl Drop for Vm {
     }
 }
 
-/// Boots the embedded guest executable with a separate test kernel and workload disk.
+/// Boots explicitly built guest artifacts with a separate kernel and workload disk.
 fn boot(tap: Option<&Tap>) -> Result<(Vm, Identity)> {
-    let kernel = kernel::image()?;
+    check_tool(
+        Command::new("firecracker").arg("--version"),
+        &format!("v{}", release()?.firecracker),
+    )?;
+
+    let artifacts = PathBuf::from(
+        std::env::var_os("MANTISSA_GUEST_ARTIFACTS")
+            .context("MANTISSA_GUEST_ARTIFACTS must name an explicit guest build directory")?,
+    );
+    let manifest = Manifest::load(&artifacts)?;
+    manifest.verify(&artifacts, std::env::consts::ARCH)?;
+
+    let kernel = PathBuf::from(
+        std::env::var_os("MANTISSA_GUEST_TEST_KERNEL")
+            .context("MANTISSA_GUEST_TEST_KERNEL must name an explicitly prepared kernel")?,
+    )
+    .canonicalize()?;
+    ensure!(kernel.is_file(), "guest test kernel is not a file");
+
     let directory = tempfile::tempdir()?;
     let root = directory.path().join("root");
     fs::create_dir_all(root.join("etc"))?;
@@ -101,10 +118,13 @@ fn boot(tap: Option<&Tap>) -> Result<(Vm, Identity)> {
     ensure!(status.success(), "create guest test disk");
 
     let initramfs = directory.path().join("initramfs.cpio");
-    fs::write(&initramfs, initramfs::bytes(PROGRAM.bytes))?;
+    fs::write(
+        &initramfs,
+        initramfs::bytes(&fs::read(artifacts.join("mantissa-guest-init"))?),
+    )?;
 
     let socket = directory.path().join("vsock.sock");
-    let identity = Identity::current(uuid::Uuid::new_v4().to_string());
+    let identity = Identity::for_build(manifest.build, uuid::Uuid::new_v4().to_string());
     let mut config = serde_json::json!({
         "boot-source": {
             "kernel_image_path": kernel,
@@ -189,10 +209,10 @@ async fn ready(vm: &mut Vm, identity: &Identity) -> Result<Client> {
     )
 }
 
-/// Exercises the embedded supervisor across host reconnects and child exits.
-/// The kernel and boot filesystem belong to this test, independently of packaging.
+/// Exercises the packaged supervisor across host reconnects and child exits.
+/// The test supplies a separate kernel and workload disk without implicit builds.
 #[tokio::test(flavor = "current_thread")]
-async fn guest_boots_with_the_embedded_program() -> Result<()> {
+async fn guest_boots_with_explicit_artifacts() -> Result<()> {
     if std::env::var_os("MANTISSA_RUN_GUEST_TESTS").is_none() {
         eprintln!(
             "skipping Firecracker guest boot test because MANTISSA_RUN_GUEST_TESTS is not set"

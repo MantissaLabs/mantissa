@@ -5,12 +5,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::Duration;
 
-use mantissa::runtime::oci::docker::{DockerRuntimeBackend, MANTISSA_SANDBOX_POLICY_ENV_VAR};
+use mantissa::runtime::oci::docker::DockerRuntimeBackend;
 use mantissa::runtime::types::{
     RuntimeBackend, RuntimeCreateRequest, RuntimeLogsOptions, RuntimeSandboxAccessMode,
     RuntimeSandboxNetworkMode, RuntimeSandboxPathRule, RuntimeSandboxPolicy,
 };
 use mantissa::workload::model::IsolationMode;
+use mantissa_sandbox_policy::MANTISSA_SANDBOX_POLICY_ENV_VAR;
 
 const HELPER: &str = env!("CARGO_BIN_EXE_mantissa-sandbox-init");
 

@@ -34,6 +34,11 @@ impl Client {
     where
         T: AsyncRead + AsyncWrite + Unpin + 'static,
     {
+        ensure!(
+            expected.protocol == crate::PROTOCOL,
+            "unsupported guest protocol"
+        );
+
         let mut connection = Connection::new(stream, Side::Client, None);
         let guest: guest::Client = connection.rpc.bootstrap(Side::Server);
         let driver = AbortOnDropHandle::new(tokio::task::spawn_local(async move {

@@ -12,13 +12,14 @@ use std::path::{Path, PathBuf};
 
 use bollard::query_parameters::InspectContainerOptions;
 
+use mantissa_sandbox_policy::{
+    MANTISSA_SANDBOX_HELPER_BINARY_NAME, MANTISSA_SANDBOX_HELPER_HOST_ENV_VAR,
+    MANTISSA_SANDBOX_HELPER_PATH, MANTISSA_SANDBOX_POLICY_ENV_VAR,
+};
+
 use crate::runtime::types::{RuntimeError, RuntimeResult, RuntimeSandboxPolicy};
 
-use super::{
-    DockerRuntimeBackend, MANTISSA_SANDBOX_ENABLED_LABEL, MANTISSA_SANDBOX_HELPER_BINARY_NAME,
-    MANTISSA_SANDBOX_HELPER_CONTAINER_PATH, MANTISSA_SANDBOX_HELPER_HOST_ENV_VAR,
-    MANTISSA_SANDBOX_POLICY_ENV_VAR,
-};
+use super::{DockerRuntimeBackend, MANTISSA_SANDBOX_ENABLED_LABEL};
 
 /// Fully prepared Docker create settings after optional `nono` helper injection.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -99,7 +100,7 @@ impl DockerRuntimeBackend {
             .map_err(|err| RuntimeError::OperationFailed(err.to_string()))?;
 
         Ok(PreparedSandboxedCreate {
-            entrypoint: Some(vec![MANTISSA_SANDBOX_HELPER_CONTAINER_PATH.to_string()]),
+            entrypoint: Some(vec![MANTISSA_SANDBOX_HELPER_PATH.to_string()]),
             command: Some(command),
             env_vars: Some(merge_env_var(
                 env_vars.unwrap_or_default(),
@@ -114,7 +115,7 @@ impl DockerRuntimeBackend {
             volumes: Some(merge_bind_mount(
                 volumes.unwrap_or_default(),
                 helper_path,
-                MANTISSA_SANDBOX_HELPER_CONTAINER_PATH,
+                MANTISSA_SANDBOX_HELPER_PATH,
             )?),
         })
     }
@@ -137,7 +138,7 @@ impl DockerRuntimeBackend {
         };
 
         let mut wrapped_command = Vec::with_capacity(command.len() + 1);
-        wrapped_command.push(MANTISSA_SANDBOX_HELPER_CONTAINER_PATH.to_string());
+        wrapped_command.push(MANTISSA_SANDBOX_HELPER_PATH.to_string());
         wrapped_command.extend_from_slice(command);
 
         Ok(PreparedSandboxedExec {
@@ -338,7 +339,7 @@ mod tests {
         let error = merge_bind_mount(
             vec!["/tmp/replacement:/mantissa-sandbox-init:rw".to_string()],
             Path::new("/trusted/helper"),
-            MANTISSA_SANDBOX_HELPER_CONTAINER_PATH,
+            MANTISSA_SANDBOX_HELPER_PATH,
         )
         .expect_err("helper path must be reserved");
 

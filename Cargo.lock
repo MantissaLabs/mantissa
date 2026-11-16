@@ -3162,11 +3162,13 @@ dependencies = [
  "log",
  "mantissa-client",
  "mantissa-guest",
+ "mantissa-guest-build",
  "mantissa-health",
  "mantissa-net",
  "mantissa-protocol",
  "mantissa-raft",
  "mantissa-rest",
+ "mantissa-sandbox-policy",
  "mantissa-store",
  "mantissa-volume",
  "merkle-search-tree",
@@ -3228,7 +3230,6 @@ dependencies = [
  "mantissa-protocol",
  "mantissa-rest",
  "mantissa-ui",
- "memchr",
  "parking_lot",
  "rcgen",
  "rpassword",
@@ -3279,11 +3280,24 @@ dependencies = [
  "futures",
  "libc",
  "mantissa-protocol",
+ "mantissa-sandbox-policy",
  "rtnetlink",
  "sha2 0.10.9",
  "tempfile",
  "tokio",
  "tokio-util",
+]
+
+[[package]]
+name = "mantissa-guest-build"
+version = "0.6.0"
+dependencies = [
+ "anyhow",
+ "mantissa-guest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
 ]
 
 [[package]]
@@ -3386,10 +3400,20 @@ name = "mantissa-sandbox"
 version = "0.6.0"
 dependencies = [
  "mantissa",
+ "mantissa-sandbox-policy",
  "nono",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
+]
+
+[[package]]
+name = "mantissa-sandbox-policy"
+version = "0.6.0"
+dependencies = [
+ "ron",
+ "serde",
+ "thiserror 2.0.18",
 ]
 
 [[package]]

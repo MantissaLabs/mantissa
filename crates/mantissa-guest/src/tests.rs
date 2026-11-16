@@ -35,13 +35,15 @@ async fn connect(
     Client::over_stream(host, expected).await
 }
 
-/// A stale host cannot configure a boot with another launch, schema, or build.
+/// A stale host cannot configure a boot with another launch, protocol, or build.
 #[tokio::test]
 async fn handshake_rejects_each_identity_mismatch_and_allows_reconnect() {
     tokio::task::LocalSet::new()
         .run_until(async {
             let supervisor = Supervisor::for_test().unwrap();
-            let identity = Identity::current("test-launch".into());
+            let identity = Identity::for_build("a".repeat(64), "test-launch".into());
+
+            assert_ne!(identity.build, crate::BUILD);
 
             for field in 0..3 {
                 let mut expected = identity.clone();
@@ -57,6 +59,15 @@ async fn handshake_rejects_each_identity_mismatch_and_allows_reconnect() {
                         .is_err()
                 );
             }
+
+            let mut incompatible = identity.clone();
+            incompatible.protocol = "unsupported".into();
+
+            assert!(
+                connect(supervisor.clone(), incompatible, &identity)
+                    .await
+                    .is_err()
+            );
 
             let client = connect(supervisor, identity.clone(), &identity)
                 .await
@@ -78,7 +89,7 @@ async fn workload_lifecycle_exec_logs_and_reconnect() {
     tokio::task::LocalSet::new()
         .run_until(async {
             let supervisor = Supervisor::for_test().unwrap();
-            let identity = Identity::current("test-launch".into());
+            let identity = Identity::for_build("a".repeat(64), "test-launch".into());
             let client = connect(supervisor.clone(), identity.clone(), &identity)
                 .await
                 .unwrap();

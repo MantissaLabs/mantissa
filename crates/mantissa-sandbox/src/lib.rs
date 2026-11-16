@@ -2,12 +2,10 @@ use std::env;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use mantissa::runtime::oci::docker::{
-    MANTISSA_SANDBOX_CHECK_ARGUMENT, MANTISSA_SANDBOX_POLICY_ENV_VAR,
-};
-use mantissa::runtime::types::{
-    RuntimeSandboxAccessMode, RuntimeSandboxNetworkMode, RuntimeSandboxPathKind,
-    RuntimeSandboxPathRule, RuntimeSandboxPolicy, RuntimeSandboxPolicyCodecError,
+use mantissa_sandbox_policy::{
+    MANTISSA_SANDBOX_CHECK_ARGUMENT, MANTISSA_SANDBOX_POLICY_ENV_VAR, RuntimeSandboxAccessMode,
+    RuntimeSandboxNetworkMode, RuntimeSandboxPathKind, RuntimeSandboxPathRule,
+    RuntimeSandboxPolicy, RuntimeSandboxPolicyCodecError,
 };
 #[cfg(target_os = "linux")]
 use nono::sandbox::{SeccompNetFallback, SeccompOpts};

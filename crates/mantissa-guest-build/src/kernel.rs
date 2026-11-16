@@ -1,43 +1,41 @@
-//! Reference kernel preparation used only by the Firecracker boot test.
-//! Deployments choose their kernel independently of this test fixture.
+//! Explicit reference kernel preparation using release-owned sources and configurations.
 
 use std::env;
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
 
-const KERNEL_VERSION: &str = "6.18.63";
-const KERNEL_SHA256: &str = "81764a545072d160748beff4d9de2e7d95aa9f16e8261110288f067a2cc61d71";
+use crate::{check_tool, release, sha256};
 
-/// Uses a supplied test kernel or prepares the reference kernel on demand.
-/// Normal Cargo builds and release packaging never call this test helper.
-pub(super) fn image() -> Result<PathBuf> {
-    if let Some(path) = env::var_os("MANTISSA_GUEST_TEST_KERNEL") {
-        let path = PathBuf::from(path)
-            .canonicalize()
-            .context("resolve guest test kernel")?;
-        ensure!(path.is_file(), "guest test kernel is not a file");
+/// Prepares the reference kernel only through the explicit guest artifact command.
+pub fn image() -> Result<PathBuf> {
+    ensure!(
+        env::consts::OS == "linux" && matches!(env::consts::ARCH, "aarch64" | "x86_64"),
+        "guest kernel builds require native Linux ARM64 or AMD64"
+    );
 
-        return Ok(path);
-    }
-
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()?;
     let cache = cache_directory()?;
     fs::create_dir_all(&cache)?;
     let cache = cache.canonicalize()?;
+    ensure!(
+        !cache.starts_with(&root),
+        "guest build cache must be outside the checkout"
+    );
 
     let lock = fs::File::create(cache.join("kernel.lock"))?;
-    lock.lock().context("lock guest test kernel cache")?;
+    lock.lock().context("lock reference guest kernel cache")?;
 
     build(&root, &cache, env::consts::ARCH)
 }
 
 /// Keeps the reference kernel tree off shared mounts that cannot represent its links.
-fn cache_directory() -> Result<PathBuf> {
+pub fn cache_directory() -> Result<PathBuf> {
     if let Some(path) = env::var_os("MANTISSA_GUEST_CACHE") {
         return Ok(PathBuf::from(path));
     }
@@ -51,18 +49,25 @@ fn cache_directory() -> Result<PathBuf> {
     )
 }
 
-/// Builds the reference test kernel only when its source or configuration changes.
+/// Builds the release reference kernel only when its source or configuration changes.
 fn build(root: &Path, cache: &Path, arch: &str) -> Result<PathBuf> {
-    let common = fs::read(root.join("tests/guest/kernel/common.config"))?;
-    let architecture = fs::read(root.join(format!("tests/guest/kernel/{arch}.config")))?;
+    let release = release()?;
+    let kernel = release.kernel;
+    let version = &kernel.version;
+    let checksum = &kernel.sha256;
+    let common = fs::read(root.join("guest/kernel/common.config"))?;
+    let architecture = fs::read(root.join(format!("guest/kernel/{arch}.config")))?;
     let mut configuration = common;
     configuration.extend(architecture);
 
     let mut digest = Sha256::new();
-    digest.update(KERNEL_SHA256);
+    digest.update(checksum);
     digest.update(&configuration);
+    digest.update(&release.tools.gcc);
+    digest.update(&release.tools.binutils);
+    digest.update(&release.tools.make);
     let key = format!("{:x}", digest.finalize());
-    let directory = cache.join(format!("linux-{KERNEL_VERSION}-{arch}-{key}"));
+    let directory = cache.join(format!("linux-{version}-{arch}-{key}"));
     let artifact = directory.join("kernel");
     if artifact.is_file() {
         verify_config(&directory.join("build/.config"), arch)?;
@@ -70,9 +75,16 @@ fn build(root: &Path, cache: &Path, arch: &str) -> Result<PathBuf> {
         return Ok(artifact);
     }
 
+    check_tool(
+        Command::new("gcc").arg("-dumpfullversion"),
+        &release.tools.gcc,
+    )?;
+    check_tool(Command::new("ld").arg("--version"), &release.tools.binutils)?;
+    check_tool(Command::new("make").arg("--version"), &release.tools.make)?;
+
     fs::create_dir_all(&directory)?;
 
-    let archive = cache.join(format!("linux-{KERNEL_VERSION}.tar.xz"));
+    let archive = cache.join(format!("linux-{version}.tar.xz"));
     if !archive.is_file() {
         let partial = archive.with_extension("partial");
         run(Command::new("curl")
@@ -93,25 +105,25 @@ fn build(root: &Path, cache: &Path, arch: &str) -> Result<PathBuf> {
             ])
             .arg(&partial)
             .arg(format!(
-                "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-{KERNEL_VERSION}.tar.xz"
+                "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-{version}.tar.xz"
             )))?;
         ensure!(
-            sha256(&partial)? == KERNEL_SHA256,
+            sha256(&partial)? == *checksum,
             "guest kernel source checksum mismatch"
         );
         fs::rename(partial, &archive)?;
     }
 
     ensure!(
-        sha256(&archive)? == KERNEL_SHA256,
+        sha256(&archive)? == *checksum,
         "cached guest kernel source checksum mismatch"
     );
 
-    let source = cache.join(format!("linux-{KERNEL_VERSION}-source"));
+    let source = cache.join(format!("linux-{version}-source"));
     if fs::read_to_string(source.join(".mantissa-extracted"))
         .ok()
         .as_deref()
-        != Some(KERNEL_SHA256)
+        != Some(checksum.as_str())
     {
         if source.exists() {
             fs::remove_dir_all(&source)?;
@@ -123,7 +135,7 @@ fn build(root: &Path, cache: &Path, arch: &str) -> Result<PathBuf> {
             .arg("--strip-components=1")
             .arg("-C")
             .arg(&source))?;
-        fs::write(source.join(".mantissa-extracted"), KERNEL_SHA256)?;
+        fs::write(source.join(".mantissa-extracted"), checksum)?;
     }
 
     let build = directory.join("build");
@@ -248,26 +260,10 @@ fn verify_config(path: &Path, arch: &str) -> Result<()> {
     Ok(())
 }
 
-/// Verifies the source archive before the test fixture extracts or builds it.
-fn sha256(path: &Path) -> Result<String> {
-    let mut file = fs::File::open(path)?;
-    let mut digest = Sha256::new();
-    let mut bytes = vec![0; 64 * 1024];
-    loop {
-        let count = file.read(&mut bytes)?;
-        if count == 0 {
-            break;
-        }
-        digest.update(&bytes[..count]);
-    }
-
-    Ok(format!("{:x}", digest.finalize()))
-}
-
 /// Preserves build diagnostics when preparing the reference kernel fails.
 fn run(command: &mut Command) -> Result<()> {
     let status = command
-        .stdout(Stdio::inherit())
+        .stdout(Stdio::from(std::io::stderr()))
         .stderr(Stdio::inherit())
         .status()
         .with_context(|| format!("run guest build command {command:?}"))?;

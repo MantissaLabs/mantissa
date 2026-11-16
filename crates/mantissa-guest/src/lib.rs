@@ -1,30 +1,44 @@
 //! Guest control shared by the host client and the init process inside a microVM.
 //! This crate stays independent of the host runtime so it can be built as init.
 
-#![cfg(target_os = "linux")]
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 
+#[cfg(target_os = "linux")]
 mod cgroup;
+#[cfg(target_os = "linux")]
 pub mod client;
+#[cfg(target_os = "linux")]
 mod codec;
+#[cfg(target_os = "linux")]
 mod connection;
+#[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "linux")]
 mod logs;
+#[cfg(target_os = "linux")]
 pub mod model;
+mod protocol;
+#[cfg(target_os = "linux")]
 mod rpc;
+#[cfg(target_os = "linux")]
 mod supervisor;
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests;
+#[cfg(target_os = "linux")]
 mod transport;
 
+#[cfg(target_os = "linux")]
 pub use rpc::serve;
+#[cfg(target_os = "linux")]
 pub use supervisor::Supervisor;
 
-pub const PROTOCOL: &str = env!("MANTISSA_GUEST_PROTOCOL");
+pub use protocol::PROTOCOL;
+
 pub const BUILD: &str = env!("MANTISSA_GUEST_BUILD");
 pub const PORT: u32 = 10789;
 
 /// Builds kernel arguments that select the guest console and bind init to this boot.
+#[cfg(target_os = "linux")]
 pub fn boot_arguments(launch: &str) -> anyhow::Result<String> {
     linux::validate_launch(launch)?;
 
@@ -34,6 +48,7 @@ pub fn boot_arguments(launch: &str) -> anyhow::Result<String> {
 }
 
 /// Initializes PID 1 and accepts host control connections for this VM's workload.
+#[cfg(target_os = "linux")]
 pub async fn run_init() -> anyhow::Result<()> {
     anyhow::ensure!(
         unsafe { libc::getpid() } == 1,
@@ -54,7 +69,7 @@ pub async fn run_init() -> anyhow::Result<()> {
         };
 
         let supervisor = supervisor.clone();
-        let identity = model::Identity::current(launch.clone());
+        let identity = model::Identity::for_build(BUILD, launch.clone());
         tokio::task::spawn_local(async move {
             let _permit = permit;
             let _ = serve(stream, identity, supervisor).await;

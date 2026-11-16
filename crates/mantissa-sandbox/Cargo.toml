@@ -11,12 +11,13 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
-mantissa = { path = "../.." }
+mantissa-sandbox-policy = { path = "../mantissa-sandbox-policy" }
 # The helper applies policies without accessing the system keyring.
 nono = { version = "0.80.0", default-features = false }
 thiserror = "2.0.12"
 
 [dev-dependencies]
+mantissa = { path = "../.." }
 tempfile = "3"
 tokio = { version = "1.54.1", features = ["macros", "rt", "time"] }
 

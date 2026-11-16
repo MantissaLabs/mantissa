@@ -1,4 +1,4 @@
-/// Wraps the embedded executable in a minimal boot filesystem for this test.
+/// Wraps the explicitly built supervisor in a minimal filesystem for the boot test.
 pub(super) fn bytes(init: &[u8]) -> Vec<u8> {
     let mut bytes = Vec::new();
     for directory in ["dev", "proc", "sys", "run", "tmp", "workload"] {

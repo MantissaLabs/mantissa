@@ -11,12 +11,14 @@ use bollard::query_parameters::{
 use futures::StreamExt;
 use tokio::io::AsyncReadExt;
 
+use mantissa_sandbox_policy::{
+    MANTISSA_SANDBOX_CHECK_ARGUMENT, MANTISSA_SANDBOX_HELPER_BINARY_NAME,
+    MANTISSA_SANDBOX_HELPER_HOST_ENV_VAR,
+};
+
 use crate::runtime::types::{RuntimeError, RuntimeResult};
 
-use super::{
-    DockerRuntimeBackend, MANTISSA_SANDBOX_CHECK_ARGUMENT, MANTISSA_SANDBOX_HELPER_BINARY_NAME,
-    MANTISSA_SANDBOX_HELPER_HOST_ENV_VAR, SANDBOX_CHECK_LABEL,
-};
+use super::{DockerRuntimeBackend, SANDBOX_CHECK_LABEL};
 
 impl DockerRuntimeBackend {
     /// Requires a Linux helper matching the Docker daemon, including when Docker runs remotely.

@@ -1,6 +1,6 @@
 use std::net::IpAddr;
 
-/// Schema, guest build, and boot identity checked before workload control is granted.
+/// Protocol, guest build, and boot identity checked before workload control is granted.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Identity {
     pub protocol: String,
@@ -9,11 +9,12 @@ pub struct Identity {
 }
 
 impl Identity {
-    /// Binds this guest build to the identity supplied by the host for one VM boot.
-    pub fn current(launch: String) -> Self {
+    /// Combines the verified artifact build with the identity of this VM boot.
+    /// Hosts use the selected artifact identity rather than their own build fingerprint.
+    pub fn for_build(build: impl Into<String>, launch: String) -> Self {
         Self {
             protocol: crate::PROTOCOL.into(),
-            build: crate::BUILD.into(),
+            build: build.into(),
             launch,
         }
     }

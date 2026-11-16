@@ -1,10 +1,7 @@
 #[path = "build/ebpf.rs"]
 mod ebpf;
-#[path = "build/guest.rs"]
-mod guest;
 
-/// Builds embedded runtime artifacts through the same path used for release packaging.
+/// Builds embedded eBPF programs while guest artifacts use a separate explicit command.
 fn main() -> anyhow::Result<()> {
-    ebpf::build()?;
-    guest::build()
+    ebpf::build()
 }

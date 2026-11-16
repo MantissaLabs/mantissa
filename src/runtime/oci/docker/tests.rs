@@ -11,6 +11,8 @@ use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
+use mantissa_sandbox_policy::MANTISSA_SANDBOX_POLICY_ENV_VAR;
+
 use crate::runtime::types::{
     RuntimeAttachOptions, RuntimeBackend, RuntimeCreateRequest, RuntimeError, RuntimeListScope,
     RuntimeLogStream, RuntimeSandboxPolicy,
@@ -22,7 +24,7 @@ use super::conversions::classify_runtime_error;
 use super::sandbox::{parse_sandboxed_container_metadata, resolve_effective_sandbox_command_parts};
 use super::{
     DOCKER_NONO_PROFILE, DOCKER_SANDBOXED_PROFILE, DOCKER_STANDARD_PROFILE,
-    MANTISSA_SANDBOX_ENABLED_LABEL, MANTISSA_SANDBOX_POLICY_ENV_VAR,
+    MANTISSA_SANDBOX_ENABLED_LABEL,
 };
 
 #[test]

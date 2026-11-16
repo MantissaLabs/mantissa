@@ -1,0 +1,15 @@
+[package]
+name = "mantissa-sandbox-policy"
+version = "0.6.0"
+edition = "2024"
+publish = false
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ron = "0.10.1"
+serde = { version = "1", features = ["derive"] }
+thiserror = "2.0.12"

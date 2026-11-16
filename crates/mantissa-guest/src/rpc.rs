@@ -40,7 +40,7 @@ fn error(error: impl std::fmt::Display) -> capnp::Error {
 }
 
 impl guest::Server for Bootstrap {
-    /// Grants workload control only when the expected schema, guest build, and boot match.
+    /// Grants workload control only when the expected protocol, guest build, and boot match.
     async fn handshake(
         self: Rc<Self>,
         params: guest::HandshakeParams,

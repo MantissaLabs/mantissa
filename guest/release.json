@@ -1,0 +1,14 @@
+{
+  "kernel": {
+    "version": "6.18.63",
+    "sha256": "81764a545072d160748beff4d9de2e7d95aa9f16e8261110288f067a2cc61d71"
+  },
+  "firecracker": "1.18.0",
+  "tools": {
+    "rust": "1.99.1",
+    "capnp": "1.1.0",
+    "gcc": "14.2.0",
+    "binutils": "2.44",
+    "make": "4.4.1"
+  }
+}

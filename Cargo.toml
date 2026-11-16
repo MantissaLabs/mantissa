@@ -13,6 +13,8 @@ rust-version = "1.98"
 [workspace]
 members = [
     "crates/mantissa-guest",
+    "crates/mantissa-guest-build",
+    "crates/mantissa-sandbox-policy",
     "crates/mantissa-sandbox",
     "crates/mantissa-store",
     "crates/mantissa-protocol",
@@ -73,6 +75,7 @@ mantissa-health = { path = "crates/mantissa-health" }
 mantissa-raft = { path = "crates/mantissa-raft" }
 mantissa-volume = { path = "crates/mantissa-volume" }
 mantissa-guest = { path = "crates/mantissa-guest" }
+mantissa-sandbox-policy = { path = "crates/mantissa-sandbox-policy" }
 
 # Error handling, async runtime, and shared state
 anyhow = "1"
@@ -162,6 +165,7 @@ tracing-subscriber = { version = "0.3.18", features = [
 log = "0.4"
 
 [dev-dependencies]
+mantissa-guest-build = { path = "crates/mantissa-guest-build" }
 # Test harness support
 anyhow = "1"
 tempfile = "3"
@@ -197,7 +201,6 @@ nvml-wrapper = "0.10"
 anyhow = "1"
 aya-build = "0.2.1"
 cargo_metadata = "0.23"
-sha2 = "0.10.9"
 
 [features]
 default = []

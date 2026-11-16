@@ -1,0 +1,112 @@
+//! Sandbox policy shared by the host, guest, and enforcement helper.
+//! Keeping this crate independent lets static guest builds avoid the orchestrator.
+
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Executable that applies the policy before replacing itself with the workload.
+pub const MANTISSA_SANDBOX_HELPER_BINARY_NAME: &str = "mantissa-sandbox-init";
+
+/// Environment variable carrying the serialized policy to the enforcement helper.
+pub const MANTISSA_SANDBOX_POLICY_ENV_VAR: &str = "MANTISSA_SANDBOX_POLICY";
+
+/// Operator override for locating the helper on the executing host.
+pub const MANTISSA_SANDBOX_HELPER_HOST_ENV_VAR: &str = "MANTISSA_SANDBOX_HELPER_PATH";
+
+/// Workload-local helper path used by Docker injection and guest packaging.
+pub const MANTISSA_SANDBOX_HELPER_PATH: &str = "/mantissa-sandbox-init";
+
+/// Helper argument that validates restrictions without starting the workload.
+pub const MANTISSA_SANDBOX_CHECK_ARGUMENT: &str = "--check";
+
+/// Filesystem access granted by a policy before the workload starts.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeSandboxAccessMode {
+    Read,
+    Write,
+    ReadWrite,
+}
+
+/// Distinguishes directory traversal grants from access to one file.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeSandboxPathKind {
+    #[default]
+    Directory,
+    File,
+}
+
+/// Filesystem grant resolved by the helper inside the workload's filesystem.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RuntimeSandboxPathRule {
+    pub path: PathBuf,
+    #[serde(default)]
+    pub kind: RuntimeSandboxPathKind,
+    pub access: RuntimeSandboxAccessMode,
+}
+
+impl RuntimeSandboxPathRule {
+    /// Grants access beneath a directory when translating workload permissions.
+    pub fn directory(path: impl Into<PathBuf>, access: RuntimeSandboxAccessMode) -> Self {
+        Self {
+            path: path.into(),
+            kind: RuntimeSandboxPathKind::Directory,
+            access,
+        }
+    }
+
+    /// Grants access to one file without exposing its sibling files.
+    pub fn file(path: impl Into<PathBuf>, access: RuntimeSandboxAccessMode) -> Self {
+        Self {
+            path: path.into(),
+            kind: RuntimeSandboxPathKind::File,
+            access,
+        }
+    }
+}
+
+/// Selects whether the helper must block workload network access.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeSandboxNetworkMode {
+    #[default]
+    AllowAll,
+    Blocked,
+}
+
+/// Restrictions passed unchanged from the runtime to the enforcement helper.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RuntimeSandboxPolicy {
+    #[serde(default)]
+    pub working_directory: Option<PathBuf>,
+    #[serde(default)]
+    pub filesystem: Vec<RuntimeSandboxPathRule>,
+    #[serde(default)]
+    pub network: RuntimeSandboxNetworkMode,
+}
+
+impl RuntimeSandboxPolicy {
+    /// Serializes the policy so create and exec enter the helper with the same rules.
+    pub fn encode_env_value(&self) -> Result<String, RuntimeSandboxPolicyCodecError> {
+        ron::ser::to_string(self)
+            .map_err(|err| RuntimeSandboxPolicyCodecError::Encode(err.to_string()))
+    }
+
+    /// Restores the runtime policy before the helper applies any workload restrictions.
+    pub fn decode_env_value(value: &str) -> Result<Self, RuntimeSandboxPolicyCodecError> {
+        ron::from_str(value).map_err(|err| RuntimeSandboxPolicyCodecError::Decode(err.to_string()))
+    }
+}
+
+/// Errors returned while transporting one runtime sandbox policy through helper env vars.
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
+pub enum RuntimeSandboxPolicyCodecError {
+    #[error("sandbox policy encode failed: {0}")]
+    Encode(String),
+
+    #[error("sandbox policy decode failed: {0}")]
+    Decode(String),
+}

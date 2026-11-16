@@ -4,7 +4,7 @@
 interface Guest {
   handshake @0 (expected :Identity)
       -> (actual :Identity, session :Session);
-  # Grant a workload session only when the schema, guest build, and boot match.
+  # Grant a workload session only when the protocol, guest build, and boot match.
 }
 
 # Workload operations granted after a successful guest identity check.
@@ -34,10 +34,10 @@ interface Session {
 # Exact protocol and guest build expected by the host for one VM boot.
 struct Identity {
   protocol @0 :Text;
-  # SHA-256 fingerprint of the guest schema understood by this build.
+  # Explicit protocol identity, changed for incompatible wire or behavior changes.
 
   build @1 :Text;
-  # Fingerprint of the guest sources, dependency lockfile, and target.
+  # Guest build identity selected from the verified artifact manifest.
 
   launch @2 :Text;
   # Unique identity supplied by the host in the kernel arguments for this boot.

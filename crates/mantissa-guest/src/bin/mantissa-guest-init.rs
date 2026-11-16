@@ -1,7 +1,20 @@
-/// Keeps the guest runtime on one thread so child registration and signal reaping
-/// cannot race between a successful spawn and recording its PID.
+/// Reports provenance to native packaging checks or starts the single-threaded guest.
+/// One runtime thread keeps child registration and signal reaping from racing.
 #[cfg(target_os = "linux")]
 fn main() -> anyhow::Result<()> {
+    if std::env::args_os()
+        .skip(1)
+        .eq([std::ffi::OsString::from("--identity")])
+    {
+        println!("{} {}", mantissa_guest::PROTOCOL, mantissa_guest::BUILD);
+        return Ok(());
+    }
+
+    anyhow::ensure!(
+        std::env::args_os().len() == 1,
+        "unexpected guest init arguments"
+    );
+
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;

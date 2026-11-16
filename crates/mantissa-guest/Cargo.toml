@@ -9,8 +9,12 @@ repository.workspace = true
 [lints]
 workspace = true
 
+[features]
+init = []
+
 [dependencies]
 anyhow = "1"
+mantissa-sandbox-policy = { path = "../mantissa-sandbox-policy" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 capnp.workspace = true
@@ -26,10 +30,12 @@ tokio-util = { version = "0.7", features = ["compat", "rt"] }
 sha2 = "0.10.9"
 
 [dev-dependencies]
+sha2 = "0.10.9"
 tempfile = "3"
 
 [[bin]]
 name = "mantissa-guest-init"
 path = "src/bin/mantissa-guest-init.rs"
+required-features = ["init"]
 test = false
 bench = false

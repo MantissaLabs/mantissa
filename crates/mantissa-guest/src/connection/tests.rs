@@ -106,7 +106,7 @@ async fn disconnected_guest_releases_capacity_with_a_blocked_writer() -> anyhow:
     tokio::task::LocalSet::new()
         .run_until(async {
             let supervisor = Supervisor::for_test()?;
-            let identity = Identity::current("blocked-write".into());
+            let identity = Identity::for_build("a".repeat(64), "blocked-write".into());
             let slots = Rc::new(Semaphore::new(1));
             let (host, guest) = tokio::io::duplex(4096);
             let host = HostStream(Rc::new(RefCell::new(host)));

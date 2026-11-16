@@ -38,23 +38,8 @@ pub(super) const DOCKER_SANDBOXED_PROFILE: &str = "oci-default";
 /// Explicit profile name for Docker workloads restricted by the Nono helper.
 pub(super) const DOCKER_NONO_PROFILE: &str = "nono-default";
 
-/// Binary name used when Mantissa injects the sandbox init helper into containers.
-pub const MANTISSA_SANDBOX_HELPER_BINARY_NAME: &str = "mantissa-sandbox-init";
-
-/// Environment variable used to pass the serialized sandbox policy to the helper.
-pub const MANTISSA_SANDBOX_POLICY_ENV_VAR: &str = "MANTISSA_SANDBOX_POLICY";
-
-/// Environment variable that overrides the host-side path to the helper binary.
-pub const MANTISSA_SANDBOX_HELPER_HOST_ENV_VAR: &str = "MANTISSA_SANDBOX_HELPER_PATH";
-
-/// Container-local path where the helper binary is bind-mounted for sandboxed workloads.
-pub(super) const MANTISSA_SANDBOX_HELPER_CONTAINER_PATH: &str = "/mantissa-sandbox-init";
-
 /// Label that marks one container as running through the `nono` helper boundary.
 pub(super) const MANTISSA_SANDBOX_ENABLED_LABEL: &str = "mantissa.sandbox.enabled";
-
-/// Helper argument used to validate a policy without executing the workload.
-pub const MANTISSA_SANDBOX_CHECK_ARGUMENT: &str = "--check";
 
 /// Marks disposable checks so inherited image labels cannot make them look like workloads.
 pub(super) const SANDBOX_CHECK_LABEL: &str = "mantissa.sandbox.check";

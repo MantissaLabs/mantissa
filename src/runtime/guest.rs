@@ -1,11 +1,3 @@
-//! Guest executable built from this checkout for use with a separately supplied kernel.
+//! Guest protocol and host client for separately delivered boot artifacts.
 
-pub use mantissa_guest::{BUILD, PORT, PROTOCOL, boot_arguments, client, model};
-
-/// Static guest executable and its digest, used when preparing a microVM filesystem.
-pub struct GuestProgram {
-    pub bytes: &'static [u8],
-    pub sha256: &'static str,
-}
-
-include!(concat!(env!("OUT_DIR"), "/embedded_guest.rs"));
+pub use mantissa_guest::{PORT, PROTOCOL, boot_arguments, client, model};

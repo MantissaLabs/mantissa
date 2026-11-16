@@ -37,7 +37,6 @@ zeroize = "1.9.1"
 libc = "0.2"
 
 [dev-dependencies]
-memchr = "2"
 rcgen = { version = "0.14", features = ["pem"] }
 rustls = "0.23.46"
 sha2 = "0.10"
