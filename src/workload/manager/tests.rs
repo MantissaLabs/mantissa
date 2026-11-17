@@ -350,8 +350,10 @@ impl RuntimeBackend for MockRuntimeBackend {
         if let Some(error) = self.preparation_error.lock().await.clone() {
             return Err(error);
         }
+
         let mut inspect = self.inspect.lock().await;
         let mut found = false;
+
         for info in inspect.values_mut() {
             if info.id == instance_id || info.name == instance_id {
                 info.status = "Up".to_string();
@@ -364,9 +366,11 @@ impl RuntimeBackend for MockRuntimeBackend {
                 found = true;
             }
         }
+
         if !found {
             return Err(RuntimeError::NotFound(instance_id.to_string()));
         }
+
         Ok(())
     }
 
@@ -374,11 +378,13 @@ impl RuntimeBackend for MockRuntimeBackend {
     async fn start_instance(&self, runtime_id: &str) -> RuntimeResult<()> {
         self.launch_stages.lock().await.push("start");
         let mut inspect = self.inspect.lock().await;
+
         for info in inspect.values_mut() {
             if info.id == runtime_id || info.name == runtime_id {
                 info.state.running = Some(true);
             }
         }
+
         Ok(())
     }
 
@@ -389,11 +395,15 @@ impl RuntimeBackend for MockRuntimeBackend {
         network_id: uuid::Uuid,
     ) -> RuntimeResult<Option<RuntimeAttachmentTarget>> {
         let targets = self.network_targets.lock().await;
+
         if !targets.is_empty() {
             return Ok(targets.get(&network_id).cloned());
         }
+
         drop(targets);
+
         let info = self.inspect_instance(runtime_id).await?;
+
         Ok(info
             .state
             .pid
@@ -414,13 +424,18 @@ impl RuntimeBackend for MockRuntimeBackend {
             .await
             .push(networks.to_vec());
         let barrier = self.network_configuration_barrier.lock().await.take();
+
         if let Some(barrier) = barrier {
+            // The first wait lets the test inspect attachments while configuration
+            // is pending. The second waits for the test to release startup.
             barrier.wait().await;
             barrier.wait().await;
         }
+
         if let Some(error) = self.network_configuration_error.lock().await.clone() {
             return Err(error);
         }
+
         Ok(())
     }
 
@@ -2200,7 +2215,11 @@ fn build_start_intents_normalizes_microvm_profile_and_rejects_host_resources() {
 
     let mut gpu_request = request.clone();
     gpu_request.execution.gpu_count = 1;
-    assert!(WorkloadManager::build_start_intents(vec![gpu_request]).is_err());
+
+    assert!(
+        WorkloadManager::build_start_intents(vec![gpu_request]).is_err(),
+        "microVM admission accepted a host GPU request"
+    );
 
     let mut port_request = request;
     port_request.execution.ports = vec![crate::workload::types::WorkloadPortBinding {
@@ -2210,7 +2229,11 @@ fn build_start_intents_normalizes_microvm_profile_and_rejects_host_resources() {
         host_ip: "127.0.0.1".into(),
         protocol: crate::workload::types::WorkloadPortProtocol::Tcp,
     }];
-    assert!(WorkloadManager::build_start_intents(vec![port_request]).is_err());
+
+    assert!(
+        WorkloadManager::build_start_intents(vec![port_request]).is_err(),
+        "microVM admission accepted a host port binding"
+    );
 }
 
 /// Resolving network references must not discard artifact choices or a typed sandbox policy.
@@ -13162,10 +13185,13 @@ async fn setup_staged_network_launch() -> (
         .init_slots(vec![SlotSpec::new(1, SlotCapacity::new(2_000, 1 << 30, 0))])
         .await
         .unwrap();
+
     backend
         .hold_payload_until_start
         .store(true, Ordering::Release);
+
     let mut networks = Vec::new();
+
     for (name, cidr) in [("first", "10.92.0.0/24"), ("second", "10.93.0.0/24")] {
         let network = NetworkSpecValue::new(NetworkSpecDraft {
             name: name.to_string(),
@@ -13194,6 +13220,7 @@ async fn setup_staged_network_launch() -> (
         );
         networks.push(network.id);
     }
+
     let request = WorkloadStartRequest {
         name: "staged-networks".to_string(),
         execution: ResolvedExecutionSpec {
@@ -13211,6 +13238,7 @@ async fn setup_staged_network_launch() -> (
         service_placement_preferences: Vec::new(),
         target_node: None,
     };
+
     (manager, backend, registry, provisioner, request)
 }
 
@@ -13231,7 +13259,9 @@ async fn runtime_network_configuration_precedes_payload_and_readiness() {
             *backend.launch_stages.lock().await,
             ["create", "prepare", "configure"]
         );
+
         let create = backend.create_requests.lock().await[0].clone();
+
         assert_eq!(create.networks.len(), 2);
         assert_eq!(
             backend.network_configurations.lock().await[0],
@@ -13245,25 +13275,31 @@ async fn runtime_network_configuration_precedes_payload_and_readiness() {
                 .values()
                 .all(|info| info.state.running == Some(false))
         );
+
         let attachments = registry.list_attachments_for_task(task_id).unwrap();
+
         assert_eq!(attachments.len(), 2);
         assert!(
             attachments
                 .iter()
                 .all(|attachment| attachment.state == NetworkAttachmentState::Configuring)
         );
+
         for network in &create.networks {
             let attachment = attachments
                 .iter()
                 .find(|attachment| attachment.id == network.attachment_id)
                 .unwrap();
+
             assert_eq!(
                 attachment.assigned_ip.as_deref(),
                 Some(network.address.to_string().as_str())
             );
             assert_eq!(attachment.mac.as_deref(), Some(network.mac.as_str()));
         }
+
         let targets = provisioner.ensure_calls.lock().await.clone();
+
         assert_eq!(targets.len(), 2);
         assert!(targets.contains(&RuntimeAttachmentTarget::TapDevice("tap-first".to_string())));
         assert!(targets.contains(&RuntimeAttachmentTarget::TapDevice(
@@ -13272,13 +13308,21 @@ async fn runtime_network_configuration_precedes_payload_and_readiness() {
 
         barrier.wait().await;
     };
+
     let (workloads, ()) = tokio::join!(launch, observation);
     let workloads = workloads.unwrap();
 
     assert_eq!(workloads[0].state, WorkloadPhase::Running);
+
     let stages = backend.launch_stages.lock().await;
-    assert_eq!(&stages[..4], ["create", "prepare", "configure", "start"]);
+    let expected_stages = ["create", "prepare", "configure", "start"];
+
+    assert!(
+        stages.starts_with(&expected_stages),
+        "startup stages must begin with {expected_stages:?}, received {stages:?}"
+    );
     assert_eq!(stages.iter().filter(|stage| **stage == "start").count(), 1);
+
     assert!(
         registry
             .list_attachments_for_task(task_id)

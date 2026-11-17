@@ -122,6 +122,7 @@ impl RuntimeBackend for InMemoryRuntimeBackend {
         };
 
         instance.prepared = true;
+
         Ok(())
     }
 
@@ -160,6 +161,7 @@ impl RuntimeBackend for InMemoryRuntimeBackend {
         let instance = instances
             .get(&id)
             .ok_or_else(|| Self::not_found(runtime_id))?;
+
         Ok(instance
             .prepared
             .then_some(RuntimeAttachmentTarget::NetworkNamespacePid(1000)))
@@ -174,6 +176,7 @@ impl RuntimeBackend for InMemoryRuntimeBackend {
         self.resolve_runtime_id(runtime_id)
             .await
             .ok_or_else(|| Self::not_found(runtime_id))?;
+
         Ok(())
     }
 
@@ -191,8 +194,10 @@ impl RuntimeBackend for InMemoryRuntimeBackend {
         let Some(instance) = instances.get_mut(&id) else {
             return Err(Self::not_found(runtime_id));
         };
+
         instance.running = false;
         instance.prepared = false;
+
         Ok(())
     }
 
@@ -211,6 +216,7 @@ impl RuntimeBackend for InMemoryRuntimeBackend {
         let Some(instance) = instances.get(&id) else {
             return Err(Self::not_found(runtime_id));
         };
+
         if !instance.running {
             return Err(RuntimeError::OperationFailed(format!(
                 "runtime {runtime_id} is not running"
@@ -242,14 +248,17 @@ impl RuntimeBackend for InMemoryRuntimeBackend {
         let Some(instance) = instances.get(&id) else {
             return Err(Self::not_found(runtime_id));
         };
+
         if !instance.running {
             return Err(RuntimeError::OperationFailed(format!(
                 "runtime {runtime_id} is not running"
             )));
         }
+
         drop(instances);
 
         while input_rx.recv().await.is_some() {}
+
         Ok(RuntimeExecResult { exit_code: Some(0) })
     }
 

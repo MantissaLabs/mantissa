@@ -925,6 +925,7 @@ pub struct OciRuntimeConfig {
 pub struct MicrovmRuntimeConfig {
     pub enabled: bool,
     pub boot_bundle: Option<String>,
+    pub boot_signatures: crate::images::config::SignaturePolicy,
     pub firecracker: std::path::PathBuf,
     pub jailer: std::path::PathBuf,
     pub state_root: std::path::PathBuf,
@@ -936,11 +937,15 @@ pub struct MicrovmRuntimeConfig {
 }
 
 impl Default for MicrovmRuntimeConfig {
-    /// Leaves microVM execution unavailable until its approved release bundle is installed.
+    /// Keeps microVM execution opt-in until the operator selects a verified boot bundle.
     fn default() -> Self {
         Self {
             enabled: false,
             boot_bundle: None,
+            boot_signatures: crate::images::config::SignaturePolicy {
+                required: true,
+                ..Default::default()
+            },
             firecracker: "firecracker".into(),
             jailer: "jailer".into(),
             state_root: "/var/lib/mantissa/microvm".into(),
@@ -985,6 +990,21 @@ impl RuntimeRegistryConfig {
                 .is_some_and(|digest| digest.len() == 64
                     && digest.bytes().all(|byte| byte.is_ascii_hexdigit())),
             "runtimes.microvm.boot_bundle must be pinned by SHA-256 digest"
+        );
+        let signatures = &microvm.boot_signatures;
+        anyhow::ensure!(
+            signatures.required
+                && signatures.public_keys.len() <= 32
+                && (!signatures.public_keys.is_empty()
+                    || (signatures
+                        .identity
+                        .as_ref()
+                        .is_some_and(|value| !value.is_empty())
+                        && signatures
+                            .issuer
+                            .as_ref()
+                            .is_some_and(|value| !value.is_empty()))),
+            "microVM boot artifacts require a trusted signer"
         );
         anyhow::ensure!(
             microvm.state_root.is_absolute() && microvm.cache_root.is_absolute(),
@@ -2838,27 +2858,66 @@ mod tests {
     fn microvm_configuration_rejects_mutable_bundles_and_unbounded_budgets() {
         let mut config = Config::default();
         config.runtimes.microvm.enabled = true;
+        config.runtimes.microvm.boot_bundle = None;
+        config.runtimes.microvm.boot_signatures = crate::images::config::SignaturePolicy {
+            required: true,
+            ..Default::default()
+        };
 
-        assert!(config.validate().is_err());
+        assert!(
+            config.validate().is_err(),
+            "enabled microVM runtime requires a boot bundle"
+        );
+
         config.runtimes.microvm.boot_bundle = Some("registry.example/boot:latest".into());
-        assert!(config.validate().is_err());
+
+        assert!(
+            config.validate().is_err(),
+            "mutable boot bundle tags must be rejected"
+        );
 
         config.runtimes.microvm.boot_bundle =
             Some(format!("registry.example/boot@sha256:{}", "ab".repeat(32)));
-        assert!(config.validate().is_ok());
+        assert!(
+            config.validate().is_err(),
+            "signature policy requires a trusted key or identity"
+        );
+
+        config.runtimes.microvm.boot_signatures.identity = Some("release@example.com".into());
+        config.runtimes.microvm.boot_signatures.issuer = Some("https://issuer.example".into());
+
+        config
+            .validate()
+            .expect("immutable boot bundle with an explicit signing identity");
 
         config.runtimes.microvm.max_parallel_preparations = 0;
-        assert!(config.validate().is_err());
+
+        assert!(
+            config.validate().is_err(),
+            "zero parallel preparations must be rejected"
+        );
+
         config.runtimes.microvm.max_parallel_preparations = 2;
         config.runtimes.microvm.cache_root = config.runtimes.microvm.state_root.join("cache");
-        assert!(config.validate().is_err());
+
+        assert!(
+            config.validate().is_err(),
+            "cache and runtime directories must not overlap"
+        );
 
         config.runtimes.microvm.cache_root = "/var/cache/mantissa/microvm".into();
         config.scheduler.reserved_cpu_millis = u64::MAX;
-        assert!(config.validate().is_err());
+        assert!(
+            config.validate().is_err(),
+            "CPU reservation overflow must be rejected"
+        );
+
         config.scheduler.reserved_cpu_millis = 100;
         config.scheduler.reserved_memory_bytes = u64::MAX;
-        assert!(config.validate().is_err());
+        assert!(
+            config.validate().is_err(),
+            "memory reservation overflow must be rejected"
+        );
     }
 
     #[test]

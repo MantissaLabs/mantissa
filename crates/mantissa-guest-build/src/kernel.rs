@@ -196,69 +196,7 @@ fn make(source: &Path, output: &Path, arch: &str) -> Command {
 
 /// Rejects kernels whose resolved configuration lacks a required built-in guest driver.
 fn verify_config(path: &Path, arch: &str) -> Result<()> {
-    let config = fs::read_to_string(path)?;
-    for option in [
-        "BLK_DEV_INITRD",
-        "BINFMT_ELF",
-        "DEVTMPFS",
-        "EXT4_FS",
-        "EXT4_FS_SECURITY",
-        "VIRTIO_MMIO",
-        "VIRTIO_BLK",
-        "VIRTIO_NET",
-        "VIRTIO_VSOCKETS",
-        "PROC_FS",
-        "SYSFS",
-        "TMPFS",
-        "INET",
-        "IPV6",
-        "EPOLL",
-        "SIGNALFD",
-        "FUTEX",
-        "CGROUPS",
-    ] {
-        ensure!(
-            config
-                .lines()
-                .any(|line| line == format!("CONFIG_{option}=y")),
-            "guest kernel is missing built-in CONFIG_{option}"
-        );
-    }
-
-    let console = "CONFIG_SERIAL_8250_CONSOLE=y";
-    ensure!(
-        config.lines().any(|line| line == console),
-        "guest kernel is missing its serial console"
-    );
-
-    if arch == "aarch64" {
-        for option in ["SERIAL_OF_PLATFORM", "RTC_DRV_PL031", "RTC_HCTOSYS"] {
-            ensure!(
-                config
-                    .lines()
-                    .any(|line| line == format!("CONFIG_{option}=y")),
-                "guest kernel is missing built-in CONFIG_{option}"
-            );
-        }
-    } else {
-        for option in [
-            "PVH",
-            "KVM_GUEST",
-            "ACPI",
-            "PCI",
-            "CPU_SUP_INTEL",
-            "CPU_SUP_AMD",
-        ] {
-            ensure!(
-                config
-                    .lines()
-                    .any(|line| line == format!("CONFIG_{option}=y")),
-                "guest kernel is missing built-in CONFIG_{option}"
-            );
-        }
-    }
-
-    Ok(())
+    mantissa_guest::artifact::verify_kernel_configuration(&fs::read_to_string(path)?, arch)
 }
 
 /// Preserves build diagnostics when preparing the reference kernel fails.

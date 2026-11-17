@@ -1,6 +1,6 @@
-/// Guest wire and behavior contract supported by this host and supervisor.
-/// Increment this identity for incompatible changes, independently of build provenance.
-pub const PROTOCOL: &str = "1";
+/// Identifies the exact guest wire fields accepted by this host and supervisor. A changed
+/// contract requires rebuilt artifacts without retaining an older protocol path.
+pub const PROTOCOL: &str = "9f16f701bf52e04cf0158a0c7e1f023fcfd044226a7c3af4630710893500324c";
 
 #[cfg(test)]
 mod tests {
@@ -8,14 +8,12 @@ mod tests {
 
     use super::PROTOCOL;
 
-    /// Records each supported wire contract so changing fields requires a new identity.
+    /// Records the current wire contract so changed fields cannot reuse an older guest
+    /// identity.
     #[test]
     fn wire_contract_matches_protocol_identity() {
         let schema = include_str!("../../mantissa-protocol/schema/guest.capnp");
-        let expected = match PROTOCOL {
-            "1" => "96daeb883cb2eba0562848cb67b262897dce102302b380c0d02577f2670f1f6e",
-            _ => panic!("register the wire contract for the new guest protocol identity"),
-        };
+        let expected = PROTOCOL;
 
         assert_eq!(fingerprint(schema), expected);
         assert_ne!(

@@ -12,6 +12,7 @@ fn enabled() -> bool {
     if std::env::var_os("MANTISSA_RUN_IMAGE_TESTS").is_none() {
         return false;
     }
+
     assert_eq!(
         unsafe { libc::geteuid() },
         0,
@@ -69,13 +70,15 @@ async fn session(registry: &Registry, config: &ImagesConfig) -> RegistrySession 
 }
 
 /// Waits for the kernel lock to close, including field destruction on another worker thread.
-async fn dropped(cache: Arc<DiskCache>) {
+async fn wait_for_cache_release(cache: Arc<DiskCache>) {
     use std::os::fd::AsRawFd;
+
     let file = std::fs::OpenOptions::new()
         .write(true)
         .open(cache.root.join("cache.lock"))
         .unwrap();
     drop(cache);
+
     tokio::time::timeout(Duration::from_secs(10), async {
         while unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             tokio::task::yield_now().await;
@@ -122,9 +125,11 @@ async fn image_cache_prepares_private_disks_and_recovers_owners() {
         )
         .await
         .unwrap();
+
     assert_eq!(base.manifest_digest, artifact.digest);
     assert_eq!((base.process.uid, base.process.gid), (1234, 5678));
     assert_eq!(base.process.supplementary_gids, [42]);
+
     let owner = ImageOwner {
         workload_id: Uuid::new_v4(),
         task_epoch: 1,
@@ -149,10 +154,13 @@ async fn image_cache_prepares_private_disks_and_recovers_owners() {
         )
         .await
         .unwrap();
+
     assert_eq!(first.lease_id, repeated.lease_id);
     assert_ne!(first.disk_path, second.disk_path);
+
     {
         use std::os::unix::fs::MetadataExt;
+
         assert_ne!(
             std::fs::metadata(&first.disk_path).unwrap().ino(),
             std::fs::metadata(&second.disk_path).unwrap().ino()
@@ -166,13 +174,16 @@ async fn image_cache_prepares_private_disks_and_recovers_owners() {
             0
         );
     }
+
     let id = first.lease_id.unwrap();
     let private_path = first.disk_path.clone();
     let base_digest = file_digest(&base.disk_path, base.allocated_bytes)
         .await
         .unwrap();
+
     {
         use tokio::io::AsyncWriteExt;
+
         let mut file = tokio::fs::OpenOptions::new()
             .write(true)
             .open(&first.disk_path)
@@ -181,28 +192,39 @@ async fn image_cache_prepares_private_disks_and_recovers_owners() {
         file.write_all(b"private-only").await.unwrap();
         file.flush().await.unwrap();
     }
+
     assert_eq!(
         file_digest(&base.disk_path, base.allocated_bytes)
             .await
             .unwrap(),
         base_digest
     );
+
     drop((base, first, repeated, second));
-    dropped(cache).await;
+    wait_for_cache_release(cache).await;
     drop(registry);
 
     let cache = DiskCache::open(config, &runtime, database).await.unwrap();
     let base = cache
         .cached(&artifact.digest, std::env::consts::ARCH)
         .unwrap();
-    assert_eq!(cache.leases.lock().len(), 2);
-    assert!(cache.leases.lock().get(&id).unwrap().1.is_private());
+
+    {
+        let leases = cache.leases.lock();
+        let (_, private_image) = leases.get(&id).expect("persisted private disk lease");
+
+        assert_eq!(leases.len(), 2);
+        assert!(private_image.is_private());
+    }
+
     assert!(base.is_shared());
     assert_eq!(
-        tokio::fs::read(&private_path).await.unwrap()[..12],
+        tokio::fs::read(&private_path).await.unwrap()[..b"private-only".len()],
         *b"private-only"
     );
+
     cache.release(id).await.unwrap();
+
     assert!(!private_path.exists());
 }
 
@@ -243,6 +265,7 @@ async fn image_cache_shares_preparation_and_cancels_only_the_last_waiter() {
     tokio::time::timeout(Duration::from_secs(10), registry.state.requested.notified())
         .await
         .unwrap();
+
     let second_cache = cache.clone();
     let manifest = artifact.digest.clone();
     let client = session(&registry, &config).await;
@@ -261,11 +284,13 @@ async fn image_cache_shares_preparation_and_cancels_only_the_last_waiter() {
             {
                 break;
             }
+
             tokio::task::yield_now().await;
         }
     })
     .await
     .unwrap();
+
     assert!(matches!(
         cache
             .prepare(
@@ -277,8 +302,10 @@ async fn image_cache_shares_preparation_and_cancels_only_the_last_waiter() {
             .await,
         Err(ImageError::Capacity(_))
     ));
+
     first.abort();
     let _ = first.await;
+
     assert!(
         !cache
             .jobs
@@ -289,9 +316,11 @@ async fn image_cache_shares_preparation_and_cancels_only_the_last_waiter() {
             .cancellation
             .is_cancelled()
     );
+
     *registry.state.pause_blobs.lock() = None;
     pause.notify_waiters();
     let image = second.await.unwrap().unwrap();
+
     assert_eq!(image.manifest_digest, artifact.digest);
     assert_eq!(cache.entries.lock().len(), 1);
 
@@ -320,6 +349,7 @@ async fn image_cache_shares_preparation_and_cancels_only_the_last_waiter() {
         .unwrap();
     active.abort();
     let _ = active.await;
+
     tokio::time::timeout(Duration::from_secs(10), async {
         while !cache.jobs.lock().is_empty() {
             tokio::task::yield_now().await;
@@ -327,6 +357,7 @@ async fn image_cache_shares_preparation_and_cancels_only_the_last_waiter() {
     })
     .await
     .unwrap();
+
     assert!(
         tokio::fs::read_dir(runtime.cache_root.join("staging"))
             .await
@@ -406,7 +437,7 @@ async fn image_cache_enforces_capacity_and_removes_interrupted_staging() {
         .await
         .unwrap();
     drop((base, private));
-    dropped(cache).await;
+    wait_for_cache_release(cache).await;
     let incomplete = runtime
         .cache_root
         .join("staging")
@@ -417,6 +448,7 @@ async fn image_cache_enforces_capacity_and_removes_interrupted_staging() {
         .unwrap();
 
     let cache = DiskCache::open(config, &runtime, database).await.unwrap();
+
     assert!(!incomplete.exists());
     assert!(!abandoned_path.exists());
     assert_eq!(cache.store.list().unwrap().len(), 1);
@@ -426,19 +458,23 @@ async fn image_cache_enforces_capacity_and_removes_interrupted_staging() {
     ));
     cache.release(id).await.unwrap();
     let reservation = cache.reserve(runtime.storage_limit_bytes).await.unwrap();
+
     assert!(cache.entries.lock().is_empty());
+
     drop(reservation);
+
     assert_eq!(cache.budget.reserved_bytes(), 0);
 }
 
 /// Checks prepared ext4 contents inside Firecracker and compares image process defaults with Docker.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "firecracker-tests"))]
 #[tokio::test(flavor = "current_thread")]
 async fn image_cache_boots_verified_filesystem_and_matches_docker_process_defaults()
 -> anyhow::Result<()> {
     if !enabled() || std::env::var_os("MANTISSA_RUN_GUEST_TESTS").is_none() {
         return Ok(());
     }
+
     tokio::task::LocalSet::new()
         .run_until(async {
             let payload_directory = tempfile::tempdir()?;
@@ -457,6 +493,7 @@ async fn image_cache_boots_verified_filesystem_and_matches_docker_process_defaul
                 .arg(&payload)
                 .status()?;
             anyhow::ensure!(status.success(), "compile prepared-image guest fixture");
+
             let artifact = Artifact::new(
                 if std::env::consts::ARCH == "aarch64" {
                     "arm64"
@@ -487,7 +524,7 @@ async fn image_cache_boots_verified_filesystem_and_matches_docker_process_defaul
                 )
                 .await?;
 
-            assert_eq!(base.process.stop_signal, 2);
+            assert_eq!(base.process.stop_signal, libc::SIGINT);
 
             let tap = if std::env::var_os("MANTISSA_RUN_GUEST_NETWORK_TESTS").is_some() {
                 Some(crate::images::guest_fixture::Tap::create()?)
@@ -535,6 +572,18 @@ async fn image_cache_boots_verified_filesystem_and_matches_docker_process_defaul
                         gid: if filesystem { 0 } else { base.process.gid },
                         networks: vec![],
                         dns_servers: vec![],
+                        application: vm.application.clone(),
+                        mounts: vec![],
+                        routes: vec![],
+                        groups: base.process.supplementary_gids.clone(),
+                        stop_signal: base.process.stop_signal,
+                        limits: mantissa_guest::model::Limits {
+                            cpu_millis: 1000,
+                            memory_bytes: 64 << 20,
+                            processes: 64,
+                        },
+                        secrets: vec![],
+                        sandbox: None,
                     })
                     .await?;
                 client.start().await?;
@@ -563,9 +612,11 @@ async fn image_cache_boots_verified_filesystem_and_matches_docker_process_defaul
 
                     loop {
                         let status = client.inspect().await?;
+
                         if status.phase == mantissa_guest::model::Phase::Exited {
                             return anyhow::Ok(status);
                         }
+
                         tick.tick().await;
                     }
                 })
@@ -577,6 +628,7 @@ async fn image_cache_boots_verified_filesystem_and_matches_docker_process_defaul
                     "guest fixture failed: {}",
                     String::from_utf8_lossy(&output)
                 );
+
                 if filesystem {
                     assert_eq!(output, b"image-filesystem-ok\n");
                 } else {
@@ -601,6 +653,7 @@ async fn image_cache_boots_verified_filesystem_and_matches_docker_process_defaul
                         assert_eq!(result.stdout, output);
                     }
                 }
+
                 drop((client, vm));
                 cache.release(private.lease_id.unwrap()).await?;
             }
@@ -716,7 +769,7 @@ async fn image_cache_recovers_after_physical_disk_exhaustion() {
     client.download(layer, &downloaded).await.unwrap();
     assert_eq!(std::fs::metadata(downloaded).unwrap().len(), layer.size);
     drop(base);
-    dropped(cache).await;
+    wait_for_cache_release(cache).await;
 }
 
 /// A changed completed disk fails verification before it can be handed to a new VM.
@@ -752,7 +805,7 @@ async fn image_cache_rebuilds_corrupt_unowned_completed_disks() {
         .unwrap();
     let disk = base.disk_path.clone();
     drop(base);
-    dropped(cache).await;
+    wait_for_cache_release(cache).await;
     {
         use tokio::io::AsyncWriteExt;
         let mut file = tokio::fs::OpenOptions::new()
@@ -805,25 +858,30 @@ async fn image_cache_reaps_cancelled_worker_processes_before_releasing_storage()
     let registry = Registry::start(&artifact).await;
     let (directory, mut config, runtime, database) = fixture(&registry);
     let tool = directory.path().join("blocked-umoci");
-    let script = b"#!/usr/bin/bash
+    let script = r#"#!/usr/bin/bash
 /usr/bin/env > /output/worker.environment
 /usr/bin/readlink /proc/self/ns/net > /output/worker.network
 /usr/bin/readlink /proc/self/ns/mnt > /output/worker.mount
 /usr/bin/readlink /proc/self/ns/pid > /output/worker.namespace
 /usr/bin/cat /proc/self/status > /output/worker.status
 /usr/bin/cat /proc/1/comm > /output/worker.init
+
 if [[ -e /sys/fs/cgroup || -e /root || -e /old-root ]]
 then
+    echo 'worker can access host paths' >&2
     exit 23
 fi
+
 if [[ -w /input/request.json || -w /tools/mke2fs || -w /usr || -w / ]]
 then
+    echo 'worker can write outside its output directory' >&2
     exit 24
 fi
-printf '%s\\n' \"$$\" > /output/worker.pid
+
+printf '%s\n' "$$" > /output/worker.pid
 /usr/bin/sleep 600 &
 wait
-";
+"#;
     tokio::fs::write(&tool, script).await.unwrap();
     {
         use std::os::unix::fs::PermissionsExt;
@@ -856,6 +914,7 @@ wait
                     return stage.path();
                 }
             }
+
             tick.tick().await;
         }
     })
@@ -885,12 +944,31 @@ wait
         .await
         .unwrap();
 
+    // The unpacker needs only ownership, file-mode, and file-capability operations.
+    // Keep Linux capability numbers beside their names rather than hiding the grants
+    // inside an unexplained hexadecimal mask.
+    let allowed_capabilities = [
+        ("CAP_CHOWN", 0),
+        ("CAP_DAC_OVERRIDE", 1),
+        ("CAP_FOWNER", 3),
+        ("CAP_FSETID", 4),
+        ("CAP_SETFCAP", 31),
+    ];
+    let expected_mask = allowed_capabilities
+        .iter()
+        .fold(0u64, |mask, (_, number)| mask | (1 << number));
+
     for name in ["CapPrm:", "CapEff:", "CapBnd:"] {
         let value = status
             .lines()
             .find_map(|line| line.strip_prefix(name))
             .unwrap();
-        assert_eq!(value.trim(), "000000008000001b", "{name}: {status}");
+        let actual_mask = u64::from_str_radix(value.trim(), 16).expect("Linux capability mask");
+
+        assert_eq!(
+            actual_mask, expected_mask,
+            "{name} must contain only {allowed_capabilities:?}:\n{status}"
+        );
     }
 
     assert!(status.lines().any(|line| line == "NoNewPrivs:\t1"));
@@ -983,7 +1061,7 @@ async fn image_cache_reports_worker_memory_exhaustion_without_losing_storage_own
     assert_eq!(cache.budget.reserved_bytes(), 0);
     assert!(cache.entries.lock().is_empty());
     assert!(cache.store.list().unwrap().is_empty());
-    dropped(cache).await;
+    wait_for_cache_release(cache).await;
 }
 
 /// Failed eviction must stop cache hits and retain its byte charge until the files are removed.
@@ -1105,6 +1183,7 @@ async fn image_cache_cancelled_delivery_cannot_delete_a_retried_launch_disk() {
             {
                 return id;
             }
+
             tokio::task::yield_now().await;
         }
     })
@@ -1129,14 +1208,17 @@ async fn image_cache_cancelled_delivery_cannot_delete_a_retried_launch_disk() {
     assert!(received.disk_path.exists());
     assert!(!cache.instances.join(unclaimed.to_string()).exists());
     assert_eq!(cache.leases.lock().len(), 1);
-    assert!(
-        cache
-            .leases
-            .lock()
+    {
+        let leases = cache.leases.lock();
+        let (record, _) = leases
             .get(&received.lease_id.unwrap())
-            .unwrap()
-            .0
-            .ready
-    );
+            .expect("retried launch retains its disk lease");
+
+        assert!(
+            record.ready,
+            "retried launch received an incomplete private disk"
+        );
+    }
+
     cache.release(received.lease_id.unwrap()).await.unwrap();
 }

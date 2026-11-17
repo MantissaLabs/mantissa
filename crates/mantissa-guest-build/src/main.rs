@@ -4,20 +4,54 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, ensure};
-use mantissa_guest_build::{Manifest, check_tool, kernel, release, sha256};
+use mantissa_guest::artifact::Programs;
+use mantissa_guest_build::{bundle, check_tool, kernel, release, sha256};
 
-/// Runs artifact preparation only when explicitly requested by development or CI.
+/// Runs explicit local guest builds and artifact operations outside ordinary host builds.
 fn main() -> Result<()> {
     let arguments = env::args().skip(1).collect::<Vec<_>>();
     match arguments.as_slice() {
         [command, directory] if command == "build" => build(Path::new(directory)),
         [command, directory] if command == "verify" => verify(Path::new(directory)),
+        [command, directory] if command == "bundle" => {
+            bundle::build(Path::new(directory), &kernel::image()?)
+        }
+        #[cfg(feature = "registry")]
+        [command, directory, reference, settings] if command == "publish" => {
+            registry_command(async {
+                let settings = mantissa_guest_build::registry::Settings::load(Path::new(settings))?;
+                let reference = mantissa_guest_build::registry::publish(
+                    Path::new(directory),
+                    reference,
+                    &settings,
+                )
+                .await?;
+                println!("{reference}");
+
+                Ok(())
+            })
+        }
+        #[cfg(feature = "registry")]
+        [command, reference, directory, settings] if command == "fetch" => {
+            registry_command(async {
+                let settings = mantissa_guest_build::registry::Settings::load(Path::new(settings))?;
+                mantissa_guest_build::registry::fetch(reference, Path::new(directory), &settings)
+                    .await
+            })
+        }
+        [command, output, arm64, amd64] if command == "index" => {
+            let descriptor =
+                bundle::index(Path::new(output), &[Path::new(arm64), Path::new(amd64)])?;
+            println!("{}", descriptor.digest);
+
+            Ok(())
+        }
         [command] if command == "kernel" => {
             println!("{}", kernel::image()?.display());
             Ok(())
         }
         _ => anyhow::bail!(
-            "usage: mantissa-guest-build build <directory> | verify <directory> | kernel"
+            "usage: mantissa-guest-build build <directory> | verify <directory> | bundle <directory> | index <output> <arm64> <amd64> | publish <layout> <reference> <settings> | fetch <reference> <directory> <settings> | kernel"
         ),
     }
 }
@@ -77,6 +111,7 @@ fn build(output: &Path) -> Result<()> {
             "--target-dir",
         ])
         .arg(cache.join("init"));
+
     for name in [
         "RUSTC",
         "RUSTC_WRAPPER",
@@ -97,6 +132,7 @@ fn build(output: &Path) -> Result<()> {
     if manifest_path.exists() {
         fs::remove_file(&manifest_path)?;
     }
+
     for name in ["mantissa-guest-init", "mantissa-sandbox-init"] {
         fs::copy(
             cache.join("init").join(&target).join("release").join(name),
@@ -105,7 +141,7 @@ fn build(output: &Path) -> Result<()> {
     }
 
     let identity = identity(output)?;
-    let manifest = Manifest {
+    let manifest = Programs {
         architecture: env::consts::ARCH.into(),
         protocol: identity[0].clone(),
         build: identity[1].clone(),
@@ -115,19 +151,22 @@ fn build(output: &Path) -> Result<()> {
     manifest.verify(output, env::consts::ARCH)?;
     fs::write(manifest_path, serde_json::to_vec_pretty(&manifest)?)?;
 
+    bundle::build(output, &kernel::image()?)?;
+
     verify(output)
 }
 
 /// Compares the trusted native build's reported identity with its packaged manifest.
 /// Downloaded artifacts must be authenticated separately before executing this command.
 fn verify(directory: &Path) -> Result<()> {
-    let manifest = Manifest::load(directory)?;
+    let manifest = Programs::load(directory)?;
     manifest.verify(directory, env::consts::ARCH)?;
     let identity = identity(directory)?;
     ensure!(
         identity[0] == manifest.protocol && identity[1] == manifest.build,
         "guest executable identity mismatch"
     );
+    bundle::verify(directory)?;
 
     Ok(())
 }
@@ -164,4 +203,17 @@ fn run(command: &mut Command) -> Result<()> {
     );
 
     Ok(())
+}
+
+/// Runs explicit registry work with a bounded deadline, independently of ordinary host
+/// builds.
+#[cfg(feature = "registry")]
+fn registry_command(operation: impl std::future::Future<Output = Result<()>>) -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+
+    runtime.block_on(async {
+        tokio::time::timeout(std::time::Duration::from_secs(300), operation).await?
+    })
 }

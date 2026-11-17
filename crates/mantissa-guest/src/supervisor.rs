@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::os::fd::OwnedFd;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -130,13 +130,17 @@ impl Supervisor {
         let _guard = self.0.lifecycle.lock().await;
 
         {
-            let mut state = self.0.state.borrow_mut();
+            let state = self.0.state.borrow();
             if let Some(existing) = &state.configuration {
                 ensure!(
                     existing == &configuration,
                     "guest already has a different configuration"
                 );
                 if state.status.phase != Phase::AwaitingConfiguration {
+                    if self.0.guest {
+                        linux::verify(&configuration)?;
+                    }
+
                     return Ok(());
                 }
             } else {
@@ -144,9 +148,14 @@ impl Supervisor {
                     state.status.phase != Phase::Exited,
                     "guest has already stopped"
                 );
-                state.configuration = Some(configuration.clone());
             }
         }
+
+        if self.0.guest {
+            linux::preflight(&configuration).await?;
+        }
+
+        self.0.state.borrow_mut().configuration = Some(configuration.clone());
 
         if self.0.guest {
             linux::configure(&configuration).await?;
@@ -189,6 +198,7 @@ impl Supervisor {
             let logs = self.0.logs.clone();
             tokio::task::spawn_local(async move {
                 let mut bytes = vec![0; CHUNK];
+
                 while let Ok(count) = pipe.read(&mut bytes).await {
                     if count == 0 {
                         break;
@@ -231,7 +241,16 @@ impl Supervisor {
                     .exited
                     .subscribe();
 
-                supervisor.0.signal_workload(libc::SIGTERM);
+                let stop_signal = supervisor
+                    .0
+                    .state
+                    .borrow()
+                    .configuration
+                    .as_ref()
+                    .context("running workload is missing its configuration")?
+                    .stop_signal;
+
+                supervisor.0.signal_workload(stop_signal);
                 if tokio::time::timeout(grace, wait_exit(&mut exited))
                     .await
                     .is_err()
@@ -337,14 +356,15 @@ impl Core {
         configuration: &Configuration,
         workload: bool,
     ) -> Result<Process> {
-        let mut child = Command::new(&command[0]);
+        let mut child = linux::command(command, configuration, self.guest)?;
         child
-            .args(&command[1..])
-            .env_clear()
-            .envs(configuration.environment.iter().cloned())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+
+        if self.guest && workload {
+            crate::cgroup::prepare_main(&mut child)?;
+        }
 
         let group = if self.guest && !workload {
             let mut state = self.state.borrow_mut();
@@ -552,6 +572,7 @@ impl Capture {
 
         let task = tokio::task::spawn_local(async move {
             let mut bytes = vec![0; CHUNK];
+
             loop {
                 let count = match pipe.read(&mut bytes).await {
                     Ok(0) => break,

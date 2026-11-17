@@ -49,7 +49,7 @@ fn execution(registry: &Registry) -> ExecutionSpec<uuid::Uuid> {
     serde_json::from_value(json!({
         "image": registry.image(),
         "cpu_millis": 100,
-        "memory_bytes": 67108864,
+        "memory_bytes": 64 * 1024 * 1024,
     }))
     .unwrap()
 }
@@ -76,6 +76,7 @@ async fn image_admission_reauthorizes_and_tracks_changed_tags() {
         .await
         .unwrap();
     let accepted = request.resolved_execution.clone().unwrap();
+
     assert_eq!(accepted.image_digest, first.digest);
     assert_eq!(accepted.image_platforms[0].architecture, "aarch64");
 
@@ -86,10 +87,12 @@ async fn image_admission_reauthorizes_and_tracks_changed_tags() {
         true,
     );
     registry.publish(&second);
+
     service
         .resolve_new(&mut request, ExecutionPlatform::Oci, None)
         .await
         .unwrap();
+
     assert_eq!(
         request.resolved_execution.as_ref().unwrap().image_digest,
         second.digest
@@ -125,9 +128,9 @@ async fn image_admission_reauthorizes_and_tracks_changed_tags() {
 /// Multi-architecture selection records each covered Linux manifest with normalized host names.
 #[tokio::test]
 async fn image_indexes_cover_supported_linux_platforms() {
-    let arm = Artifact::new("arm64", vec![], json!({}), false);
-    let x86 = Artifact::new("amd64", vec![], json!({}), false);
-    let index = Artifact::index(&[("arm64", &arm), ("amd64", &x86)]);
+    let arm64 = Artifact::new("arm64", vec![], json!({}), false);
+    let amd64 = Artifact::new("amd64", vec![], json!({}), false);
+    let index = Artifact::index(&[("arm64", &arm64), ("amd64", &amd64)]);
     let registry = Registry::start(&index).await;
 
     let (digest, images, _) = session(&registry, configuration(&registry), None)
@@ -144,11 +147,21 @@ async fn image_indexes_cover_supported_linux_platforms() {
             .collect::<Vec<_>>(),
         ["aarch64", "x86_64"]
     );
-    assert_eq!(images[0].digest, arm.digest);
-    assert_eq!(images[1].digest, x86.digest);
+    let arm64_manifest = images
+        .iter()
+        .find(|image| image.architecture == "aarch64")
+        .unwrap();
+    let amd64_manifest = images
+        .iter()
+        .find(|image| image.architecture == "x86_64")
+        .unwrap();
 
-    let wrong = Artifact::index(&[("amd64", &arm)]);
+    assert_eq!(arm64_manifest.digest, arm64.digest);
+    assert_eq!(amd64_manifest.digest, amd64.digest);
+
+    let wrong = Artifact::index(&[("amd64", &arm64)]);
     registry.publish(&wrong);
+
     assert!(matches!(
         session(&registry, configuration(&registry), None)
             .await
@@ -165,20 +178,21 @@ async fn image_resolution_rejects_corruption_and_oversized_manifests() {
     let registry = Registry::start(&artifact).await;
     let mut limited = configuration(&registry);
     limited.max_manifest_bytes = 32;
+
     assert!(matches!(
         session(&registry, limited, None).await.resolve().await,
         Err(ImageError::Limit(_))
     ));
 
     let config_digest = artifact.blobs.keys().next().unwrap();
-    registry
-        .state
-        .content
-        .lock()
-        .get_mut(&format!("/v2/application/blobs/{config_digest}"))
-        .unwrap()
-        .1
-        .push(b' ');
+    {
+        let mut content = registry.state.content.lock();
+        let (_, configuration_bytes) = content
+            .get_mut(&format!("/v2/application/blobs/{config_digest}"))
+            .unwrap();
+        configuration_bytes.push(b' ');
+    }
+
     assert!(
         session(&registry, configuration(&registry), None)
             .await
@@ -219,7 +233,9 @@ async fn image_service_keeps_accepted_offline_access_separate_from_new_authoriza
             "amd64"
         },
         vec![simple_layer(&[("file", b"data")])],
-        json!({"Cmd": ["/file"]}),
+        json!({
+            "Cmd": ["/file"],
+        }),
         false,
     );
     let registry = Registry::start(&artifact).await;

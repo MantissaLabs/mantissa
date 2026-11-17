@@ -45,6 +45,9 @@ capnpc = "0.27.0"
 # Shared synchronization primitive used by runtime and support crates.
 parking_lot = "0.12"
 
+# Share the pinned OCI client revision between node delivery and explicit boot publication.
+oci-client = { git = "https://github.com/oras-project/rust-oci-client", rev = "014c445fdf9dee55680bb19de5d04eae5e4c127a", default-features = false }
+
 # Consensus stays typed in memory. Serde remains disabled because Mantissa
 # encodes structured Raft wire and durable records with Cap'n Proto.
 openraft = { version = "=0.9.25", default-features = false, features = [
@@ -75,6 +78,7 @@ mantissa-health = { path = "crates/mantissa-health" }
 mantissa-raft = { path = "crates/mantissa-raft" }
 mantissa-volume = { path = "crates/mantissa-volume" }
 mantissa-guest = { path = "crates/mantissa-guest" }
+mantissa-guest-build = { path = "crates/mantissa-guest-build", optional = true }
 mantissa-sandbox-policy = { path = "crates/mantissa-sandbox-policy" }
 
 # Error handling, async runtime, and shared state
@@ -128,7 +132,7 @@ ed25519-dalek = { version = "2", default-features = false, features = [
 bollard = "0.20.2"
 
 # This revision exposes transport control so manifest limits apply before buffering.
-oci-client = { git = "https://github.com/oras-project/rust-oci-client", rev = "014c445fdf9dee55680bb19de5d04eae5e4c127a", default-features = false }
+oci-client = { workspace = true }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream"] }
 http = "1"
 http-body = "1"
@@ -179,7 +183,6 @@ tracing-subscriber = { version = "0.3.18", features = [
 log = "0.4"
 
 [dev-dependencies]
-mantissa-guest-build = { path = "crates/mantissa-guest-build" }
 # Test harness support
 anyhow = "1"
 tempfile = "3"
@@ -219,3 +222,8 @@ cargo_metadata = "0.23"
 [features]
 default = []
 testkit = []
+firecracker-tests = ["dep:mantissa-guest-build", "mantissa-guest-build/registry"]
+
+[[test]]
+name = "guest"
+required-features = ["firecracker-tests"]

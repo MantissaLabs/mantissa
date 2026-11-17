@@ -131,6 +131,7 @@ async fn resolve_allows_missing_and_empty_configuration() {
     );
 
     write_config(&path, json!({ "auths": { DOCKER_HUB_ADDRESS: {} } })).await;
+
     assert!(
         resolve(Some(&path), "busybox:1.36")
             .await
@@ -144,6 +145,7 @@ async fn resolve_allows_missing_and_empty_configuration() {
 async fn resolve_reloads_rotated_credentials() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("config.json");
+
     for password in ["first-password", "rotated-password"] {
         write_config(
             &path,
@@ -171,6 +173,7 @@ async fn resolve_reloads_rotated_credentials() {
 async fn resolve_rejects_malformed_credentials_without_disclosing_them() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("config.json");
+
     for config in [
         json!({
             "auths": {
@@ -282,7 +285,10 @@ printf '%s' '{"Username":"reader","Secret":"helper-password"}'"#,
 #[tokio::test]
 async fn helper_protocol_preserves_identity_tokens() {
     let command = helper_command(
-        r#"cat >/dev/null; printf '%s' '{"Username":"<token>","Secret":"identity-token"}'"#,
+        r#"
+cat >/dev/null
+printf '%s' '{"Username":"<token>","Secret":"identity-token"}'
+"#,
     );
 
     let credentials = credentials_from_helper(command, DOCKER_HUB_ADDRESS, HELPER_TIMEOUT)
@@ -303,7 +309,11 @@ async fn helper_protocol_preserves_identity_tokens() {
 #[tokio::test]
 async fn helper_not_found_allows_anonymous_pull() {
     let command = helper_command(
-        "cat >/dev/null; printf '%s' 'credentials not found in native keychain'; exit 1",
+        r#"
+cat >/dev/null
+printf '%s' 'credentials not found in native keychain'
+exit 1
+"#,
     );
 
     let credentials = credentials_from_helper(command, DOCKER_HUB_ADDRESS, HELPER_TIMEOUT)
@@ -318,7 +328,12 @@ async fn helper_not_found_allows_anonymous_pull() {
 #[tokio::test]
 async fn helper_failures_do_not_disclose_output() {
     let command = helper_command(
-        "cat >/dev/null; printf '%s' 'SENSITIVE-TOKEN'; printf '%s' 'SENSITIVE-TOKEN' >&2; exit 1",
+        r#"
+cat >/dev/null
+printf '%s' 'SENSITIVE-TOKEN'
+printf '%s' 'SENSITIVE-TOKEN' >&2
+exit 1
+"#,
     );
 
     let error = credentials_from_helper(command, DOCKER_HUB_ADDRESS, HELPER_TIMEOUT)
@@ -333,7 +348,7 @@ async fn helper_failures_do_not_disclose_output() {
 #[cfg(unix)]
 #[tokio::test]
 async fn helper_timeout_stops_waiting_for_credentials() {
-    let command = helper_command("cat >/dev/null; exec sleep 60");
+    let command = helper_command("cat >/dev/null\nexec sleep 60");
 
     let error = credentials_from_helper(command, DOCKER_HUB_ADDRESS, Duration::from_millis(100))
         .await
@@ -346,7 +361,11 @@ async fn helper_timeout_stops_waiting_for_credentials() {
 #[cfg(unix)]
 #[tokio::test]
 async fn helper_rejects_oversized_output() {
-    let command = helper_command("cat >/dev/null; head -c 65537 /dev/zero");
+    let maximum_helper_output_bytes = 64 * 1024;
+    let oversized_output_bytes = maximum_helper_output_bytes + 1;
+    let command = helper_command(&format!(
+        "cat >/dev/null\nhead -c {oversized_output_bytes} /dev/zero"
+    ));
 
     let error = credentials_from_helper(command, DOCKER_HUB_ADDRESS, HELPER_TIMEOUT)
         .await

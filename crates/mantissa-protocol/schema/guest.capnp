@@ -67,6 +67,129 @@ struct Network {
   # Interface MTU in bytes, shared by all addresses on the same MAC.
 }
 
+# Routes are attached to the host-assigned MAC rather than a Linux interface name.
+struct Route {
+  mac @0 :Data;
+  # Interface used for this destination and gateway.
+
+  destination @1 :Text;
+  # Numeric network address. A zero prefix selects the default route.
+
+  prefix @2 :UInt8;
+  # Prefix length for the destination address family.
+
+  gateway @3 :Text;
+  # Numeric next-hop address, or empty for a directly reachable destination.
+}
+
+# Supported filesystems are mounted without formatting guest storage.
+enum Filesystem {
+  ext4 @0;
+  # Application disks and persistent ext4 filesystems.
+
+  xfs @1;
+  # Persistent XFS filesystems supplied by the volume layer.
+}
+
+# Disk order may change without changing the intended application filesystem.
+struct ApplicationDisk {
+  driveId @0 :Text;
+  # Reserved Firecracker API name for the application disk.
+
+  filesystemUuid @1 :Text;
+  # UUID that must match the ext4 superblock before mounting the application root.
+
+  serial @2 :Text;
+  # Virtio serial derived from the host backing file metadata before launch.
+}
+
+# A persistent block attachment is identified independently of guest device names.
+struct BlockMount {
+  driveId @0 :Text;
+  # Logical Firecracker API name assigned to this attachment.
+
+  filesystem @1 :Filesystem;
+  # Filesystem already present on the attached device.
+
+  filesystemUuid @2 :Text;
+  # Expected filesystem UUID checked before a mount or configuration retry.
+
+  target @3 :Text;
+  # Absolute mount destination inside the application root.
+
+  readOnly @4 :Bool;
+  # Prevents guest writes when the volume layer granted only read access.
+
+  serial @5 :Text;
+  # Guest-visible serial, independent of the Firecracker API drive name.
+}
+
+# Limits apply to the main process and every later exec command together.
+struct Limits {
+  cpuMillis @0 :UInt64;
+  # CPU quota expressed in milliunits of one CPU.
+
+  memoryBytes @1 :UInt64;
+  # Hard application memory limit with guest swap disabled.
+
+  processes @2 :UInt32;
+  # Maximum number of application processes and threads.
+}
+
+# Plaintext is bounded in transit and never written to the application disk.
+struct SecretFile {
+  target @0 :Text;
+  # Absolute file destination inside the application root.
+
+  bytes @1 :Data;
+  # Sensitive contents projected from guest tmpfs.
+
+  mode @2 :UInt32;
+  # File permissions without special mode bits.
+
+  uid @3 :UInt32;
+  # Numeric file owner.
+
+  gid @4 :UInt32;
+  # Numeric file group.
+}
+
+# Filesystem grants retain the same access meaning as the host's resolved policy.
+enum SandboxAccess {
+  read @0;
+  # Permit reading the selected file or directory tree.
+
+  write @1;
+  # Permit modifying the selected file or directory tree.
+
+  readWrite @2;
+  # Permit reading and modifying the selected file or directory tree.
+}
+
+# A file grant must not accidentally expose the siblings of that file.
+struct SandboxPath {
+  path @0 :Text;
+  # Absolute path inside the application root.
+
+  file @1 :Bool;
+  # Selects one file instead of a directory tree.
+
+  access @2 :SandboxAccess;
+  # Requested filesystem operations for this path.
+}
+
+# The supervisor retains typed grants for the main process and every later exec.
+struct SandboxPolicy {
+  workingDirectory @0 :Text;
+  # Configured process directory, or empty when the policy does not override it.
+
+  paths @1 :List(SandboxPath);
+  # Explicit file and directory grants applied by the trusted sandbox helper.
+
+  blockNetwork @2 :Bool;
+  # Requires kernel enforcement of blocked application network access.
+}
+
 # Workload settings applied before the supervisor accepts a start request.
 struct Configuration {
   command @0 :List(Text);
@@ -82,13 +205,37 @@ struct Configuration {
   # Numeric user ID applied after entering the workload root.
 
   gid @4 :UInt32;
-  # Numeric primary group ID. Supplementary groups are cleared before execution.
+  # Numeric primary group ID applied before execution.
 
   networks @5 :List(Network);
   # Guest link addresses and MTUs that must be configured before workload start.
 
   dnsServers @6 :List(Text);
   # Numeric resolver addresses written to the workload's resolv.conf.
+
+  application @7 :ApplicationDisk;
+  # Verified disk identity used for the application's root filesystem.
+
+  mounts @8 :List(BlockMount);
+  # Persistent block filesystems attached before secrets and processes are prepared.
+
+  routes @9 :List(Route);
+  # Routes installed after interface addresses and MTUs.
+
+  groups @10 :List(UInt32);
+  # Supplementary numeric groups inherited by all application commands.
+
+  stopSignal @11 :Int32;
+  # Application stop signal before the host-supplied grace period expires.
+
+  limits @12 :Limits;
+  # Shared application cgroup limits that do not include the supervisor.
+
+  secrets @13 :List(SecretFile);
+  # Sensitive files mounted read-only from guest memory.
+
+  sandboxPolicy @14 :SandboxPolicy;
+  # Present only when additional application sandbox enforcement was requested.
 }
 
 # Workload lifecycle retained independently of the host control connection.

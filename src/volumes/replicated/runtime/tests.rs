@@ -262,44 +262,65 @@ fn mounted_writer_stays_available_during_replacement_fence_handoff() {
             expected_writer: Some(writer),
         }),
     );
+    let driver_io_paused = true;
 
-    assert!(mounted_writer_is_authorized(
-        &adopted,
-        writer.node_id,
-        writer.session_id,
-        saved_fence,
-        true,
-    ));
-    assert!(!mounted_writer_is_authorized(
-        &adopted,
-        writer.node_id,
-        writer.session_id,
-        saved_fence,
-        false,
-    ));
+    assert!(
+        mounted_writer_is_authorized(
+            &adopted,
+            writer.node_id,
+            writer.session_id,
+            saved_fence,
+            driver_io_paused,
+        ),
+        "paused driver may retain its older fence while the replacement catches up"
+    );
+    assert!(
+        !mounted_writer_is_authorized(
+            &adopted,
+            writer.node_id,
+            writer.session_id,
+            saved_fence,
+            !driver_io_paused,
+        ),
+        "driver must not serve I/O with an older fence"
+    );
 
     let adopted_fence = adopted.data().expect("adopted data").fence;
-    assert!(mounted_writer_is_authorized(
-        &adopted,
-        writer.node_id,
-        writer.session_id,
-        adopted_fence,
-        false,
-    ));
-    assert!(!mounted_writer_is_authorized(
-        &adopted,
-        writer.node_id,
-        writer.session_id,
-        FenceEpoch::new(adopted_fence.get() + 1).expect("future fence"),
-        true,
-    ));
-    assert!(!mounted_writer_is_authorized(
-        &adopted,
-        writer.node_id,
-        DriverSessionId::new(Uuid::from_u128(21)).expect("another writer session"),
-        saved_fence,
-        true,
-    ));
+
+    assert!(
+        mounted_writer_is_authorized(
+            &adopted,
+            writer.node_id,
+            writer.session_id,
+            adopted_fence,
+            !driver_io_paused,
+        ),
+        "driver may serve I/O after installing the adopted fence"
+    );
+
+    let future_fence = FenceEpoch::new(adopted_fence.get() + 1).expect("future fence");
+    let other_session = DriverSessionId::new(Uuid::from_u128(21)).expect("another writer session");
+
+    assert!(
+        !mounted_writer_is_authorized(
+            &adopted,
+            writer.node_id,
+            writer.session_id,
+            future_fence,
+            driver_io_paused,
+        ),
+        "paused driver cannot claim a fence newer than the committed fence"
+    );
+    assert!(
+        !mounted_writer_is_authorized(
+            &adopted,
+            writer.node_id,
+            other_session,
+            saved_fence,
+            driver_io_paused,
+        ),
+        "paused driver cannot retain another writer's session"
+    );
 
     let revoked = apply(
         &adopted,
@@ -312,13 +333,16 @@ fn mounted_writer_stays_available_during_replacement_fence_handoff() {
         }),
     );
 
-    assert!(!mounted_writer_is_authorized(
-        &revoked,
-        writer.node_id,
-        writer.session_id,
-        adopted_fence,
-        true,
-    ));
+    assert!(
+        !mounted_writer_is_authorized(
+            &revoked,
+            writer.node_id,
+            writer.session_id,
+            adopted_fence,
+            driver_io_paused,
+        ),
+        "revoked writer must lose access even while its driver is paused"
+    );
 }
 
 /// Local ownership and transport failures do not invent recovery grant.

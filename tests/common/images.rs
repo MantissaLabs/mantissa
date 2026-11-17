@@ -219,15 +219,16 @@ pub fn filesystem_layers(payload: &[u8]) -> Vec<Vec<u8>> {
     base.append_pax_extensions([("SCHILY.xattr.user.fixture", &b"preserved"[..])])
         .unwrap();
     append(&mut base, "attribute", b"attribute", 0o644, 0, 0, None);
-    let capabilities: [u8; 20] = [1, 0, 0, 2, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let capabilities = net_bind_service_capability();
     base.append_pax_extensions([("SCHILY.xattr.security.capability", &capabilities[..])])
         .unwrap();
     append(&mut base, "capability", b"capability", 0o755, 0, 0, None);
 
+    let sparse_tail_offset = 16 * 1024 * 1024;
     let mut sparse = tempfile::NamedTempFile::new().unwrap();
     sparse
         .as_file_mut()
-        .seek(SeekFrom::Start(16 * 1024 * 1024))
+        .seek(SeekFrom::Start(sparse_tail_offset))
         .unwrap();
     sparse.as_file_mut().write_all(b"tail").unwrap();
     sparse.as_file_mut().seek(SeekFrom::Start(0)).unwrap();
@@ -242,6 +243,27 @@ pub fn filesystem_layers(payload: &[u8]) -> Vec<Vec<u8>> {
     append(&mut upper, "opaque/new", b"retained", 0o644, 0, 0, None);
 
     vec![base, upper.into_inner().unwrap()]
+}
+
+/// Encodes an effective CAP_NET_BIND_SERVICE grant in Linux's file capability format.
+/// Revision 2 stores flags followed by the permitted and inheritable masks, first
+/// for capabilities 0 through 31 and then for capabilities 32 through 63.
+fn net_bind_service_capability() -> Vec<u8> {
+    const REVISION_2: u32 = 2 << 24;
+    const EFFECTIVE: u32 = 1;
+    const CAP_NET_BIND_SERVICE: u32 = 10;
+
+    let permitted = [1u32 << CAP_NET_BIND_SERVICE, 0];
+    let inheritable = [0u32, 0];
+    let words = [
+        REVISION_2 | EFFECTIVE,
+        permitted[0],
+        inheritable[0],
+        permitted[1],
+        inheritable[1],
+    ];
+
+    words.into_iter().flat_map(u32::to_le_bytes).collect()
 }
 
 /// Keeps tar metadata explicit so host ownership and permissions cannot affect the fixture.

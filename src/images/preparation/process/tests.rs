@@ -20,7 +20,7 @@ fn docker_null_process_defaults_are_supported() {
 
     assert_eq!((process.uid, process.gid), (0, 0));
     assert_eq!(process.working_directory, "/");
-    assert_eq!(process.stop_signal, 15);
+    assert_eq!(process.stop_signal, libc::SIGTERM);
     assert!(process.arguments(&[]).is_err());
 }
 
@@ -78,30 +78,55 @@ fn users_groups_and_image_root_symlinks_are_resolved() {
     assert_eq!((process.uid, process.gid), (1234, 5678));
     assert_eq!(process.supplementary_gids, [42]);
     assert_eq!(process.working_directory, "/work");
-    assert_eq!(process.stop_signal, 2);
+    assert_eq!(process.stop_signal, libc::SIGINT);
 
     config.user = "1234".into();
     let process = config.resolve(root.path()).unwrap();
+
     assert_eq!((process.uid, process.gid), (1234, 5678));
     assert_eq!(process.supplementary_gids, [42]);
 
     config.user = "1234:other".into();
     let process = config.resolve(root.path()).unwrap();
+
     assert_eq!((process.uid, process.gid), (1234, 99));
     assert!(process.supplementary_gids.is_empty());
 
     config.user = "9999".into();
     let process = config.resolve(root.path()).unwrap();
+
     assert_eq!((process.uid, process.gid), (9999, 0));
 
     config.user = "missing".into();
-    assert!(config.resolve(root.path()).is_err());
-    config.user = "1234:missing".into();
-    assert!(config.resolve(root.path()).is_err());
 
-    for user in ["4294967295", "4294967296", "1234:4294967295"] {
-        config.user = user.into();
-        assert!(config.resolve(root.path()).is_err());
+    assert!(
+        config.resolve(root.path()).is_err(),
+        "missing image user must be rejected"
+    );
+
+    config.user = "1234:missing".into();
+
+    assert!(
+        config.resolve(root.path()).is_err(),
+        "missing image group must be rejected"
+    );
+
+    let reserved_linux_id = u32::MAX;
+    let oversized_linux_id = u64::from(u32::MAX) + 1;
+    let invalid_users = [
+        reserved_linux_id.to_string(),
+        oversized_linux_id.to_string(),
+        format!("1234:{reserved_linux_id}"),
+    ];
+
+    for user in invalid_users {
+        config.user = user;
+
+        assert!(
+            config.resolve(root.path()).is_err(),
+            "accepted invalid image user {}",
+            config.user
+        );
     }
 }
 
@@ -109,16 +134,24 @@ fn users_groups_and_image_root_symlinks_are_resolved() {
 #[test]
 fn unsupported_process_behavior_is_rejected() {
     for value in [
-        serde_json::json!({"WorkingDir": "relative"}),
-        serde_json::json!({"StopSignal": "NOT_A_SIGNAL"}),
+        serde_json::json!({
+            "WorkingDir": "relative",
+        }),
+        serde_json::json!({
+            "StopSignal": "NOT_A_SIGNAL",
+        }),
         serde_json::json!({
             "Healthcheck": {
                 "Test": ["CMD", "probe"],
             },
         }),
     ] {
-        let config: ImageConfiguration = serde_json::from_value(value).unwrap();
-        assert!(config.validate_microvm().is_err());
+        let config: ImageConfiguration = serde_json::from_value(value.clone()).unwrap();
+
+        assert!(
+            config.validate_microvm().is_err(),
+            "accepted unsupported process configuration: {value}"
+        );
     }
 
     let config: ImageConfiguration = serde_json::from_value(serde_json::json!({
@@ -127,5 +160,8 @@ fn unsupported_process_behavior_is_rejected() {
         },
     }))
     .unwrap();
-    assert!(config.validate_microvm().is_ok());
+
+    config
+        .validate_microvm()
+        .expect("explicitly disabled image health check is supported");
 }

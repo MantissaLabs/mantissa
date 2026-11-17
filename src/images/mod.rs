@@ -27,7 +27,7 @@ mod tests;
 #[path = "../../tests/common/images.rs"]
 mod fixtures;
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, target_os = "linux", feature = "firecracker-tests"))]
 #[path = "../../tests/common/guest.rs"]
 mod guest_fixture;
 

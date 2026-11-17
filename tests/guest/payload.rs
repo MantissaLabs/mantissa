@@ -1,29 +1,85 @@
 use std::env;
 use std::fs;
 use std::io::{self, Write};
+use std::net::{Ipv4Addr, Ipv6Addr, TcpListener};
 use std::os::unix::process::CommandExt;
 use std::process::Command;
 
 /// Exercises guest process, environment, and network behavior without adding
 /// test tools to the initramfs.
 fn main() {
-    if std::env::args().nth(1).as_deref() == Some("network") {
-        let _ipv4 = std::net::TcpListener::bind("192.0.2.2:0").unwrap();
-        let _ipv6 = std::net::TcpListener::bind("[fd00::2]:0").unwrap();
-        let mtu = fs::read_to_string("/sys/class/net/eth0/mtu").unwrap();
+    let mode = std::env::args().nth(1);
 
-        print!("{mtu}");
+    match mode.as_deref() {
+        Some("configuration") => {
+            check_configuration();
+            return;
+        }
+        Some("process-limit") => {
+            check_process_limit();
+            return;
+        }
+        Some("oom") => {
+            const ALLOCATION_BYTES: usize = 1024 * 1024;
+            const PAGE_BYTES: usize = 4096;
+
+            let mut allocations = Vec::new();
+
+            loop {
+                let mut bytes = vec![0u8; ALLOCATION_BYTES];
+
+                // Dirty every guest page so the cgroup accounts physical memory
+                // instead of leaving the allocation backed by shared zero pages.
+                for index in (0..bytes.len()).step_by(PAGE_BYTES) {
+                    bytes[index] = 1;
+                }
+
+                allocations.push(std::hint::black_box(bytes));
+            }
+        }
+        Some("sandbox-main" | "sandbox-exec") => {
+            assert!(fs::write("/forbidden", b"denied").is_err());
+            fs::write("/tmp/permitted", b"permitted").unwrap();
+            assert!(std::net::TcpListener::bind("127.0.0.1:0").is_err());
+            assert!(
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open("/mantissa-sandbox-init")
+                    .is_err()
+            );
+
+            if mode.as_deref() == Some("sandbox-exec") {
+                return;
+            }
+
+            println!("sandbox-ready");
+            io::stdout().flush().unwrap();
+        }
+        _ => {}
+    }
+
+    if mode.as_deref() == Some("network") {
+        check_network();
         return;
     }
 
-    let mode = std::env::args().nth(1);
     if mode.as_deref() == Some("check-dead") {
         let pid = std::env::args().nth(2).unwrap();
+
         match fs::read_to_string(format!("/proc/{pid}/stat")) {
             Ok(stat) => {
-                let state = stat.rsplit_once(") ").unwrap().1.as_bytes()[0];
+                // The command name can contain spaces and parentheses. The process
+                // state is the first field after its final closing parenthesis.
+                let (_, fields) = stat.rsplit_once(") ").expect("process command name");
+                let state = fields.split_whitespace().next().expect("process state");
 
-                assert_eq!(state, b'Z', "exec descendant is still running");
+                // A zombie has stopped executing and only awaits reaping by PID 1.
+                const ZOMBIE_PROCESS_STATE: &str = "Z";
+
+                assert_eq!(
+                    state, ZOMBIE_PROCESS_STATE,
+                    "exec descendant {pid} is still running: {stat}"
+                );
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => panic!("inspect exec descendant: {error}"),
@@ -32,14 +88,19 @@ fn main() {
         return;
     }
 
-    if mode.as_deref() == Some("check-groups") {
-        let groups = fs::read_dir("/proc/1/root/sys/fs/cgroup")
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .filter(|name| name.as_encoded_bytes().starts_with(b"exec-"))
-            .count();
+    if mode.as_deref() == Some("check-isolation") {
+        assert!(fs::read_dir("/proc/1/root").is_err());
+        assert!(fs::File::open("/proc/1/mem").is_err());
+        assert!(!std::path::Path::new("/dev/vda").exists());
+        assert!(!std::path::Path::new("/sys/fs/cgroup/cgroup.procs").exists());
+        assert!(fs::write("/proc/sys/kernel/core_pattern", b"/tmp/core").is_err());
 
-        assert_eq!(groups, 1, "completed exec cgroups were not removed");
+        let status = fs::read_to_string("/proc/self/status").unwrap();
+        assert!(status.lines().any(|line| line == "NoNewPrivs:\t1"));
+
+        let group = fs::read_to_string("/proc/self/cgroup").unwrap();
+        assert!(group.contains("/application/exec-"));
+        check_pty();
 
         return;
     }
@@ -75,7 +136,7 @@ fn main() {
         }
     }
 
-    if std::env::args().nth(1).as_deref() == Some("exec") {
+    if mode.as_deref() == Some("exec") {
         let greeting = env::var("GREETING").unwrap();
         println!("exec:{greeting}");
 
@@ -85,7 +146,7 @@ fn main() {
         std::process::exit(7);
     }
 
-    if std::env::args().nth(1).is_none() {
+    if mode.is_none() {
         let greeting = env::var("GREETING").unwrap();
         println!("ready:{greeting}");
         io::stdout().flush().unwrap();
@@ -94,4 +155,239 @@ fn main() {
     loop {
         std::thread::park();
     }
+}
+
+/// Checks the addresses and default routes installed by the supervisor, then reports
+/// the interface MTU to the host test.
+fn check_network() {
+    let _ipv4 = TcpListener::bind("192.0.2.2:0").expect("bind configured guest IPv4 address");
+    let _ipv6 = TcpListener::bind("[fd00::2]:0").expect("bind configured guest IPv6 address");
+    let ipv4_gateway = Ipv4Addr::new(192, 0, 2, 1);
+    let ipv6_gateway: Ipv6Addr = "fd00::1".parse().unwrap();
+
+    let ipv4_routes = fs::read_to_string("/proc/net/route").expect("read guest IPv4 routes");
+    let has_ipv4_default = ipv4_routes.lines().skip(1).any(|line| {
+        let fields: Vec<_> = line.split_whitespace().collect();
+        let [
+            interface,
+            destination,
+            gateway,
+            _flags,
+            _references,
+            _uses,
+            _metric,
+            netmask,
+            ..,
+        ] = fields.as_slice()
+        else {
+            panic!("incomplete IPv4 route: {line}");
+        };
+
+        *interface == "eth0"
+            && proc_ipv4_address(destination).is_unspecified()
+            && proc_ipv4_address(netmask).is_unspecified()
+            && proc_ipv4_address(gateway) == ipv4_gateway
+    });
+
+    assert!(
+        has_ipv4_default,
+        "missing IPv4 default route through {ipv4_gateway} on eth0:\n{ipv4_routes}"
+    );
+
+    let ipv6_routes = fs::read_to_string("/proc/net/ipv6_route").expect("read guest IPv6 routes");
+    let has_ipv6_default = ipv6_routes.lines().any(|line| {
+        let fields: Vec<_> = line.split_whitespace().collect();
+        let [
+            destination,
+            prefix,
+            _source,
+            _source_prefix,
+            gateway,
+            _metric,
+            _references,
+            _uses,
+            _flags,
+            interface,
+        ] = fields.as_slice()
+        else {
+            panic!("incomplete IPv6 route: {line}");
+        };
+        let prefix = u8::from_str_radix(prefix, 16).expect("IPv6 route prefix length");
+
+        *interface == "eth0"
+            && proc_ipv6_address(destination).is_unspecified()
+            && prefix == 0
+            && proc_ipv6_address(gateway) == ipv6_gateway
+    });
+
+    assert!(
+        has_ipv6_default,
+        "missing IPv6 default route through {ipv6_gateway} on eth0:\n{ipv6_routes}"
+    );
+
+    let mtu = fs::read_to_string("/sys/class/net/eth0/mtu").expect("read guest interface MTU");
+    print!("{mtu}");
+}
+
+/// Linux exposes IPv4 route addresses as native-endian hexadecimal integers.
+/// Decode them so assertions compare ordinary IP addresses on either host architecture.
+fn proc_ipv4_address(value: &str) -> Ipv4Addr {
+    let address = u32::from_str_radix(value, 16).expect("IPv4 route address");
+
+    Ipv4Addr::from(address.to_ne_bytes())
+}
+
+/// Decodes Linux's unseparated IPv6 route text so assertions can compare the
+/// configured gateway as an ordinary IP address.
+fn proc_ipv6_address(value: &str) -> Ipv6Addr {
+    let address = u128::from_str_radix(value, 16).expect("IPv6 route address");
+
+    Ipv6Addr::from(address)
+}
+
+/// Checks projected file ownership and actual mount flags from inside an unprivileged
+/// application root.
+fn check_configuration() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let status = fs::read_to_string("/proc/self/status").unwrap();
+    let groups = status
+        .lines()
+        .find(|line| line.starts_with("Groups:"))
+        .unwrap();
+    let groups: Vec<u32> = groups
+        .split_whitespace()
+        .skip(1)
+        .map(|group| group.parse().expect("numeric supplementary group"))
+        .collect();
+
+    assert!(
+        groups.contains(&1234),
+        "missing supplementary group 1234: {groups:?}"
+    );
+    assert!(
+        groups.contains(&5678),
+        "missing supplementary group 5678: {groups:?}"
+    );
+
+    fs::write("/data/persistent", b"persistent").unwrap();
+    assert_eq!(fs::read("/data/persistent").unwrap(), b"persistent");
+    assert!(fs::write("/archive/forbidden", b"denied").is_err());
+
+    let secret = "/run/credentials/token";
+
+    assert_eq!(fs::read(secret).unwrap(), b"guest-only-secret");
+    assert!(fs::write(secret, b"replacement").is_err());
+    let metadata = fs::metadata(secret).unwrap();
+
+    assert_eq!(metadata.uid(), 0);
+    assert_eq!(metadata.permissions().mode() & 0o777, 0o400);
+
+    let mounts = fs::read_to_string("/proc/self/mountinfo").unwrap();
+    let (options, filesystem) = mounts
+        .lines()
+        .find_map(|line| {
+            let (mount, filesystem) = line.split_once(" - ").expect("mountinfo separator");
+            let fields: Vec<_> = mount.split_whitespace().collect();
+            let [_id, _parent, _device, _root, target, options, ..] = fields.as_slice() else {
+                panic!("incomplete mountinfo entry: {line}");
+            };
+
+            (*target == secret).then(|| {
+                (
+                    *options,
+                    filesystem
+                        .split_whitespace()
+                        .next()
+                        .expect("filesystem type"),
+                )
+            })
+        })
+        .expect("projected secret mount");
+
+    assert_eq!(filesystem, "tmpfs", "secret must be backed by guest memory");
+    assert!(
+        options.split(',').any(|option| option == "ro"),
+        "secret mount is writable: {options}"
+    );
+}
+
+/// Reaches the shared pids budget and verifies that the supervisor can still service
+/// another request.
+fn check_process_limit() {
+    let mut children = Vec::new();
+
+    loop {
+        match Command::new("/payload").arg("sleep").spawn() {
+            Ok(child) => children.push(child),
+            Err(error) => {
+                assert_eq!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock,
+                    "expected the guest process budget to reject fork: {error}"
+                );
+
+                break;
+            }
+        }
+
+        assert!(children.len() < 12, "guest process budget was not applied");
+    }
+
+    assert!(!children.is_empty());
+
+    for mut child in children {
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+}
+
+/// Applications receive a private PTY mount while block devices and supervisor controls
+/// stay hidden.
+fn check_pty() {
+    use std::os::fd::AsRawFd;
+
+    unsafe extern "C" {
+        fn grantpt(fd: i32) -> i32;
+        fn unlockpt(fd: i32) -> i32;
+        fn ptsname_r(fd: i32, buffer: *mut std::ffi::c_char, length: usize) -> i32;
+    }
+
+    let master = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/ptmx")
+        .unwrap();
+    let mut name = [0; 128];
+
+    // These libc calls borrow the live master descriptor and write a NUL-terminated
+    // slave path into the buffer before Rust opens the slave device.
+    unsafe {
+        assert_eq!(
+            grantpt(master.as_raw_fd()),
+            0,
+            "grant guest PTY access: {}",
+            io::Error::last_os_error()
+        );
+        assert_eq!(
+            unlockpt(master.as_raw_fd()),
+            0,
+            "unlock guest PTY slave: {}",
+            io::Error::last_os_error()
+        );
+        assert_eq!(
+            ptsname_r(master.as_raw_fd(), name.as_mut_ptr(), name.len()),
+            0,
+            "resolve guest PTY slave path"
+        );
+    }
+
+    let name = unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) }
+        .to_str()
+        .unwrap();
+    let _slave = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(name)
+        .unwrap();
 }

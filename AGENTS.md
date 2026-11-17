@@ -72,6 +72,14 @@ The system needs to be:
 - Add new integration tests under `tests/` (e.g., `tests/<area>_*.rs`). Keep tests deterministic; avoid arbitrary sleeps: use helpers like `wait_roots_equal` and `assert_cluster_size` to check convergence.
 - Scope tests by name: `cargo test register_node_tcp`.
 - Never trigger multiple test runs (ie. multiple instances of `cargo test`) at the same time.
+- Review test code with the same readability standards as production code. Make
+  fixture values and expected behavior clear without requiring readers to decode
+  binary formats, hexadecimal strings, or unnamed field positions. Prefer format
+  libraries, named fields, and focused helpers. Give table cases clear names and
+  include the failed expectation in assertion messages.
+- Keep Firecracker guest builds, registry publication, and privileged VM tests local
+  while the backend is under development. Do not add these to GitHub CI. Use
+  `scripts/run-firecracker-tests.sh` for the local suite.
 
 ## Review
 

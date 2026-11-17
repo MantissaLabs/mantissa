@@ -14,6 +14,7 @@ CREATED_COUNT=0
 SKIPPED_COUNT=0
 LIMA_ENABLE_VZNAT="${LIMA_ENABLE_VZNAT:-0}"
 HOST_SUPPORTS_VZ_NESTED=0
+REGISTRY_STATE="${MANTISSA_DEV_REGISTRY_STATE:-${XDG_STATE_HOME:-${HOME}/.local/state}/mantissa/dev-registry}"
 
 usage() {
   cat >&2 <<USAGE
@@ -24,6 +25,7 @@ Notes:
   - Enables Lima nested virtualization automatically on supported M3+ macOS 15+ hosts.
   - Uses Debian 13's Linux 6.12 kernel and enables the ublk kernel module.
   - Installs the latest stable Firecracker and jailer when nested virtualization is enabled.
+  - Provisions a private OCI registry on mantissa-1 with persistent VM-local storage.
   - Mounts only the repo at /mantissa inside each VM.
   - Use "limactl shell --workdir /mantissa mantissa-N" to enter a VM.
   - Enables shared VM <-> VM network (user-v2) so VMs can ping each other.
@@ -450,7 +452,7 @@ validate_vm_yaml() {
 # This keeps cluster setup idempotent when rerunning with a higher node count.
 vm_exists() {
   local NAME="$1"
-  [[ -d "${HOME}/.lima/${NAME}" ]]
+  [[ -d "${LIMA_HOME:-${HOME}/.lima}/${NAME}" ]]
 }
 
 # Creates and provisions a single Lima VM for cluster use.
@@ -530,11 +532,47 @@ start_vm() {
 
   # Ensure any pre-existing SSH ControlMaster session is closed so future shells
   # pick up updated group membership (e.g. docker) without requiring a VM restart.
-  local SSH_CONFIG="${HOME}/.lima/${NAME}/ssh.config"
+  local SSH_CONFIG="${LIMA_HOME:-${HOME}/.lima}/${NAME}/ssh.config"
   if [[ -f "${SSH_CONFIG}" ]]; then
     ssh -F "${SSH_CONFIG}" -O exit "lima-${NAME}" >/dev/null 2>&1 || true
   fi
 }
+
+# Provisions registry trust on running VMs, including instances created by an earlier setup run.
+# Client provisioning uses saved host state and does not contact the registry VM.
+provision_registry() {
+  local name="$1"
+  local mode=client
+  local files=(ca.crt boot-signing-key.der boot-signing-key.pub)
+  local role
+
+  if ! limactl shell "$name" true >/dev/null 2>&1
+  then
+    echo "Registry provisioning deferred for stopped VM $name."
+    return 0
+  fi
+
+  for role in boot-publisher boot-puller application-publisher application-puller
+  do
+    files+=("$role.password")
+  done
+
+  if [[ "$name" == mantissa-1 ]]
+  then
+    mode=server
+    files+=(server.crt server.key)
+
+    for role in boot-publisher boot-puller application-publisher application-puller
+    do
+      files+=("$role.salt")
+    done
+  fi
+
+  tar -C "$REGISTRY_STATE" -cf - "${files[@]}" | \
+    limactl shell --workdir /mantissa "$name" bash /mantissa/scripts/install-dev-registry.sh "$mode"
+}
+
+bash "$REPO/scripts/install-dev-registry.sh" prepare "$REGISTRY_STATE"
 
 if host_supports_vz_stack && lima_supports_nested_virtualization_config && host_supports_vz_nested_virtualization; then
   HOST_SUPPORTS_VZ_NESTED=1
@@ -545,6 +583,7 @@ for i in $(seq 1 "${COUNT}"); do
   NAME="mantissa-${i}"
   SSHPORT=$((SSH_BASE + i))
   start_vm "${NAME}" "${SSHPORT}"
+  provision_registry "${NAME}"
 done
 
 echo

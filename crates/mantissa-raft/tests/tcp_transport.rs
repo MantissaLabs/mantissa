@@ -707,7 +707,7 @@ async fn verify_terminal_rpc_reconnect(kind: rpc_capnp::exception::Type) {
         noise_public_key: second_keys.public_bytes(),
     });
     let peer = tokio::task::spawn_local(async move {
-        for attempt in 0..2 {
+        for abort_this_connection in [true, false] {
             let (tcp, _) = listener
                 .accept()
                 .await
@@ -741,7 +741,7 @@ async fn verify_terminal_rpc_reconnect(kind: rpc_capnp::exception::Type) {
                 capnp::message::ReaderOptions::new(),
             );
             // Keep an outgoing handle only while injecting the first connection's abort.
-            let mut abort_connection = (attempt == 0).then(|| {
+            let mut abort_connection = abort_this_connection.then(|| {
                 network
                     .connect(rpc_twoparty_capnp::Side::Client)
                     .expect("connected client")
@@ -750,8 +750,8 @@ async fn verify_terminal_rpc_reconnect(kind: rpc_capnp::exception::Type) {
             let application: health::Client = capnp_rpc::new_client(TestHealth {
                 peer: 1,
                 callers: Arc::new(parking_lot::Mutex::new(Vec::new())),
-                wait_started: (attempt == 0).then(|| Arc::clone(&started)),
-                allow_reply: (attempt == 0).then(|| Arc::new(Notify::new())),
+                wait_started: abort_this_connection.then(|| Arc::clone(&started)),
+                allow_reply: abort_this_connection.then(|| Arc::new(Notify::new())),
             });
             let service: raft_transport::Client =
                 capnp_rpc::new_client(TestRpcPeer { application });
@@ -770,11 +770,8 @@ async fn verify_terminal_rpc_reconnect(kind: rpc_capnp::exception::Type) {
                     abort.set_type(kind);
                     abort.set_reason("test connection aborted");
                 }
-                message
-                    .send()
-                    .0
-                    .await
-                    .expect("peer should send the RPC abort");
+                let (sent, _) = message.send();
+                sent.await.expect("peer should send the RPC abort");
                 drop(abort_connection);
             } else {
                 rpc_task
@@ -805,7 +802,10 @@ async fn verify_terminal_rpc_reconnect(kind: rpc_capnp::exception::Type) {
         rpc_capnp::exception::Type::Unimplemented => capnp::ErrorKind::Unimplemented,
         rpc_capnp::exception::Type::Disconnected => capnp::ErrorKind::Disconnected,
     };
-    assert!(matches!(error, TransportError::Rpc(error) if error.kind == expected_kind));
+    assert!(
+        matches!(error, TransportError::Rpc(ref rpc) if rpc.kind == expected_kind),
+        "connection aborted with {kind:?} returned the wrong error: {error}"
+    );
 
     // Driver shutdown can finish after the failed call is delivered. Retry through
     // the public client until it observes termination and opens a fresh connection.

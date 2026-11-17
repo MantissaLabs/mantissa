@@ -1,5 +1,9 @@
 use std::net::IpAddr;
 
+pub const APPLICATION_DRIVE_ID: &str = "mantissa-application";
+pub(crate) const MAX_SECRET_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_CONFIGURATION_BYTES: usize = 2 * 1024 * 1024;
+
 /// Protocol, guest build, and boot identity checked before workload control is granted.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Identity {
@@ -29,6 +33,77 @@ pub struct Network {
     pub mtu: u32,
 }
 
+/// A route uses the assigned MAC so Linux interface ordering cannot change its
+/// destination.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Route {
+    pub mac: [u8; 6],
+    pub destination: IpAddr,
+    pub prefix: u8,
+    pub gateway: Option<IpAddr>,
+}
+
+/// Filesystem identities are checked against the block device before a mount is accepted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Filesystem {
+    Ext4,
+    Xfs,
+}
+
+/// Logical drive name, actual virtio serial, and filesystem UUID selected before guest
+/// launch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApplicationDisk {
+    pub drive_id: String,
+    pub serial: String,
+    pub filesystem_uuid: String,
+}
+
+/// A persistent filesystem is mounted only after its identity and access mode match the
+/// request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlockMount {
+    pub drive_id: String,
+    pub serial: String,
+    pub filesystem: Filesystem,
+    pub filesystem_uuid: String,
+    pub target: String,
+    pub read_only: bool,
+}
+
+/// The application and all exec children share limits that leave the supervisor outside
+/// their budget.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Limits {
+    pub cpu_millis: u64,
+    pub memory_bytes: u64,
+    pub processes: u32,
+}
+
+/// Sensitive contents are retained only in memory and projected from guest tmpfs before
+/// start.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SecretFile {
+    pub target: String,
+    pub bytes: zeroize::Zeroizing<Vec<u8>>,
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+}
+
+impl std::fmt::Debug for SecretFile {
+    /// Keeps secret contents out of diagnostics when reporting a rejected configuration.
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.debug_struct("SecretFile")
+            .field("target", &self.target)
+            .field("bytes", &"[redacted]")
+            .field("mode", &self.mode)
+            .field("uid", &self.uid)
+            .field("gid", &self.gid)
+            .finish()
+    }
+}
+
 /// Immutable settings shared by the workload process and later exec commands.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Configuration {
@@ -39,6 +114,14 @@ pub struct Configuration {
     pub gid: u32,
     pub networks: Vec<Network>,
     pub dns_servers: Vec<IpAddr>,
+    pub application: ApplicationDisk,
+    pub mounts: Vec<BlockMount>,
+    pub routes: Vec<Route>,
+    pub groups: Vec<u32>,
+    pub stop_signal: i32,
+    pub limits: Limits,
+    pub secrets: Vec<SecretFile>,
+    pub sandbox: Option<mantissa_sandbox_policy::RuntimeSandboxPolicy>,
 }
 
 /// Workload lifecycle observed by the supervisor across host reconnects.

@@ -4,6 +4,8 @@ use parking_lot::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+const MAX_REQUEST_HEADER_BYTES: usize = 8192;
+
 struct Https {
     host: String,
     ca: tempfile::NamedTempFile,
@@ -50,12 +52,17 @@ impl Https {
 
                     loop {
                         let mut byte = [0u8; 1];
+
                         if connection.read_exact(&mut byte).await.is_err() {
                             return;
                         }
 
                         header.push(byte[0]);
-                        assert!(header.len() <= 8192);
+                        assert!(
+                            header.len() <= MAX_REQUEST_HEADER_BYTES,
+                            "fixture received an oversized HTTP request header"
+                        );
+
                         if header.ends_with(b"\r\n\r\n") {
                             break;
                         }
@@ -122,17 +129,32 @@ fn request(server: &Https) -> transport::Request {
         .unwrap()
 }
 
+/// Keeps HTTP fixture status, headers, and payload visible separately. The raw TLS
+/// server writes these bytes so transport tests can control framing and redirects.
+fn http_response(status: &str, headers: &[(&str, &str)], body: &str) -> String {
+    let mut response = format!("HTTP/1.1 {status}\r\nConnection: close\r\n");
+
+    for (name, value) in headers {
+        response.push_str(&format!("{name}: {value}\r\n"));
+    }
+
+    response.push_str("\r\n");
+    response.push_str(body);
+
+    response
+}
+
 /// Private registry CAs must be explicitly configured and never disable hostname verification.
 #[tokio::test]
 async fn image_transport_requires_the_configured_private_ca() {
-    let server =
-        Https::start("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".into())
-            .await;
+    let server = Https::start(http_response("200 OK", &[("Content-Length", "2")], "ok")).await;
     let untrusted = server.transport(&[], 128).await;
+
     assert!(untrusted.send(request(&server)).await.is_err());
 
     let trusted = server.transport(&[&server], 128).await;
     let response = trusted.send(request(&server)).await.unwrap();
+
     assert_eq!(
         response.into_body().collect().await.unwrap().to_bytes(),
         b"ok"[..]
@@ -142,13 +164,12 @@ async fn image_transport_requires_the_configured_private_ca() {
 /// Registry redirects may fetch bytes elsewhere but cannot carry login headers across origins.
 #[tokio::test]
 async fn image_transport_strips_redirect_credentials_and_rejects_arbitrary_auth_hosts() {
-    let target =
-        Https::start("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".into())
-            .await;
-    let destination = &target.host;
-    let source = Https::start(format!(
-        "HTTP/1.1 302 Found\r\nLocation: https://{destination}/blob\r\n\
-         Content-Length: 0\r\nConnection: close\r\n\r\n"
+    let target = Https::start(http_response("200 OK", &[("Content-Length", "2")], "ok")).await;
+    let destination = format!("https://{}/blob", target.host);
+    let source = Https::start(http_response(
+        "302 Found",
+        &[("Location", &destination), ("Content-Length", "0")],
+        "",
     ))
     .await;
     let transport = source.transport(&[&source, &target], 128).await;
@@ -170,11 +191,13 @@ async fn image_transport_strips_redirect_credentials_and_rejects_arbitrary_auth_
     assert!(!received.contains("authorization:"));
     assert!(!received.contains("cookie:"));
     assert!(!received.contains("secret"));
+
     let count = target.requests.load(Ordering::Relaxed);
     let request = http::Request::builder()
         .uri(format!("https://{}/token", target.host))
         .body(Body::from_bytes(Bytes::from_static(b"secret")))
         .unwrap();
+
     assert!(
         transport
             .send(request)
@@ -189,19 +212,28 @@ async fn image_transport_strips_redirect_credentials_and_rejects_arbitrary_auth_
 /// Byte limits apply to chunked bodies even when the server supplies no Content-Length.
 #[tokio::test]
 async fn image_transport_bounds_streams_and_redirect_loops() {
-    let response = format!(
-        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n100\r\n{}\r\n0\r\n\r\n",
-        "x".repeat(256)
+    let oversized_body = "x".repeat(256);
+    // HTTP chunk lengths are hexadecimal and a zero-length chunk ends the body.
+    let chunked_body = format!(
+        "{:x}\r\n{oversized_body}\r\n0\r\n\r\n",
+        oversized_body.len()
     );
-    let server = Https::start(response).await;
+    let server = Https::start(http_response(
+        "200 OK",
+        &[("Transfer-Encoding", "chunked")],
+        &chunked_body,
+    ))
+    .await;
     let transport = server.transport(&[&server], 128).await;
     let response = transport.send(request(&server)).await.unwrap();
+
     assert!(response.into_body().collect().await.is_err());
 
-    let redirect = Https::start(
-        "HTTP/1.1 302 Found\r\nLocation: /loop\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-            .into(),
-    )
+    let redirect = Https::start(http_response(
+        "302 Found",
+        &[("Location", "/loop"), ("Content-Length", "0")],
+        "",
+    ))
     .await;
     let transport = redirect.transport(&[&redirect], 128).await;
     assert!(
@@ -212,5 +244,11 @@ async fn image_transport_bounds_streams_and_redirect_loops() {
             .downcast_ref::<ImageError>()
             .is_some_and(|error| matches!(error, ImageError::Limit(_)))
     );
-    assert_eq!(redirect.requests.load(Ordering::Relaxed), 6);
+    let maximum_redirects = 5;
+
+    assert_eq!(
+        redirect.requests.load(Ordering::Relaxed),
+        1 + maximum_redirects,
+        "initial request plus the allowed redirects"
+    );
 }

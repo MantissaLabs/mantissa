@@ -309,11 +309,21 @@ mod tests {
             docker_bind_mounts(&[attachment.clone()]).expect("convert host path"),
             Some(vec!["/host/data:/data:ro".into()])
         );
+
         attachment.target = "/data:rw".into();
-        assert!(docker_bind_mounts(&[attachment.clone()]).is_err());
+
+        assert!(
+            docker_bind_mounts(&[attachment.clone()]).is_err(),
+            "guest target must not inject Docker bind options"
+        );
+
         attachment.target = "/data".into();
         attachment.source = RuntimeAttachmentSource::BlockDevice("/dev/ublkb0".into());
-        assert!(docker_bind_mounts(&[attachment]).is_err());
+
+        assert!(
+            docker_bind_mounts(&[attachment]).is_err(),
+            "Docker must not receive a raw guest block attachment"
+        );
     }
 
     #[test]

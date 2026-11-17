@@ -61,6 +61,7 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for GatedWriter<W> {
             self.gate.attempted.notify_one();
             return Poll::Pending;
         }
+
         Pin::new(&mut self.inner).poll_write(cx, bytes)
     }
 
@@ -167,13 +168,16 @@ impl Fixture {
         .await
         .expect("driver must stop without flushing blocked writes")
         .expect("connection capacity should remain open");
+
         assert!(self.connection.is_closed());
         assert_eq!(self.metrics.snapshot().active_connections, 0);
         assert!(
             self.reader_dropped.get(),
             "cached capabilities must release the disconnected input stream"
         );
+
         drop(permit);
+
         assert_eq!(self.capacity.available_permits(), 1);
         assert!(self.gate.blocked.get());
     }
@@ -191,10 +195,8 @@ async fn abort_connection(remote: &mut dyn capnp_rpc::Connection<Side>) {
         abort.set_type(capnp_rpc::rpc_capnp::exception::Type::Failed);
         abort.set_reason("test peer aborted the connection");
     }
-    message
-        .send()
-        .0
-        .await
+    let (sent, _) = message.send();
+    sent.await
         .expect("send abort while the peer writer is blocked");
 }
 
@@ -213,28 +215,38 @@ async fn blocked_request(connection: Rc<RpcConnection>) -> Result<(), TransportE
 /// Cap'n Proto disconnection must retire the driver even when shutdown cannot flush its queue.
 #[tokio::test]
 async fn terminal_rpc_failure_closes_a_blocked_writer() {
-    tokio::task::LocalSet::new().run_until(async {
-        let mut fixture = Fixture::open().await;
-        fixture.gate.block();
-        let connection = Rc::clone(&fixture.connection);
-        let request = tokio::task::spawn_local(async move {
-            connection.run(
-                Instant::now() + Duration::from_secs(10),
-                Duration::from_secs(10),
-                "test RPC",
-                blocked_request(Rc::clone(&connection)),
-            ).await
-        });
-        fixture.gate.attempted.notified().await;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let mut fixture = Fixture::open().await;
+            fixture.gate.block();
+            let connection = Rc::clone(&fixture.connection);
+            let request = tokio::task::spawn_local(async move {
+                connection
+                    .run(
+                        Instant::now() + Duration::from_secs(10),
+                        Duration::from_secs(10),
+                        "test RPC",
+                        blocked_request(Rc::clone(&connection)),
+                    )
+                    .await
+            });
+            fixture.gate.attempted.notified().await;
 
-        abort_connection(fixture.remote.as_mut()).await;
+            abort_connection(fixture.remote.as_mut()).await;
 
-        let result = tokio::time::timeout(Duration::from_secs(1), request).await
-            .expect("terminal failure must finish pending calls")
-            .expect("request task should finish");
-        assert!(matches!(result, Err(TransportError::Rpc(error)) if error.kind == capnp::ErrorKind::Failed));
-        fixture.assert_closed().await;
-    }).await;
+            let result = tokio::time::timeout(Duration::from_secs(1), request)
+                .await
+                .expect("terminal failure must finish pending calls")
+                .expect("request task should finish");
+
+            let error = result.expect_err("terminal RPC failure must reject the blocked request");
+            assert!(
+                matches!(error, TransportError::Rpc(ref rpc) if rpc.kind == capnp::ErrorKind::Failed),
+                "blocked request did not receive the injected Failed exception: {error}"
+            );
+            fixture.assert_closed().await;
+        })
+        .await;
 }
 
 /// Caller cancellation cannot remove the deadline that bounds a request's queued write.

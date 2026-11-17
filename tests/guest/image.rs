@@ -54,27 +54,81 @@ fn filesystem() {
     assert!(!std::path::Path::new("/opaque/.wh..wh..opq").exists());
 
     assert_eq!(attribute("/attribute", "user.fixture"), b"preserved");
-    assert_eq!(
-        attribute("/capability", "security.capability"),
-        [1, 0, 0, 2, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
-    );
+    check_file_capabilities();
 
     let sparse = fs::metadata("/sparse").unwrap();
-    assert_eq!(sparse.len(), 16 * 1024 * 1024 + 4);
-    assert!(sparse.blocks() * 512 < sparse.len() / 4);
+    let tail_offset = 16 * 1024 * 1024;
+    let expected_tail = b"tail";
+    // Unix file metadata counts allocated storage in 512-byte units.
+    let allocated_bytes = sparse.blocks() * 512;
+
+    assert_eq!(sparse.len(), tail_offset + expected_tail.len() as u64);
+    assert!(
+        allocated_bytes < sparse.len() / 4,
+        "sparse file allocated {allocated_bytes} bytes for {} logical bytes",
+        sparse.len()
+    );
 
     let mut file = fs::File::open("/sparse").unwrap();
-    file.seek(SeekFrom::Start(16 * 1024 * 1024)).unwrap();
-    let mut tail = [0; 4];
+    file.seek(SeekFrom::Start(tail_offset)).unwrap();
+    let mut tail = vec![0; expected_tail.len()];
     file.read_exact(&mut tail).unwrap();
-    assert_eq!(tail, *b"tail");
+
+    assert_eq!(tail, expected_tail);
 
     println!("image-filesystem-ok");
+}
+
+/// Decodes the capability attribute into named Linux fields so preservation failures
+/// report the grant that changed rather than an unexplained byte-array mismatch.
+fn check_file_capabilities() {
+    const REVISION_2: u32 = 2 << 24;
+    const EFFECTIVE: u32 = 1;
+    const CAP_NET_BIND_SERVICE: u32 = 10;
+
+    let capabilities = attribute("/capability", "security.capability");
+    assert_eq!(
+        capabilities.len(),
+        5 * size_of::<u32>(),
+        "file capability revision 2 has five words"
+    );
+    let words: Vec<u32> = capabilities
+        .chunks_exact(size_of::<u32>())
+        .map(|word| u32::from_le_bytes(word.try_into().unwrap()))
+        .collect();
+    let [
+        revision_and_flags,
+        permitted_low,
+        inheritable_low,
+        permitted_high,
+        inheritable_high,
+    ] = words.as_slice()
+    else {
+        unreachable!("capability attribute length was checked above");
+    };
+
+    assert_eq!(
+        *revision_and_flags,
+        REVISION_2 | EFFECTIVE,
+        "capability revision and effective flag changed"
+    );
+    assert_eq!(
+        *permitted_low,
+        1 << CAP_NET_BIND_SERVICE,
+        "CAP_NET_BIND_SERVICE grant changed"
+    );
+    assert_eq!(*permitted_high, 0, "unexpected capability above 31");
+    assert_eq!(
+        (*inheritable_low, *inheritable_high),
+        (0, 0),
+        "file must not grant inheritable capabilities"
+    );
 }
 
 /// Reports application defaults identically under Docker and the guest supervisor.
 fn main() {
     let mode = env::args().nth(1).unwrap();
+
     if mode == "filesystem" {
         filesystem();
         return;

@@ -6,17 +6,16 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
+use mantissa_guest::model::Filesystem;
 use mantissa_guest::{boot_arguments, client::Client, model::Identity};
-use mantissa_guest_build::{Manifest, check_tool, release};
+use mantissa_guest_build::{check_tool, release};
 use tempfile::TempDir;
-
-#[path = "../guest/initramfs.rs"]
-mod initramfs;
 
 pub(crate) struct Vm {
     process: Child,
     _directory: TempDir,
     pub(crate) socket: PathBuf,
+    pub(crate) application: mantissa_guest::model::ApplicationDisk,
 }
 
 pub(crate) struct Tap(String);
@@ -64,24 +63,40 @@ impl Drop for Vm {
 
 /// Boots explicitly built guest artifacts with a separate kernel and workload disk.
 pub(crate) fn boot(tap: Option<&Tap>, application: Option<&Path>) -> Result<(Vm, Identity)> {
+    boot_with_disks(tap, application, &[])
+}
+
+/// Attaches persistent disks before the application disk to exercise stable serial
+/// selection.
+pub(crate) fn boot_with_disks(
+    tap: Option<&Tap>,
+    application: Option<&Path>,
+    disks: &[(&str, &Path)],
+) -> Result<(Vm, Identity)> {
+    let artifacts = PathBuf::from(
+        std::env::var_os("MANTISSA_GUEST_ARTIFACTS")
+            .context("MANTISSA_GUEST_ARTIFACTS must name an explicit guest build directory")?,
+    );
+    boot_with_bundle(tap, application, disks, &artifacts)
+}
+
+/// Boots a verified downloaded bundle through the same fixture used for local build
+/// outputs.
+pub(crate) fn boot_with_bundle(
+    tap: Option<&Tap>,
+    application: Option<&Path>,
+    disks: &[(&str, &Path)],
+    artifacts: &Path,
+) -> Result<(Vm, Identity)> {
     check_tool(
         Command::new("firecracker").arg("--version"),
         &format!("v{}", release()?.firecracker),
     )?;
 
-    let artifacts = PathBuf::from(
-        std::env::var_os("MANTISSA_GUEST_ARTIFACTS")
-            .context("MANTISSA_GUEST_ARTIFACTS must name an explicit guest build directory")?,
-    );
-    let manifest = Manifest::load(&artifacts)?;
-    manifest.verify(&artifacts, std::env::consts::ARCH)?;
-
-    let kernel = PathBuf::from(
-        std::env::var_os("MANTISSA_GUEST_TEST_KERNEL")
-            .context("MANTISSA_GUEST_TEST_KERNEL must name an explicitly prepared kernel")?,
-    )
-    .canonicalize()?;
-    ensure!(kernel.is_file(), "guest test kernel is not a file");
+    let configuration = mantissa_guest_build::bundle::verify(artifacts)?;
+    let manifest = configuration.programs;
+    let kernel = artifacts.join("kernel").canonicalize()?;
+    let initramfs = artifacts.join("initramfs.cpio").canonicalize()?;
 
     let directory = tempfile::tempdir()?;
     let image = if let Some(application) = application {
@@ -90,6 +105,7 @@ pub(crate) fn boot(tap: Option<&Tap>, application: Option<&Path>) -> Result<(Vm,
         let root = directory.path().join("root");
         fs::create_dir_all(root.join("etc"))?;
         std::os::unix::fs::symlink("/missing/resolver", root.join("etc/resolv.conf"))?;
+        std::os::unix::fs::symlink("/run", root.join("untrusted-link"))?;
 
         let payload = root.join("payload");
         let status = Command::new("rustc")
@@ -109,6 +125,7 @@ pub(crate) fn boot(tap: Option<&Tap>, application: Option<&Path>) -> Result<(Vm,
 
         let image = directory.path().join("payload.ext4");
         fs::File::create(&image)?.set_len(32 * 1024 * 1024)?;
+
         let status = Command::new("mke2fs")
             .args(["-q", "-t", "ext4", "-F", "-d"])
             .arg(root)
@@ -118,12 +135,6 @@ pub(crate) fn boot(tap: Option<&Tap>, application: Option<&Path>) -> Result<(Vm,
         image
     };
 
-    let initramfs = directory.path().join("initramfs.cpio");
-    fs::write(
-        &initramfs,
-        initramfs::bytes(&fs::read(artifacts.join("mantissa-guest-init"))?),
-    )?;
-
     let socket = directory.path().join("vsock.sock");
     let identity = Identity::for_build(manifest.build, uuid::Uuid::new_v4().to_string());
     let mut config = serde_json::json!({
@@ -132,12 +143,6 @@ pub(crate) fn boot(tap: Option<&Tap>, application: Option<&Path>) -> Result<(Vm,
             "initrd_path": initramfs,
             "boot_args": boot_arguments(&identity.launch)?,
         },
-        "drives": [{
-            "drive_id": "payload",
-            "path_on_host": image,
-            "is_root_device": false,
-            "is_read_only": false,
-        }],
         "machine-config": {
             "vcpu_count": 1,
             "mem_size_mib": 128,
@@ -148,6 +153,27 @@ pub(crate) fn boot(tap: Option<&Tap>, application: Option<&Path>) -> Result<(Vm,
             "uds_path": socket,
         },
     });
+    let mut drives: Vec<_> = disks
+        .iter()
+        .map(|(id, path)| {
+            serde_json::json!({
+                "drive_id": id,
+                "path_on_host": path,
+                "is_root_device": false,
+                "is_read_only": false,
+                "cache_type": "Writeback",
+            })
+        })
+        .collect();
+    drives.push(serde_json::json!({
+        "drive_id": mantissa_guest::model::APPLICATION_DRIVE_ID,
+        "path_on_host": image,
+        "is_root_device": false,
+        "is_read_only": false,
+        "cache_type": "Writeback",
+    }));
+    config["drives"] = serde_json::json!(drives);
+
     if let Some(tap) = tap {
         config["network-interfaces"] = serde_json::json!([{
             "iface_id": "overlay",
@@ -173,6 +199,7 @@ pub(crate) fn boot(tap: Option<&Tap>, application: Option<&Path>) -> Result<(Vm,
         Vm {
             process,
             socket,
+            application: application_identity(&image)?,
             _directory: directory,
         },
         identity,
@@ -190,6 +217,7 @@ pub(crate) async fn ready(vm: &mut Vm, identity: &Identity) -> Result<Client> {
                 vm.process.try_wait()?.is_none(),
                 "Firecracker exited before guest readiness"
             );
+
             if let Ok(client) =
                 Client::connect(&vm.socket, identity, Duration::from_millis(250)).await
             {
@@ -209,4 +237,37 @@ pub(crate) async fn ready(vm: &mut Vm, identity: &Identity) -> Result<Client> {
         "guest did not become ready: {error}\n{}",
         fs::read_to_string(vm._directory.path().join("console.log"))?
     )
+}
+
+/// Reads the prepared ext4 identity independently of the guest's own block-device
+/// verifier.
+fn application_identity(path: &Path) -> Result<mantissa_guest::model::ApplicationDisk> {
+    let file = fs::File::open(path)?;
+
+    Ok(mantissa_guest::model::ApplicationDisk {
+        drive_id: mantissa_guest::model::APPLICATION_DRIVE_ID.into(),
+        serial: mantissa_guest::drive_serial(&file)?,
+        filesystem_uuid: filesystem_uuid(path, Filesystem::Ext4)?,
+    })
+}
+
+/// Reads UUID fields independently of the guest verifier so boot tests can detect
+/// disagreement between the disk attached by the host and the disk selected by the guest.
+pub(crate) fn filesystem_uuid(path: &Path, filesystem: Filesystem) -> Result<String> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    const EXT4_SUPERBLOCK_START: u64 = 1024;
+    const EXT4_UUID_OFFSET: u64 = 104;
+    const XFS_UUID_OFFSET: u64 = 32;
+
+    let offset = match filesystem {
+        Filesystem::Ext4 => EXT4_SUPERBLOCK_START + EXT4_UUID_OFFSET,
+        Filesystem::Xfs => XFS_UUID_OFFSET,
+    };
+    let mut file = fs::File::open(path)?;
+    file.seek(SeekFrom::Start(offset))?;
+    let mut bytes = [0; 16];
+    file.read_exact(&mut bytes)?;
+
+    Ok(uuid::Uuid::from_bytes(bytes).to_string())
 }

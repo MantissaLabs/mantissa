@@ -18,7 +18,243 @@ fn configuration(script: &str) -> Configuration {
         gid: 0,
         networks: vec![],
         dns_servers: vec![],
+        application: crate::model::ApplicationDisk {
+            drive_id: crate::model::APPLICATION_DRIVE_ID.into(),
+            serial: "1234567890".into(),
+            filesystem_uuid: "12345678-1234-1234-1234-123456789abc".into(),
+        },
+        mounts: vec![],
+        routes: vec![],
+        groups: vec![],
+        stop_signal: libc::SIGTERM,
+        limits: crate::model::Limits {
+            cpu_millis: 1000,
+            memory_bytes: 64 << 20,
+            processes: 64,
+        },
+        secrets: vec![],
+        sandbox: None,
     }
+}
+
+/// Round trips every trusted input together so future protocol edits cannot silently omit
+/// a grant or limit.
+#[test]
+fn configuration_round_trips_disks_limits_routes_groups_secrets_and_policy() {
+    use crate::model::{BlockMount, Filesystem, Network, Route, SecretFile};
+    use mantissa_sandbox_policy::{
+        RuntimeSandboxAccessMode, RuntimeSandboxNetworkMode, RuntimeSandboxPathRule,
+        RuntimeSandboxPolicy,
+    };
+
+    let mut configuration = configuration("true");
+    configuration.mounts = vec![BlockMount {
+        drive_id: "data-one".into(),
+        serial: "9876543210".into(),
+        filesystem: Filesystem::Xfs,
+        filesystem_uuid: "87654321-4321-4321-4321-cba987654321".into(),
+        target: "/data".into(),
+        read_only: true,
+    }];
+    configuration.groups = vec![42, 5678];
+    configuration.stop_signal = libc::SIGUSR1;
+    configuration.networks = vec![Network {
+        mac: [2, 0, 0, 0, 0, 1],
+        address: "192.0.2.2".parse().unwrap(),
+        prefix: 24,
+        mtu: 1280,
+    }];
+    configuration.routes = vec![Route {
+        mac: [2, 0, 0, 0, 0, 1],
+        destination: "0.0.0.0".parse().unwrap(),
+        prefix: 0,
+        gateway: Some("192.0.2.1".parse().unwrap()),
+    }];
+    configuration.secrets = vec![SecretFile {
+        target: "/run/secrets/key".into(),
+        bytes: b"private-file-contents".to_vec().into(),
+        mode: 0o400,
+        uid: 1234,
+        gid: 5678,
+    }];
+    configuration.sandbox = Some(RuntimeSandboxPolicy {
+        working_directory: Some("/".into()),
+        filesystem: vec![RuntimeSandboxPathRule::file(
+            "/data/file",
+            RuntimeSandboxAccessMode::Read,
+        )],
+        network: RuntimeSandboxNetworkMode::Blocked,
+    });
+
+    crate::linux::validate(&configuration).unwrap();
+
+    let mut message = capnp::message::Builder::new_default();
+    crate::codec::put_configuration(message.init_root(), &configuration).unwrap();
+    let decoded = crate::codec::configuration(message.get_root_as_reader().unwrap()).unwrap();
+
+    assert_eq!(decoded, configuration);
+
+    let diagnostic = format!("{configuration:?}");
+    assert!(diagnostic.contains("[redacted]"));
+    assert!(!diagnostic.contains("private-file-contents"));
+}
+
+/// Invalid limits and overlapping destinations must leave the supervisor ready for a
+/// valid request.
+#[tokio::test]
+async fn rejected_configuration_never_changes_guest_state() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let supervisor = Supervisor::for_test().unwrap();
+            let valid = configuration("true");
+            let mut invalid = Vec::new();
+            let mut request = valid.clone();
+            request.limits.processes = 0;
+            invalid.push(("zero process budget", request));
+
+            let mut request = valid.clone();
+            request.application.filesystem_uuid = "not-a-uuid".into();
+            invalid.push(("invalid application filesystem UUID", request));
+
+            let mut request = valid.clone();
+            request.directory = "/work/../proc".into();
+            invalid.push(("working directory containing a parent traversal", request));
+
+            let mut request = valid.clone();
+            request.environment.push((
+                mantissa_sandbox_policy::MANTISSA_SANDBOX_POLICY_ENV_VAR.into(),
+                "forged".into(),
+            ));
+            invalid.push(("forged sandbox policy environment", request));
+
+            let mut request = valid.clone();
+            request.secrets = vec![
+                crate::model::SecretFile {
+                    target: "/run/secret".into(),
+                    bytes: vec![1].into(),
+                    mode: 0o400,
+                    uid: 0,
+                    gid: 0,
+                },
+                crate::model::SecretFile {
+                    target: "/run/secret/child".into(),
+                    bytes: vec![2].into(),
+                    mode: 0o400,
+                    uid: 0,
+                    gid: 0,
+                },
+            ];
+            invalid.push(("overlapping secret destinations", request));
+
+            let mut request = valid.clone();
+            request.mounts = vec![crate::model::BlockMount {
+                drive_id: "data".into(),
+                serial: "9876543210".into(),
+                filesystem: crate::model::Filesystem::Ext4,
+                filesystem_uuid: valid.application.filesystem_uuid.clone(),
+                target: "/tmp/hidden".into(),
+                read_only: false,
+            }];
+            invalid.push(("persistent disk hidden by guest tmpfs", request));
+
+            for (case, request) in invalid {
+                assert!(
+                    supervisor.configure(request).await.is_err(),
+                    "accepted {case}"
+                );
+                assert_eq!(
+                    supervisor.inspect().phase,
+                    Phase::AwaitingConfiguration,
+                    "rejected {case} changed the guest state"
+                );
+            }
+
+            supervisor.configure(valid).await.unwrap();
+
+            assert_eq!(supervisor.inspect().phase, Phase::Configured);
+        })
+        .await;
+}
+
+/// Host decoders reject malformed guest replies before allocating their claimed output.
+#[test]
+fn untrusted_guest_replies_are_bounded_and_consistent() {
+    use mantissa_protocol::guest as wire;
+
+    let mut message = capnp::message::Builder::new_default();
+    let mut status = message.init_root::<wire::status::Builder<'_>>();
+    status.set_phase(wire::Phase::Running);
+    status.set_pid(0);
+
+    assert!(
+        crate::codec::status(message.get_root_as_reader().unwrap()).is_err(),
+        "running application reported no process ID"
+    );
+
+    let maximum_log_entries = 16;
+    let mut message = capnp::message::Builder::new_default();
+    message
+        .init_root::<wire::log_batch::Builder<'_>>()
+        .init_entries(maximum_log_entries + 1);
+
+    assert!(
+        crate::codec::logs(message.get_root_as_reader().unwrap()).is_err(),
+        "accepted more than {maximum_log_entries} log entries"
+    );
+
+    let mut message = capnp::message::Builder::new_default();
+    let mut logs = message.init_root::<wire::log_batch::Builder<'_>>();
+    let next_cursor = 1;
+    let entry_after_next_cursor = 9;
+    logs.set_next_cursor(next_cursor);
+    logs.init_entries(1)
+        .get(0)
+        .set_cursor(entry_after_next_cursor);
+
+    assert!(
+        crate::codec::logs(message.get_root_as_reader().unwrap()).is_err(),
+        "accepted log entry {entry_after_next_cursor} beyond next cursor {next_cursor}"
+    );
+
+    let maximum_exec_output_bytes = 1024 * 1024;
+    let mut message = capnp::message::Builder::new_default();
+    message
+        .init_root::<wire::exec_result::Builder<'_>>()
+        .set_stdout(&vec![0; maximum_exec_output_bytes + 1]);
+
+    assert!(
+        crate::codec::exec(message.get_root_as_reader().unwrap()).is_err(),
+        "accepted oversized exec output"
+    );
+}
+
+/// Image stop signals apply to the tracked process instead of being replaced by a fixed
+/// SIGTERM.
+#[tokio::test]
+async fn configured_stop_signal_is_used_for_the_main_process() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let supervisor = Supervisor::for_test().unwrap();
+            let mut configuration = configuration(
+                r#"
+trap 'exit 27' USR1
+printf ready
+while true
+do
+    sleep 1
+done
+"#,
+            );
+            configuration.stop_signal = libc::SIGUSR1;
+            supervisor.configure(configuration).await.unwrap();
+
+            supervisor.start().await.unwrap();
+            supervisor.logs(0, true).await.unwrap();
+            let stopped = supervisor.stop(Duration::from_secs(2)).await.unwrap();
+
+            assert_eq!(stopped.exit_code, 27);
+        })
+        .await;
 }
 
 /// Connects the host client to the real guest RPC server over an in-memory stream.
@@ -45,18 +281,36 @@ async fn handshake_rejects_each_identity_mismatch_and_allows_reconnect() {
 
             assert_ne!(identity.build, crate::BUILD);
 
-            for field in 0..3 {
-                let mut expected = identity.clone();
-                match field {
-                    0 => expected.protocol.push('x'),
-                    1 => expected.build.push('x'),
-                    _ => expected.launch.push('x'),
-                }
+            let mismatches = [
+                (
+                    "protocol",
+                    Identity {
+                        protocol: "unsupported".into(),
+                        ..identity.clone()
+                    },
+                ),
+                (
+                    "build",
+                    Identity {
+                        build: "b".repeat(64),
+                        ..identity.clone()
+                    },
+                ),
+                (
+                    "launch",
+                    Identity {
+                        launch: "another-launch".into(),
+                        ..identity.clone()
+                    },
+                ),
+            ];
 
+            for (field, expected) in mismatches {
                 assert!(
                     connect(supervisor.clone(), identity.clone(), &expected)
                         .await
-                        .is_err()
+                        .is_err(),
+                    "handshake accepted a mismatched {field}"
                 );
             }
 
@@ -93,7 +347,12 @@ async fn workload_lifecycle_exec_logs_and_reconnect() {
             let client = connect(supervisor.clone(), identity.clone(), &identity)
                 .await
                 .unwrap();
-            let config = configuration("printf '%s\\n' \"$GREETING\"; exec sleep 60");
+            let config = configuration(
+                r#"
+printf '%s\n' "$GREETING"
+exec sleep 60
+"#,
+            );
 
             client.configure(&config).await.unwrap();
             client.configure(&config).await.unwrap();
@@ -121,7 +380,12 @@ async fn workload_lifecycle_exec_logs_and_reconnect() {
                     &[
                         "/bin/sh".into(),
                         "-c".into(),
-                        "printf '%s' \"$GREETING\"; printf error >&2; exit 7".into(),
+                        r#"
+printf '%s' "$GREETING"
+printf error >&2
+exit 7
+"#
+                        .into(),
                     ],
                     Duration::from_secs(2),
                 )
@@ -165,10 +429,12 @@ async fn exec_deadline_and_output_limits() {
                 .unwrap();
             supervisor.start().await.unwrap();
 
+            let maximum_output_bytes = 1024 * 1024;
+            let emitted_output_bytes = maximum_output_bytes + 4096;
             let command = vec![
                 "/bin/sh".into(),
                 "-c".into(),
-                "head -c 1200000 /dev/zero".into(),
+                format!("head -c {emitted_output_bytes} /dev/zero"),
             ];
             let output = supervisor
                 .exec(command, Duration::from_secs(5))
@@ -177,7 +443,7 @@ async fn exec_deadline_and_output_limits() {
 
             assert!(!output.timed_out);
             assert!(output.truncated);
-            assert_eq!(output.stdout.len(), 1024 * 1024);
+            assert_eq!(output.stdout.len(), maximum_output_bytes);
 
             let command = vec!["/bin/sh".into(), "-c".into(), "sleep 60 & wait".into()];
             let output = supervisor
@@ -201,7 +467,13 @@ async fn stop_survives_cancellation_and_escalates_to_kill() {
         .run_until(async {
             let supervisor = Supervisor::for_test().unwrap();
             supervisor
-                .configure(configuration("trap '' TERM; printf ready; exec sleep 60"))
+                .configure(configuration(
+                    r#"
+trap '' TERM
+printf ready
+exec sleep 60
+"#,
+                ))
                 .await
                 .unwrap();
             supervisor.start().await.unwrap();
@@ -263,7 +535,7 @@ async fn natural_exit_is_retained_after_log_drain() {
         .run_until(async {
             let supervisor = Supervisor::for_test().unwrap();
             supervisor
-                .configure(configuration("printf finished; exit 23"))
+                .configure(configuration("printf finished\nexit 23"))
                 .await
                 .unwrap();
 
@@ -275,6 +547,7 @@ async fn natural_exit_is_retained_after_log_drain() {
             loop {
                 let batch = supervisor.logs(cursor, true).await.unwrap();
                 cursor = batch.next_cursor;
+
                 for entry in batch.entries {
                     bytes.extend(entry.bytes);
                 }
@@ -304,4 +577,42 @@ fn rejects_ambiguous_launch_identity() {
         crate::linux::launch_identity("quiet mantissa.launch=abc-123").unwrap(),
         "abc-123"
     );
+}
+
+/// Backing-file renames and hard links must retain the virtio serial expected by this
+/// boot.
+#[test]
+fn drive_serial_follows_backing_file_metadata() {
+    let directory = tempfile::tempdir().unwrap();
+    let original = directory.path().join("disk");
+    let linked = directory.path().join("linked");
+    let file = std::fs::File::create(&original).unwrap();
+    let serial = crate::drive_serial(&file).unwrap();
+    std::fs::hard_link(&original, &linked).unwrap();
+    let linked = std::fs::File::open(linked).unwrap();
+
+    assert_eq!(serial, crate::drive_serial(&linked).unwrap());
+    assert!(!serial.is_empty() && serial.len() <= 20);
+    assert!(serial.bytes().all(|byte| byte.is_ascii_digit()));
+}
+
+/// Truncated Firecracker serials remain usable when filesystem UUIDs distinguish the
+/// attachments.
+#[test]
+fn disk_identities_use_serial_and_uuid_together() {
+    let mut configuration = configuration("true");
+    configuration.mounts = vec![crate::model::BlockMount {
+        drive_id: "data".into(),
+        serial: configuration.application.serial.clone(),
+        filesystem: crate::model::Filesystem::Ext4,
+        filesystem_uuid: "87654321-4321-4321-4321-cba987654321".into(),
+        target: "/data".into(),
+        read_only: false,
+    }];
+
+    assert!(crate::linux::validate(&configuration).is_ok());
+
+    configuration.mounts[0].filesystem_uuid = configuration.application.filesystem_uuid.clone();
+
+    assert!(crate::linux::validate(&configuration).is_err());
 }

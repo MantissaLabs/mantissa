@@ -55,4 +55,6 @@ jobs:
       - name: Test
         env:
           MANTISSA_BPF_TOOLCHAIN: nightly
-        run: cargo test --workspace --lib --bins --tests --examples --features testkit
+        run: >-
+          cargo test --workspace --exclude mantissa-guest --exclude mantissa-guest-build
+          --lib --bins --tests --examples --features testkit

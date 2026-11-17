@@ -3,13 +3,23 @@
 use anyhow::{Result, ensure};
 use mantissa_guest::{
     client::Client,
-    model::{Configuration, Network, Phase},
+    model::{Configuration, Network, Phase, Route},
 };
 use std::time::Duration;
 
 #[path = "common/guest.rs"]
 mod fixture;
 use fixture::{Tap, boot, ready};
+
+// This November 2023 timestamp provides a lower bound for an initialized guest
+// clock. Time measured since boot would still be near the Unix epoch.
+const INITIALIZED_GUEST_CLOCK_NANOS: u64 = 1_700_000_000_000_000_000;
+
+#[path = "guest/configuration.rs"]
+mod configuration;
+
+#[path = "guest/registry.rs"]
+mod registry;
 
 /// Exercises the packaged supervisor across host reconnects and child exits.
 /// The test supplies a separate kernel and workload disk without implicit builds.
@@ -76,13 +86,61 @@ async fn guest_boots_with_explicit_artifacts() -> Result<()> {
                 gid: 0,
                 networks,
                 dns_servers: vec!["10.0.0.53".parse()?],
+                application: vm.application.clone(),
+                mounts: vec![],
+                routes: if tap.is_some() {
+                    vec![
+                        Route {
+                            mac: [2, 0, 0, 0, 0, 1],
+                            destination: "0.0.0.0".parse()?,
+                            prefix: 0,
+                            gateway: Some("192.0.2.1".parse()?),
+                        },
+                        Route {
+                            mac: [2, 0, 0, 0, 0, 1],
+                            destination: "::".parse()?,
+                            prefix: 0,
+                            gateway: Some("fd00::1".parse()?),
+                        },
+                    ]
+                } else {
+                    vec![]
+                },
+                groups: vec![],
+                stop_signal: libc::SIGTERM,
+                limits: mantissa_guest::model::Limits {
+                    cpu_millis: 1000,
+                    memory_bytes: 64 << 20,
+                    processes: 64,
+                },
+                secrets: vec![],
+                sandbox: None,
             };
 
+            let mut rejected = configuration.clone();
+            rejected.application.filesystem_uuid = uuid::Uuid::nil().to_string();
+            ensure!(
+                client.configure(&rejected).await.is_err(),
+                "guest accepted the wrong application disk UUID"
+            );
+            ensure!(
+                client.inspect().await?.phase == Phase::AwaitingConfiguration,
+                "rejected configuration changed the guest phase"
+            );
+
+            client.configure(&configuration).await?;
             client.configure(&configuration).await?;
             ensure!(
                 client.start().await?.phase == Phase::Running,
                 "guest workload did not start"
             );
+
+            let running = client.inspect().await?;
+            ensure!(
+                client.start().await? == running,
+                "repeated start changed the application process"
+            );
+            client.configure(&configuration).await?;
 
             let first =
                 tokio::time::timeout(Duration::from_secs(5), client.logs(0, true)).await??;
@@ -91,7 +149,7 @@ async fn guest_boots_with_explicit_artifacts() -> Result<()> {
                 first
                     .entries
                     .iter()
-                    .all(|entry| entry.timestamp_nanos > 1_700_000_000_000_000_000),
+                    .all(|entry| entry.timestamp_nanos > INITIALIZED_GUEST_CLOCK_NANOS),
                 "guest clock was not initialized from the host"
             );
             ensure!(
@@ -161,7 +219,7 @@ async fn guest_boots_with_explicit_artifacts() -> Result<()> {
 
             let groups = client
                 .exec(
-                    &["/payload".into(), "check-groups".into()],
+                    &["/payload".into(), "check-isolation".into()],
                     Duration::from_secs(2),
                 )
                 .await?;

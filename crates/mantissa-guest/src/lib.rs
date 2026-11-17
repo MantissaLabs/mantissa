@@ -3,6 +3,9 @@
 
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 
+#[cfg(feature = "artifact")]
+pub mod artifact;
+
 #[cfg(target_os = "linux")]
 mod cgroup;
 #[cfg(target_os = "linux")]
@@ -36,6 +39,21 @@ pub use protocol::PROTOCOL;
 
 pub const BUILD: &str = env!("MANTISSA_GUEST_BUILD");
 pub const PORT: u32 = 10789;
+
+/// Matches the serial Firecracker 1.18 exposes for an already opened backing file or
+/// block device. Firecracker uses host device and inode metadata, not the logical drive
+/// name, truncated to 20 bytes.
+/// The filesystem UUID must also match because different files can share a serial prefix.
+#[cfg(target_os = "linux")]
+pub fn drive_serial(file: &std::fs::File) -> std::io::Result<String> {
+    use std::os::unix::fs::MetadataExt;
+
+    let metadata = file.metadata()?;
+    let mut serial = format!("{}{}{}", metadata.dev(), metadata.rdev(), metadata.ino());
+    serial.truncate(20);
+
+    Ok(serial)
+}
 
 /// Builds kernel arguments that select the guest console and bind init to this boot.
 #[cfg(target_os = "linux")]

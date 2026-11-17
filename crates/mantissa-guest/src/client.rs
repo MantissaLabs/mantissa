@@ -66,7 +66,7 @@ impl Client {
         crate::linux::validate(configuration)?;
 
         let mut request = self.session.configure_request();
-        codec::put_configuration(request.get().init_configuration(), configuration);
+        codec::put_configuration(request.get().init_configuration(), configuration)?;
 
         tokio::time::timeout(Duration::from_secs(30), request.send().promise).await??;
 
@@ -115,7 +115,20 @@ impl Client {
 
         let response = request.send().promise.await?;
 
-        codec::logs(response.get()?.get_batch()?)
+        let batch = codec::logs(response.get()?.get_batch()?)?;
+        ensure!(
+            batch.next_cursor >= cursor,
+            "guest log cursor moved backwards"
+        );
+
+        if let Some(first) = batch.entries.first() {
+            ensure!(
+                first.cursor >= cursor && (first.cursor == cursor || batch.truncated),
+                "guest log cursor gap was not reported"
+            );
+        }
+
+        Ok(batch)
     }
 
     /// Runs separate command arguments with a deadline enforced inside the guest.
