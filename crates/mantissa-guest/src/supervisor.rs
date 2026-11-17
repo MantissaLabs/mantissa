@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::os::fd::OwnedFd;
 use std::process::Stdio;
 use std::rc::Rc;
@@ -13,7 +13,9 @@ use tokio::{
     sync::{Mutex, Notify, Semaphore, watch},
     time::Instant,
 };
+use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
+use uuid::Uuid;
 
 use crate::cgroup::ExecGroup;
 use crate::linux;
@@ -21,6 +23,7 @@ use crate::logs::{CHUNK, Logs};
 use crate::model::{Configuration, ExecResult, LogBatch, Output, Phase, Status};
 
 const MAX_EXECS: usize = 16;
+const RECENT_EXECS: usize = 128;
 const EXEC_OUTPUT: usize = 1024 * 1024;
 
 /// Retains one workload's configuration, child processes, and logs across
@@ -33,6 +36,7 @@ struct Core {
     lifecycle: Mutex<()>,
     logs: Logs,
     guest: bool,
+    sandbox_ready: bool,
     children_changed: Notify,
     exec_slots: Semaphore,
 }
@@ -44,6 +48,7 @@ struct State {
     // PID 1 must also wait for adopted descendants before flushing the workload disk.
     reaped_all: bool,
     next_exec: u64,
+    exec_requests: VecDeque<Uuid>,
 }
 
 struct Child {
@@ -75,19 +80,19 @@ impl Supervisor {
     /// Exercises child ownership in tests without mounting filesystems or entering chroot.
     #[cfg(test)]
     pub(crate) fn for_test() -> Result<Self> {
-        Self::create(false)
+        Self::create(false, false)
     }
 
     /// Requires guest PID 1 so the supervisor owns all workload descendants it must reap.
-    pub fn new() -> Result<Self> {
+    pub fn new(sandbox_ready: bool) -> Result<Self> {
         ensure!(unsafe { libc::getpid() } == 1, "supervisor must own PID 1");
 
-        Self::create(true)
+        Self::create(true, sandbox_ready)
     }
 
     /// Creates one exit collector for workload, exec, and adopted children so no competing
     /// wait call can consume another operation's exit status.
-    fn create(guest: bool) -> Result<Self> {
+    fn create(guest: bool, sandbox_ready: bool) -> Result<Self> {
         let mut children = signal(SignalKind::child())?;
 
         let core = Rc::new(Core {
@@ -101,10 +106,12 @@ impl Supervisor {
                 children: HashMap::new(),
                 reaped_all: true,
                 next_exec: 0,
+                exec_requests: VecDeque::new(),
             }),
             lifecycle: Mutex::new(()),
             logs: Logs::default(),
             guest,
+            sandbox_ready,
             children_changed: Notify::new(),
             exec_slots: Semaphore::new(MAX_EXECS),
         });
@@ -122,10 +129,19 @@ impl Supervisor {
         Ok(Self(core))
     }
 
+    /// Reports whether the helper proved that this guest kernel can enforce sandbox policy.
+    pub(crate) fn sandbox_ready(&self) -> bool {
+        self.0.sandbox_ready
+    }
+
     /// Applies one immutable workload configuration before start is allowed.
     /// Retrying the same configuration completes any interrupted guest setup.
     pub async fn configure(&self, configuration: Configuration) -> Result<()> {
         linux::validate(&configuration)?;
+        ensure!(
+            configuration.sandbox.is_none() || self.sandbox_ready(),
+            "guest sandbox enforcement is unavailable"
+        );
 
         let _guard = self.0.lifecycle.lock().await;
 
@@ -281,15 +297,30 @@ impl Supervisor {
         self.0.logs.read(cursor, follow).await
     }
 
-    /// Runs a bounded noninteractive command with the workload's root and user settings.
-    /// The task owns its deadline even if the requesting RPC is cancelled.
+    /// Runs a local exec through the same child ownership and deadline as the guest RPC.
     pub async fn exec(&self, command: Vec<String>, timeout: Duration) -> Result<ExecResult> {
+        self.exec_request(Uuid::new_v4(), command, timeout, CancellationToken::new())
+            .await
+    }
+
+    /// Holds exec capacity until its descendants are gone, including on cancellation.
+    pub(crate) async fn exec_request(
+        &self,
+        id: Uuid,
+        command: Vec<String>,
+        timeout: Duration,
+        disconnected: CancellationToken,
+    ) -> Result<ExecResult> {
         linux::validate_command(&command)?;
         ensure!(
             !timeout.is_zero() && timeout <= Duration::from_secs(300),
             "exec timeout must be between 1ms and five minutes"
         );
+        ensure!(!id.is_nil(), "invalid guest exec request ID");
 
+        let cancelled = disconnected.child_token();
+        let _cancel_on_drop = cancelled.clone().drop_guard();
+        let deadline = Instant::now() + timeout;
         let supervisor = self.clone();
         tokio::task::spawn_local(async move {
             let _permit = supervisor
@@ -298,11 +329,28 @@ impl Supervisor {
                 .try_acquire()
                 .context("too many guest exec requests")?;
             let process = {
-                let state = supervisor.0.state.borrow();
+                let mut state = supervisor.0.state.borrow_mut();
                 ensure!(
                     state.status.phase == Phase::Running,
                     "workload is not running"
                 );
+                ensure!(
+                    !cancelled.is_cancelled(),
+                    "guest exec was cancelled before start"
+                );
+                ensure!(
+                    Instant::now() < deadline,
+                    "guest exec deadline elapsed before start"
+                );
+                ensure!(
+                    !state.exec_requests.contains(&id),
+                    "guest exec request already accepted"
+                );
+                if state.exec_requests.len() == RECENT_EXECS {
+                    state.exec_requests.pop_front();
+                }
+                state.exec_requests.push_back(id);
+
                 let configuration = state
                     .configuration
                     .clone()
@@ -317,17 +365,21 @@ impl Supervisor {
                 stderr,
                 group,
             } = process;
-            let deadline = Instant::now() + timeout;
             let stdout = Capture::start(stdout);
             let stderr = Capture::start(stderr);
 
-            let timed_out = tokio::time::timeout_at(deadline, wait_exit(&mut exited))
-                .await
-                .is_err();
-            if timed_out {
-                supervisor.0.kill_exec(pid, group.as_ref())?;
-            }
-            let exit_code = wait_exit(&mut exited).await?;
+            let completed = tokio::select! {
+                result = wait_exit(&mut exited) => Some(result?),
+                _ = tokio::time::sleep_until(deadline) => None,
+                _ = cancelled.cancelled() => None,
+            };
+            let exit_code = match completed {
+                Some(code) => code,
+                None => {
+                    supervisor.0.kill_exec(pid, group.as_ref())?;
+                    wait_exit(&mut exited).await?
+                }
+            };
 
             if let Some(group) = &group {
                 group.kill()?;
@@ -338,13 +390,23 @@ impl Supervisor {
 
             Ok(ExecResult {
                 exit_code,
-                timed_out: timed_out || stdout.timed_out || stderr.timed_out,
+                timed_out: completed.is_none() || stdout.timed_out || stderr.timed_out,
                 truncated: stdout.truncated || stderr.truncated,
                 stdout: stdout.bytes,
                 stderr: stderr.bytes,
             })
         })
         .await?
+    }
+
+    /// Reports real application counters even when exec children share its memory budget.
+    pub(crate) fn usage(&self) -> Result<crate::model::Usage> {
+        ensure!(
+            self.0.guest && self.inspect().phase == Phase::Running,
+            "guest application usage is unavailable"
+        );
+
+        crate::cgroup::application_usage()
     }
 }
 

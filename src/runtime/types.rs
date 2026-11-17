@@ -405,6 +405,15 @@ pub struct RuntimeUsageSample {
     pub sampled_at_unix_ms: u64,
     pub cpu_usage_nanos: u64,
     pub memory_current_bytes: u64,
+    pub host_vmm: Option<RuntimeVmmUsage>,
+}
+
+/// Host cgroup counters for a VM, kept separate from application autoscaling.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuntimeVmmUsage {
+    pub sampled_at_unix_ms: u64,
+    pub cpu_usage_nanos: u64,
+    pub memory_current_bytes: u64,
 }
 
 /// Capability flags exposed by one runtime backend.

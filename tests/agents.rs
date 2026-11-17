@@ -822,9 +822,11 @@ impl RuntimeBackend for RecordingRuntimeBackend {
         self.inner.capabilities()
     }
 
-    /// Advertises exact OCI contracts including the `nono-default` sandbox profile.
+    /// Advertises sandbox policy support so admission can place the typed agent run.
     fn advertised_support(&self) -> RuntimeSupportProfile {
-        RuntimeSupportProfile::from_exact_contracts(
+        let features = self.capabilities().feature_flags();
+
+        RuntimeSupportProfile::from_contracts(
             [
                 RuntimeSupportContract::new(ExecutionPlatform::Oci, IsolationMode::Standard, None),
                 RuntimeSupportContract::new(
@@ -843,8 +845,17 @@ impl RuntimeBackend for RecordingRuntimeBackend {
                     IsolationMode::Sandboxed,
                     Some("nono-default"),
                 ),
-            ],
-            self.capabilities().feature_flags(),
+            ]
+            .into_iter()
+            .map(|contract| {
+                let sandboxed = contract.isolation_mode == IsolationMode::Sandboxed;
+                contract.with_features(
+                    features
+                        .iter()
+                        .cloned()
+                        .chain(sandboxed.then(|| "sandbox-policy".to_owned())),
+                )
+            }),
         )
     }
 

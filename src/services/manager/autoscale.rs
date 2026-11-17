@@ -2380,6 +2380,7 @@ mod tests {
                 sampled_at_unix_ms,
                 cpu_usage_nanos,
                 memory_current_bytes,
+                host_vmm: None,
             },
         }
     }

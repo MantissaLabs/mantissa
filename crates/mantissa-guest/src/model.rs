@@ -191,10 +191,15 @@ pub struct LogEntry {
     pub timestamp_nanos: u64,
 }
 
+/// Maximum retained application log bytes in a single guest boot.
+pub const MAX_LOG_BYTES: usize = 1024 * 1024;
+
 /// Bounded output reply with the cursor needed to continue reading.
 #[derive(Clone, Debug)]
 pub struct LogBatch {
     pub next_cursor: u64,
+    /// The end of the output available when the guest read this batch.
+    pub end_cursor: u64,
     /// Requested output was evicted before this read.
     pub truncated: bool,
     /// Both pipes are closed and this batch reaches the end of the buffer.
@@ -210,4 +215,12 @@ pub struct ExecResult {
     pub truncated: bool,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
+}
+
+/// Application or VMM counters read from one cgroup at a known time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Usage {
+    pub sampled_at_unix_ms: u64,
+    pub cpu_usage_nanos: u64,
+    pub memory_current_bytes: u64,
 }

@@ -113,6 +113,7 @@ pub(crate) fn status(value: wire::status::Reader<'_>) -> Result<Status> {
 /// Encodes retained output chunks in the order observed by the supervisor.
 pub(crate) fn put_logs(mut out: wire::log_batch::Builder<'_>, batch: &LogBatch) {
     out.set_next_cursor(batch.next_cursor);
+    out.set_end_cursor(batch.end_cursor);
     out.set_finished(batch.finished);
     out.set_truncated(batch.truncated);
 
@@ -144,6 +145,7 @@ pub(crate) fn logs(value: wire::log_batch::Reader<'_>) -> Result<LogBatch> {
 
     let batch = LogBatch {
         next_cursor: value.get_next_cursor(),
+        end_cursor: value.get_end_cursor(),
         truncated: value.get_truncated(),
         finished: value.get_finished(),
         entries: value
@@ -162,6 +164,12 @@ pub(crate) fn logs(value: wire::log_batch::Reader<'_>) -> Result<LogBatch> {
             })
             .collect::<Result<_>>()?,
     };
+
+    ensure!(
+        batch.next_cursor <= batch.end_cursor
+            && batch.end_cursor - batch.next_cursor <= crate::logs::MAX_ENTRIES as u64,
+        "guest log continuation exceeds the available output"
+    );
 
     for entries in batch.entries.windows(2) {
         ensure!(

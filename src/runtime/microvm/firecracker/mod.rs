@@ -26,6 +26,7 @@ mod api;
 mod configuration;
 mod guest;
 mod host;
+mod io;
 mod lifecycle;
 mod process;
 mod state;
@@ -42,6 +43,7 @@ use state::{Stage, State};
 const NETWORK_ATTACHMENTS: &str = "network-attachments";
 const SECRET_FILES: &str = "secret-files";
 const VOLUME_MOUNTS: &str = "mounts";
+const SANDBOX_POLICY: &str = "sandbox-policy";
 
 /// Jailer resources and durable ownership are shared across all runtime callers.
 /// Dropping a handle closes host connections without terminating surviving VMs.
@@ -61,15 +63,17 @@ struct Inner {
     catalog: RwLock<Catalog>,
     creation: Mutex<()>,
     operations: Arc<Semaphore>,
+    log_readers: Semaphore,
     guests: Guests,
     ready: AtomicBool,
+    sandbox_unavailable: AtomicBool,
     _lock: File,
 }
 
 #[derive(Default)]
 struct Catalog {
     instances: BTreeMap<String, Arc<Mutex<Instance>>>,
-    names: BTreeMap<String, crate::images::ImageOwner>,
+    names: BTreeMap<String, String>,
     free_uids: BTreeSet<u32>,
     free_cids: BTreeSet<u32>,
     owners: BTreeSet<crate::images::ImageOwner>,
@@ -173,6 +177,7 @@ impl FirecrackerRuntimeBackend {
         let backend = Self {
             inner: Arc::new(Inner {
                 operations: Arc::new(Semaphore::new(config.max_parallel_starts)),
+                log_readers: Semaphore::new(io::MAX_LOG_READERS),
                 config,
                 node_id,
                 host_boot_id,
@@ -188,6 +193,7 @@ impl FirecrackerRuntimeBackend {
                 creation: Mutex::new(()),
                 guests: Guests::new().await.map_err(anyhow::Error::from)?,
                 ready: AtomicBool::new(ready),
+                sandbox_unavailable: AtomicBool::new(false),
                 _lock: lock,
             }),
         };
@@ -202,13 +208,19 @@ impl FirecrackerRuntimeBackend {
         self.inner.tools.read().as_ref().cloned().map_err(failure)
     }
 
-    /// Finds only owned instances, including terminal records retained for cleanup.
+    /// Resolves an owned handle or workload name, including after daemon recovery.
     fn instance(&self, handle: &str) -> RuntimeResult<Arc<Mutex<Instance>>> {
-        self.inner
-            .catalog
-            .read()
+        let catalog = self.inner.catalog.read();
+
+        catalog
             .instances
             .get(handle)
+            .or_else(|| {
+                catalog
+                    .names
+                    .get(handle)
+                    .and_then(|id| catalog.instances.get(id))
+            })
             .cloned()
             .ok_or_else(|| RuntimeError::NotFound(handle.into()))
     }
@@ -289,12 +301,13 @@ impl FirecrackerRuntimeBackend {
         instance: &Instance,
         operation: Operation,
     ) -> RuntimeResult<Status> {
-        match self
-            .inner
-            .guests
-            .request(self.endpoint(instance), operation)
-            .await?
-        {
+        let mut endpoint = self.endpoint(instance);
+        let inspect = matches!(operation, Operation::Inspect);
+        if inspect {
+            endpoint.timeout = endpoint.timeout.min(io::IO_CONNECT_TIMEOUT);
+        }
+
+        match self.inner.guests.request(endpoint, operation).await? {
             Reply::Status(status) => Ok(status),
             _ => Err(failure("unexpected guest status reply")),
         }
@@ -336,12 +349,23 @@ impl FirecrackerRuntimeBackend {
         let running = state.stage == Stage::Running && state.exit_code.is_none();
         let status = if state.stage == Stage::Conflict {
             "error"
-        } else if state.stage == Stage::Stopped || state.exit_code.is_some() {
+        } else if state.exit_code.is_some() {
             "exited"
-        } else if running {
-            "running"
         } else {
-            "created"
+            match state.stage {
+                Stage::Created => "created",
+                Stage::Preparing => "preparing",
+                Stage::Prepared => "prepared",
+                Stage::Booting => "booting",
+                Stage::Configured => "configured",
+                Stage::Starting => "starting",
+                Stage::Running => "running",
+                Stage::Stopping => "stopping",
+                Stage::Stopped if !state.error.is_empty() => "dead",
+                Stage::Stopped => "stopped",
+                Stage::Removing => "removing",
+                Stage::Conflict => "error",
+            }
         };
 
         RuntimeInfo {
@@ -352,7 +376,7 @@ impl FirecrackerRuntimeBackend {
             status: status.into(),
             state: RuntimeStateInfo {
                 raw_status: Some(status.into()),
-                running: (state.stage != Stage::Conflict).then_some(running),
+                running: Some(running),
                 pid: None,
                 exit_code: state.exit_code,
                 error: (!state.error.is_empty()).then(|| state.error.clone()),
@@ -461,6 +485,40 @@ impl RuntimeBackend for FirecrackerRuntimeBackend {
     ) -> RuntimeResult<()> {
         self.mutate(runtime_id, lifecycle::Mutation::Stop(timeout))
             .await
+    }
+
+    /// Runs probes and lifecycle commands through the guest's application policy.
+    async fn exec_instance(
+        &self,
+        runtime_id: &str,
+        command: &[String],
+        timeout: Option<Duration>,
+    ) -> RuntimeResult<RuntimeExecResult> {
+        self.exec_guest(runtime_id, command, timeout).await
+    }
+
+    /// Reads application stdout and stderr without using the Firecracker kernel console.
+    async fn stream_instance_logs(
+        &self,
+        runtime_id: &str,
+        options: &RuntimeLogsOptions,
+        output: tokio::sync::mpsc::Sender<RuntimeLogFrame>,
+    ) -> RuntimeResult<()> {
+        self.stream_guest_logs(runtime_id, options, output).await
+    }
+
+    /// Samples the application and VMM separately so guest overhead does not affect autoscaling.
+    async fn sample_instance_usage(&self, runtime_id: &str) -> RuntimeResult<RuntimeUsageSample> {
+        self.guest_usage(runtime_id).await
+    }
+
+    /// Calls out the guest operations exposed by this backend through the runtime API.
+    fn capabilities(&self) -> RuntimeCapabilities {
+        RuntimeCapabilities {
+            exec: true,
+            logs: true,
+            ..Default::default()
+        }
     }
 
     /// Requires a new launch because plaintext configuration is not persisted for replay.
@@ -596,8 +654,10 @@ impl RuntimeBackend for FirecrackerRuntimeBackend {
                     std::iter::once(NETWORK_ATTACHMENTS)
                         .filter(|_| crate::network::attachment::tap_available()),
                 )
-                .chain(std::iter::once(VOLUME_MOUNTS).filter(|_| self.inner.volumes.is_some())),
-            false,
+                .chain(std::iter::once(VOLUME_MOUNTS).filter(|_| self.inner.volumes.is_some()))
+                .map(str::to_owned)
+                .chain(self.capabilities().feature_flags()),
+            !self.inner.sandbox_unavailable.load(Ordering::Acquire),
         )
     }
 }

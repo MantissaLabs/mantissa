@@ -8,13 +8,14 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::connection::Connection;
-use crate::model::{Configuration, ExecResult, Identity, LogBatch, Status};
+use crate::model::{Configuration, ExecResult, Identity, LogBatch, Status, Usage};
 use crate::{codec, transport};
 
 /// One validated guest session, driven on the host's Tokio LocalSet.
 /// Dropping the client closes its RPC driver while the guest workload keeps running.
 pub struct Client {
     session: session::Client,
+    sandbox_ready: bool,
     _driver: AbortOnDropHandle<()>,
 }
 
@@ -63,8 +64,14 @@ impl Client {
 
         Ok(Self {
             session: response.get_session()?,
+            sandbox_ready: response.get_sandbox_ready(),
             _driver: driver,
         })
+    }
+
+    /// Returns the enforcement check reported by the verified guest boot.
+    pub fn sandbox_ready(&self) -> bool {
+        self.sandbox_ready
     }
 
     /// Sends the validated workload configuration before the host requests start.
@@ -142,14 +149,32 @@ impl Client {
         crate::linux::validate_command(command)?;
 
         let mut request = self.session.exec_request();
-        request.get().set_timeout_millis(milliseconds(timeout)?);
-        codec::put_command(request.get().init_command(command.len() as u32), command);
+        let mut input = request.get().init_request();
+        input.set_id(uuid::Uuid::new_v4().as_bytes());
+        input.set_timeout_millis(milliseconds(timeout)?);
+        codec::put_command(input.init_command(command.len() as u32), command);
 
         let response =
             tokio::time::timeout(timeout + Duration::from_secs(10), request.send().promise)
                 .await??;
 
         codec::exec(response.get()?.get_result()?)
+    }
+
+    /// Reads application counters from the verified guest using a bounded request.
+    pub async fn usage(&self) -> Result<Usage> {
+        let response = tokio::time::timeout(
+            Duration::from_secs(2),
+            self.session.usage_request().send().promise,
+        )
+        .await??;
+        let sample = response.get()?.get_sample()?;
+
+        Ok(Usage {
+            sampled_at_unix_ms: sample.get_sampled_at_unix_ms(),
+            cpu_usage_nanos: sample.get_cpu_usage_nanos(),
+            memory_current_bytes: sample.get_memory_current_bytes(),
+        })
     }
 }
 

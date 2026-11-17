@@ -461,6 +461,73 @@ async fn exec_deadline_and_output_limits() {
         .await;
 }
 
+/// Closing an exec connection releases its process group while control stays available.
+#[tokio::test]
+async fn disconnected_exec_leaves_the_workload_running() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let directory = tempfile::tempdir().unwrap();
+            let pid_file = directory.path().join("exec-pid");
+            let supervisor = Supervisor::for_test().unwrap();
+            let identity = Identity::for_build(crate::BUILD, "cancellation-test".into());
+            let control = connect(supervisor.clone(), identity.clone(), &identity)
+                .await
+                .unwrap();
+            control
+                .configure(&configuration("exec sleep 60"))
+                .await
+                .unwrap();
+            let running = control.start().await.unwrap();
+            let exec_client = connect(supervisor, identity.clone(), &identity)
+                .await
+                .unwrap();
+            let command = vec![
+                "/bin/sh".to_owned(),
+                "-c".to_owned(),
+                "printf '%s\\n' \"$$\" > \"$1\"\nexec sleep 60".to_owned(),
+                "sh".to_owned(),
+                pid_file.to_str().unwrap().to_owned(),
+            ];
+
+            let request = tokio::task::spawn_local(async move {
+                exec_client.exec(&command, Duration::from_secs(60)).await
+            });
+            let pid = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if let Ok(value) = std::fs::read_to_string(&pid_file)
+                        && let Ok(pid) = value.trim().parse::<libc::pid_t>()
+                    {
+                        return pid;
+                    }
+
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("exec started");
+            request.abort();
+            assert!(request.await.unwrap_err().is_cancelled());
+
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if unsafe { libc::kill(pid, 0) } == -1
+                        && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+                    {
+                        break;
+                    }
+
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("exec reaped after disconnect");
+
+            assert_eq!(control.inspect().await.unwrap(), running);
+            control.stop(Duration::from_millis(100)).await.unwrap();
+        })
+        .await;
+}
+
 /// Dropping the stop waiter cannot cancel escalation for a workload that ignores
 /// SIGTERM, and no new exec can start while that shutdown is in progress.
 #[tokio::test]

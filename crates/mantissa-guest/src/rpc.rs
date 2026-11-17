@@ -5,6 +5,7 @@ use anyhow::Result;
 use capnp_rpc::rpc_twoparty_capnp::Side;
 use mantissa_protocol::guest::{guest, session};
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio_util::sync::CancellationToken;
 
 use crate::connection::Connection;
 use crate::{Supervisor, codec, model::Identity};
@@ -12,18 +13,25 @@ use crate::{Supervisor, codec, model::Identity};
 struct Bootstrap {
     identity: Identity,
     supervisor: Supervisor,
+    disconnected: CancellationToken,
 }
 
-struct Session(Supervisor);
+struct Session {
+    supervisor: Supervisor,
+    disconnected: CancellationToken,
+}
 
 /// Serves one host connection using workload state retained by the guest supervisor.
 pub async fn serve<T>(stream: T, identity: Identity, supervisor: Supervisor) -> Result<()>
 where
     T: AsyncRead + AsyncWrite + Unpin + 'static,
 {
+    let disconnected = CancellationToken::new();
+    let _cancel_on_close = disconnected.clone().drop_guard();
     let bootstrap: guest::Client = capnp_rpc::new_client(Bootstrap {
         identity,
         supervisor,
+        disconnected,
     });
 
     Connection::new(stream, Side::Server, Some(bootstrap.client))
@@ -60,9 +68,11 @@ impl guest::Server for Bootstrap {
 
         let mut out = results.get();
         codec::put_identity(out.reborrow().init_actual(), &self.identity);
-        out.set_session(capnp_rpc::new_client::<session::Client, _>(Session(
-            self.supervisor.clone(),
-        )));
+        out.set_sandbox_ready(self.supervisor.sandbox_ready());
+        out.set_session(capnp_rpc::new_client::<session::Client, _>(Session {
+            supervisor: self.supervisor.clone(),
+            disconnected: self.disconnected.clone(),
+        }));
 
         Ok(())
     }
@@ -78,7 +88,10 @@ impl session::Server for Session {
         let configuration =
             codec::configuration(params.get()?.get_configuration()?).map_err(error)?;
 
-        self.0.configure(configuration).await.map_err(error)
+        self.supervisor
+            .configure(configuration)
+            .await
+            .map_err(error)
     }
 
     /// Returns the supervisor's observed status after requesting workload start.
@@ -89,7 +102,7 @@ impl session::Server for Session {
     ) -> capnp::Result<()> {
         codec::put_status(
             results.get().init_status(),
-            self.0.start().await.map_err(error)?,
+            self.supervisor.start().await.map_err(error)?,
         );
 
         Ok(())
@@ -101,7 +114,7 @@ impl session::Server for Session {
         _params: session::InspectParams,
         mut results: session::InspectResults,
     ) -> capnp::Result<()> {
-        codec::put_status(results.get().init_status(), self.0.inspect());
+        codec::put_status(results.get().init_status(), self.supervisor.inspect());
 
         Ok(())
     }
@@ -116,7 +129,7 @@ impl session::Server for Session {
 
         codec::put_status(
             results.get().init_status(),
-            self.0.stop(grace).await.map_err(error)?,
+            self.supervisor.stop(grace).await.map_err(error)?,
         );
 
         Ok(())
@@ -130,7 +143,7 @@ impl session::Server for Session {
     ) -> capnp::Result<()> {
         let params = params.get()?;
         let batch = self
-            .0
+            .supervisor
             .logs(params.get_cursor(), params.get_follow())
             .await
             .map_err(error)?;
@@ -146,13 +159,33 @@ impl session::Server for Session {
         params: session::ExecParams,
         mut results: session::ExecResults,
     ) -> capnp::Result<()> {
-        let params = params.get()?;
+        let params = params.get()?.get_request()?;
+        let id = uuid::Uuid::from_slice(params.get_id()?).map_err(error)?;
         let command = codec::command(params.get_command()?).map_err(error)?;
         let timeout = Duration::from_millis(params.get_timeout_millis().into());
 
-        let output = self.0.exec(command, timeout).await.map_err(error)?;
+        let output = self
+            .supervisor
+            .exec_request(id, command, timeout, self.disconnected.clone())
+            .await
+            .map_err(error)?;
 
         codec::put_exec(results.get().init_result(), &output);
+
+        Ok(())
+    }
+
+    /// Returns application cgroup counters from the same guest as inspect and logs.
+    async fn usage(
+        self: Rc<Self>,
+        _params: session::UsageParams,
+        mut results: session::UsageResults,
+    ) -> capnp::Result<()> {
+        let usage = self.supervisor.usage().map_err(error)?;
+        let mut sample = results.get().init_sample();
+        sample.set_sampled_at_unix_ms(usage.sampled_at_unix_ms);
+        sample.set_cpu_usage_nanos(usage.cpu_usage_nanos);
+        sample.set_memory_current_bytes(usage.memory_current_bytes);
 
         Ok(())
     }

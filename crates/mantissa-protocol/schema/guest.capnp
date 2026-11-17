@@ -3,8 +3,9 @@
 # Guest control entry point available before any workload has been configured.
 interface Guest {
   handshake @0 (expected :Identity)
-      -> (actual :Identity, session :Session);
+      -> (actual :Identity, session :Session, sandboxReady :Bool);
   # Grant a workload session only when the protocol, guest build, and boot match.
+  # sandboxReady reports whether the trusted helper applied the required kernel restrictions.
 }
 
 # Workload operations granted after a successful guest identity check.
@@ -26,9 +27,34 @@ interface Session {
   logs @4 (cursor :UInt64, follow :Bool) -> (batch :LogBatch);
   # Read retained output from a cursor. With follow set, wait for output or EOF.
 
-  exec @5 (command :List(Text), timeoutMillis :UInt32) -> (result :ExecResult);
+  exec @5 (request :ExecRequest) -> (result :ExecResult);
   # Run noninteractive arguments with a deadline between 1ms and five minutes.
   # Terminate all exec descendants before returning, including detached children.
+
+  usage @6 () -> (sample :Usage);
+  # Read counters for the application cgroup without including guest init or allocated RAM.
+}
+
+struct ExecRequest {
+  id @0 :Data;
+  # Unique 16-byte host request UUID. The host never replays an uncertain exec.
+
+  command @1 :List(Text);
+  # Program name followed by its arguments.
+
+  timeoutMillis @2 :UInt32;
+  # Deadline for the command, including collection of its output.
+}
+
+struct Usage {
+  sampledAtUnixMs @0 :UInt64;
+  # Guest wall-clock time when the application counters were read.
+
+  cpuUsageNanos @1 :UInt64;
+  # Cumulative application CPU time, including exec descendants.
+
+  memoryCurrentBytes @2 :UInt64;
+  # Application cgroup memory charged at the time of the sample.
 }
 
 # Exact protocol and guest build expected by the host for one VM boot.
@@ -319,6 +345,9 @@ struct LogBatch {
 
   entries @3 :List(LogEntry);
   # Retained chunks in the order observed by the supervisor.
+
+  endCursor @4 :UInt64;
+  # First cursor beyond the output written when the guest read this batch.
 }
 
 # Exit result and bounded output from one noninteractive exec command.

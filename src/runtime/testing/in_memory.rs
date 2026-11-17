@@ -404,6 +404,7 @@ impl RuntimeBackend for InMemoryRuntimeBackend {
             sampled_at_unix_ms: current_unix_time_millis(),
             cpu_usage_nanos: usage.cpu_usage_nanos,
             memory_current_bytes: usage.memory_current_bytes,
+            host_vmm: None,
         })
     }
 

@@ -122,27 +122,38 @@ pub(crate) fn verify(configuration: &Configuration) -> Result<()> {
     filesystem::verify(configuration)
 }
 
-/// Rejects unavailable disks and interfaces before the supervisor retains its first
-/// configuration.
-pub(crate) async fn preflight(configuration: &Configuration) -> Result<()> {
-    filesystem::preflight(configuration)?;
-    network::preflight(configuration).await?;
+/// Checks the guest helper in a disposable child before the supervisor owns child reaping.
+pub(crate) async fn check_sandbox() -> Result<()> {
+    use mantissa_sandbox_policy::{
+        MANTISSA_SANDBOX_CHECK_ARGUMENT, MANTISSA_SANDBOX_HELPER_PATH,
+        MANTISSA_SANDBOX_POLICY_ENV_VAR, RuntimeSandboxNetworkMode, RuntimeSandboxPolicy,
+    };
 
-    if configuration.sandbox.is_some() {
-        ensure!(
-            fs::metadata("/mantissa-sandbox-init")?.is_file(),
-            "guest sandbox helper is unavailable"
-        );
-        let abi = unsafe {
-            libc::syscall(
-                libc::SYS_landlock_create_ruleset,
-                std::ptr::null::<libc::c_void>(),
-                0,
-                1,
-            )
-        };
-        ensure!(abi >= 3, "guest sandbox requires Landlock ABI 3 or newer");
-    }
+    let policy = RuntimeSandboxPolicy {
+        network: RuntimeSandboxNetworkMode::Blocked,
+        ..Default::default()
+    };
+    let mut helper = tokio::process::Command::new(MANTISSA_SANDBOX_HELPER_PATH);
+    helper
+        .arg(MANTISSA_SANDBOX_CHECK_ARGUMENT)
+        .arg(MANTISSA_SANDBOX_HELPER_PATH)
+        .env_clear()
+        .env(MANTISSA_SANDBOX_POLICY_ENV_VAR, policy.encode_env_value()?)
+        .kill_on_drop(true);
+
+    let result = tokio::time::timeout(std::time::Duration::from_secs(2), helper.status())
+        .await
+        .context("guest sandbox helper check timed out")??;
+    ensure!(
+        result.success(),
+        "guest sandbox helper could not apply isolation"
+    );
 
     Ok(())
+}
+
+/// Rejects unavailable disks and interfaces before the supervisor accepts a configuration.
+pub(crate) async fn preflight(configuration: &Configuration) -> Result<()> {
+    filesystem::preflight(configuration)?;
+    network::preflight(configuration).await
 }

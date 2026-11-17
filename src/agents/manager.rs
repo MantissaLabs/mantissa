@@ -1,3 +1,4 @@
+use crate::agents::policy::agent_sandbox_policy;
 use crate::agents::registry::AgentRegistry;
 use crate::agents::types::{
     AGENT_ALLOW_NETWORK_ENV_VAR, AGENT_ALLOW_WRITE_ENV_VAR, AGENT_WORKDIR_ENV_VAR,
@@ -141,6 +142,25 @@ impl AgentController {
         required_networks: Vec<WorkloadNetworkRequirement>,
     ) -> Result<AgentSubmission> {
         validate_agent_execution(&execution)?;
+        let mut run_mounts = execution.volumes.clone();
+        merge_mount(&mut run_mounts, workspace.mount.as_ref());
+        merge_mount(&mut run_mounts, checkpoint.mount.as_ref());
+
+        let policy = agent_sandbox_policy(
+            &tools,
+            workspace.working_directory.as_deref(),
+            &execution.secret_files,
+            &run_mounts,
+        );
+        anyhow::ensure!(
+            execution
+                .sandbox_policy
+                .as_ref()
+                .is_none_or(|explicit| *explicit == policy),
+            "explicit agent policy conflicts with its declared tool permissions"
+        );
+        execution.sandbox_policy = Some(policy);
+
         self.network_prerequisites
             .ensure_required_networks("agent session submission", &required_networks)
             .await?;

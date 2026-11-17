@@ -68,6 +68,7 @@ where
     let check_only = args
         .next_if(|arg| arg == MANTISSA_SANDBOX_CHECK_ARGUMENT)
         .is_some();
+    args.next_if(|arg| arg == "--");
     let command = resolve_target_command_from_args(args)?;
 
     if let Some(working_directory) = policy.working_directory.as_ref() {
@@ -268,6 +269,7 @@ fn exec_target_command(executable: &Path, command: &[OsString]) -> Result<(), Sa
         // Preserve names used by programs such as BusyBox to select their behavior.
         process.arg0(&command[0]);
         process.args(&command[1..]);
+        process.env_remove(MANTISSA_SANDBOX_POLICY_ENV_VAR);
         Err(SandboxInitError::Io(process.exec()))
     }
 
@@ -275,6 +277,7 @@ fn exec_target_command(executable: &Path, command: &[OsString]) -> Result<(), Sa
     {
         let status = std::process::Command::new(executable)
             .args(&command[1..])
+            .env_remove(MANTISSA_SANDBOX_POLICY_ENV_VAR)
             .status()?;
         if status.success() {
             Ok(())

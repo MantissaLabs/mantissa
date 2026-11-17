@@ -3,13 +3,39 @@ use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, ensure};
 use tokio::io::{Interest, unix::AsyncFd};
 
 const APPLICATION: &str = "/sys/fs/cgroup/application";
+
+/// Reads usage from a specific cgroup so VM memory allocation never stands in for
+/// application memory usage.
+pub fn cgroup_usage(group: &Path) -> Result<crate::model::Usage> {
+    let cpu = fs::read_to_string(group.join("cpu.stat"))?;
+    let micros = cpu
+        .lines()
+        .find_map(|line| line.strip_prefix("usage_usec "))
+        .context("cgroup CPU usage is unavailable")?
+        .parse::<u64>()?;
+    let memory = fs::read_to_string(group.join("memory.current"))?;
+    let sampled_at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+
+    Ok(crate::model::Usage {
+        sampled_at_unix_ms: sampled_at.as_millis().try_into()?,
+        cpu_usage_nanos: micros
+            .checked_mul(1_000)
+            .context("cgroup CPU usage exceeds the sample range")?,
+        memory_current_bytes: memory.trim().parse()?,
+    })
+}
+
+/// Samples the guest's application hierarchy, where PID 1 never runs.
+pub(crate) fn application_usage() -> Result<crate::model::Usage> {
+    cgroup_usage(Path::new(APPLICATION))
+}
 
 /// Enables controllers before creating leaves, keeping supervisor tasks outside
 /// application accounting.

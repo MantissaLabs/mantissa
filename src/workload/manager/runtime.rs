@@ -24,14 +24,13 @@ use crate::runtime::types::{
 };
 use crate::timing::jittered_interval;
 use crate::workload::model::{
-    WorkloadEvent, WorkloadPhase, WorkloadServiceMetadata, WorkloadSpec, WorkloadStatus,
-    WorkloadStoreValue, compare_workload_causality as compare_task_causality,
+    WorkloadEvent, WorkloadPhase, WorkloadServiceMetadata, WorkloadStatus, WorkloadStoreValue,
+    compare_workload_causality as compare_task_causality,
     compare_workload_status_causality as compare_task_status_causality,
     select_best_admission_group_record, select_best_service_generation_progress_record,
     select_best_workload_value, should_accept_admission_group_record,
     should_accept_service_generation_progress_record, workload_values_match,
 };
-use crate::workload::types::WorkloadRestartPolicyKind;
 
 use super::WorkloadManager;
 use super::{
@@ -47,6 +46,37 @@ const ATTACHMENT_PROVISION_RETRY_BASE_MS: u64 = 50;
 const ATTACHMENT_PROVISION_RETRY_MAX_MS: u64 = 800;
 
 impl WorkloadManager {
+    /// Keeps the guest's address reserved while withdrawing traffic until inspect can reconnect.
+    pub(super) async fn withdraw_unreachable_guest_attachments(&self, task: Uuid) -> Result<()> {
+        let attachments = self
+            .networking
+            .network_registry
+            .list_attachments_for_task(task)?;
+
+        for mut attachment in attachments {
+            if attachment.node_id != self.local_node_id || !attachment.is_ready() {
+                continue;
+            }
+
+            let network_id = attachment.network_id;
+            attachment.set_traffic_published(false);
+            attachment.set_state(
+                NetworkAttachmentState::Configuring,
+                Some("guest control is unavailable".into()),
+            );
+            self.networking
+                .network_registry
+                .upsert_attachment(attachment)
+                .await?;
+
+            if let Some(sender) = &self.networking.forwarding_events {
+                let _ = sender.send(ForwardingEvent::TrafficPublicationChanged { network_id });
+            }
+        }
+
+        Ok(())
+    }
+
     /// Periodically re-attach networks to running instances whose attachment interfaces vanished
     /// (for example after a runtime restart) so backends rejoin service discovery and load
     /// balancing without manual intervention.
@@ -469,7 +499,7 @@ impl WorkloadManager {
             return Ok(());
         }
 
-        let restartable = task_policy_allows_runtime_restart(&spec, exit_code);
+        let restartable = super::state::restart_policy_applies(&spec, exit_code != 0);
         crate::observability::metrics::record_runtime_task_exit(exit_code, restartable);
         if restartable {
             debug!(
@@ -819,19 +849,6 @@ impl WorkloadManager {
                 Ok(())
             }
         }
-    }
-}
-
-/// Returns true when runtime exits should be auto-restarted for the task policy.
-fn task_policy_allows_runtime_restart(spec: &WorkloadSpec, exit_code: i32) -> bool {
-    let Some(policy) = spec.restart_policy.as_ref() else {
-        return false;
-    };
-
-    match policy.name {
-        WorkloadRestartPolicyKind::No => false,
-        WorkloadRestartPolicyKind::Always | WorkloadRestartPolicyKind::UnlessStopped => true,
-        WorkloadRestartPolicyKind::OnFailure => exit_code != 0,
     }
 }
 

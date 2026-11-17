@@ -4,9 +4,9 @@ use std::rc::Rc;
 
 use tokio::sync::Notify;
 
-use crate::model::{LogBatch, LogEntry, Output};
+use crate::model::{LogBatch, LogEntry, MAX_LOG_BYTES, Output};
 
-const CAPACITY: usize = 1024 * 1024;
+pub(crate) const MAX_ENTRIES: usize = 4096;
 pub(crate) const CHUNK: usize = 16 * 1024;
 
 #[derive(Clone, Default)]
@@ -31,7 +31,8 @@ impl Logs {
 
         let mut buffer = self.0.borrow_mut();
         for bytes in bytes.chunks(CHUNK) {
-            while buffer.bytes + bytes.len() > CAPACITY || buffer.entries.len() >= 4096 {
+            while buffer.bytes + bytes.len() > MAX_LOG_BYTES || buffer.entries.len() >= MAX_ENTRIES
+            {
                 if let Some(entry) = buffer.entries.pop_front() {
                     buffer.bytes -= entry.bytes.len();
                 }
@@ -78,6 +79,7 @@ impl Logs {
 
                 LogBatch {
                     next_cursor: entries.last().map_or(buffer.next, |entry| entry.cursor + 1),
+                    end_cursor: buffer.next,
                     truncated: cursor < first,
                     finished: buffer.closed == 2
                         && entries
@@ -105,14 +107,14 @@ mod tests {
     async fn reports_evicted_logs_and_finishes_after_both_pipes_close() {
         let logs = Logs::default();
 
-        logs.append(Output::Stdout, &vec![b'a'; CAPACITY + CHUNK]);
+        logs.append(Output::Stdout, &vec![b'a'; MAX_LOG_BYTES + CHUNK]);
         logs.close();
 
         let batch = logs.read(0, false).await.unwrap();
 
         assert!(batch.truncated);
         assert!(!batch.finished);
-        assert_eq!(logs.0.borrow().bytes, CAPACITY);
+        assert_eq!(logs.0.borrow().bytes, MAX_LOG_BYTES);
 
         logs.close();
         let cursor = logs.0.borrow().next;

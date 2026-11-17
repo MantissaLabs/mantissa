@@ -277,69 +277,63 @@ impl WorkloadManager {
             return Ok(false);
         }
 
-        match self.resolve_live_instance_ref_for_task(working).await {
-            Ok(Some(instance_id)) => {
-                let mut guard = self.local_state.local_instances.lock().await;
-                guard.insert(working.id, instance_id.clone());
-                drop(guard);
-                self.reconcile_liveness_probe(working, &instance_id).await
-            }
-            Ok(None) => {
-                if let Some((exit_code, exit_error)) =
-                    self.resolve_terminal_exit_for_task(working).await?
-                {
-                    let mut observation_reason =
-                        format!("instance exited with status code {exit_code}");
-                    if let Some(exit_error) = exit_error.as_ref() {
-                        observation_reason.push_str(": ");
-                        observation_reason.push_str(exit_error.trim());
-                    }
-                    if let Err(err) = self
-                        .record_terminal_observation_for_current_launch(
-                            working.id,
-                            Some(observation_reason),
-                        )
+        match self.inspect_runtime_for_task(working).await {
+            Ok(observation) => {
+                if let Some(instance_id) = observation.as_ref().and_then(live_runtime_ref) {
+                    self.local_state
+                        .local_instances
+                        .lock()
                         .await
-                    {
-                        warn!(
-                            target: "task",
-                            task = %working.id,
-                            "failed to persist terminal observation from runtime inspect: {err:#}"
-                        );
-                    }
-                    if should_restart_after_exit(working, exit_code) {
-                        crate::observability::metrics::record_runtime_task_exit(exit_code, true);
-                        crate::observability::metrics::record_runtime_restart("exit_policy");
-                        warn!(
-                            target: "task",
-                            task = %working.id,
-                            exit_code,
-                            "running task instance exited; restarting task runtime per restart policy"
-                        );
-                    } else {
-                        crate::observability::metrics::record_runtime_task_exit(exit_code, false);
-                        let detail = exit_error
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|value| !value.is_empty())
-                            .map(ToOwned::to_owned);
-                        self.mark_task_exited(working.clone(), exit_code, detail)
-                            .await;
-                        return Ok(true);
-                    }
+                        .insert(working.id, instance_id.clone());
+
+                    return self.reconcile_liveness_probe(working, &instance_id).await;
                 }
-                if let Err(err) = self
-                    .record_terminal_observation_for_current_launch(
-                        working.id,
-                        Some("running task instance missing locally".to_string()),
-                    )
+
+                let terminal = observation
+                    .as_ref()
+                    .and_then(|instance| RuntimeTerminal::from_inspect(&instance.info));
+                let reason = terminal.as_ref().map_or_else(
+                    || "running task instance missing locally".to_owned(),
+                    RuntimeTerminal::reason,
+                );
+                if let Err(error) = self
+                    .record_terminal_observation_for_current_launch(working.id, Some(reason))
                     .await
                 {
                     warn!(
                         target: "task",
                         task = %working.id,
-                        "failed to persist terminal observation for missing running instance: {err:#}"
+                        "failed to persist terminal runtime observation: {error:#}"
                     );
+                }
+
+                if let Some(terminal) = terminal {
+                    if restart_policy_applies(working, terminal.failed()) {
+                        if let RuntimeTerminal::Exited { code, .. } = terminal {
+                            crate::observability::metrics::record_runtime_task_exit(code, true);
+                        }
+                        crate::observability::metrics::record_runtime_restart("exit_policy");
+                        warn!(
+                            target: "task",
+                            task = %working.id,
+                            "instance stopped unexpectedly, restarting per workload policy"
+                        );
+                    } else {
+                        match terminal {
+                            RuntimeTerminal::Exited { code, detail } => {
+                                crate::observability::metrics::record_runtime_task_exit(
+                                    code, false,
+                                );
+                                self.mark_task_exited(working.clone(), code, detail).await;
+                            }
+                            RuntimeTerminal::Failed(reason) => {
+                                self.mark_task_failed(working.clone(), anyhow!(reason))
+                                    .await;
+                            }
+                        }
+
+                        return Ok(true);
+                    }
                 }
                 // Reload once before transitioning to `Pending` so stale running snapshots do not
                 // overwrite a newer terminal transition (for example, runtime-exit failure).
@@ -377,8 +371,7 @@ impl WorkloadManager {
                 }
 
                 if working.execution_platform == ExecutionPlatform::MicroVm
-                    && let Some(previous) =
-                        self.resolve_live_or_named_runtime_for_task(working).await?
+                    && let Some(previous) = observation.map(|instance| instance.runtime)
                 {
                     // A stopped VM still owns its slots and TAP reservations. Clear
                     // publication and release that ownership before using them again.
@@ -414,8 +407,17 @@ impl WorkloadManager {
                 }
                 Ok(false)
             }
-            Err(err) => Err(anyhow::Error::from(err)
-                .context(format!("inspect running instance for task {}", working.id))),
+            Err(err) => {
+                if working.execution_platform == ExecutionPlatform::MicroVm
+                    && !working.networks.is_empty()
+                {
+                    self.withdraw_unreachable_guest_attachments(working.id)
+                        .await?;
+                }
+
+                Err(anyhow::Error::from(err)
+                    .context(format!("inspect running instance for task {}", working.id)))
+            }
         }
     }
 
@@ -2951,20 +2953,6 @@ impl WorkloadManager {
         Ok(samples)
     }
 
-    /// Inspect the currently tracked instance names and return terminal exit details when
-    /// the runtime reports the task instance as exited or dead.
-    async fn resolve_terminal_exit_for_task(
-        &self,
-        spec: &WorkloadSpec,
-    ) -> Result<Option<(i32, Option<String>)>, RuntimeError> {
-        if let Some(runtime) = self.resolve_live_or_named_runtime_for_task(spec).await? {
-            let info = self.runtime.runtime_set.inspect_instance(&runtime).await?;
-            return Ok(terminal_exit_from_inspect(&info));
-        }
-
-        Ok(None)
-    }
-
     /// Resolves the live backend-qualified runtime reference for a task from cache and name.
     ///
     /// This keeps running-task reconciliation resilient when local in-memory tracking drifts
@@ -2973,23 +2961,9 @@ impl WorkloadManager {
         &self,
         spec: &WorkloadSpec,
     ) -> Result<Option<RuntimeInstanceRef>, RuntimeError> {
-        let Some(runtime) = self.resolve_live_or_named_runtime_for_task(spec).await? else {
-            return Ok(None);
-        };
-        match self.runtime.runtime_set.inspect_instance(&runtime).await {
-            Ok(info) => Ok(resolve_live_runtime_ref(runtime, info)),
-            Err(RuntimeError::NotFound(_)) => {
-                let desired_name = format!("mantissa-{}", spec.id);
-                let discovered = self
-                    .runtime
-                    .runtime_set
-                    .inspect_named_instance(&desired_name, &runtime_requirements(spec))
-                    .await?;
-                Ok(discovered
-                    .and_then(|instance| resolve_live_runtime_ref(instance.runtime, instance.info)))
-            }
-            Err(err) => Err(err),
-        }
+        let observation = self.inspect_runtime_for_task(spec).await?;
+
+        Ok(observation.as_ref().and_then(live_runtime_ref))
     }
 
     /// Resolves a cached or named runtime reference for one task without requiring it to be live.
@@ -2997,7 +2971,17 @@ impl WorkloadManager {
         &self,
         spec: &WorkloadSpec,
     ) -> Result<Option<RuntimeInstanceRef>, RuntimeError> {
-        let desired_name = format!("mantissa-{}", spec.id);
+        Ok(self
+            .inspect_runtime_for_task(spec)
+            .await?
+            .map(|instance| instance.runtime))
+    }
+
+    /// Resolves and inspects one backend-qualified instance so reconciliation uses one observation.
+    async fn inspect_runtime_for_task(
+        &self,
+        spec: &WorkloadSpec,
+    ) -> Result<Option<RuntimeDiscoveredInstance>, RuntimeError> {
         let candidate = {
             let guard = self.local_state.local_instances.lock().await;
             guard.get(&spec.id).cloned()
@@ -3005,25 +2989,23 @@ impl WorkloadManager {
 
         if let Some(candidate) = candidate {
             match self.runtime.runtime_set.inspect_instance(&candidate).await {
-                Ok(info) => return Ok(Some(canonicalize_runtime_ref(&candidate, &info))),
+                Ok(info) => {
+                    return Ok(Some(RuntimeDiscoveredInstance {
+                        runtime: canonicalize_runtime_ref(&candidate, &info),
+                        info,
+                    }));
+                }
                 Err(RuntimeError::NotFound(_)) => {}
                 Err(err) => return Err(err),
             }
         }
 
-        match self
-            .runtime
+        let desired_name = format!("mantissa-{}", spec.id);
+
+        self.runtime
             .runtime_set
             .inspect_named_instance(&desired_name, &runtime_requirements(spec))
             .await
-        {
-            Ok(Some(discovered)) => Ok(Some(canonicalize_runtime_ref(
-                &discovered.runtime,
-                &discovered.info,
-            ))),
-            Ok(None) => Ok(None),
-            Err(err) => Err(err),
-        }
     }
 
     /// Starts or reuses a runtime instance so the task transitions into running state locally.
@@ -4966,8 +4948,8 @@ fn workload_revision(value: &WorkloadValue) -> Option<&str> {
     }
 }
 
-/// Returns true when a task should be restarted after a terminal runtime exit.
-fn should_restart_after_exit(spec: &WorkloadSpec, exit_code: i32) -> bool {
+/// Applies the task's restart policy to a completed application or a runtime failure.
+pub(super) fn restart_policy_applies(spec: &WorkloadSpec, failed: bool) -> bool {
     let Some(policy) = spec.restart_policy.as_ref() else {
         return false;
     };
@@ -4975,7 +4957,7 @@ fn should_restart_after_exit(spec: &WorkloadSpec, exit_code: i32) -> bool {
     match policy.name {
         WorkloadRestartPolicyKind::No => false,
         WorkloadRestartPolicyKind::Always | WorkloadRestartPolicyKind::UnlessStopped => true,
-        WorkloadRestartPolicyKind::OnFailure => exit_code != 0,
+        WorkloadRestartPolicyKind::OnFailure => failed,
     }
 }
 
@@ -5018,40 +5000,77 @@ fn canonicalize_runtime_ref(
 }
 
 /// Returns the runtime reference only when inspect confirms the instance is still live.
-fn resolve_live_runtime_ref(
-    runtime: RuntimeInstanceRef,
-    info: RuntimeInfo,
-) -> Option<RuntimeInstanceRef> {
-    let running = info.state.running.unwrap_or(true);
-    let pid = info.state.pid.unwrap_or(1);
-    if !running || pid == 0 {
-        return None;
-    }
+fn live_runtime_ref(instance: &RuntimeDiscoveredInstance) -> Option<RuntimeInstanceRef> {
+    let running = instance.info.state.running.unwrap_or(true);
+    let pid = instance.info.state.pid.unwrap_or(1);
 
-    Some(canonicalize_runtime_ref(&runtime, &info))
+    (running && pid != 0).then(|| instance.runtime.clone())
 }
 
-/// Extracts terminal exit metadata from one Docker inspect response.
-fn terminal_exit_from_inspect(inspect: &RuntimeInfo) -> Option<(i32, Option<String>)> {
-    let state = &inspect.state;
-    let running = state.running.unwrap_or(false);
-    if running {
-        return None;
+/// Separates the result of the application from loss of its runtime process.
+enum RuntimeTerminal {
+    Exited { code: i32, detail: Option<String> },
+    Failed(String),
+}
+
+impl RuntimeTerminal {
+    /// Accepts an exit code only when inspect confirms the workload stopped.
+    fn from_inspect(inspect: &RuntimeInfo) -> Option<Self> {
+        let state = &inspect.state;
+        let status = state.raw_status.as_deref();
+        if state.running == Some(true)
+            || status.is_some_and(|status| status.eq_ignore_ascii_case("restarting"))
+        {
+            return None;
+        }
+
+        let detail = state
+            .error
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        if let Some(code) = state.exit_code {
+            return Some(Self::Exited {
+                code,
+                detail: detail.map(str::to_owned),
+            });
+        }
+
+        let terminal = status.is_some_and(|status| {
+            status.eq_ignore_ascii_case("exited") || status.eq_ignore_ascii_case("dead")
+        });
+        terminal.then(|| {
+            Self::Failed(
+                detail
+                    .unwrap_or("runtime exited without an application result")
+                    .to_owned(),
+            )
+        })
     }
 
-    let status = state.raw_status.as_deref();
-    if matches!(status, Some(raw) if raw.eq_ignore_ascii_case("restarting")) {
-        return None;
+    /// Treats a lost runtime as a failure for restart policy decisions.
+    fn failed(&self) -> bool {
+        match self {
+            Self::Exited { code, .. } => *code != 0,
+            Self::Failed(_) => true,
+        }
     }
 
-    let terminal_status = matches!(status, Some(raw) if raw.eq_ignore_ascii_case("exited") || raw.eq_ignore_ascii_case("dead"));
-    if !terminal_status && state.exit_code.is_none() {
-        return None;
+    /// Persists context for service crash tracking before any cleanup can remove inspect state.
+    fn reason(&self) -> String {
+        match self {
+            Self::Exited {
+                code,
+                detail: Some(detail),
+            } => {
+                format!("instance exited with status code {code}: {detail}")
+            }
+            Self::Exited { code, detail: None } => {
+                format!("instance exited with status code {code}")
+            }
+            Self::Failed(reason) => reason.clone(),
+        }
     }
-
-    let exit_code = state.exit_code.unwrap_or(1);
-    let exit_error = state.error.clone().filter(|value| !value.trim().is_empty());
-    Some((exit_code, exit_error))
 }
 
 /// Parses one optional textual IP address into the deterministic probe target set.

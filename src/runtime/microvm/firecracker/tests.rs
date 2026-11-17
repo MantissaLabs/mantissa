@@ -406,6 +406,36 @@ async fn firecracker_runtime_adopts_the_same_running_application() -> Result<()>
         );
         drop(instance);
 
+        let command = ["/payload".to_owned(), "exec".to_owned()];
+        let result = runtimes
+            .exec_instance(&reference, &command, Some(Duration::from_secs(2)))
+            .await?;
+        assert_eq!(result.exit_code, Some(7));
+
+        let (log_output, mut logs) = tokio::sync::mpsc::channel(1);
+        let options = RuntimeLogsOptions {
+            follow: true,
+            ..Default::default()
+        };
+        let reader = runtimes.stream_instance_logs(&reference, &options, log_output);
+        let receive = async move {
+            let frame = logs.recv().await.context("application log frame")?;
+            assert_eq!(frame.stream, RuntimeLogStream::StdOut);
+            assert_eq!(frame.message, b"ready:runtime\n");
+            Ok::<_, anyhow::Error>(())
+        };
+        let (logs_result, frame_result) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(reader, receive)
+        })
+        .await?;
+        logs_result?;
+        frame_result?;
+
+        let usage = runtimes.sample_instance_usage(&reference).await?;
+        let vmm = usage.host_vmm.context("VMM cgroup counters")?;
+        assert!(usage.memory_current_bytes > 0);
+        assert!(vmm.memory_current_bytes > usage.memory_current_bytes);
+
         let additional = backend
             .create_instance(fixture.request("new-host-identity-range").await?)
             .await?;
@@ -429,6 +459,56 @@ async fn firecracker_runtime_adopts_the_same_running_application() -> Result<()>
         runtimes.remove_instance(&reference, false, false).await?;
 
         Ok(())
+    }
+    .await;
+    let cleanup = fixture.cleanup(&backend).await;
+
+    result.and(cleanup)
+}
+
+/// Applies one policy to the initial workload and later exec in a verified guest.
+#[tokio::test]
+async fn firecracker_runtime_enforces_the_same_policy_for_start_and_exec() -> Result<()> {
+    if !enabled() {
+        return Ok(());
+    }
+
+    let _serial = PRIVILEGED_TEST.lock().await;
+    let fixture = Fixture::new().await?;
+    let backend = fixture.backend().await?;
+    let runtimes = RuntimeSet::singleton("firecracker", Arc::new(backend.clone()));
+    let result = async {
+        let mut request = fixture.request("sandboxed-application").await?;
+        request.isolation_mode = IsolationMode::Sandboxed;
+        request.isolation_profile = Some("firecracker-nono".into());
+        request.required_features = vec!["sandbox-policy".into(), "exec".into()];
+        request.command = Some(vec!["/payload".into(), "sandbox-main".into()]);
+        request.sandbox_policy = Some(RuntimeSandboxPolicy {
+            network: RuntimeSandboxNetworkMode::Blocked,
+            filesystem: vec![RuntimeSandboxPathRule::directory(
+                "/tmp",
+                RuntimeSandboxAccessMode::ReadWrite,
+            )],
+            ..Default::default()
+        });
+
+        let runtime = runtimes.create_instance(request).await?;
+        runtimes.prepare_instance(&runtime).await?;
+        runtimes.configure_instance_networks(&runtime, &[]).await?;
+        runtimes.start_instance(&runtime).await?;
+
+        let command = ["/payload".into(), "sandbox-exec".into()];
+        let result = runtimes
+            .exec_instance(&runtime, &command, Some(Duration::from_secs(2)))
+            .await?;
+
+        assert_eq!(result.exit_code, Some(0));
+        assert_eq!(
+            runtimes.inspect_instance(&runtime).await?.state.running,
+            Some(true)
+        );
+
+        Ok::<_, anyhow::Error>(())
     }
     .await;
     let cleanup = fixture.cleanup(&backend).await;

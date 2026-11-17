@@ -7,12 +7,17 @@ use std::time::Duration;
 
 use futures::stream::{FuturesUnordered, StreamExt};
 use mantissa_guest::client::Client;
-use mantissa_guest::model::{Configuration, Identity, Status};
+use mantissa_guest::model::{Configuration, ExecResult, Identity, LogBatch, Status, Usage};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::runtime::types::{RuntimeError, RuntimeResult};
 
 const MAX_PENDING_REQUESTS: usize = 64;
+const MAX_PENDING_IO: usize = 32;
+// The guest accepts 16 connections. Exec uses dedicated sockets and must leave
+// room for control even when all requests target a single guest.
+const MAX_PENDING_EXECS: usize = 8;
+const INSPECT_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Clone)]
 pub(super) struct Endpoint {
@@ -27,12 +32,25 @@ pub(super) enum Operation {
     Configure(Box<Configuration>),
     Start,
     Stop(Duration),
+    CheckSandbox,
+    Exec {
+        command: Vec<String>,
+        deadline: tokio::time::Instant,
+    },
+    Logs {
+        cursor: u64,
+    },
+    Usage,
 }
 
 pub(super) enum Reply {
     Disconnected,
     Status(Status),
     Configured,
+    SandboxReady(bool),
+    Exec(ExecResult),
+    Logs(LogBatch),
+    Usage(Usage),
 }
 
 struct Request {
@@ -40,6 +58,7 @@ struct Request {
     operation: Operation,
     response: oneshot::Sender<RuntimeResult<Reply>>,
     _permit: tokio::sync::OwnedSemaphorePermit,
+    _io_permit: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 /// One local executor owns all non-Send guest clients for this backend.
@@ -48,6 +67,8 @@ struct Request {
 pub(super) struct Guests {
     sender: mpsc::Sender<Request>,
     admission: Arc<tokio::sync::Semaphore>,
+    io_admission: Arc<tokio::sync::Semaphore>,
+    exec_admission: Arc<tokio::sync::Semaphore>,
 }
 
 impl Guests {
@@ -95,6 +116,8 @@ impl Guests {
         Ok(Self {
             sender,
             admission: Arc::new(tokio::sync::Semaphore::new(MAX_PENDING_REQUESTS)),
+            io_admission: Arc::new(tokio::sync::Semaphore::new(MAX_PENDING_IO)),
+            exec_admission: Arc::new(tokio::sync::Semaphore::new(MAX_PENDING_EXECS)),
         })
     }
 
@@ -104,6 +127,15 @@ impl Guests {
         endpoint: Endpoint,
         operation: Operation,
     ) -> RuntimeResult<Reply> {
+        let admission = match operation {
+            Operation::Exec { .. } => Some(&self.exec_admission),
+            Operation::Logs { .. } | Operation::Usage => Some(&self.io_admission),
+            _ => None,
+        };
+        let io_permit = admission
+            .map(|admission| admission.clone().try_acquire_owned())
+            .transpose()
+            .map_err(|_| failure("guest I/O queue is full"))?;
         let permit = self
             .admission
             .clone()
@@ -116,6 +148,7 @@ impl Guests {
                 operation,
                 response,
                 _permit: permit,
+                _io_permit: io_permit,
             })
             .await
             .map_err(failure)?;
@@ -129,8 +162,17 @@ impl Guests {
 type ConnectionSlot = Rc<tokio::sync::OnceCell<Rc<Client>>>;
 
 /// Connects once per boot and retains request admission until the actual RPC finishes.
-async fn run(request: Request, clients: Rc<RefCell<BTreeMap<String, ConnectionSlot>>>) {
+async fn run(mut request: Request, clients: Rc<RefCell<BTreeMap<String, ConnectionSlot>>>) {
     if request.response.is_closed() {
+        return;
+    }
+
+    if let Operation::Exec { command, deadline } = request.operation {
+        let result = tokio::select! {
+            result = run_exec(&request.endpoint, &command, deadline) => result,
+            _ = request.response.closed() => return,
+        };
+        let _ = request.response.send(result);
         return;
     }
 
@@ -155,50 +197,129 @@ async fn run(request: Request, clients: Rc<RefCell<BTreeMap<String, ConnectionSl
 
         clients.entry(key.clone()).or_default().clone()
     };
-    let connection = slot
-        .get_or_try_init(|| async {
-            Client::connect(
-                &request.endpoint.socket,
-                &request.endpoint.identity,
-                request.endpoint.timeout,
-            )
-            .await
-            .map(Rc::new)
-            .map_err(failure)
-        })
-        .await;
+    let connect = slot.get_or_try_init(|| async {
+        Client::connect(
+            &request.endpoint.socket,
+            &request.endpoint.identity,
+            request.endpoint.timeout,
+        )
+        .await
+        .map(Rc::new)
+        .map_err(failure)
+    });
+    let connection = tokio::select! {
+        connection = connect => Some(connection),
+        _ = request.response.closed() => None,
+    };
     let client = match connection {
-        Ok(client) => client.clone(),
-        Err(error) => {
-            let _ = request.response.send(Err(error));
+        Some(Ok(client)) => client.clone(),
+        abandoned => {
+            // A reader can race with VM removal. Do not retain an empty slot
+            // once every caller attempting to connect has finished.
+            if Rc::strong_count(&slot) == 2 && slot.get().is_none() {
+                remove_slot(&mut clients.borrow_mut(), &key, &slot);
+            }
+            if let Some(Err(error)) = abandoned {
+                let _ = request.response.send(Err(error));
+            }
             return;
         }
     };
 
-    let result = match request.operation {
-        Operation::Inspect => client.inspect().await.map(Reply::Status),
+    let health_check = matches!(request.operation, Operation::Inspect);
+    let result = tokio::select! {
+        result = call(&client, request.operation) => result,
+        _ = request.response.closed() => return,
+    };
+
+    // A health timeout permits the next inspect to reconnect even if the
+    // socket stayed open. In-flight requests retain their client.
+    if client.is_closed() || health_check && matches!(result, Err(RuntimeError::Timeout)) {
+        remove_slot(&mut clients.borrow_mut(), &key, &slot);
+    }
+
+    let _ = request.response.send(result);
+}
+
+/// Retires only the observed slot because another request may already have reconnected.
+fn remove_slot(clients: &mut BTreeMap<String, ConnectionSlot>, key: &str, slot: &ConnectionSlot) {
+    if clients
+        .get(key)
+        .is_some_and(|current| Rc::ptr_eq(current, slot))
+    {
+        clients.remove(key);
+    }
+}
+
+/// Gives each exec a cancellable connection so dropping it kills only that command.
+async fn run_exec(
+    endpoint: &Endpoint,
+    command: &[String],
+    deadline: tokio::time::Instant,
+) -> RuntimeResult<Reply> {
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let client = Client::connect(
+        &endpoint.socket,
+        &endpoint.identity,
+        endpoint.timeout.min(remaining),
+    )
+    .await
+    .map_err(|error| {
+        if error.is::<tokio::time::error::Elapsed>() {
+            RuntimeError::Timeout
+        } else {
+            failure(error)
+        }
+    })?;
+
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining < Duration::from_millis(1) {
+        return Err(RuntimeError::Timeout);
+    }
+
+    // Give the guest a bounded interval to confirm descendant cleanup after the deadline.
+    let result = tokio::time::timeout_at(
+        deadline + Duration::from_secs(1),
+        client.exec(command, remaining),
+    )
+    .await;
+    match result {
+        Ok(Ok(result)) => Ok(Reply::Exec(result)),
+        Ok(Err(error)) if !client.is_closed() => Err(failure(format_args!(
+            "exec result could not be confirmed: {error}"
+        ))),
+        _ => Err(failure(
+            "exec result is unavailable and the command may have run",
+        )),
+    }
+}
+
+/// Runs one RPC without tying retries for inspect and logs to exec side effects.
+async fn call(client: &Client, operation: Operation) -> RuntimeResult<Reply> {
+    match operation {
+        Operation::Inspect => tokio::time::timeout(INSPECT_TIMEOUT, client.inspect())
+            .await
+            .map_err(|_| RuntimeError::Timeout)?
+            .map(Reply::Status),
         Operation::Configure(configuration) => client
             .configure(&configuration)
             .await
             .map(|()| Reply::Configured),
         Operation::Start => client.start().await.map(Reply::Status),
         Operation::Stop(grace) => client.stop(grace).await.map(Reply::Status),
-        Operation::Disconnect => return,
-    }
-    .map_err(failure);
-
-    if client.is_closed() {
-        let mut clients = clients.borrow_mut();
-
-        if clients
-            .get(&key)
-            .is_some_and(|current| Rc::ptr_eq(current, &slot))
-        {
-            clients.remove(&key);
+        Operation::CheckSandbox => Ok(Reply::SandboxReady(client.sandbox_ready())),
+        Operation::Logs { cursor } => {
+            tokio::time::timeout(Duration::from_secs(2), client.logs(cursor, false))
+                .await
+                .map_err(|_| RuntimeError::Timeout)?
+                .map(Reply::Logs)
+        }
+        Operation::Usage => client.usage().await.map(Reply::Usage),
+        Operation::Disconnect | Operation::Exec { .. } => {
+            return Err(failure("invalid shared guest RPC operation"));
         }
     }
-
-    let _ = request.response.send(result);
+    .map_err(failure)
 }
 
 /// Reports guest-control failures without including request bodies or sensitive configuration.

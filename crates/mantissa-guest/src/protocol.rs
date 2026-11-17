@@ -4,7 +4,7 @@ pub const APPLICATION_DRIVE_ID: &str = "mantissa_application";
 
 /// Identifies the guest wire fields and fixed application drive accepted by this host
 /// and supervisor. A changed contract requires rebuilt artifacts.
-pub const PROTOCOL: &str = "d7742f592e21b393181663d75a85fce02fec4948dc1376973290dbc0cccdc254";
+pub const PROTOCOL: &str = "a5a867e78f483dffe57cbc1d7a5fad996e3c1ee53862f6814cf6f0ec32645578";
 
 #[cfg(test)]
 mod tests {
@@ -20,11 +20,11 @@ mod tests {
         let expected = PROTOCOL;
 
         assert_eq!(fingerprint(schema, APPLICATION_DRIVE_ID), expected);
+        let extended_timeout =
+            schema.replace("timeoutMillis @2 :UInt32", "timeoutMillis @2 :UInt64");
+        assert_ne!(extended_timeout, schema, "exec timeout declaration changed");
         assert_ne!(
-            fingerprint(
-                &schema.replace("timeoutMillis :UInt32", "timeoutMillis :UInt64"),
-                APPLICATION_DRIVE_ID
-            ),
+            fingerprint(&extended_timeout, APPLICATION_DRIVE_ID),
             expected
         );
         assert_ne!(fingerprint(schema, "another_application"), expected);

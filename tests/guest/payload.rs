@@ -53,7 +53,15 @@ fn main() {
         Some("sandbox-main" | "sandbox-exec") => {
             assert!(fs::write("/forbidden", b"denied").is_err());
             fs::write("/tmp/permitted", b"permitted").unwrap();
-            assert!(std::net::TcpListener::bind("127.0.0.1:0").is_err());
+
+            assert!(
+                TcpListener::bind("127.0.0.1:0").is_err(),
+                "TCP remained available"
+            );
+            assert!(
+                std::net::UdpSocket::bind("127.0.0.1:0").is_err(),
+                "UDP remained available"
+            );
             assert!(
                 fs::OpenOptions::new()
                     .write(true)

@@ -31,6 +31,8 @@ mod tests;
 mod transport;
 
 #[cfg(target_os = "linux")]
+pub use cgroup::cgroup_usage;
+#[cfg(target_os = "linux")]
 pub use rpc::serve;
 #[cfg(target_os = "linux")]
 pub use supervisor::Supervisor;
@@ -75,7 +77,14 @@ pub async fn run_init() -> anyhow::Result<()> {
 
     linux::initialize()?;
     let launch = linux::launch_identity(&std::fs::read_to_string("/proc/cmdline")?)?;
-    let supervisor = Supervisor::new()?;
+    let sandbox_ready = match linux::check_sandbox().await {
+        Ok(()) => true,
+        Err(error) => {
+            eprintln!("guest sandbox check failed: {error:#}");
+            false
+        }
+    };
+    let supervisor = Supervisor::new(sandbox_ready)?;
 
     let listener = transport::VsockListener::bind(PORT)?;
     let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(16));

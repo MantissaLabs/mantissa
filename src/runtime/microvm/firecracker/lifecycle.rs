@@ -285,6 +285,23 @@ impl FirecrackerRuntimeBackend {
             return Err(failure("new guest has already accepted a configuration"));
         }
 
+        let Reply::SandboxReady(sandbox_ready) = self
+            .inner
+            .guests
+            .request(endpoint.clone(), Operation::CheckSandbox)
+            .await?
+        else {
+            return Err(failure("unexpected guest sandbox reply"));
+        };
+        self.inner
+            .sandbox_unavailable
+            .store(!sandbox_ready, Ordering::Release);
+        if configuration.sandbox.is_some() && !sandbox_ready {
+            return Err(failure(
+                "guest kernel could not enforce the requested sandbox policy",
+            ));
+        }
+
         match self
             .inner
             .guests
@@ -437,6 +454,7 @@ impl FirecrackerRuntimeBackend {
                     Ok(Ok(status)) if status.phase == Phase::Exited => {
                         instance.state.guest_pid = status.pid;
                         instance.state.exit_code = Some(status.exit_code);
+                        self.save(instance, Stage::Stopping)?;
                     }
                     _ if instance.state.exit_code.is_none() => {
                         instance.state.error =
@@ -671,11 +689,7 @@ impl FirecrackerRuntimeBackend {
             );
             catalog.names.insert(
                 instance.state.name.clone(),
-                crate::images::ImageOwner {
-                    workload_id: instance.record.workload_id,
-                    task_epoch: instance.record.task_epoch,
-                    launch_attempt: instance.state.attempt,
-                },
+                instance.record.runtime.handle.clone(),
             );
             let handle = instance.record.runtime.handle.clone();
             let instance = Arc::new(Mutex::new(instance));

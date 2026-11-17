@@ -7,9 +7,7 @@ use super::reservation::{
 use super::state::is_volume_access_error;
 use super::*;
 
-use crate::agents::types::{
-    AGENT_ALLOW_NETWORK_ENV_VAR, AGENT_ALLOW_WRITE_ENV_VAR, AGENT_WORKDIR_ENV_VAR,
-};
+use crate::agents::types::AGENT_ALLOW_NETWORK_ENV_VAR;
 use crate::network::allocator::allocate_overlay_address;
 use crate::network::attachment::{AttachmentProvisionerApi, AttachmentProvisioningRequest};
 use crate::network::events::ForwardingEvent;
@@ -1377,29 +1375,26 @@ async fn setup_manager_with_workload_database(
     (manager, scheduler, mock_cm, network_registry)
 }
 
+/// Launch uses the stored policy even when the process environment asks for more access.
 #[tokio::test]
-async fn local_agent_launch_builds_runtime_sandbox_policy() {
+async fn local_agent_launch_preserves_typed_sandbox_policy() {
     let (manager, _scheduler, mock_cm, _network_registry) = setup_manager().await;
     let task_id = Uuid::new_v4();
     let command = vec!["sh".to_string(), "-lc".to_string(), "pwd".to_string()];
     let gpu_device_ids = Vec::new();
-    let env = vec![
-        crate::workload::model::WorkloadEnvironmentVariable {
-            name: AGENT_ALLOW_NETWORK_ENV_VAR.to_string(),
-            value: Some("false".to_string()),
-            secret: None,
-        },
-        crate::workload::model::WorkloadEnvironmentVariable {
-            name: AGENT_ALLOW_WRITE_ENV_VAR.to_string(),
-            value: Some("false".to_string()),
-            secret: None,
-        },
-        crate::workload::model::WorkloadEnvironmentVariable {
-            name: AGENT_WORKDIR_ENV_VAR.to_string(),
-            value: Some("/workspace".to_string()),
-            secret: None,
-        },
-    ];
+    let env = [crate::workload::model::WorkloadEnvironmentVariable {
+        name: AGENT_ALLOW_NETWORK_ENV_VAR.to_string(),
+        value: Some("true".to_string()),
+        secret: None,
+    }];
+    let policy = crate::runtime::types::RuntimeSandboxPolicy {
+        working_directory: Some("/workspace".into()),
+        filesystem: vec![crate::runtime::types::RuntimeSandboxPathRule::directory(
+            "/workspace",
+            RuntimeSandboxAccessMode::Read,
+        )],
+        network: RuntimeSandboxNetworkMode::Blocked,
+    };
     let owner = WorkloadOwner::AgentRun(WorkloadAgentRunMetadata::new(
         Uuid::new_v4(),
         "demo-session",
@@ -1413,7 +1408,7 @@ async fn local_agent_launch_builds_runtime_sandbox_policy() {
             task_epoch: 1,
             launch_attempt: 1,
             slot_ids: &[],
-            sandbox_policy: None,
+            sandbox_policy: Some(&policy),
             execution_assignment: None,
             task_id,
             task_name: "demo-agent",
@@ -1448,19 +1443,7 @@ async fn local_agent_launch_builds_runtime_sandbox_policy() {
         .last()
         .cloned()
         .expect("captured runtime create request");
-    let policy = create_request
-        .sandbox_policy
-        .expect("agent launch should carry a sandbox policy");
-
-    assert_eq!(policy.network, RuntimeSandboxNetworkMode::Blocked);
-    assert_eq!(
-        policy.working_directory,
-        Some(std::path::PathBuf::from("/workspace"))
-    );
-    assert!(policy.filesystem.iter().any(|rule| {
-        rule.path == std::path::Path::new("/workspace")
-            && rule.access == RuntimeSandboxAccessMode::Read
-    }));
+    assert_eq!(create_request.sandbox_policy, Some(policy));
 }
 
 /// Ensures task-manager teardown always removes node-scoped secret staging directories.

@@ -15,6 +15,11 @@ impl FirecrackerRuntimeBackend {
         );
         validate_request(&request)?;
         ensure!(
+            request.sandbox_policy.is_none()
+                || !self.inner.sandbox_unavailable.load(Ordering::Acquire),
+            "guest sandbox enforcement is unavailable on this node"
+        );
+        ensure!(
             request.block_volumes.is_empty() || self.inner.volumes.is_some(),
             "replicated-volume runtime is unavailable"
         );
@@ -86,9 +91,15 @@ impl FirecrackerRuntimeBackend {
         configuration.validate()?;
 
         let _creation = self.inner.creation.lock().await;
-        if let Some(existing) = self.inner.catalog.read().names.get(&request.name).copied() {
+        let existing = self.inner.catalog.read().names.get(&request.name).cloned();
+        if let Some(existing) = existing {
+            let instance = self.instance(&existing)?;
+            let instance = instance.lock().await;
+
             ensure!(
-                existing == owner,
+                instance.record.workload_id == owner.workload_id
+                    && instance.record.task_epoch == owner.task_epoch
+                    && instance.state.attempt == owner.launch_attempt,
                 "microVM name belongs to another workload attempt that still needs cleanup"
             );
             return Err(RuntimeError::backend(Some(409), "microVM name already exists").into());
@@ -231,7 +242,7 @@ impl FirecrackerRuntimeBackend {
             catalog.slots.insert(*slot, launch.workload_id);
         }
 
-        catalog.names.insert(request.name, owner);
+        catalog.names.insert(request.name, handle.to_string());
         catalog
             .instances
             .insert(handle.to_string(), Arc::new(Mutex::new(instance)));
@@ -283,21 +294,24 @@ fn configure_default_route(
 
 /// Rejects unsupported features before creating a record, cgroup, or VM process.
 fn validate_request(request: &RuntimeCreateRequest) -> Result<()> {
+    let (profile, sandboxed) = match request.isolation_mode {
+        IsolationMode::Standard => ("firecracker", false),
+        IsolationMode::Sandboxed => ("firecracker-nono", true),
+    };
     ensure!(
         request.execution_platform == ExecutionPlatform::MicroVm
-            && request.isolation_mode == IsolationMode::Standard
             && request
                 .isolation_profile
                 .as_deref()
-                .is_none_or(|profile| profile == "firecracker"),
-        "unsupported Firecracker execution contract"
+                .is_none_or(|value| value == profile)
+            && request.sandbox_policy.is_some() == sandboxed,
+        "Firecracker execution contract does not match the requested sandbox policy"
     );
     ensure!(
         request.required_features.iter().all(|feature| matches!(
             feature.as_str(),
-            NETWORK_ATTACHMENTS | SECRET_FILES | VOLUME_MOUNTS
-        )) && request.sandbox_policy.is_none()
-            && !request.tty
+            NETWORK_ATTACHMENTS | SECRET_FILES | VOLUME_MOUNTS | SANDBOX_POLICY | "exec" | "logs"
+        )) && !request.tty
             && !request.open_stdin
             && request.ports.is_empty()
             && request.attachments.is_empty()
@@ -305,12 +319,23 @@ fn validate_request(request: &RuntimeCreateRequest) -> Result<()> {
         "Firecracker launch requests an unimplemented feature"
     );
     ensure!(
+        request.networks.is_empty()
+            || request
+                .sandbox_policy
+                .as_ref()
+                .is_none_or(|policy| policy.network != RuntimeSandboxNetworkMode::Blocked),
+        "network-blocked microVMs cannot attach host networks"
+    );
+    ensure!(
         request.networks.is_empty() || crate::network::attachment::tap_available(),
         "microVM networking requires TAP provisioning and the BPF guard"
     );
 
     ensure!(
-        !request.name.is_empty() && request.name.len() <= 255 && !request.name.contains('\0'),
+        !request.name.is_empty()
+            && request.name.len() <= 255
+            && !request.name.contains('\0')
+            && Uuid::parse_str(&request.name).is_err(),
         "invalid microVM name"
     );
     let labels = request.labels.as_ref();
@@ -511,6 +536,6 @@ fn guest_configuration(
         mounts: Vec::new(),
         routes: Vec::new(),
         secrets,
-        sandbox: None,
+        sandbox: request.sandbox_policy.clone(),
     })
 }

@@ -18,7 +18,7 @@ pub(crate) fn command(
 ) -> Result<Command> {
     let mut command = if guest && configuration.sandbox.is_some() {
         let mut command = Command::new(MANTISSA_SANDBOX_HELPER_PATH);
-        command.args(arguments);
+        command.arg("--").args(arguments);
 
         command
     } else {
