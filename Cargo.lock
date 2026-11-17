@@ -3353,6 +3353,7 @@ dependencies = [
  "kvm-ioctls",
  "libc",
  "log",
+ "mantissa",
  "mantissa-client",
  "mantissa-guest",
  "mantissa-guest-build",

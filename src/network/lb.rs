@@ -552,7 +552,7 @@ mod platform {
         }
     }
 
-    /// Precompute a per-VIP backend lookup ring so dataplane selection is O(1) on cache miss.
+    /// Converts IPv4 backends to the map values used for constant-time flow selection.
     fn build_backend_lookup_ring_v4(
         backends: &[BackendAddress],
         max_slots: usize,
@@ -562,43 +562,11 @@ mod platform {
             .take(max_slots)
             .map(backend_to_map_value_v4)
             .collect::<Result<Vec<_>>>()?;
-        if candidates.is_empty() {
-            return Ok(Vec::new());
-        }
 
-        let slot_count = desired_lookup_slots(candidates.len(), max_slots);
-        let backend_seeds: Vec<u64> = candidates
-            .iter()
-            .enumerate()
-            .map(|(idx, backend)| backend_seed_v4(backend, idx as u64))
-            .collect();
-
-        let mut ring = Vec::with_capacity(slot_count);
-        for slot in 0..slot_count {
-            let slot_seed = mix64(slot as u64);
-            let mut best_idx: usize = 0;
-            let mut best_score: u64 = 0;
-            let mut initialized = false;
-
-            for (idx, backend_seed) in backend_seeds.iter().enumerate() {
-                let score = mix64(*backend_seed ^ slot_seed);
-                if !initialized || score > best_score {
-                    initialized = true;
-                    best_score = score;
-                    best_idx = idx;
-                }
-            }
-
-            ring.push(candidates[best_idx]);
-        }
-
-        Ok(ring)
+        Ok(build_backend_lookup_ring(&candidates, max_slots))
     }
 
-    /// Precompute the IPv6 backend ring stored in `LB_BACKENDS_V6`.
-    ///
-    /// The scoring logic stays the same as IPv4 so flow distribution is deterministic across the
-    /// cluster regardless of address family.
+    /// Converts IPv6 backends to the map values used for constant-time flow selection.
     fn build_backend_lookup_ring_v6(
         backends: &[BackendAddress],
         max_slots: usize,
@@ -608,37 +576,17 @@ mod platform {
             .take(max_slots)
             .map(backend_to_map_value_v6)
             .collect::<Result<Vec<_>>>()?;
-        if candidates.is_empty() {
-            return Ok(Vec::new());
-        }
 
-        let slot_count = desired_lookup_slots(candidates.len(), max_slots);
-        let backend_seeds: Vec<u64> = candidates
-            .iter()
-            .enumerate()
-            .map(|(idx, backend)| backend_seed_v6(backend, idx as u64))
-            .collect();
+        Ok(build_backend_lookup_ring(&candidates, max_slots))
+    }
 
-        let mut ring = Vec::with_capacity(slot_count);
-        for slot in 0..slot_count {
-            let slot_seed = mix64(slot as u64);
-            let mut best_idx: usize = 0;
-            let mut best_score: u64 = 0;
-            let mut initialized = false;
+    /// Gives every admitted backend an even share of the lookup slots so none is omitted.
+    /// The dataplane hashes each flow to one slot, keeping selection deterministic
+    /// for each connection.
+    fn build_backend_lookup_ring<T: Copy>(backends: &[T], max_slots: usize) -> Vec<T> {
+        let slot_count = desired_lookup_slots(backends.len(), max_slots);
 
-            for (idx, backend_seed) in backend_seeds.iter().enumerate() {
-                let score = mix64(*backend_seed ^ slot_seed);
-                if !initialized || score > best_score {
-                    initialized = true;
-                    best_score = score;
-                    best_idx = idx;
-                }
-            }
-
-            ring.push(candidates[best_idx]);
-        }
-
-        Ok(ring)
+        backends.iter().copied().cycle().take(slot_count).collect()
     }
 
     /// Convert high-level IPv4 backend coordinates into the raw map value used by eBPF.
@@ -692,40 +640,6 @@ mod platform {
             slots = backend_count;
         }
         slots
-    }
-
-    /// Build a stable seed per IPv4 backend so ring construction is deterministic across refreshes.
-    fn backend_seed_v4(backend: &Backend, ordinal: u64) -> u64 {
-        let mut mac_bits = 0u64;
-        for byte in backend.mac {
-            mac_bits = (mac_bits << 8) | (byte as u64);
-        }
-        mix64((backend.ip as u64) ^ (mac_bits << 7) ^ (ordinal << 33))
-    }
-
-    /// Build a stable seed per IPv6 backend so ring construction is deterministic across refreshes.
-    fn backend_seed_v6(backend: &Backend6, ordinal: u64) -> u64 {
-        let mut ip_mix = 0u64;
-        for chunk in backend.ip.chunks_exact(8) {
-            let mut chunk_bytes = [0u8; 8];
-            chunk_bytes.copy_from_slice(chunk);
-            ip_mix ^= mix64(u64::from_be_bytes(chunk_bytes));
-        }
-        let mut mac_bits = 0u64;
-        for byte in backend.mac {
-            mac_bits = (mac_bits << 8) | (byte as u64);
-        }
-        mix64(ip_mix ^ (mac_bits << 7) ^ (ordinal << 33))
-    }
-
-    /// Apply a lightweight 64-bit mix for rendezvous-style slot scoring.
-    fn mix64(mut x: u64) -> u64 {
-        x ^= x >> 33;
-        x = x.wrapping_mul(0xff51afd7ed558ccd);
-        x ^= x >> 33;
-        x = x.wrapping_mul(0xc4ceb9fe1a85ec53);
-        x ^= x >> 33;
-        x
     }
 
     /// Persist the IPv4 backend ring for one VIP.
@@ -1304,7 +1218,7 @@ mod platform {
             assert!(ring.len() <= MAX_BACKENDS_PER_VIP);
         }
 
-        /// Ensure all ring slots map to one of the admitted backend candidates.
+        /// Keeps every admitted backend reachable without adding another endpoint to the map.
         #[test]
         fn backend_lookup_ring_uses_only_admitted_backends() {
             let backends: Vec<BackendAddress> = (0..12).map(synthetic_backend).collect();
@@ -1319,14 +1233,18 @@ mod platform {
                 .map(|backend| (backend.ip, backend.mac))
                 .collect();
 
-            assert!(!ring.is_empty());
-            assert!(
-                ring.iter()
-                    .all(|backend| { admitted.contains(&(backend.ip, backend.mac)) })
+            let selected: BTreeSet<_> = ring
+                .iter()
+                .map(|backend| (backend.ip, backend.mac))
+                .collect();
+
+            assert_eq!(
+                selected, admitted,
+                "lookup slots must represent exactly the admitted backend set"
             );
         }
 
-        /// Ensure IPv6 ring precomputation is stable when inputs are unchanged.
+        /// Preserves IPv6 flow choices across refreshes and keeps every admitted replica reachable.
         #[test]
         fn backend_lookup_ring_v6_is_deterministic() {
             let backends: Vec<BackendAddress> = (0..16).map(synthetic_backend_v6).collect();
@@ -1336,6 +1254,104 @@ mod platform {
                 .expect("build IPv6 ring b");
             assert_eq!(ring_a, ring_b);
             assert!(!ring_a.is_empty());
+
+            for backend in &backends {
+                let expected = backend_to_map_value_v6(backend).expect("convert IPv6 backend");
+
+                assert!(
+                    ring_a.contains(&expected),
+                    "IPv6 backend {} must own a lookup slot",
+                    backend.ip
+                );
+            }
+        }
+
+        /// Retains both replicas for real attachment addresses that previously
+        /// caused every lookup slot to select the first backend.
+        #[test]
+        fn backend_lookup_ring_keeps_both_replicas_after_starvation() {
+            let backends = [
+                BackendAddress {
+                    ip: IpAddr::V4(Ipv4Addr::new(10, 6, 129, 30)),
+                    mac: [0x02, 0x9c, 0x54, 0x5c, 0x62, 0xd6],
+                },
+                BackendAddress {
+                    ip: IpAddr::V4(Ipv4Addr::new(10, 6, 129, 174)),
+                    mac: [0x02, 0x0c, 0x7c, 0xd5, 0x50, 0xe6],
+                },
+            ];
+
+            let ring = build_backend_lookup_ring_v4(&backends, MAX_BACKENDS_PER_VIP)
+                .expect("build lookup slots for the previously starved replicas");
+
+            assert!(
+                !ring.is_empty(),
+                "two admitted replicas require lookup slots"
+            );
+
+            let slots_per_backend = ring.len() / backends.len();
+
+            for backend in &backends {
+                let expected = backend_to_map_value_v4(backend).expect("convert backend");
+                let slots = ring.iter().filter(|entry| **entry == expected).count();
+
+                assert_eq!(
+                    slots, slots_per_backend,
+                    "backend {} should receive an equal share of lookup slots",
+                    backend.ip
+                );
+            }
+        }
+
+        /// Every admitted replica remains reachable, with slot counts differing by at most one.
+        /// The same builder supplies both IP families, including backend counts near the map limit.
+        #[test]
+        fn backend_lookup_ring_gives_every_admitted_backend_an_even_share() {
+            let cases = [
+                ("empty backend set", 0),
+                ("single replica", 1),
+                ("two replicas", 2),
+                ("three replicas", 3),
+                ("thirteen replicas", 13),
+                (
+                    "more than half the map capacity",
+                    MAX_BACKENDS_PER_VIP / 2 + 1,
+                ),
+                ("full map capacity", MAX_BACKENDS_PER_VIP),
+            ];
+
+            for (case_name, backend_count) in cases {
+                let backends: Vec<_> = (0..backend_count).collect();
+                let ring = build_backend_lookup_ring(&backends, MAX_BACKENDS_PER_VIP);
+
+                assert!(
+                    ring.len() <= MAX_BACKENDS_PER_VIP,
+                    "{case_name}: lookup slots must fit the map capacity"
+                );
+
+                let mut counts = vec![0usize; backend_count];
+
+                for backend in &ring {
+                    let count = counts.get_mut(*backend).unwrap_or_else(|| {
+                        panic!("{case_name}: lookup slot selects unadmitted backend {backend}")
+                    });
+                    *count += 1;
+                }
+
+                if counts.is_empty() {
+                    assert!(ring.is_empty(), "{case_name}: no backend can own a slot");
+                    continue;
+                }
+
+                let minimum = counts.iter().copied().min().expect("nonempty backend set");
+                let maximum = counts.iter().copied().max().expect("nonempty backend set");
+
+                assert!(minimum > 0, "{case_name}: every backend must own a slot");
+                assert!(
+                    maximum - minimum <= 1,
+                    "{case_name}: lookup slots must be evenly distributed"
+                );
+            }
         }
 
         /// Ensure stale bpffs directories do not count as live overlay dataplane networks.

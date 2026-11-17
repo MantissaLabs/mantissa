@@ -183,6 +183,10 @@ tracing-subscriber = { version = "0.3.18", features = [
 log = "0.4"
 
 [dev-dependencies]
+# Integration tests link the library without cfg(test). Enable its fixture
+# helpers automatically through Cargo's development dependency features.
+mantissa = { path = ".", features = ["testkit"] }
+
 # Test harness support
 anyhow = "1"
 tempfile = "3"
