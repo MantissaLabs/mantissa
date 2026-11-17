@@ -5,6 +5,11 @@ set -euo pipefail
 if [[ "${1:-}" == --runner ]]
 then
   shift
+  volume_tests=()
+  if [[ -v MANTISSA_RUN_REPLICATED_VOLUME_TESTS ]]
+  then
+    volume_tests=(MANTISSA_RUN_REPLICATED_VOLUME_TESTS=1)
+  fi
   exec sudo -n env \
     PATH="$PATH" \
     RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" \
@@ -16,6 +21,7 @@ then
     MANTISSA_RUN_GUEST_NETWORK_TESTS=1 \
     MANTISSA_RUN_IMAGE_TESTS=1 \
     MANTISSA_RUN_IMAGE_DOCKER_TESTS=1 \
+    "${volume_tests[@]}" \
     "$@"
 fi
 
@@ -67,3 +73,9 @@ cargo --config "$runner" test --locked -p mantissa --features firecracker-tests 
   --lib firecracker_ -- --nocapture --test-threads=1
 cargo --config "$runner" test --locked -p mantissa --features firecracker-tests \
   --lib runtime_ownership -- --nocapture --test-threads=1
+
+if [[ -v MANTISSA_RUN_REPLICATED_VOLUME_TESTS ]]
+then
+  cargo --config "$runner" test --locked -p mantissa --features firecracker-tests \
+    --test volumes replicated_volume_guest_flush_survives_vm_termination -- --nocapture
+fi

@@ -1845,6 +1845,20 @@ struct LocalAttachmentRecord {
 
   detaching @6 :Bool;
   # Monotonic local cleanup intent retained even when no device or mount was created.
+
+  guest @7 :LocalGuestVolume;
+  # Exclusive filesystem consumer for this writer session when the guest mounts the device.
+}
+
+struct LocalGuestVolume {
+  launchId @0 :Data;
+  # 16-byte UUID of the runtime instance that may open this mapped device.
+
+  deviceNumber @1 :UInt64;
+  # Linux block device number checked before a surviving VM can keep using its drive.
+
+  workloadId @2 :Data;
+  # 16-byte UUID of the workload reported as the volume's local consumer.
 }
 
 # Restart-safe instruction to remove one obsolete local replica generation.

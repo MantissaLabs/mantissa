@@ -18,7 +18,6 @@ use crate::workload::model::{
 };
 use crate::workload::types::{WorkloadPortBinding, WorkloadPortProtocol, WorkloadRestartPolicy};
 
-use super::secrets::ResolvedTaskSecrets;
 use super::{
     WorkloadManager, instance_already_running, is_name_conflict, wrap_create_error,
     wrap_existing_inspect_error, wrap_start_error,
@@ -166,24 +165,25 @@ impl WorkloadManager {
             Some(dns_servers)
         };
 
-        let mut resolved = self
-            .resolve_runtime_secrets(request.task_id, request.env, request.secret_files)
+        let secrets = self
+            .resolve_runtime_secrets(request.env, request.secret_files)
             .await?;
-        let mut env_vars = if resolved.env.is_empty() {
-            None
-        } else {
-            Some(resolved.env.clone())
+        let mut env_vars = (!secrets.env.is_empty()).then_some(secrets.env);
+        let (attachments, block_volumes) = match request.execution_platform {
+            ExecutionPlatform::MicroVm => (
+                Vec::new(),
+                self.resolve_runtime_block_volumes(request.volume_mounts)?,
+            ),
+            ExecutionPlatform::Oci => (
+                self.resolve_runtime_volume_mounts(request.task_id, request.volume_mounts)
+                    .await?,
+                Vec::new(),
+            ),
         };
-        let mut attachments = resolved.mounts.clone();
-        let volume_mounts = self
-            .resolve_runtime_volume_mounts(request.task_id, request.volume_mounts)
-            .await?;
-        attachments.extend(volume_mounts);
 
         let gpu_device_ids = if request.gpu_count > 0 {
             let mut ids = request.gpu_device_ids.to_vec();
             if ids.len() < request.gpu_count as usize {
-                cleanup_launch_artifacts(request.task_id, &mut resolved, "insufficient gpus").await;
                 return Err(anyhow!(
                     "task {} requested {} GPU(s) but only {} GPU device(s) were reserved",
                     request.task_name,
@@ -200,10 +200,7 @@ impl WorkloadManager {
         };
 
         if let Some(device_ids) = gpu_device_ids.as_ref() {
-            if let Err(err) = self.ensure_gpu_runtime_ready(device_ids).await {
-                cleanup_launch_artifacts(request.task_id, &mut resolved, "gpu runtime check").await;
-                return Err(err);
-            }
+            self.ensure_gpu_runtime_ready(device_ids).await?;
             super::append_nvidia_visible_devices(&mut env_vars, device_ids);
         }
 
@@ -259,12 +256,14 @@ impl WorkloadManager {
             // other interactive entrypoints after the runtime instance has already been started.
             open_stdin: request.execution_platform == ExecutionPlatform::Oci,
             env_vars,
+            secret_files: secrets.files,
             ports: request
                 .ports
                 .iter()
                 .map(runtime_port_binding_from_workload)
                 .collect(),
             attachments,
+            block_volumes,
             restart_policy,
             resource_limits,
             reservation: request
@@ -294,23 +293,11 @@ impl WorkloadManager {
                             match selected_runtime.create_instance(retry_create_request).await {
                                 Ok(id) => id,
                                 Err(retry_err) => {
-                                    cleanup_launch_artifacts(
-                                        request.task_id,
-                                        &mut resolved,
-                                        "create retry failed",
-                                    )
-                                    .await;
                                     return Err(wrap_create_error(request.task_name, retry_err));
                                 }
                             }
                         }
                         Err(inspect_err) => {
-                            cleanup_launch_artifacts(
-                                request.task_id,
-                                &mut resolved,
-                                "inspect existing after name conflict",
-                            )
-                            .await;
                             return Err(wrap_existing_inspect_error(
                                 request.task_name,
                                 inspect_err,
@@ -318,7 +305,6 @@ impl WorkloadManager {
                         }
                     }
                 } else {
-                    cleanup_launch_artifacts(request.task_id, &mut resolved, "create failed").await;
                     return Err(wrap_create_error(request.task_name, err));
                 }
             }
@@ -352,8 +338,6 @@ impl WorkloadManager {
 
         if let Err(error) = startup {
             self.rollback_instance_launch(&instance_id, "runtime startup stage failed")
-                .await;
-            cleanup_launch_artifacts(request.task_id, &mut resolved, "runtime startup failed")
                 .await;
             return Err(error);
         }
@@ -551,20 +535,6 @@ fn runtime_port_binding_from_workload(binding: &WorkloadPortBinding) -> RuntimeP
             WorkloadPortProtocol::Tcp => RuntimePortProtocol::Tcp,
             WorkloadPortProtocol::Udp => RuntimePortProtocol::Udp,
         },
-    }
-}
-
-/// Removes staged secret artifacts produced during one failed launch attempt.
-async fn cleanup_launch_artifacts(task_id: Uuid, resolved: &mut ResolvedTaskSecrets, phase: &str) {
-    if let Some(artifacts) = resolved.artifacts.take()
-        && let Err(clean_err) = artifacts.cleanup().await
-    {
-        warn!(
-            target: "task",
-            task = %task_id,
-            phase,
-            "failed to cleanup staged secrets after launch failure: {clean_err}"
-        );
     }
 }
 

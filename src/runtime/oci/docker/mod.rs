@@ -23,8 +23,11 @@ mod registry_tests;
 mod runtime;
 mod sandbox;
 mod sandbox_check;
+mod secrets;
 #[cfg(test)]
 mod tests;
+
+pub(crate) use secrets::secret_staging_root;
 
 /// Label key used to persist workload ownership onto runtime instances.
 pub(super) const WORKLOAD_ID_LABEL: &str = "mantissa.workload_id";

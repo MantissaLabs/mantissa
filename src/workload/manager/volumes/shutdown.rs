@@ -95,7 +95,7 @@ impl WorkloadManager {
             let mut reasons = Vec::new();
             if !runtime_check.volume_users.is_empty() {
                 reasons.push(format!(
-                    "running containers still use replicated storage: {}",
+                    "runtime instances still use replicated storage: {}",
                     runtime_check.volume_users.join(", ")
                 ));
             }
@@ -206,11 +206,12 @@ impl WorkloadManager {
 
             let instance_name = runtime_name(&info.name, &instance.runtime.handle);
             let belongs_to_task = task_runtime_names.contains(instance_name);
+            let claims_block_volume = !info.block_volume_ids.is_empty();
             let replicated_mount = info
                 .mounts
                 .iter()
                 .find(|mount| uses_mount(&mount.source, replicated_mount_paths));
-            if belongs_to_task {
+            if belongs_to_task || claims_block_volume {
                 check
                     .volume_users
                     .push(if info.state.running == Some(true) {

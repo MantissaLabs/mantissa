@@ -3,7 +3,8 @@ use mantissa_protocol::guest as wire;
 
 use super::{command, put_command};
 use crate::model::{
-    ApplicationDisk, BlockMount, Configuration, Filesystem, Limits, Network, Route, SecretFile,
+    ApplicationDisk, BlockMount, Configuration, Filesystem, Limits, MountOwnership, Network, Route,
+    SecretFile,
 };
 
 /// Encodes the workload settings sent before the supervisor can accept start.
@@ -63,6 +64,12 @@ pub(crate) fn put_configuration(
         entry.set_filesystem_uuid(&value.filesystem_uuid);
         entry.set_target(&value.target);
         entry.set_read_only(value.read_only);
+        if let Some(owner) = value.ownership {
+            let mut ownership = entry.init_ownership();
+            ownership.set_uid(owner.uid);
+            ownership.set_gid(owner.gid);
+            ownership.set_mode(owner.mode);
+        }
     }
 
     let mut routes = out.reborrow().init_routes(value.routes.len() as u32);
@@ -179,6 +186,17 @@ pub(crate) fn configuration(value: wire::configuration::Reader<'_>) -> Result<Co
         mounts: mounts
             .iter()
             .map(|entry| {
+                let ownership = if entry.has_ownership() {
+                    let owner = entry.get_ownership()?;
+                    Some(MountOwnership {
+                        uid: owner.get_uid(),
+                        gid: owner.get_gid(),
+                        mode: owner.get_mode(),
+                    })
+                } else {
+                    None
+                };
+
                 Ok(BlockMount {
                     drive_id: entry.get_drive_id()?.to_str()?.into(),
                     serial: entry.get_serial()?.to_str()?.into(),
@@ -186,6 +204,7 @@ pub(crate) fn configuration(value: wire::configuration::Reader<'_>) -> Result<Co
                     filesystem_uuid: entry.get_filesystem_uuid()?.to_str()?.into(),
                     target: entry.get_target()?.to_str()?.into(),
                     read_only: entry.get_read_only(),
+                    ownership,
                 })
             })
             .collect::<Result<_>>()?,

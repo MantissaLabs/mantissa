@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 use anyhow::{Result, ensure};
 use mantissa_protocol::firecracker_capnp as wire;
+use mantissa_volume::catalog::ReplicaKey;
 use uuid::Uuid;
 
 use crate::runtime::types::RuntimeNetworkConfig;
@@ -37,6 +38,7 @@ pub(super) struct State {
     pub host_boot_id: Uuid,
     pub networks: Vec<Network>,
     pub egress: Option<crate::config::MicrovmEgressConfig>,
+    pub volumes: Vec<ReplicaKey>,
 }
 
 impl State {
@@ -61,6 +63,13 @@ impl State {
         target.set_guest_build(&self.guest_build);
         target.set_image_digest(&self.image_digest);
         target.set_host_boot_id(self.host_boot_id.as_bytes());
+
+        let mut volumes = target.reborrow().init_volumes(self.volumes.len() as u32);
+        for (index, key) in self.volumes.iter().enumerate() {
+            let mut volume = volumes.reborrow().get(index as u32);
+            volume.set_volume_id(key.volume_id().as_bytes());
+            volume.set_generation(key.generation().get());
+        }
 
         if let Some(egress) = &self.egress {
             let mut entry = target.reborrow().init_egress();
@@ -112,6 +121,16 @@ impl State {
             capnp::message::ReaderOptions::new(),
         )?;
         let source = message.get_root::<wire::firecracker_state::Reader<'_>>()?;
+        let volumes = source
+            .get_volumes()?
+            .iter()
+            .map(|volume| {
+                Ok(ReplicaKey::new(
+                    mantissa_volume::VolumeId::new(Uuid::from_slice(volume.get_volume_id()?)?)?,
+                    mantissa_volume::VolumeGeneration::new(volume.get_generation())?,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
         let egress = if source.has_egress() {
             let egress = source.get_egress()?;
             let destinations = egress
@@ -187,6 +206,7 @@ impl State {
             host_boot_id: Uuid::from_slice(source.get_host_boot_id()?)?,
             networks,
             egress,
+            volumes,
         })
     }
 }
@@ -238,6 +258,7 @@ mod tests {
             host_boot_id: Uuid::new_v4(),
             networks: vec![network],
             egress: Some(egress),
+            volumes: Vec::new(),
         };
 
         let restored = State::decode(&state.encode()).expect("restore Firecracker ownership");

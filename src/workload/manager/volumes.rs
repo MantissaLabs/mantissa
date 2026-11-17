@@ -1,4 +1,4 @@
-use crate::runtime::records::{RuntimeAttachment, RuntimeAttachmentSource};
+use crate::runtime::records::{RuntimeAttachment, RuntimeAttachmentSource, RuntimeBlockVolume};
 use crate::runtime::types::RuntimeListScope;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
 use chrono::Utc;
-use mantissa_volume::catalog::ReplicaKey;
+use mantissa_volume::catalog::{ReplicaKey, SavedGuestVolume};
 use mantissa_volume::storage_format::ReplicaSpace;
 use uuid::Uuid;
 
@@ -18,7 +18,9 @@ use crate::volumes::types::{
     VolumeNodeState, VolumeNodeStateValue, VolumeSpecValue, VolumeStatus,
     compute_replicated_volume_group_id,
 };
-use crate::workload::model::{WorkloadSpec, WorkloadVolumeMount as TaskVolumeMount};
+use crate::workload::model::{
+    ExecutionPlatform, WorkloadSpec, WorkloadVolumeMount as TaskVolumeMount,
+};
 
 use super::WorkloadManager;
 use super::planner::{Assignment, StartIntent};
@@ -27,6 +29,14 @@ mod locks;
 mod shutdown;
 
 pub(super) use locks::MountLocks;
+
+/// Chooses the owning filesystem consumer before updating public volume status.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VolumePublication {
+    HostMount,
+    GuestDrive,
+    Withdraw,
+}
 
 /// Result of quiescing every local task that may use replicated storage.
 #[derive(Debug)]
@@ -47,6 +57,16 @@ pub(super) trait ReplicatedVolumeAccess: Send + Sync {
 
     /// Returns whether the saved local attachment is actually serving and mounted.
     async fn is_mounted(&self, key: ReplicaKey) -> Result<bool>;
+
+    /// Returns a durable block consumer independently of any host mount path.
+    fn guest_claim(&self, _key: ReplicaKey) -> Result<Option<SavedGuestVolume>> {
+        Ok(None)
+    }
+
+    /// Checks the writer device behind one exact guest consumer.
+    async fn guest_is_serving(&self, _key: ReplicaKey, _launch_id: Uuid) -> Result<bool> {
+        Ok(false)
+    }
 
     /// Attaches and mounts the volume, returning the host path used by the container runtime.
     async fn mount(
@@ -76,6 +96,16 @@ impl ReplicatedVolumeAccess for crate::volumes::replicated::ReplicatedVolumeRunt
     /// Checks catalog, driver, and kernel mount inventory for one attachment.
     async fn is_mounted(&self, key: ReplicaKey) -> Result<bool> {
         self.volume_is_mounted(key).await
+    }
+
+    /// Reads the attachment catalog before a host mount or publication changes.
+    fn guest_claim(&self, key: ReplicaKey) -> Result<Option<SavedGuestVolume>> {
+        self.guest_volume_claim(key)
+    }
+
+    /// Confirms the matching guest still has a usable writer and mapping.
+    async fn guest_is_serving(&self, key: ReplicaKey, launch_id: Uuid) -> Result<bool> {
+        self.guest_volume_is_serving(key, launch_id).await
     }
 
     /// Attaches ublk and mounts the selected filesystem for a local workload.
@@ -573,8 +603,12 @@ impl WorkloadManager {
                         ))
                         .into());
                     }
-                    self.update_replicated_volume_publication(task_id, &spec, true)
-                        .await?;
+                    self.update_replicated_volume_publication(
+                        task_id,
+                        &spec,
+                        VolumePublication::HostMount,
+                    )
+                    .await?;
                     self.volumes
                         .volume_registry
                         .get_node_state(spec.id, self.local_node_id)?
@@ -603,6 +637,40 @@ impl WorkloadManager {
         }
 
         Ok(resolved)
+    }
+
+    /// Projects logical replicated-volume requests before Firecracker claims any device.
+    pub(super) fn resolve_runtime_block_volumes(
+        &self,
+        mounts: &[TaskVolumeMount],
+    ) -> Result<Vec<RuntimeBlockVolume>> {
+        let mut requests = Vec::with_capacity(mounts.len());
+
+        for mount in mounts {
+            let volume = self
+                .volumes
+                .volume_registry
+                .get_spec(mount.volume_id)?
+                .with_context(|| format!("unknown volume {}", mount.volume_id))?;
+            let VolumeDriver::Replicated(storage) = &volume.driver else {
+                anyhow::bail!("microVM volumes require replicated block storage");
+            };
+            anyhow::ensure!(
+                volume.bound_node_id == Some(self.local_node_id),
+                "replicated volume '{}' is bound to another node",
+                volume.name
+            );
+
+            requests.push(RuntimeBlockVolume {
+                key: self.replicated_volume_key(&volume)?,
+                filesystem: storage.filesystem,
+                ownership: storage.ownership,
+                target: PathBuf::from(&mount.target),
+                read_only: mount.read_only,
+            });
+        }
+
+        Ok(requests)
     }
 
     /// Validates that every mounted local volume is currently accessible on this node.
@@ -637,16 +705,13 @@ impl WorkloadManager {
                             state.state == VolumeNodeState::Published
                                 && !state.published_task_ids.is_empty()
                         });
-                    let mounted = self
-                        .replicated_volume_runtime()?
-                        .is_mounted(key)
-                        .await
-                        .map_err(|error| {
-                            VolumeAccessError::unavailable(format!(
-                                "failed to inspect replicated volume '{}': {error:#}",
-                                spec.name
-                            ))
-                        })?;
+                    let runtime = self.replicated_volume_runtime()?;
+                    let mounted = runtime.is_mounted(key).await.map_err(|error| {
+                        VolumeAccessError::unavailable(format!(
+                            "failed to inspect replicated volume '{}': {error:#}",
+                            spec.name
+                        ))
+                    })?;
                     if mounted {
                         // A mounted writer is guarded continuously by its local applied
                         // control state and fixed-copy data path. Requiring Raft here would make
@@ -654,9 +719,15 @@ impl WorkloadManager {
                         // inventory is still used if public publication is briefly stale.
                         continue;
                     }
+                    if let Some(guest) = runtime.guest_claim(key)?
+                        && runtime.guest_is_serving(key, guest.launch_id).await?
+                    {
+                        continue;
+                    }
+
                     if published {
                         return Err(VolumeAccessError::unavailable(format!(
-                            "replicated volume '{}' lost its local mount and must restart its consumer",
+                            "replicated volume '{}' lost its local attachment and must restart its consumer",
                             spec.name
                         ))
                         .into());
@@ -692,8 +763,20 @@ impl WorkloadManager {
 
     /// Marks the task as an active consumer on each referenced local volume after a successful launch.
     pub(super) async fn publish_task_volume_mounts(&self, spec: &WorkloadSpec) -> Result<()> {
-        self.publish_task_volume_mounts_for_task(spec.id, &spec.volumes)
-            .await
+        match spec.execution_platform {
+            ExecutionPlatform::Oci => {
+                self.publish_task_volume_mounts_for_task(spec.id, &spec.volumes)
+                    .await
+            }
+            ExecutionPlatform::MicroVm => {
+                self.update_task_volume_publication(
+                    spec.id,
+                    &spec.volumes,
+                    VolumePublication::GuestDrive,
+                )
+                .await
+            }
+        }
     }
 
     /// Removes the task from the active consumer set for each referenced local volume.
@@ -717,7 +800,7 @@ impl WorkloadManager {
         task_id: Uuid,
         mounts: &[TaskVolumeMount],
     ) -> Result<()> {
-        self.update_task_volume_publication(task_id, mounts, true)
+        self.update_task_volume_publication(task_id, mounts, VolumePublication::HostMount)
             .await
     }
 
@@ -730,7 +813,7 @@ impl WorkloadManager {
         task_id: Uuid,
         mounts: &[TaskVolumeMount],
     ) -> Result<()> {
-        self.update_task_volume_publication(task_id, mounts, false)
+        self.update_task_volume_publication(task_id, mounts, VolumePublication::Withdraw)
             .await
     }
 
@@ -773,7 +856,7 @@ impl WorkloadManager {
                     continue;
                 };
                 match self
-                    .local_runtime_task_is_active(task_id, published_path.as_deref())
+                    .local_runtime_task_is_active(task_id, volume.id, published_path.as_deref())
                     .await
                 {
                     Ok(true) => continue,
@@ -807,7 +890,11 @@ impl WorkloadManager {
                 }
 
                 if let Err(error) = self
-                    .update_replicated_volume_publication(task_id, &volume, false)
+                    .update_replicated_volume_publication(
+                        task_id,
+                        &volume,
+                        VolumePublication::Withdraw,
+                    )
                     .await
                 {
                     errors.push(format!(
@@ -825,6 +912,7 @@ impl WorkloadManager {
     async fn local_runtime_task_is_active(
         &self,
         task_id: Uuid,
+        volume_id: Uuid,
         published_path: Option<&str>,
     ) -> Result<bool> {
         let instances = self
@@ -853,7 +941,7 @@ impl WorkloadManager {
             });
             // Unknown running state fails closed. A later concrete stopped observation will allow
             // the same level reconciliation to detach the stale publication.
-            owns_task || uses_path
+            owns_task || instance.info.block_volume_ids.contains(&volume_id) || uses_path
         }))
     }
 
@@ -927,7 +1015,7 @@ impl WorkloadManager {
         &self,
         task_id: Uuid,
         mounts: &[TaskVolumeMount],
-        published: bool,
+        publication: VolumePublication,
     ) -> Result<()> {
         for volume_id in unique_volume_ids(mounts) {
             let volume = self
@@ -939,7 +1027,7 @@ impl WorkloadManager {
                 continue;
             }
             if volume.driver.is_replicated() {
-                self.update_replicated_volume_publication(task_id, &volume, published)
+                self.update_replicated_volume_publication(task_id, &volume, publication)
                     .await?;
                 continue;
             }
@@ -949,6 +1037,11 @@ impl WorkloadManager {
                     volume.name
                 ));
             }
+            anyhow::ensure!(
+                publication != VolumePublication::GuestDrive,
+                "microVMs cannot publish a host-directory volume"
+            );
+
             let _ = self.ensure_local_volume_ready(&volume).await?;
             let Some(mut state) = self
                 .volumes
@@ -959,7 +1052,7 @@ impl WorkloadManager {
             };
 
             let had_task = state.published_task_ids.contains(&task_id);
-            if published {
+            if publication == VolumePublication::HostMount {
                 if had_task {
                     continue;
                 }
@@ -992,7 +1085,7 @@ impl WorkloadManager {
         &self,
         task_id: Uuid,
         volume: &VolumeSpecValue,
-        published: bool,
+        publication: VolumePublication,
     ) -> Result<()> {
         let mount_lock = self.volumes.mount_locks.get(volume.id);
         let _mount_guard = mount_lock.lock().await;
@@ -1047,7 +1140,44 @@ impl WorkloadManager {
             ));
         }
 
-        if published {
+        if publication == VolumePublication::GuestDrive {
+            let guest = runtime
+                .guest_claim(key)?
+                .filter(|guest| guest.workload_id == task_id)
+                .ok_or_else(|| {
+                    VolumeAccessError::unavailable(format!(
+                        "replicated volume '{}' has no claim for this guest",
+                        volume.name
+                    ))
+                })?;
+            if !runtime.guest_is_serving(key, guest.launch_id).await? {
+                return Err(VolumeAccessError::unavailable(format!(
+                    "replicated volume '{}' guest device is unavailable",
+                    volume.name
+                ))
+                .into());
+            }
+
+            self.update_volume_node_state(state, |current| {
+                current.published_task_ids = vec![task_id];
+                current.local_path = None;
+                current.state = VolumeNodeState::Published;
+                current.last_error = None;
+            })
+            .await?;
+
+            return self.update_replicated_volume_status(volume.id, true).await;
+        }
+
+        if publication == VolumePublication::HostMount {
+            if runtime.guest_claim(key)?.is_some() {
+                return Err(VolumeAccessError::unavailable(format!(
+                    "replicated volume '{}' is claimed by a guest",
+                    volume.name
+                ))
+                .into());
+            }
+
             let (ownership, filesystem) = match volume.driver {
                 VolumeDriver::Replicated(ref spec) => (spec.ownership, spec.filesystem),
                 _ => return Err(anyhow!("volume '{}' is not replicated", volume.name)),

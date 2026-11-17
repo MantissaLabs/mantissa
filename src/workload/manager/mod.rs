@@ -42,8 +42,8 @@ use mantissa_protocol::server::cluster_session;
 use mantissa_store::uuid_key::UuidKey;
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, OpenOptions};
-use std::io::{self, ErrorKind};
+use std::fs;
+use std::io::ErrorKind;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -798,7 +798,7 @@ impl WorkloadManager {
             local_volume_root,
             enforce_local_volume_capacity,
         } = config;
-        let secret_runtime_root = resolve_secret_runtime_root(local_node_id);
+        let secret_runtime_root = crate::runtime::oci::docker::secret_staging_root(local_node_id);
 
         let attachment_provisioner: Arc<dyn AttachmentProvisionerApi> = match attachment_override {
             Some(provisioner) => provisioner,
@@ -3198,25 +3198,18 @@ impl WorkloadManager {
         for plan in plans {
             let peer_secrets = required.entry(plan.peer_id).or_default();
 
-            // Env vars and files must not replace a version already required by registry_auth.
-            for env in &plan.env {
-                if let Some(secret) = &env.secret {
-                    peer_secrets
-                        .entry(secret.name.trim().to_string())
-                        .or_default();
-                }
-            }
-            for file in &plan.secret_files {
-                peer_secrets
-                    .entry(file.secret.name.trim().to_string())
-                    .or_default();
-            }
+            let references = plan
+                .registry_auth
+                .iter()
+                .chain(plan.env.iter().filter_map(|entry| entry.secret.as_ref()))
+                .chain(plan.secret_files.iter().map(|file| &file.secret));
 
-            if let Some(reference) = &plan.registry_auth {
-                // An unpinned registry_auth secret still needs the current version seen here,
-                // rather than older credentials that have already reached the target.
-                let secret = self.load_registry_auth_value(reference)?;
-                peer_secrets.insert(secret.name, Some(secret.current_version.version_id));
+            for reference in references {
+                let value = self.load_secret_reference(reference)?;
+                let version = value.current_version.version_id;
+                if let Some(existing) = peer_secrets.insert(value.name, Some(version)) {
+                    anyhow::ensure!(existing == Some(version), "secret changed during placement");
+                }
             }
         }
 
@@ -3834,101 +3827,20 @@ fn scheduling_retry_backoff(attempt: usize) -> Duration {
     Duration::from_millis(backoff.min(MAX_MS))
 }
 
-fn resolve_secret_runtime_root(local_node_id: Uuid) -> PathBuf {
-    let tmp_root = std::env::temp_dir();
-    for base in secret_runtime_base_candidates() {
-        if ensure_dir_writable(&base).is_ok() {
-            return base.join(local_node_id.to_string());
-        }
-    }
-
-    let fallback_base = tmp_root.join(format!("mantissa-fallback-{}", Uuid::new_v4()));
-    if let Err(err) = ensure_dir_writable(&fallback_base) {
-        warn!(
-            target: "task",
-            "failed to provision fallback secret staging base {}: {err}",
-            fallback_base.display()
-        );
-    }
-    fallback_base.join(local_node_id.to_string())
-}
-
-/// Returns the candidate base directories used for node-scoped secret staging.
-fn secret_runtime_base_candidates() -> Vec<PathBuf> {
-    let tmp_root = std::env::temp_dir();
-    let mut bases: Vec<PathBuf> = Vec::new();
-    #[cfg(target_os = "linux")]
-    bases.push(PathBuf::from("/dev/shm").join("mantissa").join("secrets"));
-    bases.push(tmp_root.join("mantissa").join("secrets"));
-    if let Some(user_tag) = temp_user_tag() {
-        bases.push(
-            tmp_root
-                .join(format!("mantissa-{user_tag}"))
-                .join("secrets"),
-        );
-    }
-    bases.push(
-        tmp_root
-            .join(format!("mantissa-pid-{}", std::process::id()))
-            .join("secrets"),
-    );
-    if let Ok(cwd) = std::env::current_dir() {
-        bases.push(cwd.join("tmp").join("mantissa").join("secrets"));
-    }
-    bases
-}
-
-/// Removes all candidate secret runtime directories associated with one node id.
+/// Removes the node's Docker bind sources after the last workload has been stopped.
 pub(crate) fn cleanup_secret_runtime_roots_for_node(local_node_id: Uuid) {
-    let node_dir = local_node_id.to_string();
-    for base in secret_runtime_base_candidates() {
-        cleanup_secret_runtime_root(&base.join(&node_dir));
-    }
+    cleanup_secret_runtime_root(&crate::runtime::oci::docker::secret_staging_root(
+        local_node_id,
+    ));
 }
 
-/// Removes one node-scoped secret runtime directory without touching shared parent folders.
+/// Removes the stopped node's staging files while leaving sibling nodes' files in place.
 fn cleanup_secret_runtime_root(root: &Path) {
     match fs::remove_dir_all(root) {
-        Ok(_) => {}
-        Err(err) if err.kind() == ErrorKind::NotFound => {}
-        Err(err) => {
-            warn!(
-                target: "task",
-                "failed to remove secret runtime root {}: {err}",
-                root.display()
-            );
-        }
-    }
-}
-
-fn temp_user_tag() -> Option<String> {
-    std::env::var("USER")
-        .or_else(|_| std::env::var("USERNAME"))
-        .ok()
-        .filter(|value| !value.is_empty())
-}
-
-fn ensure_dir_writable(base: &Path) -> io::Result<()> {
-    fs::create_dir_all(base)?;
-    let probe = base.join(format!(".write_check-{}", Uuid::new_v4()));
-    match OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(&probe)
-    {
-        Ok(_) => {
-            match fs::remove_file(&probe) {
-                Ok(_) => {}
-                Err(err) if err.kind() == ErrorKind::NotFound => {}
-                Err(err) => return Err(err),
-            }
-            Ok(())
-        }
-        Err(err) if err.kind() == ErrorKind::PermissionDenied => Err(err),
-        Err(err) => {
-            fs::remove_file(&probe).ok();
-            Err(err)
+        Ok(()) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => {
+            warn!(target: "task", path = %root.display(), "remove secret staging root: {error}")
         }
     }
 }
@@ -4049,7 +3961,7 @@ impl Drop for ReconcileTaskGuard {
 /// Ensures GPU-bound runtime instances see the selected devices by injecting the
 /// NVIDIA_VISIBLE_DEVICES environment variable when missing.
 pub(super) fn append_nvidia_visible_devices(
-    env_vars: &mut Option<Vec<String>>,
+    env_vars: &mut Option<zeroize::Zeroizing<Vec<String>>>,
     device_ids: &[String],
 ) {
     if device_ids.is_empty() {
@@ -4070,7 +3982,7 @@ pub(super) fn append_nvidia_visible_devices(
             vars.push(entry);
         }
         None => {
-            *env_vars = Some(vec![entry]);
+            *env_vars = Some(zeroize::Zeroizing::new(vec![entry]));
         }
     }
 }

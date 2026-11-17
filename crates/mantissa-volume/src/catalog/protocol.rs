@@ -16,7 +16,7 @@ use uuid::Uuid;
 use super::model::{
     InvalidLocalReplicaOrigin, LocalAttachmentRecord, LocalReplicaOrigin, LocalReplicaRetirement,
     ReplicaHealth, ReplicaKey, ReplicaRecord, ReplicaState, ReservedSpace, SavedFilesystemFormat,
-    SavedMountState, SavedUblkDevice, SavedVolumeMount,
+    SavedGuestVolume, SavedMountState, SavedUblkDevice, SavedVolumeMount,
 };
 use super::pool::{PoolFilesystem, ReplicaPool};
 use crate::fs::volume::ReplicatedVolumeFilesystem;
@@ -320,6 +320,13 @@ pub(super) fn encode_attachment(
     if let Some(volume_mount) = record.volume_mount() {
         write_volume_mount(root.reborrow().init_volume_mount(), volume_mount);
     }
+    if let Some(guest) = record.guest() {
+        let mut output = root.reborrow().init_guest();
+        output.set_launch_id(guest.launch_id.as_bytes());
+        output.set_device_number(guest.device_number);
+        output.set_workload_id(guest.workload_id.as_bytes());
+    }
+
     root.set_detaching(record.is_detaching());
     finish_message(&message)
 }
@@ -396,6 +403,27 @@ pub(super) fn decode_attachment(
     if let Some(volume_mount) = volume_mount {
         record.set_volume_mount(volume_mount);
     }
+    if root.has_guest() {
+        let guest = root.get_guest()?;
+        let launch_id = read_uuid(guest.get_launch_id()?, "guest volume launch ID")?;
+        let workload_id = read_uuid(guest.get_workload_id()?, "guest volume workload ID")?;
+        let device_number = guest.get_device_number();
+        if launch_id.is_nil()
+            || workload_id.is_nil()
+            || device_number == 0
+            || record.volume_mount().is_some()
+            || record.ublk_devices().is_empty()
+        {
+            return Err(CatalogProtocolError::InvalidGuestVolume);
+        }
+
+        record.set_guest(Some(SavedGuestVolume {
+            launch_id,
+            workload_id,
+            device_number,
+        }));
+    }
+
     if root.get_detaching() || mount_is_unmounting {
         record.begin_detach();
     }
@@ -660,6 +688,10 @@ pub enum CatalogProtocolError {
     /// A saved device does not match the attachment's committed control state.
     #[error("saved ublk device does not match the attachment fence")]
     AttachmentFenceMismatch,
+
+    /// A guest claim must refer to a saved writer device with sole filesystem access.
+    #[error("invalid exclusive guest volume claim")]
+    InvalidGuestVolume,
 
     /// An attachment can own at most an active and a retiring ublk device.
     #[error("saved attachment contains {actual} ublk devices; maximum is two")]

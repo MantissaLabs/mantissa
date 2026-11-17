@@ -1,5 +1,12 @@
 //! Writer attachment, fencing, mount publication, and restart recovery.
 
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::path::Path;
+
+use anyhow::ensure;
+use mantissa_volume::catalog::SavedGuestVolume;
+
+use super::deterministic_filesystem_id;
 use super::{
     ATTACHMENT_RECONCILE_ATTEMPT_TIMEOUT, AttachmentDetachProgress, Context, DriverAttachment,
     ExpectedVolumeRevision, FenceVolumeWriter, GrantVolumeWriter, LocalAttachmentRecord,
@@ -9,6 +16,21 @@ use super::{
     saved_attachment_mount_action, validate_mount_eligibility, volume_filesystem, warn,
     writer_path_failure_requires_recovery,
 };
+
+/// Holds the writer facts carried from device preparation into a filesystem consumer.
+struct PreparedWriter {
+    record: ReplicaRecord,
+    attachment: LocalAttachmentRecord,
+    state: VolumeControlState,
+    mapped_path: PathBuf,
+}
+
+/// Identifies the mapped device and filesystem the guest must verify before mounting.
+pub(crate) struct GuestVolumeDevice {
+    pub path: PathBuf,
+    pub device_number: u64,
+    pub filesystem_id: Uuid,
+}
 
 impl ReplicatedVolumeRuntime {
     /// Checks that one saved attachment still owns a serving driver and kernel mount.
@@ -24,18 +46,31 @@ impl ReplicatedVolumeRuntime {
 
     /// Checks the saved mount and driver without interrupting a planned writer fence handoff.
     pub(super) async fn volume_is_mounted_locked(&self, key: ReplicaKey) -> Result<bool> {
+        self.volume_consumer_is_ready_locked(key, None).await
+    }
+
+    /// Checks the common device prerequisites before inspecting either filesystem consumer.
+    async fn volume_consumer_is_ready_locked(
+        &self,
+        key: ReplicaKey,
+        launch_id: Option<Uuid>,
+    ) -> Result<bool> {
         if !self.generation_is_desired(key) {
             return Ok(false);
         }
         let Some(saved) = self.replicas.attachment(key)? else {
             return Ok(false);
         };
-        let Some(volume_mount) = saved.volume_mount() else {
-            return Ok(false);
-        };
-        if volume_mount.state() != SavedMountState::Mounted
-            || volume_mount.path() != self.fs.mount_path(key)
-        {
+        let mount = saved.volume_mount().filter(|mount| {
+            launch_id.is_none()
+                && mount.state() == SavedMountState::Mounted
+                && mount.path() == self.fs.mount_path(key)
+        });
+        let guest = saved
+            .guest()
+            .filter(|guest| Some(guest.launch_id) == launch_id);
+
+        if saved.is_detaching() || (mount.is_none() && guest.is_none()) {
             return Ok(false);
         }
         let Some(fence) = saved.granted_fence() else {
@@ -78,6 +113,7 @@ impl ReplicatedVolumeRuntime {
         drop(driver);
         let layout =
             MappedVolumeLayout::new(self.volume_node_id, saved.descriptor(), ublk_device_path)?;
+        let mapped_path = layout.expected_path().to_path_buf();
         let mapped_volumes = self.mapped_volumes.clone();
         self.lifecycle_calls
             .run(
@@ -93,6 +129,13 @@ impl ReplicatedVolumeRuntime {
             )
             .await
             .context("check mounted replicated-volume mapping")?;
+
+        let Some(volume_mount) = mount else {
+            return Ok(guest.is_some_and(|guest| {
+                block_device_number(&mapped_path).is_ok_and(|number| number == guest.device_number)
+            }));
+        };
+
         let fs = self.fs.clone();
         let path = volume_mount.path().to_path_buf();
         let filesystem = volume_mount.filesystem();
@@ -153,6 +196,141 @@ impl ReplicatedVolumeRuntime {
         if self.is_stopping() {
             anyhow::bail!("the replicated-volume runtime is stopping");
         }
+        ensure!(
+            self.replicas
+                .attachment(key)?
+                .is_none_or(|saved| saved.guest().is_none()),
+            "replicated volume is claimed by a guest"
+        );
+
+        let prepared = self.prepare_writer_device(key).await?;
+        self.create_or_restore_filesystem_mount(
+            &prepared.record,
+            &prepared.attachment,
+            &prepared.state,
+            prepared.mapped_path,
+            ownership,
+            volume_filesystem(filesystem),
+        )
+        .await
+    }
+
+    /// Claims the prepared block device for one guest without mounting its filesystem on the host.
+    pub(crate) async fn attach_guest_volume(
+        &self,
+        key: ReplicaKey,
+        launch_id: Uuid,
+        workload_id: Uuid,
+        filesystem: crate::volumes::types::ReplicatedVolumeFilesystem,
+    ) -> Result<GuestVolumeDevice> {
+        let _lifecycle = self.driver_lifecycle.read().await;
+        let singleflight = self.volume_singleflight.get(key);
+        let _singleflight = singleflight.lock().await;
+        ensure!(
+            !self.is_stopping(),
+            "the replicated-volume runtime is stopping"
+        );
+        self.require_current_generation(key)?;
+        ensure!(
+            self.replicas.attachment(key)?.is_none_or(|saved| {
+                saved.volume_mount().is_none() && saved.guest().is_none() && !saved.is_detaching()
+            }),
+            "replicated volume already has a filesystem consumer or is detaching"
+        );
+
+        let prepared = self.prepare_writer_device(key).await?;
+        self.format_or_verify_filesystem(
+            &prepared.record,
+            &prepared.mapped_path,
+            volume_filesystem(filesystem),
+        )
+        .await?;
+        self.require_current_generation(key)?;
+        let current = self.read_quorum_state(key).await?;
+        super::validate_saved_writer(
+            &current,
+            self.volume_node_id,
+            prepared.attachment.session_id(),
+            prepared
+                .attachment
+                .granted_fence()
+                .context("guest volume writer fence is missing")?,
+        )?;
+        let device_number = block_device_number(&prepared.mapped_path)?;
+        let filesystem_id = *deterministic_filesystem_id(key)?.as_uuid();
+        self.replicas.claim_guest_volume(
+            key,
+            prepared.attachment.session_id(),
+            SavedGuestVolume {
+                launch_id,
+                workload_id,
+                device_number,
+            },
+        )?;
+
+        Ok(GuestVolumeDevice {
+            path: prepared.mapped_path,
+            device_number,
+            filesystem_id,
+        })
+    }
+
+    /// Confirms that the VM still owns the same serving mapper under its saved writer session.
+    pub(crate) async fn guest_volume_is_serving(
+        &self,
+        key: ReplicaKey,
+        launch_id: Uuid,
+    ) -> Result<bool> {
+        let _lifecycle = self.driver_lifecycle.read().await;
+        let singleflight = self.volume_singleflight.get(key);
+        let _singleflight = singleflight.lock().await;
+        let owned = self
+            .replicas
+            .attachment(key)?
+            .and_then(|saved| saved.guest())
+            .is_some_and(|guest| guest.launch_id == launch_id);
+
+        if owned && !self.is_stopping() {
+            return self
+                .volume_consumer_is_ready_locked(key, Some(launch_id))
+                .await;
+        }
+
+        Ok(false)
+    }
+
+    /// Reads durable guest ownership so a host mount can reject rather than replace it.
+    pub(crate) fn guest_volume_claim(&self, key: ReplicaKey) -> Result<Option<SavedGuestVolume>> {
+        Ok(self
+            .replicas
+            .attachment(key)?
+            .and_then(|saved| saved.guest()))
+    }
+
+    /// Releases only the stopped VM's claim and leaves a durable detach retry on failure.
+    pub(crate) async fn release_guest_volume(
+        &self,
+        key: ReplicaKey,
+        launch_id: Uuid,
+    ) -> Result<()> {
+        let _lifecycle = self.driver_lifecycle.read().await;
+        let singleflight = self.volume_singleflight.get(key);
+        let _singleflight = singleflight.lock().await;
+        let guest = self
+            .replicas
+            .attachment(key)?
+            .and_then(|saved| saved.guest());
+        if let Some(guest) = guest.filter(|guest| guest.launch_id == launch_id) {
+            self.replicas.release_guest_volume(key, guest)?;
+            let _ = self.attempt_attachment_detach(key).await?;
+        }
+
+        Ok(())
+    }
+
+    /// Obtains the writer grant and stable mapped device under the volume's existing
+    /// lifecycle and operation locks. Filesystem consumers decide how to use it.
+    async fn prepare_writer_device(&self, key: ReplicaKey) -> Result<PreparedWriter> {
         let record = self
             .replicas
             .replica(key)?
@@ -200,15 +378,13 @@ impl ReplicatedVolumeRuntime {
         let mapped_path = self
             .create_or_verify_mapped_device(record.descriptor(), ublk_device_path)
             .await?;
-        self.create_or_restore_filesystem_mount(
-            &record,
-            &attachment,
-            &state,
+
+        Ok(PreparedWriter {
+            record,
+            attachment,
+            state,
             mapped_path,
-            ownership,
-            volume_filesystem(filesystem),
-        )
-        .await
+        })
     }
 
     /// Finishes recovery and obtains writer permission for the saved attachment session.
@@ -343,6 +519,12 @@ impl ReplicatedVolumeRuntime {
         let _lifecycle = self.driver_lifecycle.read().await;
         let singleflight = self.volume_singleflight.get(key);
         let _singleflight = singleflight.lock().await;
+
+        ensure!(
+            self.guest_volume_claim(key)?.is_none(),
+            "replicated volume is still claimed by a guest"
+        );
+
         match self.attempt_attachment_detach(key).await? {
             AttachmentDetachProgress::Complete => {}
             AttachmentDetachProgress::FencePending(error) => {
@@ -457,4 +639,15 @@ impl ReplicatedVolumeRuntime {
         )?;
         Ok(())
     }
+}
+
+/// Reads the kernel device number used by the jail alias and by recovery checks.
+pub(super) fn block_device_number(path: &Path) -> Result<u64> {
+    let metadata = std::fs::metadata(path)?;
+    ensure!(
+        metadata.file_type().is_block_device(),
+        "mapped volume is not a block device"
+    );
+
+    Ok(metadata.rdev())
 }

@@ -129,6 +129,7 @@ pub(super) fn runtime_info_from_inspect(inspect: ContainerInspectResponse) -> Ru
         config: RuntimeConfigInfo { tty },
         network_endpoints,
         mounts,
+        block_volume_ids: Vec::new(),
     }
 }
 

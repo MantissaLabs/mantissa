@@ -290,6 +290,36 @@ pub(super) fn prepare(
     Ok(())
 }
 
+/// Creates a private name for one claimed device without changing the shared mapper node.
+pub(super) fn create_volume_alias(
+    paths: &Paths,
+    drive: &str,
+    uid: u32,
+    number: u64,
+    read_only: bool,
+) -> Result<String> {
+    use nix::sys::stat::{Mode, SFlag, mknod};
+
+    private_directory(&paths.root)?;
+    let path = paths.root.join(drive);
+    let mode = if read_only { 0o400 } else { 0o600 };
+    mknod(
+        &path,
+        SFlag::S_IFBLK,
+        Mode::from_bits_truncate(mode),
+        number as libc::dev_t,
+    )
+    .context("create jailed volume device")?;
+    std::os::unix::fs::chown(&path, Some(uid), Some(uid))?;
+
+    let device = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+
+    Ok(mantissa_guest::drive_serial(&device)?)
+}
+
 /// Removes resources only after the caller has verified an empty instance cgroup.
 /// Repeated cleanup also handles interrupted bind mounts and a missing jail directory.
 pub(super) fn cleanup(paths: &Paths) -> Result<()> {

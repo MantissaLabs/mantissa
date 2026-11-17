@@ -23,6 +23,17 @@ pub struct RuntimeAttachment {
     pub read_only: bool,
 }
 
+/// Requests a replicated filesystem for a VM. The backend obtains the exclusive
+/// claim after it has saved its launch identity.
+#[derive(Clone)]
+pub struct RuntimeBlockVolume {
+    pub key: mantissa_volume::catalog::ReplicaKey,
+    pub filesystem: crate::volumes::types::ReplicatedVolumeFilesystem,
+    pub ownership: crate::volumes::types::FilesystemOwnership,
+    pub target: PathBuf,
+    pub read_only: bool,
+}
+
 /// Decrypted file content held only while configuring one runtime instance.
 pub struct ResolvedSecretFile {
     pub bytes: Zeroizing<Vec<u8>>,
@@ -43,6 +54,13 @@ impl fmt::Debug for ResolvedSecretFile {
             .field("gid", &self.gid)
             .finish_non_exhaustive()
     }
+}
+
+/// Carries ephemeral file projections and the node scope for host-side cleanup.
+#[derive(Clone)]
+pub struct RuntimeSecretFiles {
+    pub node_id: Uuid,
+    pub entries: std::sync::Arc<[ResolvedSecretFile]>,
 }
 
 /// Verified application disk owned by the executing node's image cache.
@@ -237,7 +255,9 @@ mod tests {
             gid: 1000,
         };
         let request = crate::runtime::types::RuntimeCreateRequest {
-            env_vars: Some(vec!["PASSWORD=private-secret-content".into()]),
+            env_vars: Some(Zeroizing::new(vec![
+                "PASSWORD=private-secret-content".into(),
+            ])),
             ..Default::default()
         };
 

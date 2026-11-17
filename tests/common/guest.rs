@@ -6,7 +6,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
-use mantissa_guest::model::Filesystem;
+use mantissa_guest::model::{Configuration, Filesystem, Limits};
 use mantissa_guest::{boot_arguments, client::Client, model::Identity};
 use mantissa_guest_build::{check_tool, release};
 use tempfile::TempDir;
@@ -58,6 +58,32 @@ impl Drop for Vm {
     fn drop(&mut self) {
         let _ = self.process.kill();
         let _ = self.process.wait();
+    }
+}
+
+/// Supplies the same process defaults for configuration tests without invoking a host
+/// container.
+pub(crate) fn configuration(vm: &Vm) -> Configuration {
+    Configuration {
+        command: vec!["/payload".into()],
+        environment: vec![("GREETING".into(), "configured".into())],
+        directory: "/".into(),
+        uid: 0,
+        gid: 0,
+        networks: vec![],
+        dns_servers: vec![],
+        application: vm.application.clone(),
+        mounts: vec![],
+        routes: vec![],
+        groups: vec![1234, 5678],
+        stop_signal: libc::SIGTERM,
+        limits: Limits {
+            cpu_millis: 1000,
+            memory_bytes: 48 * 1024 * 1024,
+            processes: 12,
+        },
+        secrets: vec![],
+        sandbox: None,
     }
 }
 

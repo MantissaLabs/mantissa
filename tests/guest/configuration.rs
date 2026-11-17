@@ -4,39 +4,13 @@ use std::process::Command;
 use std::time::Duration;
 
 use anyhow::{Result, ensure};
-use mantissa_guest::model::{BlockMount, Configuration, Filesystem, Limits, Phase, SecretFile};
+use mantissa_guest::model::{BlockMount, Filesystem, Phase, SecretFile};
 use mantissa_sandbox_policy::{
     RuntimeSandboxAccessMode, RuntimeSandboxNetworkMode, RuntimeSandboxPathRule,
     RuntimeSandboxPolicy,
 };
 
-use super::fixture::{Vm, boot, boot_with_disks, filesystem_uuid, ready};
-
-/// Supplies the same process defaults for configuration tests without invoking a host
-/// container.
-pub(super) fn configuration(vm: &Vm) -> Configuration {
-    Configuration {
-        command: vec!["/payload".into()],
-        environment: vec![("GREETING".into(), "configured".into())],
-        directory: "/".into(),
-        uid: 0,
-        gid: 0,
-        networks: vec![],
-        dns_servers: vec![],
-        application: vm.application.clone(),
-        mounts: vec![],
-        routes: vec![],
-        groups: vec![1234, 5678],
-        stop_signal: libc::SIGTERM,
-        limits: Limits {
-            cpu_millis: 1000,
-            memory_bytes: 48 * 1024 * 1024,
-            processes: 12,
-        },
-        secrets: vec![],
-        sandbox: None,
-    }
-}
+use super::fixture::{boot, boot_with_disks, configuration, filesystem_uuid, ready};
 
 /// Creates a host-owned filesystem whose UUID is read independently from guest
 /// verification.
@@ -85,6 +59,7 @@ async fn guest_configures_disks_secrets_groups_and_process_limits() -> Result<()
                     filesystem_uuid: ext4_uuid,
                     target: "/data".into(),
                     read_only: false,
+                    ownership: None,
                 },
                 BlockMount {
                     drive_id: "data-xfs".into(),
@@ -93,6 +68,7 @@ async fn guest_configures_disks_secrets_groups_and_process_limits() -> Result<()
                     filesystem_uuid: xfs_uuid,
                     target: "/archive".into(),
                     read_only: true,
+                    ownership: None,
                 },
             ];
             configuration.secrets.push(SecretFile {

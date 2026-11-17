@@ -222,9 +222,11 @@ pub struct RuntimeCreateRequest {
     pub command: Option<Vec<String>>,
     pub tty: bool,
     pub open_stdin: bool,
-    pub env_vars: Option<Vec<String>>,
+    pub env_vars: Option<zeroize::Zeroizing<Vec<String>>>,
+    pub secret_files: Option<super::records::RuntimeSecretFiles>,
     pub ports: Vec<RuntimePortBinding>,
     pub attachments: Vec<super::records::RuntimeAttachment>,
+    pub block_volumes: Vec<super::records::RuntimeBlockVolume>,
     pub restart_policy: Option<WorkloadRestartPolicy>,
     pub resource_limits: ResourceLimits,
     pub reservation: Option<super::resources::RuntimeReservation>,
@@ -388,6 +390,7 @@ pub struct RuntimeInfo {
     pub config: RuntimeConfigInfo,
     pub network_endpoints: Vec<RuntimeNetworkEndpoint>,
     pub mounts: Vec<RuntimeMount>,
+    pub block_volume_ids: Vec<uuid::Uuid>,
 }
 
 /// Point-in-time resource usage sample for one runtime instance.

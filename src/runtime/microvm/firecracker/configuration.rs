@@ -14,6 +14,10 @@ impl FirecrackerRuntimeBackend {
             "Firecracker image delivery or KVM is unavailable"
         );
         validate_request(&request)?;
+        ensure!(
+            request.block_volumes.is_empty() || self.inner.volumes.is_some(),
+            "replicated-volume runtime is unavailable"
+        );
         let launch = request
             .launch
             .as_ref()
@@ -175,6 +179,11 @@ impl FirecrackerRuntimeBackend {
             guest_build: boot.configuration.programs.build.clone(),
             image_digest: image.manifest_digest.clone(),
             host_boot_id: self.inner.host_boot_id,
+            volumes: request
+                .block_volumes
+                .iter()
+                .map(|volume| volume.key)
+                .collect(),
             egress,
             networks: request
                 .networks
@@ -208,6 +217,7 @@ impl FirecrackerRuntimeBackend {
             image: Some(image),
             boot: Some(boot),
             configuration: Some(configuration),
+            volume_requests: request.block_volumes,
             tap_provisioning: Arc::new(Mutex::new(TapProvisioning::Create)),
             removed: false,
             _storage: storage,
@@ -283,11 +293,10 @@ fn validate_request(request: &RuntimeCreateRequest) -> Result<()> {
         "unsupported Firecracker execution contract"
     );
     ensure!(
-        request
-            .required_features
-            .iter()
-            .all(|feature| feature == NETWORK_ATTACHMENTS)
-            && request.sandbox_policy.is_none()
+        request.required_features.iter().all(|feature| matches!(
+            feature.as_str(),
+            NETWORK_ATTACHMENTS | SECRET_FILES | VOLUME_MOUNTS
+        )) && request.sandbox_policy.is_none()
             && !request.tty
             && !request.open_stdin
             && request.ports.is_empty()
@@ -333,7 +342,18 @@ fn validate_request(request: &RuntimeCreateRequest) -> Result<()> {
         "microVM scheduler slots contain duplicate identities"
     );
 
-    validate_networks(launch.workload_id, &request.networks)
+    validate_networks(launch.workload_id, &request.networks)?;
+    let mut volumes = BTreeSet::new();
+    ensure!(
+        request.block_volumes.len() <= 32
+            && request
+                .block_volumes
+                .iter()
+                .all(|volume| volumes.insert(volume.key)),
+        "microVM volume requests must have distinct generations and fit the drive limit"
+    );
+
+    Ok(())
 }
 
 /// Checks the reserved network identities and rejects ambiguous connected routes before launch.
@@ -415,7 +435,13 @@ fn guest_configuration(
     let process = &image.process;
     let command = process.arguments(request.command.as_deref().unwrap_or_default())?;
     let environment = process
-        .environment(request.env_vars.as_deref().unwrap_or_default())?
+        .environment(
+            request
+                .env_vars
+                .as_deref()
+                .map(Vec::as_slice)
+                .unwrap_or_default(),
+        )?
         .into_iter()
         .map(|value| {
             let (name, value) = value
@@ -442,6 +468,25 @@ fn guest_configuration(
         .iter()
         .map(|network| network.resolver)
         .collect();
+    let secrets = request
+        .secret_files
+        .iter()
+        .flat_map(|files| files.entries.iter())
+        .map(|file| {
+            let target = file
+                .target
+                .to_str()
+                .context("guest secret target must be UTF-8")?;
+
+            Ok(mantissa_guest::model::SecretFile {
+                target: target.into(),
+                bytes: file.bytes.clone(),
+                mode: file.mode,
+                uid: file.uid,
+                gid: file.gid,
+            })
+        })
+        .collect::<Result<_>>()?;
 
     Ok(Configuration {
         command,
@@ -465,7 +510,7 @@ fn guest_configuration(
         dns_servers,
         mounts: Vec::new(),
         routes: Vec::new(),
-        secrets: Vec::new(),
+        secrets,
         sandbox: None,
     })
 }

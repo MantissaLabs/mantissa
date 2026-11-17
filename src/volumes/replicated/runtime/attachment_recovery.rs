@@ -65,6 +65,9 @@ impl ReplicatedVolumeRuntime {
         if self.is_stopping() {
             return Ok(());
         }
+        let Some(saved) = self.replicas.attachment(key)? else {
+            return Ok(());
+        };
         if !self.generation_is_desired(key) {
             self.quarantine_deleted_local(key).await;
             return self.cleanup_attachment(key).await;
@@ -150,6 +153,12 @@ impl ReplicatedVolumeRuntime {
             .replica(key)?
             .context("saved attachment has no local replica")?;
         if saved.descriptor().capacity() < record.descriptor().capacity() {
+            if saved.guest().is_some() {
+                // Keep the old mapping until the workload manager stops the guest.
+                self.quarantine_driver(key);
+                return Ok(());
+            }
+
             if !self
                 .all_active_copies_serve_capacity(state, record.descriptor().capacity())
                 .await
@@ -167,6 +176,11 @@ impl ReplicatedVolumeRuntime {
             .reconcile_attachment_driver(saved, state, fence)
             .await?
         {
+            if saved.guest().is_some() {
+                self.quarantine_driver(key);
+                return Ok(());
+            }
+
             return self.recover_failed_attachment(saved).await;
         }
 
@@ -674,6 +688,25 @@ impl ReplicatedVolumeRuntime {
             mapping_exists,
         } = self.select_saved_attachment_device(&saved, states).await?;
         let attachment_descriptor = saved.descriptor().with_capacity(saved_device.capacity())?;
+        if let Some(guest) = saved.guest() {
+            let info = states
+                .get(&saved_device.id())
+                .context("saved guest ublk device is missing")?;
+            let layout = MappedVolumeLayout::new(
+                self.volume_node_id,
+                &attachment_descriptor,
+                info.block_path(),
+            )?;
+            anyhow::ensure!(
+                mapping_exists
+                    && info.state() == UblkDeviceState::NeedsRecovery
+                    && attachment_descriptor == *saved.descriptor()
+                    && super::writer_attachment::block_device_number(layout.expected_path())?
+                        == guest.device_number,
+                "guest recovery requires its original mapped device"
+            );
+        }
+
         if attachment_descriptor.capacity() < saved.descriptor().capacity()
             || attachment_descriptor.capacity() > record.descriptor().capacity()
         {
@@ -926,6 +959,12 @@ impl ReplicatedVolumeRuntime {
             driver.finish_start().await
         };
         if let Err(start_error) = start {
+            if saved.guest().is_some() {
+                self.quarantine_driver(key);
+                return Err(start_error)
+                    .context("guest ublk recovery did not restore the saved device");
+            }
+
             let cleanup = self.stop_tracked_driver(key).await;
             return match cleanup {
                 Ok(()) => Err(start_error.into()),

@@ -20,6 +20,14 @@ fn main() {
             check_configuration();
             return;
         }
+        Some("commit-volume-probe") => {
+            commit_volume_probe();
+            return;
+        }
+        Some("check-launch-secrets") => {
+            check_launch_secrets();
+            return;
+        }
         Some("process-limit") => {
             check_process_limit();
             return;
@@ -160,6 +168,45 @@ fn main() {
     loop {
         std::thread::park();
     }
+}
+
+/// Commits both data and its directory entry before the test terminates the VM.
+fn commit_volume_probe() {
+    use std::os::unix::fs::MetadataExt;
+
+    let metadata = fs::metadata("/data").expect("inspect mounted volume root");
+    assert_eq!(metadata.gid(), 2000, "guest did not apply the volume group");
+    let mut file = fs::File::create("/data/guest-commit").expect("open replicated-volume probe");
+    file.write_all(b"committed by guest\n")
+        .expect("write replicated-volume probe");
+    file.sync_all().expect("flush replicated-volume data");
+    fs::File::open("/data")
+        .expect("open replicated-volume directory")
+        .sync_all()
+        .expect("flush replicated-volume directory");
+}
+
+/// Checks launch values inside the real guest before reporting a successful exit.
+fn check_launch_secrets() {
+    use std::os::unix::fs::MetadataExt;
+
+    let file = "/run/credentials/launch";
+    assert_eq!(
+        env::var("PASSWORD").expect("guest secret environment"),
+        "test-environment-value"
+    );
+    assert_eq!(
+        fs::read(file).expect("read guest secret bind"),
+        b"test-file-value"
+    );
+    assert!(
+        fs::write(file, b"overwrite").is_err(),
+        "secret bind was writable"
+    );
+
+    let metadata = fs::metadata(file).expect("inspect guest secret bind");
+    assert_eq!((metadata.uid(), metadata.gid()), (2000, 3000));
+    assert_eq!(metadata.mode() & 0o777, 0o440);
 }
 
 /// Checks that the host firewall blocks new guest connections, then serves

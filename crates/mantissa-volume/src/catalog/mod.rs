@@ -14,8 +14,8 @@ pub use error::{CatalogError, PoolError};
 pub use model::{
     InvalidLocalReplicaOrigin, InvalidSavedVolumeMount, LocalAttachmentRecord, LocalReplicaOrigin,
     LocalReplicaRetirement, PoolSpaceState, PoolStatus, ReplicaHealth, ReplicaKey, ReplicaRecord,
-    ReplicaState, ReservedSpace, SavedFilesystemFormat, SavedMountState, SavedUblkDevice,
-    SavedVolumeMount,
+    ReplicaState, ReservedSpace, SavedFilesystemFormat, SavedGuestVolume, SavedMountState,
+    SavedUblkDevice, SavedVolumeMount,
 };
 pub use pool::{PoolFilesystem, ReplicaPool};
 pub use protocol::CatalogProtocolError;

@@ -82,6 +82,9 @@ pub(super) fn configure(configuration: &Configuration) -> Result<()> {
             &format!("/workload/{}", relative),
             attachment.read_only,
         )?;
+        if let Some(ownership) = attachment.ownership {
+            apply_volume_owner(relative, ownership, attachment.read_only)?;
+        }
     }
 
     pseudo_filesystems(configuration.limits.memory_bytes)?;
@@ -97,6 +100,43 @@ pub(super) fn configure(configuration: &Configuration) -> Result<()> {
             MsFlags::MS_RDONLY | MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
         )?;
     }
+
+    Ok(())
+}
+
+/// Updates the mounted root once while keeping every child inode and read-only drive intact.
+fn apply_volume_owner(
+    relative: &str,
+    owner: crate::model::MountOwnership,
+    read_only: bool,
+) -> Result<()> {
+    let directory = directory(relative)?;
+    let file = rustix::fs::openat(
+        &directory,
+        ".",
+        OFlags::DIRECTORY | OFlags::RDONLY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let current = rustix::fs::fstat(&file)?;
+    let needs_owner = current.st_uid != owner.uid || current.st_gid != owner.gid;
+    let needs_mode = current.st_mode & 0o7777 != owner.mode;
+
+    if !needs_owner && !needs_mode {
+        return Ok(());
+    }
+
+    ensure!(
+        !read_only,
+        "read-only guest volume requires matching root ownership"
+    );
+    if needs_owner {
+        rustix::fs::fchown(
+            &file,
+            Some(rustix::fs::Uid::from_raw(owner.uid)),
+            Some(rustix::fs::Gid::from_raw(owner.gid)),
+        )?;
+    }
+    rustix::fs::fchmod(&file, Mode::from_raw_mode(owner.mode))?;
 
     Ok(())
 }
@@ -474,6 +514,11 @@ fn project_secrets(configuration: &Configuration) -> Result<()> {
 
         let relative = secret.target.trim_start_matches('/');
         let target = target_file(relative)?;
+        ensure!(
+            rustix::fs::fstat(&target)?.st_mode & libc::S_IFMT == libc::S_IFREG,
+            "guest secret mount target must be a regular file"
+        );
+
         let flags =
             MsFlags::MS_RDONLY | MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC;
         bind_file(&source, &target, &format!("/workload/{relative}"), flags)?;

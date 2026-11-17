@@ -570,11 +570,6 @@ async fn image_cache_boots_verified_filesystem_and_matches_docker_process_defaul
                         directory: base.process.working_directory.clone(),
                         uid: if filesystem { 0 } else { base.process.uid },
                         gid: if filesystem { 0 } else { base.process.gid },
-                        networks: vec![],
-                        dns_servers: vec![],
-                        application: vm.application.clone(),
-                        mounts: vec![],
-                        routes: vec![],
                         groups: base.process.supplementary_gids.clone(),
                         stop_signal: base.process.stop_signal,
                         limits: mantissa_guest::model::Limits {
@@ -582,8 +577,7 @@ async fn image_cache_boots_verified_filesystem_and_matches_docker_process_defaul
                             memory_bytes: 64 << 20,
                             processes: 64,
                         },
-                        secrets: vec![],
-                        sandbox: None,
+                        ..crate::images::guest_fixture::configuration(&vm)
                     })
                     .await?;
                 client.start().await?;

@@ -157,6 +157,10 @@ pub enum CatalogError {
     #[error("local volume attachment control-state changed")]
     AttachmentFenceChanged,
 
+    /// Host and guest filesystems cannot independently cache the same device.
+    #[error("local volume already has a filesystem consumer")]
+    FilesystemConsumerConflict,
+
     /// Another ublk device is already saved for this replica.
     #[error("local replica already has a different ublk device")]
     UblkDeviceChanged,

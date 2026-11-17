@@ -41,6 +41,7 @@ use super::conversions::{
 };
 use super::images::PullProgressLogState;
 use super::interactive::AttachBridgeIo;
+use super::secrets::StagedSecrets;
 use super::{
     DOCKER_NONO_PROFILE, DOCKER_SANDBOXED_PROFILE, DOCKER_STANDARD_PROFILE, DockerRuntimeBackend,
     SANDBOX_CHECK_LABEL, WORKLOAD_ID_LABEL,
@@ -63,8 +64,10 @@ impl RuntimeBackend for DockerRuntimeBackend {
             tty,
             open_stdin,
             env_vars,
+            secret_files,
             ports,
-            attachments,
+            mut attachments,
+            block_volumes,
             restart_policy,
             resource_limits,
             reservation: _,
@@ -72,13 +75,19 @@ impl RuntimeBackend for DockerRuntimeBackend {
             gpu_device_ids,
             networks: _,
             boot: _,
-            launch: _,
+            launch,
         } = request;
         let crate::runtime::records::RuntimeImage::Oci(image) = image else {
             return Err(RuntimeError::OperationFailed(
                 "Docker requires an OCI reference rather than a prepared guest disk".into(),
             ));
         };
+        if !block_volumes.is_empty() {
+            return Err(RuntimeError::OperationFailed(
+                "Docker requires a host mount for replicated volumes".into(),
+            ));
+        }
+
         let sandbox_policy = match isolation_mode {
             IsolationMode::Standard => None,
             IsolationMode::Sandboxed => Some(sandbox_policy.ok_or_else(|| {
@@ -87,7 +96,13 @@ impl RuntimeBackend for DockerRuntimeBackend {
                 )
             })?),
         };
+        let staged = StagedSecrets::prepare(secret_files, launch).await?;
+        if let Some(secrets) = &staged {
+            attachments.extend(secrets.attachments.iter().cloned());
+        }
+
         let volumes = super::conversions::docker_bind_mounts(&attachments)?;
+        let env_vars = env_vars.as_deref().cloned();
         let prepared_launch = self
             .prepare_sandboxed_create(&image, command, env_vars, labels, volumes, sandbox_policy)
             .await?;
@@ -179,11 +194,23 @@ impl RuntimeBackend for DockerRuntimeBackend {
         debug!("Creating container '{name}' with image '{image}'");
 
         // Create the container
-        let response = self
-            .docker
-            .create_container(options, config)
-            .await
-            .map_err(|err| classify_runtime_error(&name, err))?;
+        let response = self.docker.create_container(options, config).await;
+        let rejected = matches!(
+            &response,
+            Err(BollardError::DockerResponseServerError {
+                status_code: 400..=499,
+                ..
+            })
+        );
+
+        // Docker might have created the container before a connection failure.
+        // Retain its bind sources until workload cleanup can inspect inventory.
+        if let Some(secrets) = staged
+            && !rejected
+        {
+            secrets.retain();
+        }
+        let response = response.map_err(|err| classify_runtime_error(&name, err))?;
 
         if !response.warnings.is_empty() {
             for warning in response.warnings {

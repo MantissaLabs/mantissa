@@ -61,6 +61,8 @@ impl FirecrackerRuntimeBackend {
             .ok_or_else(|| failure("boot files are unavailable"))?;
         let tools = self.tools()?;
         self.save(instance, Stage::Preparing)?;
+        self.prepare_volumes(instance).await?;
+
         let paths = instance.paths.clone();
         let resources = instance.record.resources;
         let uid = instance.state.uid;
@@ -139,7 +141,7 @@ impl FirecrackerRuntimeBackend {
             let reason = "microVM network settings changed, a new launch is required";
 
             if booted {
-                self.stop_for_network_change(instance, reason).await?;
+                self.stop_for_attachment_change(instance, reason).await?;
             }
 
             return Err(failure(reason));
@@ -166,6 +168,7 @@ impl FirecrackerRuntimeBackend {
         self.owned_process(instance)
             .map_err(failure)?
             .ok_or_else(|| failure("VMM exited before configuration"))?;
+        self.check_launch_volumes(instance).await?;
         *instance.tap_provisioning.lock().await = TapProvisioning::Repair;
 
         for index in 0..instance.state.networks.len() {
@@ -227,6 +230,20 @@ impl FirecrackerRuntimeBackend {
             ),
         ] {
             api.put(path, &value).await?;
+        }
+
+        for mount in &configuration.mounts {
+            let drive = &mount.drive_id;
+            let path = format!("/drives/{drive}");
+            let settings = serde_json::json!({
+                "drive_id": drive,
+                "path_on_host": format!("/{drive}"),
+                "is_root_device": false,
+                "is_read_only": mount.read_only,
+                "cache_type": "Writeback",
+                "io_engine": "Sync",
+            });
+            api.put(&path, &settings).await?;
         }
 
         for (index, network) in networks.iter().enumerate() {
@@ -294,6 +311,7 @@ impl FirecrackerRuntimeBackend {
             .map_err(failure)?
             .ok_or_else(|| failure("VMM exited before application start"))?;
         self.check_launch_networks(instance).await?;
+        self.check_launch_volumes(instance).await?;
 
         let observed = self.guest_status(instance, Operation::Inspect).await?;
 
@@ -331,7 +349,12 @@ impl FirecrackerRuntimeBackend {
         ) {
             if let Err(error) = self.check_launch_networks(instance).await {
                 return self
-                    .stop_for_network_change(instance, &error.to_string())
+                    .stop_for_attachment_change(instance, &error.to_string())
+                    .await;
+            }
+            if let Err(error) = self.check_launch_volumes(instance).await {
+                return self
+                    .stop_for_attachment_change(instance, &error.to_string())
                     .await;
             }
 
@@ -342,9 +365,9 @@ impl FirecrackerRuntimeBackend {
         Ok(())
     }
 
-    /// Stops a guest whose network reservation is no longer usable. Reconcile
+    /// Stops a guest whose network or volume is no longer usable. Reconcile
     /// can replace it even if the application confirms exit during shutdown.
-    async fn stop_for_network_change(
+    async fn stop_for_attachment_change(
         &self,
         instance: &mut Instance,
         reason: &str,
@@ -478,6 +501,7 @@ impl FirecrackerRuntimeBackend {
             .await
             .map_err(failure)?
             .map_err(failure)?;
+        self.release_launch_volumes(instance).await?;
         self.inner
             .images
             .release_application(instance.state.application_lease)
@@ -611,6 +635,7 @@ impl FirecrackerRuntimeBackend {
                 image: None,
                 boot: None,
                 configuration: None,
+                volume_requests: Vec::new(),
                 tap_provisioning: Arc::new(Mutex::new(TapProvisioning::Repair)),
                 removed: false,
                 _storage: storage,
@@ -743,6 +768,12 @@ impl FirecrackerRuntimeBackend {
                     "microVM launch was interrupted before durable application start".into();
                 self.stop(instance, Some(Duration::ZERO)).await?;
             }
+        }
+
+        if instance.state.stage == Stage::Stopped && !instance.state.volumes.is_empty() {
+            // Publication may still name this workload after a daemon crash.
+            // Finish stopped drive ownership here so a new launch can claim it.
+            self.remove(instance, false).await?;
         }
 
         Ok(())

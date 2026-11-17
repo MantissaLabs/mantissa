@@ -783,6 +783,70 @@ impl HeadlessNode {
         }
     }
 
+    /// Exercises the production guest claim from the local KVM integration suite.
+    #[cfg(feature = "firecracker-tests")]
+    #[doc(hidden)]
+    pub async fn claim_guest_volume_for_test(
+        &self,
+        key: mantissa_volume::catalog::ReplicaKey,
+        launch: Uuid,
+    ) -> anyhow::Result<(std::path::PathBuf, Uuid)> {
+        let storage = self
+            .lifecycle
+            .replicated_volumes
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("replicated-volume runtime is disabled"))?;
+        let device = storage
+            .attach_guest_volume(
+                key,
+                launch,
+                launch,
+                crate::volumes::types::ReplicatedVolumeFilesystem::Ext4,
+            )
+            .await?;
+
+        Ok((device.path, device.filesystem_id))
+    }
+
+    /// Runs the normal claim release after the test fixture has killed and reaped its VMM.
+    #[cfg(feature = "firecracker-tests")]
+    #[doc(hidden)]
+    pub async fn release_guest_volume_for_test(
+        &self,
+        key: mantissa_volume::catalog::ReplicaKey,
+        launch: Uuid,
+    ) -> anyhow::Result<()> {
+        let storage = self
+            .lifecycle
+            .replicated_volumes
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("replicated-volume runtime is disabled"))?;
+
+        storage.release_guest_volume(key, launch).await
+    }
+
+    /// Requests the same host mount that Docker startup would use for this generation.
+    #[cfg(feature = "firecracker-tests")]
+    #[doc(hidden)]
+    pub async fn mount_replicated_volume_for_test(
+        &self,
+        key: mantissa_volume::catalog::ReplicaKey,
+    ) -> anyhow::Result<std::path::PathBuf> {
+        let storage = self
+            .lifecycle
+            .replicated_volumes
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("replicated-volume runtime is disabled"))?;
+
+        storage
+            .mount_volume(
+                key,
+                crate::volumes::types::FilesystemOwnership::FsGroup { gid: 2000 },
+                crate::volumes::types::ReplicatedVolumeFilesystem::Ext4,
+            )
+            .await
+    }
+
     /// Returns the storage address owned by this running headless node.
     #[doc(hidden)]
     pub fn replicated_volume_storage_address_for_test(&self) -> Option<std::net::SocketAddr> {

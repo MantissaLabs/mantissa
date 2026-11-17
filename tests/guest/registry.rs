@@ -5,7 +5,7 @@ use anyhow::{Context, Result, ensure};
 use mantissa_guest::model::Phase;
 use mantissa_guest_build::registry::{Settings, fetch, publish};
 
-use super::configuration::configuration;
+use super::fixture::configuration;
 use super::fixture::{boot_with_bundle, ready};
 
 /// Uses the real private registry to verify signatures, repository permissions, and

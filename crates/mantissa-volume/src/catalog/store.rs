@@ -5,7 +5,7 @@ use redb::{ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefiniti
 use super::model::{
     LocalAttachmentRecord, LocalReplicaOrigin, LocalReplicaRetirement, PoolSpaceState, PoolStatus,
     ReplicaHealth, ReplicaKey, ReplicaRecord, ReplicaState, ReservedSpace, SavedFilesystemFormat,
-    SavedMountState, SavedUblkDevice, SavedVolumeMount,
+    SavedGuestVolume, SavedMountState, SavedUblkDevice, SavedVolumeMount,
 };
 use super::protocol::{
     StoredPool, decode_attachment, decode_pool, decode_replica, decode_retirement,
@@ -625,6 +625,10 @@ impl ReplicaCatalog {
         if target.capacity() < attachment.descriptor().capacity() {
             return Err(CatalogError::CapacityCannotShrink);
         }
+        if target.capacity() != attachment.descriptor().capacity() && attachment.guest().is_some() {
+            return Err(CatalogError::FilesystemConsumerConflict);
+        }
+
         if target.capacity() > replica.descriptor().capacity() {
             return Err(CatalogError::CapacityExceedsReservation);
         }
@@ -661,6 +665,10 @@ impl ReplicaCatalog {
             if record.ublk_devices().contains(&device) {
                 return Ok(());
             }
+            if record.guest().is_some() {
+                return Err(CatalogError::FilesystemConsumerConflict);
+            }
+
             if record.ublk_devices().len() >= 2
                 || record
                     .ublk_devices()
@@ -691,6 +699,10 @@ impl ReplicaCatalog {
             if record.ublk_devices().contains(&device) {
                 return Ok(());
             }
+            if record.guest().is_some() {
+                return Err(CatalogError::FilesystemConsumerConflict);
+            }
+
             if !record.ublk_devices().contains(&expected)
                 || record.ublk_devices().iter().any(|saved| {
                     *saved != expected
@@ -717,6 +729,10 @@ impl ReplicaCatalog {
         expected: SavedUblkDevice,
     ) -> Result<(), CatalogError> {
         self.update_attachment(key, |record| {
+            if record.guest().is_some() {
+                return Err(CatalogError::FilesystemConsumerConflict);
+            }
+
             if !record.ublk_devices().contains(&expected) {
                 return if record.ublk_devices().is_empty() {
                     Ok(())
@@ -774,6 +790,10 @@ impl ReplicaCatalog {
         volume_mount: SavedVolumeMount,
     ) -> Result<(), CatalogError> {
         self.update_attachment(key, |record| {
+            if record.guest().is_some() {
+                return Err(CatalogError::FilesystemConsumerConflict);
+            }
+
             if volume_mount.filesystem_expanded_to_bytes() > record.descriptor().capacity().bytes()
             {
                 return Err(CatalogError::FilesystemCapacityExceedsDevice);
@@ -795,6 +815,53 @@ impl ReplicaCatalog {
                     Ok(())
                 }
             }
+        })
+    }
+
+    /// Grants one guest exclusive filesystem access within the exact saved writer session.
+    pub fn claim_guest_volume(
+        &self,
+        key: ReplicaKey,
+        session: DriverSessionId,
+        guest: SavedGuestVolume,
+    ) -> Result<(), CatalogError> {
+        self.update_attachment(key, |record| {
+            if record.session_id() != session
+                || record.is_detaching()
+                || record.ublk_devices().is_empty()
+                || guest.launch_id.is_nil()
+                || guest.workload_id.is_nil()
+                || guest.device_number == 0
+            {
+                return Err(CatalogError::AttachmentChanged);
+            }
+
+            if record.volume_mount().is_some() || record.guest().is_some_and(|owner| owner != guest)
+            {
+                return Err(CatalogError::FilesystemConsumerConflict);
+            }
+
+            record.set_guest(Some(guest));
+
+            Ok(())
+        })
+    }
+
+    /// Records detach intent in the transaction that releases the stopped guest's claim.
+    pub fn release_guest_volume(
+        &self,
+        key: ReplicaKey,
+        guest: SavedGuestVolume,
+    ) -> Result<(), CatalogError> {
+        self.update_attachment(key, |record| {
+            if record.guest() != Some(guest) {
+                return Err(CatalogError::FilesystemConsumerConflict);
+            }
+
+            record.set_guest(None);
+            record.begin_detach();
+
+            Ok(())
         })
     }
 
@@ -866,7 +933,10 @@ impl ReplicaCatalog {
         if record.session_id() != session_id {
             return Err(CatalogError::AttachmentChanged);
         }
-        if !record.ublk_devices().is_empty() || record.volume_mount().is_some() {
+        if !record.ublk_devices().is_empty()
+            || record.volume_mount().is_some()
+            || record.guest().is_some()
+        {
             return Err(CatalogError::AttachmentStillActive);
         }
         attachments.remove(key_bytes.as_slice())?;

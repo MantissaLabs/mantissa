@@ -3927,9 +3927,7 @@ impl WorkloadManager {
 
             if matches!(value.state, WorkloadPhase::Running)
                 && !value.volumes.is_empty()
-                && let Err(err) = self
-                    .publish_task_volume_mounts_for_task(task_id, &value.volumes)
-                    .await
+                && let Err(err) = self.publish_task_volume_mounts(&spec).await
             {
                 inventory.remove(&instance);
                 self.mark_task_volume_unavailable(spec, err).await;

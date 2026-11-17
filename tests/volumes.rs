@@ -19,3 +19,7 @@ mod split;
 mod support;
 #[path = "volumes/sync.rs"]
 mod sync;
+
+#[cfg(all(target_os = "linux", feature = "firecracker-tests"))]
+#[path = "volumes/firecracker.rs"]
+mod firecracker;

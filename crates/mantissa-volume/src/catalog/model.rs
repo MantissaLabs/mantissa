@@ -711,6 +711,14 @@ impl ReplicaRecord {
     }
 }
 
+/// Exclusive guest consumer of the parent record's writer session and mapped device.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SavedGuestVolume {
+    pub launch_id: Uuid,
+    pub workload_id: Uuid,
+    pub device_number: u64,
+}
+
 /// Durable local ownership of one writer session and its kernel resources.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LocalAttachmentRecord {
@@ -719,6 +727,7 @@ pub struct LocalAttachmentRecord {
     granted_fence: Option<FenceEpoch>,
     ublk_devices: Vec<SavedUblkDevice>,
     volume_mount: Option<SavedVolumeMount>,
+    guest: Option<SavedGuestVolume>,
     detaching: bool,
 }
 
@@ -731,6 +740,7 @@ impl LocalAttachmentRecord {
             granted_fence: None,
             ublk_devices: Vec::new(),
             volume_mount: None,
+            guest: None,
             detaching: false,
         }
     }
@@ -763,6 +773,16 @@ impl LocalAttachmentRecord {
     /// Returns the saved mount operation and path, when present.
     pub const fn volume_mount(&self) -> Option<&SavedVolumeMount> {
         self.volume_mount.as_ref()
+    }
+
+    /// Returns a live or unresolved guest consumer so cleanup can retain its device.
+    pub const fn guest(&self) -> Option<SavedGuestVolume> {
+        self.guest
+    }
+
+    /// Saves or releases the exclusive guest consumer inside a catalog transaction.
+    pub(super) fn set_guest(&mut self, guest: Option<SavedGuestVolume>) {
+        self.guest = guest;
     }
 
     /// Returns whether local cleanup must finish instead of resuming attachment.

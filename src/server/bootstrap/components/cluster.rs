@@ -128,7 +128,9 @@ impl RuntimeBuilder<'_> {
 
         let scheduler = self.build_scheduler(registry.clone()).await?;
         let images = self.build_image_service();
-        let runtime_set = self.build_runtime_set(images.clone()).await?;
+        let runtime_set = self
+            .build_runtime_set(images.clone(), volumes.runtime.clone())
+            .await?;
         scheduler.set_runtime_set(runtime_set.clone());
         let mut runtime_support = runtime_set.advertised_support();
         runtime_support.generation =
@@ -239,6 +241,7 @@ impl RuntimeBuilder<'_> {
     async fn build_runtime_set(
         &self,
         images: Arc<crate::images::ImageService>,
+        volumes: Option<Arc<crate::volumes::replicated::ReplicatedVolumeRuntime>>,
     ) -> BootstrapResult<RuntimeSet> {
         if let Some(runtime_set) = &self.options.runtime_set {
             return Ok(runtime_set.clone());
@@ -279,6 +282,7 @@ impl RuntimeBuilder<'_> {
                 self.ctx.self_id,
                 self.stores.runtime_instances.clone(),
                 images.clone(),
+                volumes,
             )
             .await
             {

@@ -55,6 +55,7 @@ fn configuration_round_trips_disks_limits_routes_groups_secrets_and_policy() {
         filesystem_uuid: "87654321-4321-4321-4321-cba987654321".into(),
         target: "/data".into(),
         read_only: true,
+        ownership: None,
     }];
     configuration.groups = vec![42, 5678];
     configuration.stop_signal = libc::SIGUSR1;
@@ -154,6 +155,7 @@ async fn rejected_configuration_never_changes_guest_state() {
                 filesystem_uuid: valid.application.filesystem_uuid.clone(),
                 target: "/tmp/hidden".into(),
                 read_only: false,
+                ownership: None,
             }];
             invalid.push(("persistent disk hidden by guest tmpfs", request));
 
@@ -608,6 +610,7 @@ fn disk_identities_use_serial_and_uuid_together() {
         filesystem_uuid: "87654321-4321-4321-4321-cba987654321".into(),
         target: "/data".into(),
         read_only: false,
+        ownership: None,
     }];
 
     assert!(crate::linux::validate(&configuration).is_ok());

@@ -9,6 +9,7 @@ use mantissa::cluster::ClusterViewId;
 use mantissa::gossip::Message;
 use mantissa::network::registry::NetworkRegistry;
 use mantissa::registry::Registry;
+use mantissa::runtime::records::RuntimeSecretFiles;
 use mantissa::runtime::registry_auth::RegistryAuth;
 use mantissa::runtime::set::RuntimeSet;
 use mantissa::runtime::testing::IN_MEMORY_RUNTIME_BACKEND_KIND;
@@ -61,10 +62,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tempfile::tempdir;
-use tokio::fs;
 use tokio::sync::{Mutex as AsyncMutex, Notify, RwLock, oneshot};
 use tokio::task::spawn_local;
-use tokio::time::{Duration, sleep};
+use tokio::time::Duration;
 use uuid::Uuid;
 
 fn read_uuid_bytes(data: &[u8]) -> Uuid {
@@ -110,14 +110,17 @@ struct RecordingRuntimeBackend {
     cached_image: AtomicBool,
     created: Arc<AsyncMutex<Vec<String>>>,
     envs: Arc<AsyncMutex<Vec<Vec<String>>>>,
+    secret_files: Arc<AsyncMutex<Vec<Option<RuntimeSecretFiles>>>>,
     volumes: Arc<AsyncMutex<Vec<Vec<mantissa::runtime::records::RuntimeAttachment>>>>,
 }
 
 impl RecordingRuntimeBackend {
+    /// Reads the environment captured at the runtime boundary.
     async fn last_env(&self) -> Option<Vec<String>> {
         self.envs.lock().await.last().cloned()
     }
 
+    /// Reads the volumes separately from secret files so tests detect an early bind projection.
     async fn last_volumes(&self) -> Option<Vec<mantissa::runtime::records::RuntimeAttachment>> {
         self.volumes.lock().await.last().cloned()
     }
@@ -129,16 +132,22 @@ impl RecordingRuntimeBackend {
 
 #[async_trait]
 impl RuntimeBackend for RecordingRuntimeBackend {
+    /// Captures the typed launch inputs before any backend projects them.
     async fn create_instance(&self, request: RuntimeCreateRequest) -> Result<String, RuntimeError> {
         let RuntimeCreateRequest {
             name,
             env_vars,
+            secret_files,
             attachments,
             ..
         } = request;
 
         self.created.lock().await.push(name);
-        self.envs.lock().await.push(env_vars.unwrap_or_default());
+        self.envs
+            .lock()
+            .await
+            .push(env_vars.unwrap_or_default().to_vec());
+        self.secret_files.lock().await.push(secret_files);
         self.volumes.lock().await.push(attachments);
         Ok(Uuid::new_v4().to_string())
     }
@@ -241,61 +250,6 @@ struct TestHarness {
     secret_keyring: SecretKeyring,
     secret_keyring_handle: Arc<RwLock<SecretKeyring>>,
     node_id: Uuid,
-}
-
-struct SecretRuntimeCleanupGuard {
-    node_id: Uuid,
-}
-
-impl SecretRuntimeCleanupGuard {
-    fn new(node_id: Uuid) -> Self {
-        Self { node_id }
-    }
-}
-
-impl Drop for SecretRuntimeCleanupGuard {
-    fn drop(&mut self) {
-        cleanup_secret_runtime_roots_for_node(self.node_id);
-    }
-}
-
-fn cleanup_secret_runtime_roots_for_node(node_id: Uuid) {
-    let node = node_id.to_string();
-    let tmp_root = std::env::temp_dir();
-    let mut roots = Vec::new();
-    #[cfg(target_os = "linux")]
-    roots.push(
-        PathBuf::from("/dev/shm")
-            .join("mantissa")
-            .join("secrets")
-            .join(&node),
-    );
-    roots.extend([
-        tmp_root.join("mantissa").join("secrets").join(&node),
-        tmp_root
-            .join(format!("mantissa-pid-{}", std::process::id()))
-            .join("secrets")
-            .join(&node),
-    ]);
-
-    if let Ok(user) = std::env::var("USER").or_else(|_| std::env::var("USERNAME"))
-        && !user.is_empty()
-    {
-        roots.push(
-            tmp_root
-                .join(format!("mantissa-{user}"))
-                .join("secrets")
-                .join(&node),
-        );
-    }
-
-    if let Ok(cwd) = std::env::current_dir() {
-        roots.push(cwd.join("tmp").join("mantissa").join("secrets").join(node));
-    }
-
-    for root in roots {
-        let _ = std::fs::remove_dir_all(root);
-    }
 }
 
 /// Returns the uid and gid of the current test process on Unix hosts.
@@ -529,9 +483,8 @@ async fn setup_workload_manager() -> TestHarness {
     }
 }
 
-local_test!(workload_manager_stages_secret_env_and_files, {
+local_test!(workload_manager_resolves_pinned_environment_and_files, {
     let harness = setup_workload_manager().await;
-    let _secret_runtime_cleanup = SecretRuntimeCleanupGuard::new(harness.node_id);
     let TestHarness {
         manager,
         scheduler,
@@ -598,7 +551,7 @@ local_test!(workload_manager_stages_secret_env_and_files, {
                 value: None,
                 secret: Some(TaskSecretReference {
                     name: secret_name.to_string(),
-                    version_id: None,
+                    version_id: Some(version_id),
                 }),
             }],
             registry_auth: None,
@@ -606,7 +559,7 @@ local_test!(workload_manager_stages_secret_env_and_files, {
                 path: "/run/secrets/db-password".into(),
                 secret: TaskSecretReference {
                     name: secret_name.to_string(),
-                    version_id: None,
+                    version_id: Some(version_id),
                 },
                 mode: None,
                 ownership: {
@@ -639,12 +592,36 @@ local_test!(workload_manager_stages_secret_env_and_files, {
         target_node: None,
     };
 
-    let mut specs = manager
+    let unavailable = Uuid::new_v4();
+    let mut wrong_env = request.clone();
+    wrong_env.execution.env[0]
+        .secret
+        .as_mut()
+        .expect("environment fixture supplies a secret")
+        .version_id = Some(unavailable);
+    let mut wrong_file = request.clone();
+    wrong_file.execution.secret_files[0].secret.version_id = Some(unavailable);
+
+    for (projection, invalid) in [("environment", wrong_env), ("file", wrong_file)] {
+        let error = manager
+            .start_workloads_batch(vec![invalid])
+            .await
+            .expect_err("an unavailable pin must reject the launch");
+
+        assert!(
+            format!("{error:#}").contains(&unavailable.to_string()),
+            "{projection} should report the unavailable version: {error:#}"
+        );
+    }
+
+    assert_eq!(runtime_backend.create_calls().await, 0);
+
+    let specs = manager
         .start_workloads_batch(vec![request])
         .await
-        .expect("start task batch");
+        .expect("start workload with matching secret pins");
+
     assert_eq!(specs.len(), 1);
-    let spec = specs.pop().expect("task spec result");
 
     let env = runtime_backend
         .last_env()
@@ -654,91 +631,30 @@ local_test!(workload_manager_stages_secret_env_and_files, {
     assert_eq!(env[0], "DB_PASSWORD=super-secret");
     assert_eq!(env[1], "DB_PASSWORD_FILE=/run/secrets/db-password");
 
-    let mounts = runtime_backend
-        .last_volumes()
-        .await
-        .expect("captured volume mounts");
-    assert_eq!(mounts.len(), 1);
-    let mount = &mounts[0];
-    assert!(mount.read_only);
-    assert_eq!(mount.target, PathBuf::from("/run/secrets/db-password"));
-    let mantissa::runtime::records::RuntimeAttachmentSource::HostPath(host_path) = &mount.source
-    else {
-        panic!("secret must be staged as a host file");
-    };
-    assert!(
-        host_path.exists(),
-        "staged secret should exist at {}",
-        host_path.display()
-    );
+    let captured = runtime_backend.secret_files.lock().await;
+    let files = captured[0].as_ref().expect("typed secret files");
+    assert_eq!(files.node_id, node_id);
+    assert_eq!(files.entries.len(), 1);
 
-    let data = fs::read(&host_path).await.expect("read staged secret");
-    assert_eq!(data, secret_plaintext);
+    let file = &files.entries[0];
+    assert_eq!(file.target, PathBuf::from("/run/secrets/db-password"));
+    assert_eq!(file.bytes.as_slice(), secret_plaintext);
+    assert_eq!(file.mode, 0o400);
 
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-
-        let metadata = std::fs::metadata(&host_path).expect("stat staged secret");
-        let mode = metadata.permissions().mode() & 0o7777;
-        let (uid, gid) = current_process_ids();
-
-        assert_eq!(mode, 0o400);
-        assert_eq!(metadata.uid(), uid);
-        assert_eq!(metadata.gid(), gid);
-    }
-
-    let staging_dir = host_path
-        .parent()
-        .expect("staged secret file should have parent directory");
-    assert_eq!(
-        staging_dir
-            .file_name()
-            .and_then(|name| name.to_str())
-            .expect("staged directory name"),
-        spec.id.to_string(),
-        "staged directory should match task id"
-    );
-    let node_dir = staging_dir
-        .parent()
-        .expect("staged directory should have node parent");
-    assert_eq!(
-        node_dir
-            .file_name()
-            .and_then(|name| name.to_str())
-            .expect("node directory name"),
-        node_id.to_string(),
-        "staged path should contain node id"
-    );
-
-    let mut runtime_manager = manager.clone();
-    let runtime_handle = spawn_local(async move {
-        runtime_manager.run().await;
-    });
-
-    manager
-        .request_workload_stop(spec.id)
-        .await
-        .expect("request stop task to cleanup secrets");
-
-    for _ in 0..40 {
-        if fs::metadata(&host_path).await.is_err() {
-            break;
-        }
-        sleep(Duration::from_millis(25)).await;
-    }
-
-    runtime_handle.abort();
+    assert_eq!((file.uid, file.gid), current_process_ids());
 
     assert!(
-        fs::metadata(&host_path).await.is_err(),
-        "secret staging file should be removed after stop"
+        runtime_backend
+            .last_volumes()
+            .await
+            .expect("captured volume grants")
+            .is_empty()
     );
 });
 
 local_test!(workload_manager_rejects_missing_secret_reference, {
     let harness = setup_workload_manager().await;
-    let _secret_runtime_cleanup = SecretRuntimeCleanupGuard::new(harness.node_id);
     let TestHarness {
         manager,
         scheduler,
@@ -813,7 +729,6 @@ local_test!(workload_manager_rejects_missing_secret_reference, {
 
 local_test!(rotate_master_key_rewraps_secrets, {
     let harness = setup_workload_manager().await;
-    let _secret_runtime_cleanup = SecretRuntimeCleanupGuard::new(harness.node_id);
     let TestHarness {
         secret_registry,
         secret_master_store,
@@ -931,7 +846,6 @@ local_test!(rotate_master_key_rewraps_secrets, {
 
 local_test!(publish_current_with_key_grants_includes_historical_keys, {
     let harness = setup_workload_manager().await;
-    let _secret_runtime_cleanup = SecretRuntimeCleanupGuard::new(harness.node_id);
     let TestHarness {
         secret_master_store,
         node_id,

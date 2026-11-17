@@ -19,6 +19,7 @@ static PRIVILEGED_TEST: Mutex<()> = Mutex::const_new(());
 
 mod admission;
 mod networking;
+mod secrets;
 
 struct Fixture {
     _directory: tempfile::TempDir,
@@ -181,6 +182,7 @@ impl Fixture {
             self.node_id,
             self.store.clone(),
             self.images.clone(),
+            None,
         )
         .await
     }

@@ -63,6 +63,17 @@ struct FirecrackerState {
 
   egress @19 :FirecrackerEgress;
   # Host routing policy retained with the launch so adoption cannot broaden access.
+
+  volumes @20 :List(FirecrackerVolume);
+  # Generations potentially claimed by this launch, saved before asking storage for a device.
+}
+
+struct FirecrackerVolume {
+  volumeId @0 :Data;
+  # 16-byte UUID of the replicated volume referenced by the workload.
+
+  generation @1 :UInt64;
+  # Exact storage generation to verify or release during instance recovery.
 }
 
 struct FirecrackerEgress {

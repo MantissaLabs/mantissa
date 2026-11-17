@@ -83,6 +83,13 @@ pub(crate) fn validate(configuration: &Configuration) -> Result<()> {
     let mut targets = HashSet::new();
 
     for mount in &configuration.mounts {
+        if let Some(owner) = mount.ownership {
+            ensure!(
+                owner.uid != u32::MAX && owner.gid != u32::MAX && owner.mode & !0o2777 == 0,
+                "invalid guest volume root ownership or mode"
+            );
+        }
+
         drive(&mount.drive_id, &mount.serial, &mount.filesystem_uuid)?;
         ensure!(
             identities.insert((

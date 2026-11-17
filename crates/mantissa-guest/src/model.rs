@@ -69,6 +69,15 @@ pub struct BlockMount {
     pub filesystem_uuid: String,
     pub target: String,
     pub read_only: bool,
+    pub ownership: Option<MountOwnership>,
+}
+
+/// Metadata applied only to the filesystem root so a repeat launch keeps existing files intact.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MountOwnership {
+    pub uid: u32,
+    pub gid: u32,
+    pub mode: u32,
 }
 
 /// The application and all exec children share limits that leave the supervisor outside
@@ -105,7 +114,7 @@ impl std::fmt::Debug for SecretFile {
 }
 
 /// Immutable settings shared by the workload process and later exec commands.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Configuration {
     pub command: Vec<String>,
     pub environment: Vec<(String, String)>,
@@ -122,6 +131,19 @@ pub struct Configuration {
     pub limits: Limits,
     pub secrets: Vec<SecretFile>,
     pub sandbox: Option<mantissa_sandbox_policy::RuntimeSandboxPolicy>,
+}
+
+impl std::fmt::Debug for Configuration {
+    /// Shows enough context for drive diagnostics without exposing any launch arguments or values.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Configuration")
+            .field("environment", &"[redacted]")
+            .field("application", &self.application)
+            .field("mounts", &self.mounts)
+            .field("networks", &self.networks)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Configuration {

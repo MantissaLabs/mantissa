@@ -745,6 +745,13 @@ impl ReplicatedVolumeRuntime {
     /// Removes the mount, mapped device, and ublk device while retaining the writer session.
     pub(super) async fn quiesce_attachment_resources(&self, key: ReplicaKey) -> Result<()> {
         let saved_attachment = self.replicas.attachment(key)?;
+        anyhow::ensure!(
+            saved_attachment
+                .as_ref()
+                .is_none_or(|saved| saved.guest().is_none()),
+            "replicated volume device is still claimed by a guest"
+        );
+
         if saved_attachment.is_none() && self.tracked_driver(key).is_none() {
             // A volume key identifies the same mapper name on every node. Do
             // not remove a mapping without a node-local attachment or driver

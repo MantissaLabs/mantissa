@@ -13,7 +13,9 @@ use uuid::Uuid;
 
 use crate::config::{MicrovmEgressConfig, MicrovmRuntimeConfig};
 use crate::images::{ImageService, PreparedBoot};
-use crate::runtime::records::{PreparedImage, RuntimeImage, RuntimeInstanceRecord};
+use crate::runtime::records::{
+    PreparedImage, RuntimeBlockVolume, RuntimeImage, RuntimeInstanceRecord,
+};
 use crate::runtime::registry_auth::RegistryAuth;
 use crate::runtime::resources::RuntimeStorageReservation;
 use crate::runtime::types::*;
@@ -27,6 +29,7 @@ mod host;
 mod lifecycle;
 mod process;
 mod state;
+mod volumes;
 
 #[cfg(all(test, feature = "firecracker-tests"))]
 mod tests;
@@ -37,6 +40,8 @@ use process::OwnedProcess;
 use state::{Stage, State};
 
 const NETWORK_ATTACHMENTS: &str = "network-attachments";
+const SECRET_FILES: &str = "secret-files";
+const VOLUME_MOUNTS: &str = "mounts";
 
 /// Jailer resources and durable ownership are shared across all runtime callers.
 /// Dropping a handle closes host connections without terminating surviving VMs.
@@ -52,6 +57,7 @@ struct Inner {
     tools: RwLock<Result<Arc<Tools>, String>>,
     images: Arc<ImageService>,
     store: RuntimeInstanceStore,
+    volumes: Option<Arc<crate::volumes::replicated::ReplicatedVolumeRuntime>>,
     catalog: RwLock<Catalog>,
     creation: Mutex<()>,
     operations: Arc<Semaphore>,
@@ -77,6 +83,7 @@ struct Instance {
     image: Option<Arc<PreparedImage>>,
     boot: Option<Arc<PreparedBoot>>,
     configuration: Option<Configuration>,
+    volume_requests: Vec<RuntimeBlockVolume>,
     tap_provisioning: Arc<Mutex<TapProvisioning>>,
     removed: bool,
     _storage: RuntimeStorageReservation,
@@ -115,6 +122,7 @@ impl FirecrackerRuntimeBackend {
         node_id: Uuid,
         store: RuntimeInstanceStore,
         images: Arc<ImageService>,
+        volumes: Option<Arc<crate::volumes::replicated::ReplicatedVolumeRuntime>>,
     ) -> Result<Self> {
         ensure!(
             !node_id.is_nil(),
@@ -170,6 +178,7 @@ impl FirecrackerRuntimeBackend {
                 host_boot_id,
                 tools: RwLock::new(tools),
                 images,
+                volumes,
                 store,
                 catalog: RwLock::new(Catalog {
                     free_uids,
@@ -350,6 +359,11 @@ impl FirecrackerRuntimeBackend {
             },
             created: state.created,
             config: RuntimeConfigInfo { tty: Some(false) },
+            block_volume_ids: state
+                .volumes
+                .iter()
+                .map(|key| *key.volume_id().as_uuid())
+                .collect(),
             ..Default::default()
         }
     }
@@ -569,7 +583,7 @@ impl RuntimeBackend for FirecrackerRuntimeBackend {
         health
     }
 
-    /// Advertises TAP support only when the node has the device and guard needed to provision it.
+    /// Advertises networking and volume mounts only when their host providers are available.
     fn advertised_support(&self) -> RuntimeSupportProfile {
         if !self.inner.ready.load(Ordering::Acquire) {
             return RuntimeSupportProfile::from_contracts([]);
@@ -577,8 +591,12 @@ impl RuntimeBackend for FirecrackerRuntimeBackend {
 
         RuntimeSupportProfile::from_firecracker_contracts(
             self.inner.config.overhead,
-            std::iter::once(NETWORK_ATTACHMENTS)
-                .filter(|_| crate::network::attachment::tap_available()),
+            std::iter::once(SECRET_FILES)
+                .chain(
+                    std::iter::once(NETWORK_ATTACHMENTS)
+                        .filter(|_| crate::network::attachment::tap_available()),
+                )
+                .chain(std::iter::once(VOLUME_MOUNTS).filter(|_| self.inner.volumes.is_some())),
             false,
         )
     }

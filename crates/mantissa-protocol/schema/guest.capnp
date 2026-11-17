@@ -122,6 +122,20 @@ struct BlockMount {
 
   serial @5 :Text;
   # Guest-visible serial, independent of the Firecracker API drive name.
+
+  ownership @6 :MountOwnership;
+  # Root directory metadata applied before the guest application uses the filesystem.
+}
+
+struct MountOwnership {
+  uid @0 :UInt32;
+  # User that owns the mounted filesystem root inside the guest.
+
+  gid @1 :UInt32;
+  # Group that owns the mounted filesystem root inside the guest.
+
+  mode @2 :UInt32;
+  # Directory permission bits, including set-group-ID for group-managed volumes.
 }
 
 # Limits apply to the main process and every later exec command together.
