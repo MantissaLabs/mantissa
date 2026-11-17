@@ -2930,65 +2930,27 @@ async fn pull_image_for_task_skips_pull_when_image_exists_locally() {
     assert!(refreshed.phase_progress.is_none());
 }
 
+/// A persisted pending workload needs an assigned slot before it can launch.
 #[tokio::test]
 async fn reconcile_rejects_missing_slot_assignments() {
-    let (manager, _scheduler, _mock_cm, _network_registry) = setup_manager().await;
-
-    let spec = WorkloadSpec {
-        resolved_execution: None,
-        sandbox_policy: None,
-        execution_assignment: None,
-        id: Uuid::new_v4(),
-        name: "orphan".into(),
-        image: "img".into(),
-        execution_platform: ExecutionPlatform::Oci,
-        isolation_mode: crate::workload::model::IsolationMode::Standard,
-        isolation_profile: None,
-        state: WorkloadPhase::Pending,
-        phase_reason: None,
-        phase_progress: None,
-        created_at: Utc::now().to_rfc3339(),
-        updated_at: Utc::now().to_rfc3339(),
-        command: Vec::new(),
-        tty: false,
-        node_id: manager.local_node_id,
-        node_name: "local-node".into(),
-        slot_ids: Vec::new(),
-        slot_id: None,
-        cpu_millis: 0,
-        memory_bytes: 0,
-        gpu_count: 0,
-        gpu_device_ids: Vec::new(),
-        restart_policy: None,
-        termination_grace_period_secs: None,
-        pre_stop_command: None,
-        liveness: None,
-        env: Vec::new(),
-        registry_auth: None,
-        secret_files: Vec::new(),
-        volumes: Vec::new(),
-        networks: Vec::new(),
-        ports: Vec::new(),
-        owner: None,
-        lease_id: None,
-        lease_coordinator_node_id: None,
-        admission_group_id: None,
-        admission_state: WorkloadAdmissionState::None,
-        task_epoch: 0,
-        phase_version: 0,
-        launch_attempt: 0,
-        last_terminal_observed_launch: None,
-    };
+    let (manager, _scheduler, runtime, _network_registry) = setup_manager().await;
+    let spec = test_task_spec(&manager, "missing-slots");
+    manager
+        .persist_spec(&spec)
+        .await
+        .expect("persist pending workload without slots");
 
     let err = manager
         .reconcile_local_task(spec)
         .await
         .expect_err("reconcile should fail without slot assignments");
+
     assert!(
         err.to_string()
             .contains("missing scheduler slot assignments"),
-        "unexpected error: {err}"
+        "unexpected error: {err:#}"
     );
+    assert!(runtime.created.lock().await.is_empty());
 }
 
 #[tokio::test]
@@ -6298,6 +6260,7 @@ async fn reconcile_stopping_task_retries_after_stop_timeout() {
     }
 }
 
+/// Retains the stop intent when removal times out so reconciliation can retry it.
 #[tokio::test]
 async fn reconcile_stopping_task_retries_after_remove_timeout() {
     let (manager, scheduler, mock_cm, _network_registry) = setup_manager().await;
@@ -6328,7 +6291,8 @@ async fn reconcile_stopping_task_retries_after_remove_timeout() {
         .await
         .expect_err("slow runtime remove should time out");
     assert!(
-        err.to_string().contains("runtime remove timed out"),
+        err.chain()
+            .any(|cause| cause.to_string().starts_with("runtime remove timed out")),
         "expected bounded remove timeout, got: {err:#}"
     );
 
@@ -6338,7 +6302,6 @@ async fn reconcile_stopping_task_retries_after_remove_timeout() {
         .expect("load stopping task");
     assert!(matches!(persisted.state, WorkloadPhase::Stopping));
 
-    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     *mock_cm.remove_delay.lock().await = None;
     manager
         .reconcile_local_task(persisted)
