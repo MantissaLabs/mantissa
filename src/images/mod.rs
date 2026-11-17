@@ -1,0 +1,50 @@
+//! Resolves accepted image revisions and prepares node-local application disks.
+//! Registry credentials stay here and never enter workload records or preparation workers.
+
+mod cache;
+pub mod config;
+pub(crate) mod credentials;
+mod error;
+mod isolation;
+pub(crate) mod leases;
+mod preparation;
+mod registry;
+mod service;
+mod signatures;
+mod transport;
+mod worker;
+
+pub(crate) use cache::PreparationPhase;
+pub use error::{ImageError, ImageResult};
+pub use leases::ImageOwner;
+pub use preparation::{ImageProcess, run_worker_if_requested};
+pub use service::ImageService;
+
+#[cfg(test)]
+mod tests;
+
+#[cfg(test)]
+#[path = "../../tests/common/images.rs"]
+mod fixtures;
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "../../tests/common/guest.rs"]
+mod guest_fixture;
+
+/// Bounds local trust files before parsing certificates or signature verification keys.
+async fn read_file(path: &std::path::Path, limit: u64) -> std::io::Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    let mut bytes = Vec::new();
+    tokio::fs::File::open(path)
+        .await?
+        .take(limit + 1)
+        .read_to_end(&mut bytes)
+        .await?;
+    if bytes.len() as u64 > limit {
+        return Err(std::io::Error::other(
+            "image configuration file exceeds its byte limit",
+        ));
+    }
+
+    Ok(bytes)
+}

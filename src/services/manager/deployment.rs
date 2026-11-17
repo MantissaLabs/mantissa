@@ -195,7 +195,7 @@ impl ServiceController {
         manifest_id: Uuid,
         manifest_name: impl Into<String>,
         service_name: impl Into<String>,
-        task_templates: Vec<TaskTemplateSpecValue>,
+        mut task_templates: Vec<TaskTemplateSpecValue>,
         options: ServiceDeploymentOptions,
     ) -> anyhow::Result<ServiceDeploymentSubmission> {
         let manifest_name = manifest_name.into();
@@ -217,6 +217,16 @@ impl ServiceController {
             .ensure_required_networks("service deployment", &required_networks)
             .await?;
         self.ensure_network_contracts(&service_name, task_templates.as_slice())?;
+
+        for template in &mut task_templates {
+            self.workload_manager
+                .resolve_execution(
+                    &mut template.execution,
+                    crate::workload::model::ExecutionPlatform::Oci,
+                )
+                .await?;
+        }
+
         let desired_public_claims =
             collect_public_port_claims(&service_name, task_templates.as_slice())?;
         ensure_public_ports_do_not_overlap_template_host_ports(
@@ -1990,7 +2000,7 @@ impl ServiceController {
         };
         match self
             .workload_manager
-            .start_workloads_batch(requests.clone())
+            .start_accepted_workloads_batch(requests.clone())
             .await
         {
             Ok(specs) => Ok(specs),
@@ -2093,7 +2103,11 @@ impl ServiceController {
                         "starting gang admission for {context}"
                     );
                     self.workload_manager
-                        .start_workloads_with_admission_policy(admission_policy, group_id, requests)
+                        .start_accepted_workloads_with_admission_policy(
+                            admission_policy,
+                            group_id,
+                            requests,
+                        )
                         .await
                         .with_context(|| format!("gang admission failed for {context}"))
                 }

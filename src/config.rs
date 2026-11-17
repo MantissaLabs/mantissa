@@ -42,6 +42,8 @@ pub struct Config {
     #[serde(default)]
     pub runtimes: RuntimeRegistryConfig,
     #[serde(default)]
+    pub images: crate::images::config::ImagesConfig,
+    #[serde(default)]
     pub gpu: GpuConfig,
     #[serde(default)]
     pub scheduler: SchedulerConfig,
@@ -2231,6 +2233,7 @@ impl Config {
         }
 
         self.runtimes.validate()?;
+        self.images.validate()?;
         if self.runtimes.microvm.enabled {
             anyhow::ensure!(
                 self.scheduler
@@ -2601,6 +2604,9 @@ fn should_reload_for_event(kind: &EventKind) -> bool {
 /// Returns the list of config fields that require a restart to fully apply.
 fn restart_required_changes(old: &Config, new: &Config) -> Vec<String> {
     let mut changes = Vec::new();
+    if old.images != new.images {
+        changes.push("images".into());
+    }
 
     if old.runtimes.oci.enabled != new.runtimes.oci.enabled {
         changes.push("runtimes.oci.enabled".to_string());

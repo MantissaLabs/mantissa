@@ -500,6 +500,7 @@ struct WorkloadManagerCore {
 struct WorkloadManagerRuntime {
     // Runtime registry used for create/start/stop/inspect/pull flows.
     runtime_set: RuntimeSet,
+    images: Arc<crate::images::ImageService>,
     // Node-local semaphore that bounds concurrent image pulls.
     pull_limiter: Arc<Semaphore>,
     // Runtime worker cadence configuration (repair/reconcile/debounce ticks).
@@ -756,6 +757,7 @@ pub struct WorkloadManagerConfig {
     pub local_node_name: String,
     pub scheduler: Rc<Scheduler>,
     pub runtime_set: RuntimeSet,
+    pub images: Option<Arc<crate::images::ImageService>>,
     pub registry: Registry,
     pub service_registry: ServiceRegistry,
     pub network_registry: NetworkRegistry,
@@ -781,6 +783,7 @@ impl WorkloadManager {
             local_node_name,
             scheduler,
             runtime_set,
+            images,
             registry,
             service_registry,
             network_registry,
@@ -824,6 +827,15 @@ impl WorkloadManager {
             },
             runtime: WorkloadManagerRuntime {
                 runtime_set,
+                images: images.unwrap_or_else(|| {
+                    let configuration = crate::config::global_config();
+
+                    Arc::new(crate::images::ImageService::new(
+                        configuration.images,
+                        configuration.runtimes.microvm,
+                        None,
+                    ))
+                }),
                 pull_limiter: Arc::new(Semaphore::new(IMAGE_PULL_MAX_CONCURRENCY)),
                 runtime_config: runtime_config.unwrap_or_default(),
             },
@@ -1069,10 +1081,80 @@ impl WorkloadManager {
     /// Starts one workload batch using the default transient scheduling retry policy for the caller.
     pub async fn start_workloads_batch(
         &self,
+        mut requests: Vec<WorkloadStartRequest>,
+    ) -> Result<Vec<WorkloadSpec>, anyhow::Error> {
+        self.resolve_new_workloads(&mut requests).await?;
+
+        self.start_workloads_batch_with_scheduling_retry_limit(requests, None)
+            .await
+    }
+
+    /// Controllers reuse accepted image choices instead of resolving each replica's tag again.
+    pub(crate) async fn start_accepted_workloads_batch(
+        &self,
         requests: Vec<WorkloadStartRequest>,
     ) -> Result<Vec<WorkloadSpec>, anyhow::Error> {
         self.start_workloads_batch_with_scheduling_retry_limit(requests, None)
             .await
+    }
+
+    /// Accepts image access before a controller revision or standalone workload is persisted.
+    pub(crate) async fn resolve_execution<N>(
+        &self,
+        execution: &mut crate::workload::types::ExecutionSpec<N>,
+        platform: ExecutionPlatform,
+    ) -> anyhow::Result<()> {
+        crate::workload::types::validate_execution_resource_request(
+            "image submission",
+            execution.cpu_millis,
+            execution.memory_bytes,
+        )?;
+
+        let credentials = if self.runtime.images.requires_resolution() {
+            self.resolve_registry_auth(execution.registry_auth.as_ref(), &execution.image)
+                .await?
+        } else {
+            None
+        };
+
+        self.runtime
+            .images
+            .resolve_new(execution, platform, credentials)
+            .await?;
+
+        Ok(())
+    }
+
+    /// Public start requests always prove current repository access, including requests with supplied metadata.
+    async fn resolve_new_workloads(
+        &self,
+        requests: &mut [WorkloadStartRequest],
+    ) -> anyhow::Result<()> {
+        self.ensure_workload_admission_open()?;
+
+        for request in requests {
+            self.resolve_execution(&mut request.execution, request.execution_platform)
+                .await?;
+        }
+
+        Ok(())
+    }
+
+    /// Rejects incomplete saved revisions rather than resolving a mutable tag during controller retry.
+    fn ensure_accepted_images(&self, requests: &[WorkloadStartRequest]) -> anyhow::Result<()> {
+        if self.runtime.images.requires_resolution() {
+            for request in requests {
+                request
+                    .resolved_execution
+                    .as_ref()
+                    .ok_or_else(|| {
+                        anyhow!("accepted workload is missing its immutable image choices")
+                    })?
+                    .validate(request.execution_platform == ExecutionPlatform::MicroVm)?;
+            }
+        }
+
+        Ok(())
     }
 
     /// Returns true when host-port placement is blocked by an incomplete remote scheduler view.
@@ -1128,11 +1210,28 @@ impl WorkloadManager {
         &self,
         admission_policy: WorkloadAdmissionPolicy,
         group_id: Uuid,
+        mut requests: Vec<WorkloadStartRequest>,
+    ) -> Result<Vec<WorkloadSpec>, anyhow::Error> {
+        self.resolve_new_workloads(&mut requests).await?;
+
+        self.start_accepted_workloads_with_admission_policy(admission_policy, group_id, requests)
+            .await
+    }
+
+    /// Keeps saved image authorization unchanged while controller attempts retry group admission.
+    pub(crate) async fn start_accepted_workloads_with_admission_policy(
+        &self,
+        admission_policy: WorkloadAdmissionPolicy,
+        group_id: Uuid,
         requests: Vec<WorkloadStartRequest>,
     ) -> Result<Vec<WorkloadSpec>, anyhow::Error> {
         match admission_policy.mode {
-            WorkloadAdmissionMode::Incremental => self.start_workloads_batch(requests).await,
-            WorkloadAdmissionMode::Gang => self.start_workloads_gang(group_id, requests).await,
+            WorkloadAdmissionMode::Incremental => {
+                self.start_accepted_workloads_batch(requests).await
+            }
+            WorkloadAdmissionMode::Gang => {
+                self.start_accepted_workloads_gang(group_id, requests).await
+            }
         }
     }
 
@@ -1206,7 +1305,9 @@ impl WorkloadManager {
                 .iter()
                 .map(|(_, request)| request.clone())
                 .collect::<Vec<_>>();
-            let started = self.start_workloads_batch(missing_requests).await?;
+            let started = self
+                .start_accepted_workloads_batch(missing_requests)
+                .await?;
             if started.len() != missing.len() {
                 return Err(anyhow!(
                     "service shard {shard_index} for service {service_id} returned {} started rows for {} missing requests",
@@ -1245,12 +1346,24 @@ impl WorkloadManager {
     pub async fn start_workloads_gang(
         &self,
         scope_id: Uuid,
+        mut requests: Vec<WorkloadStartRequest>,
+    ) -> Result<Vec<WorkloadSpec>, anyhow::Error> {
+        self.resolve_new_workloads(&mut requests).await?;
+
+        self.start_accepted_workloads_gang(scope_id, requests).await
+    }
+
+    /// Applies strict group admission to immutable executions already accepted by their controller.
+    async fn start_accepted_workloads_gang(
+        &self,
+        scope_id: Uuid,
         requests: Vec<WorkloadStartRequest>,
     ) -> Result<Vec<WorkloadSpec>, anyhow::Error> {
         if requests.is_empty() {
             return Ok(Vec::new());
         }
 
+        self.ensure_accepted_images(&requests)?;
         self.ensure_workload_admission_open()?;
         self.ensure_secret_dependencies(&requests)?;
 
@@ -1897,6 +2010,7 @@ impl WorkloadManager {
             return Ok(Vec::new());
         }
 
+        self.ensure_accepted_images(&requests)?;
         self.ensure_workload_admission_open()?;
         self.ensure_secret_dependencies(&requests)?;
 
@@ -3457,6 +3571,20 @@ fn workload_start_error_exhausted_attempts(err: &anyhow::Error) -> bool {
 /// Higher-level controllers should keep work pending not only for short-lived convergence
 /// failures, but also for pure capacity shortages that may resolve once older workloads drain.
 pub(crate) fn workload_start_error_is_retryable(err: &anyhow::Error) -> bool {
+    if err.chain().any(|cause| {
+        cause
+            .downcast_ref::<crate::images::ImageError>()
+            .is_some_and(|error| {
+                matches!(
+                    error,
+                    crate::images::ImageError::Transport(_)
+                        | crate::images::ImageError::Capacity(_)
+                )
+            })
+    }) {
+        return true;
+    }
+
     if state::is_volume_access_error(err) {
         return true;
     }

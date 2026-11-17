@@ -1,6 +1,7 @@
 //! Node-local Redb stores that persist data across restarts but are not CRDT replicated.
 
 pub mod credentials;
+pub(crate) mod images;
 pub mod peer_id;
 pub mod rest_token;
 pub mod runtime;

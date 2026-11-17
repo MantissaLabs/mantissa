@@ -138,6 +138,24 @@ impl RuntimeStorageBudget {
         }
     }
 
+    /// Reports bytes still owned by cache files, preparation workers, and private runtime disks.
+    pub fn reserved_bytes(&self) -> u64 {
+        self.state.lock().reserved
+    }
+
+    /// Accounts for existing files before eviction, including files above a reduced node limit.
+    pub(crate) fn restore(&self, bytes: u64) -> RuntimeResult<RuntimeStorageReservation> {
+        let mut state = self.state.lock();
+        state.reserved = state.reserved.checked_add(bytes).ok_or_else(|| {
+            RuntimeError::OperationFailed("restored runtime storage accounting overflow".into())
+        })?;
+
+        Ok(RuntimeStorageReservation {
+            state: self.state.clone(),
+            bytes,
+        })
+    }
+
     /// Reserves worst-case physical bytes before a worker or writer is acquired.
     /// Reflinks and sparse files receive the same charge as fully allocated files.
     pub fn reserve(&self, bytes: u64) -> RuntimeResult<RuntimeStorageReservation> {

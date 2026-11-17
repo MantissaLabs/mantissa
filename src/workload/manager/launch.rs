@@ -32,7 +32,7 @@ pub(super) struct InstanceLaunchRequest<'a> {
     pub task_id: Uuid,
     pub task_name: &'a str,
     pub instance_name: &'a str,
-    pub image: &'a str,
+    pub image: &'a crate::runtime::records::RuntimeImage,
     pub execution_platform: ExecutionPlatform,
     pub isolation_mode: IsolationMode,
     pub isolation_profile: Option<&'a str>,
@@ -228,7 +228,7 @@ impl WorkloadManager {
         }
         let create_request = RuntimeCreateRequest {
             name: request.instance_name.to_string(),
-            image: request.image.to_string().into(),
+            image: request.image.clone(),
             execution_platform: request.execution_platform,
             isolation_mode: request.isolation_mode,
             isolation_profile: request.isolation_profile.map(str::to_string),

@@ -211,6 +211,35 @@ impl StartIntent {
         self.assignment_for(runtime_support).is_some()
     }
 
+    /// Selects only an authorized Linux manifest that the chosen node can actually execute.
+    fn assignment_for_node(
+        &self,
+        support: &RuntimeSupportProfile,
+        architecture: &str,
+    ) -> Option<crate::workload::execution::ExecutionAssignment> {
+        let mut assignment = self.assignment_for(support)?;
+
+        if let Some(resolved) = &self.resolved_execution {
+            let image = resolved.platform(architecture).ok()?;
+
+            if let Some(platform) = &assignment.platform {
+                if !platform.matches_architecture(architecture)
+                    || platform.image_manifest_digest != image.manifest_digest
+                {
+                    return None;
+                }
+            } else if self.execution_platform == ExecutionPlatform::Oci {
+                assignment.platform = Some(crate::workload::execution::SelectedExecutionPlatform {
+                    architecture: image.architecture.clone(),
+                    image_manifest_digest: image.manifest_digest.clone(),
+                    boot_manifest_digest: None,
+                });
+            }
+        }
+
+        Some(assignment)
+    }
+
     /// Selects one complete advertised contract and retains its exact resource calculation.
     fn assignment_for(
         &self,
@@ -468,7 +497,9 @@ impl Candidate {
 
     /// Returns true when this candidate satisfies one intent's runtime requirements.
     fn supports_runtime_requirements(&self, intent: &StartIntent) -> bool {
-        intent.runtime_requirements_met(&self.runtime_support)
+        intent
+            .assignment_for_node(&self.runtime_support, &self.placement.platform_arch)
+            .is_some()
     }
 
     /// Returns the minimum remote slot count implied by aggregate digest bounds for this request.
@@ -632,13 +663,8 @@ impl Candidate {
             return None;
         }
 
-        let execution_assignment = intent.assignment_for(&self.runtime_support)?;
-        if let Some(platform) = &execution_assignment.platform
-            && !platform.matches_architecture(&self.placement.platform_arch)
-        {
-            return None;
-        }
-
+        let execution_assignment =
+            intent.assignment_for_node(&self.runtime_support, &self.placement.platform_arch)?;
         let resources = execution_assignment.resources;
         let mut allocation = self.allocate_resources(
             resources.reserved_cpu_millis,
@@ -1202,7 +1228,8 @@ fn digest_can_host_intent(
     runtime_support: &RuntimeSupportProfile,
     intent: &StartIntent,
 ) -> bool {
-    let Some(assignment) = intent.assignment_for(runtime_support) else {
+    let Some(assignment) = intent.assignment_for_node(runtime_support, &placement.platform_arch)
+    else {
         return false;
     };
     let resources = assignment.resources;
@@ -1779,7 +1806,7 @@ impl WorkloadManager {
                 })
                 .ok_or_else(|| anyhow::anyhow!("preassigned slot capacity overflow"))?;
             let execution_assignment = intent
-                .assignment_for(prereqs.runtime_support)
+                .assignment_for_node(prereqs.runtime_support, std::env::consts::ARCH)
                 .ok_or_else(|| intent.runtime_requirements_error())?;
             if execution_assignment.resources.reserved_cpu_millis > total_cpu
                 || execution_assignment.resources.reserved_memory_bytes > total_mem

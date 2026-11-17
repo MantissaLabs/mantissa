@@ -80,6 +80,17 @@ pub(crate) fn write_metadata(
         target.set_image_digest(&resolved.image_digest);
         target.set_boot_bundle_digest(resolved.boot_bundle_digest.as_deref().unwrap_or_default());
         target.set_preparation_format(resolved.preparation_format);
+
+        let mut platforms = target
+            .reborrow()
+            .init_image_platforms(resolved.image_platforms.len() as u32);
+
+        for (index, platform) in resolved.image_platforms.iter().enumerate() {
+            let mut target = platforms.reborrow().get(index as u32);
+            target.set_architecture(&platform.architecture);
+            target.set_manifest_digest(&platform.manifest_digest);
+        }
+
         if let Some(policy) = &resolved.sandbox_policy {
             write_policy(policy, target.init_sandbox_policy());
         }
@@ -99,7 +110,23 @@ pub(crate) fn read_metadata(
     let resolved = if reader.has_resolved() {
         let value = reader.get_resolved()?;
         let boot = value.get_boot_bundle_digest()?.to_str()?;
+        let platforms = value.get_image_platforms()?;
+        if platforms.len() > 32 {
+            return Err(capnp::Error::failed(
+                "image platform count exceeds its limit".into(),
+            ));
+        }
+
         Some(ResolvedExecution {
+            image_platforms: platforms
+                .iter()
+                .map(|platform| {
+                    Ok(super::ImagePlatformManifest {
+                        architecture: platform.get_architecture()?.to_str()?.into(),
+                        manifest_digest: platform.get_manifest_digest()?.to_str()?.into(),
+                    })
+                })
+                .collect::<capnp::Result<_>>()?,
             source_reference: value.get_source_reference()?.to_str()?.into(),
             image_digest: value.get_image_digest()?.to_str()?.into(),
             boot_bundle_digest: (!boot.is_empty()).then(|| boot.into()),

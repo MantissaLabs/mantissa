@@ -1317,6 +1317,7 @@ async fn create_restartable_job_node(
         self_id,
         keys,
         HeadlessConfig {
+            images: Some(mantissa::images::ImageService::test_images()),
             listen_addr: "127.0.0.1:0".to_string(),
             transport: HeadlessTransport::Inproc,
             root_schema_override: None,

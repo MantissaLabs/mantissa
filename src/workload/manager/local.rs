@@ -6,7 +6,6 @@ use chrono::Utc;
 use tracing::warn;
 
 use crate::gpu::gpu_runtime_status;
-use crate::runtime::types::RuntimeSupportContract;
 use crate::workload::model::{
     WorkloadAdmissionGroupRecord, WorkloadAdmissionState, WorkloadEvent, WorkloadPhase,
     WorkloadSpec,
@@ -345,53 +344,15 @@ impl WorkloadManager {
     ) -> Result<(), anyhow::Error> {
         for plan in plans.iter_mut() {
             let instance_name = format!("mantissa-{}", plan.id);
-            let requirements = plan
-                .execution_assignment
-                .as_ref()
-                .map(|assignment| assignment.contract.clone())
-                .unwrap_or_else(|| {
-                    RuntimeSupportContract::new(
-                        plan.execution_platform,
-                        plan.isolation_mode,
-                        plan.isolation_profile.as_deref(),
-                    )
-                    .with_features(super::planner::required_runtime_features(
-                        plan.pre_stop_command.as_ref(),
-                        plan.liveness.as_ref(),
-                        super::planner::ExecutionFeatures {
-                            tty: plan.tty,
-                            mounts: !plan.volumes.is_empty(),
-                            networks: !plan.networks.is_empty(),
-                            secret_files: !plan.secret_files.is_empty(),
-                            policy: plan.sandbox_policy.is_some()
-                                || plan
-                                    .resolved_execution
-                                    .as_ref()
-                                    .is_some_and(|resolved| resolved.sandbox_policy.is_some()),
-                            ports: !plan.ports.is_empty(),
-                            gpu: plan.requested_gpu_count > 0,
-                        },
-                    ))
-                });
-            let runtime_image = plan
-                .resolved_execution
-                .as_ref()
-                .map(|resolved| resolved.runtime_image(plan.execution_assignment.as_ref()))
-                .unwrap_or_else(|| plan.image.clone());
-            let selected_runtime = self
-                .pull_image_for_task(
-                    plan.id,
-                    &runtime_image,
-                    &requirements,
-                    plan.registry_auth.as_ref(),
-                )
-                .await?;
+            let spec = self.load_spec(plan.id).await?;
+            let requirements = super::state::runtime_requirements(&spec);
+            let prepared_image = self.pull_image_for_task(&spec).await?;
             self.update_task_phase(plan.id, WorkloadPhase::Creating, None, None)
                 .await?;
 
             let instance_id = self
                 .launch_task_instance(&InstanceLaunchRequest {
-                    selected_runtime: Some(&selected_runtime),
+                    selected_runtime: Some(&prepared_image.selected),
                     sandbox_policy: plan
                         .resolved_execution
                         .as_ref()
@@ -401,7 +362,7 @@ impl WorkloadManager {
                     task_id: plan.id,
                     task_name: &plan.name,
                     instance_name: &instance_name,
-                    image: &runtime_image,
+                    image: &prepared_image.image,
                     execution_platform: plan.execution_platform,
                     isolation_mode: plan.isolation_mode,
                     isolation_profile: plan.isolation_profile.as_deref(),

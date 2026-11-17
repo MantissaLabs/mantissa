@@ -124,10 +124,14 @@ impl JobController {
     }
 
     /// Submits one new finite job using the shared workload execution template.
-    pub async fn submit(&self, request: JobSubmitRequest) -> Result<JobSubmission> {
+    pub async fn submit(&self, mut request: JobSubmitRequest) -> Result<JobSubmission> {
         validate_job_execution(&request.execution)?;
         self.network_prerequisites
             .ensure_required_networks("job submission", &request.required_networks)
+            .await?;
+
+        self.workload_manager
+            .resolve_execution(&mut request.execution, request.execution_platform)
             .await?;
 
         let mut spec = JobSpecValue::new(
@@ -597,7 +601,11 @@ impl JobController {
 
         match self
             .workload_manager
-            .start_workloads_with_admission_policy(latest.admission_policy, group_id, vec![request])
+            .start_accepted_workloads_with_admission_policy(
+                latest.admission_policy,
+                group_id,
+                vec![request],
+            )
             .await
         {
             Ok(mut specs) => {

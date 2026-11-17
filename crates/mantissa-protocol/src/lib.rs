@@ -7,6 +7,7 @@ capnp::generated_code!(pub mod topology_capnp);
 capnp::generated_code!(pub mod scheduling_capnp);
 capnp::generated_code!(pub mod workload_capnp);
 capnp::generated_code!(pub mod runtime_capnp);
+capnp::generated_code!(pub mod images_capnp);
 capnp::generated_code!(pub mod info_capnp);
 capnp::generated_code!(pub mod sync_capnp);
 capnp::generated_code!(pub mod health_capnp);

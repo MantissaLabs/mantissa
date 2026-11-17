@@ -66,6 +66,7 @@ pub struct HeadlessConfig {
     pub gossip_channel_capacity: Option<usize>,
     pub task_runtime: Option<WorkloadRuntimeConfig>,
     pub runtime_set: Option<RuntimeSet>,
+    pub images: Option<Arc<crate::images::ImageService>>,
     pub local_volume_root: Option<PathBuf>,
     pub master_key_kdf_params: Option<PassphraseKdfParams>,
     pub store_gc_config: Option<crate::config::RuntimeStoreGcConfig>,
@@ -92,6 +93,16 @@ impl Default for HeadlessConfig {
             gossip_channel_capacity: None,
             task_runtime: None,
             runtime_set: None,
+            images: {
+                #[cfg(any(test, feature = "testkit"))]
+                {
+                    Some(crate::images::ImageService::test_images())
+                }
+                #[cfg(not(any(test, feature = "testkit")))]
+                {
+                    None
+                }
+            },
             local_volume_root: None,
             master_key_kdf_params: None,
             store_gc_config: None,
@@ -123,6 +134,7 @@ impl HeadlessConfig {
             gossip_channel_capacity,
             task_runtime,
             runtime_set,
+            images,
             local_volume_root,
             master_key_kdf_params,
             store_gc_config,
@@ -135,6 +147,7 @@ impl HeadlessConfig {
         let options = BootstrapOptions {
             task_runtime,
             runtime_set,
+            images,
             root_schema_override,
             local_volume_root,
             gossip_channel_capacity: gossip_channel_capacity
@@ -560,6 +573,7 @@ impl HeadlessNode {
                 gossip_channel_capacity,
                 task_runtime,
                 runtime_set: None,
+                images: HeadlessConfig::default().images,
                 local_volume_root: Some(state.temporary_directory.join("volumes")),
                 master_key_kdf_params: None,
                 store_gc_config: None,

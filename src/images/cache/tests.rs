@@ -1,0 +1,1142 @@
+use super::*;
+use crate::images::ImageOwner;
+use crate::images::config::RegistryConfig;
+use crate::images::fixtures::{Artifact, Registry, filesystem_layers, simple_layer};
+use serde_json::json;
+use std::sync::atomic::Ordering as AtomicOrdering;
+use std::time::Duration;
+use tokio::sync::Notify;
+
+/// Privileged disk tests run only when explicitly requested and never silently lose confinement.
+fn enabled() -> bool {
+    if std::env::var_os("MANTISSA_RUN_IMAGE_TESTS").is_none() {
+        return false;
+    }
+    assert_eq!(
+        unsafe { libc::geteuid() },
+        0,
+        "image disk tests require root"
+    );
+
+    true
+}
+
+/// Allocates independent cache, state, and database paths for one node's preparation lifecycle.
+fn fixture(
+    registry: &Registry,
+) -> (
+    tempfile::TempDir,
+    ImagesConfig,
+    MicrovmRuntimeConfig,
+    Arc<Database>,
+) {
+    let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+    let runtime = MicrovmRuntimeConfig {
+        cache_root: directory.path().join("cache"),
+        state_root: directory.path().join("runtime"),
+        storage_limit_bytes: 768 << 20,
+        preparation_cpu_millis: 1000,
+        preparation_memory_bytes: 256 << 20,
+        ..Default::default()
+    };
+    let mut config = ImagesConfig {
+        disk_headroom_bytes: 32 << 20,
+        max_disk_bytes: 128 << 20,
+        ..Default::default()
+    };
+    config.registries.insert(
+        registry.host.clone(),
+        RegistryConfig {
+            allow_http: true,
+            ..Default::default()
+        },
+    );
+    let database = Arc::new(Database::create(directory.path().join("state.redb")).unwrap());
+
+    (directory, config, runtime, database)
+}
+
+/// Gives each preparation a fresh registry client without sharing credential caches across callers.
+async fn session(registry: &Registry, config: &ImagesConfig) -> RegistrySession {
+    RegistrySession::new(
+        &registry.image(),
+        None,
+        Arc::new(config.clone()),
+        Arc::new(Semaphore::new(4)),
+    )
+    .await
+    .unwrap()
+}
+
+/// Waits for the kernel lock to close, including field destruction on another worker thread.
+async fn dropped(cache: Arc<DiskCache>) {
+    use std::os::fd::AsRawFd;
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(cache.root.join("cache.lock"))
+        .unwrap();
+    drop(cache);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+/// Real tool preparation publishes immutable bases and independent writable disks that survive restart.
+#[tokio::test]
+async fn image_cache_prepares_private_disks_and_recovers_owners() {
+    if !enabled() {
+        return;
+    }
+
+    let artifact = Artifact::new(
+        if std::env::consts::ARCH == "aarch64" {
+            "arm64"
+        } else {
+            "amd64"
+        },
+        filesystem_layers(b"fixture"),
+        json!({
+            "Entrypoint": ["/payload"],
+            "Cmd": ["default"],
+            "User": "app",
+            "WorkingDir": "/work",
+        }),
+        true,
+    );
+    let registry = Registry::start(&artifact).await;
+    let (_directory, config, runtime, database) = fixture(&registry);
+    let cache = DiskCache::open(config.clone(), &runtime, database.clone())
+        .await
+        .unwrap();
+
+    let base = cache
+        .prepare(
+            artifact.digest.clone(),
+            std::env::consts::ARCH.into(),
+            session(&registry, &config).await,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(base.manifest_digest, artifact.digest);
+    assert_eq!((base.process.uid, base.process.gid), (1234, 5678));
+    assert_eq!(base.process.supplementary_gids, [42]);
+    let owner = ImageOwner {
+        workload_id: Uuid::new_v4(),
+        task_epoch: 1,
+        launch_attempt: 1,
+    };
+    let first = cache
+        .private_copy(owner, &base, &CancellationToken::new())
+        .await
+        .unwrap();
+    let repeated = cache
+        .private_copy(owner, &base, &CancellationToken::new())
+        .await
+        .unwrap();
+    let second = cache
+        .private_copy(
+            ImageOwner {
+                workload_id: Uuid::new_v4(),
+                ..owner
+            },
+            &base,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.lease_id, repeated.lease_id);
+    assert_ne!(first.disk_path, second.disk_path);
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_ne!(
+            std::fs::metadata(&first.disk_path).unwrap().ino(),
+            std::fs::metadata(&second.disk_path).unwrap().ino()
+        );
+        assert_ne!(
+            std::fs::metadata(&first.disk_path).unwrap().ino(),
+            std::fs::metadata(&base.disk_path).unwrap().ino()
+        );
+        assert_eq!(
+            std::fs::metadata(&base.disk_path).unwrap().mode() & 0o222,
+            0
+        );
+    }
+    let id = first.lease_id.unwrap();
+    let private_path = first.disk_path.clone();
+    let base_digest = file_digest(&base.disk_path, base.allocated_bytes)
+        .await
+        .unwrap();
+    {
+        use tokio::io::AsyncWriteExt;
+        let mut file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .open(&first.disk_path)
+            .await
+            .unwrap();
+        file.write_all(b"private-only").await.unwrap();
+        file.flush().await.unwrap();
+    }
+    assert_eq!(
+        file_digest(&base.disk_path, base.allocated_bytes)
+            .await
+            .unwrap(),
+        base_digest
+    );
+    drop((base, first, repeated, second));
+    dropped(cache).await;
+    drop(registry);
+
+    let cache = DiskCache::open(config, &runtime, database).await.unwrap();
+    let base = cache
+        .cached(&artifact.digest, std::env::consts::ARCH)
+        .unwrap();
+    assert_eq!(cache.leases.lock().len(), 2);
+    assert!(cache.leases.lock().get(&id).unwrap().1.is_private());
+    assert!(base.is_shared());
+    assert_eq!(
+        tokio::fs::read(&private_path).await.unwrap()[..12],
+        *b"private-only"
+    );
+    cache.release(id).await.unwrap();
+    assert!(!private_path.exists());
+}
+
+/// One dropped waiter cannot cancel another caller, while the final waiter cancels and reaps work.
+#[tokio::test]
+async fn image_cache_shares_preparation_and_cancels_only_the_last_waiter() {
+    if !enabled() {
+        return;
+    }
+
+    let artifact = Artifact::new(
+        if std::env::consts::ARCH == "aarch64" {
+            "arm64"
+        } else {
+            "amd64"
+        },
+        vec![simple_layer(&[("file", b"data")])],
+        json!({}),
+        false,
+    );
+    let registry = Registry::start(&artifact).await;
+    let (_directory, mut config, runtime, database) = fixture(&registry);
+    config.max_waiters = 2;
+    config.max_transfers = 2;
+    let cache = DiskCache::open(config.clone(), &runtime, database)
+        .await
+        .unwrap();
+    let pause = Arc::new(Notify::new());
+    *registry.state.pause_blobs.lock() = Some(pause.clone());
+    let first_cache = cache.clone();
+    let manifest = artifact.digest.clone();
+    let client = session(&registry, &config).await;
+    let first = tokio::spawn(async move {
+        first_cache
+            .prepare(manifest, std::env::consts::ARCH.into(), client, None)
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(10), registry.state.requested.notified())
+        .await
+        .unwrap();
+    let second_cache = cache.clone();
+    let manifest = artifact.digest.clone();
+    let client = session(&registry, &config).await;
+    let second = tokio::spawn(async move {
+        second_cache
+            .prepare(manifest, std::env::consts::ARCH.into(), client, None)
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if cache
+                .jobs
+                .lock()
+                .values()
+                .any(|job| job.waiters.load(Ordering::Acquire) == 2)
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        cache
+            .prepare(
+                artifact.digest.clone(),
+                std::env::consts::ARCH.into(),
+                session(&registry, &config).await,
+                None
+            )
+            .await,
+        Err(ImageError::Capacity(_))
+    ));
+    first.abort();
+    let _ = first.await;
+    assert!(
+        !cache
+            .jobs
+            .lock()
+            .values()
+            .next()
+            .unwrap()
+            .cancellation
+            .is_cancelled()
+    );
+    *registry.state.pause_blobs.lock() = None;
+    pause.notify_waiters();
+    let image = second.await.unwrap().unwrap();
+    assert_eq!(image.manifest_digest, artifact.digest);
+    assert_eq!(cache.entries.lock().len(), 1);
+
+    let next = Artifact::new(
+        if std::env::consts::ARCH == "aarch64" {
+            "arm64"
+        } else {
+            "amd64"
+        },
+        vec![simple_layer(&[("next", b"next")])],
+        json!({}),
+        false,
+    );
+    registry.publish(&next);
+    *registry.state.pause_blobs.lock() = Some(pause.clone());
+    let active_cache = cache.clone();
+    let manifest = next.digest.clone();
+    let client = session(&registry, &config).await;
+    let active = tokio::spawn(async move {
+        active_cache
+            .prepare(manifest, std::env::consts::ARCH.into(), client, None)
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(10), registry.state.requested.notified())
+        .await
+        .unwrap();
+    active.abort();
+    let _ = active.await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !cache.jobs.lock().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        tokio::fs::read_dir(runtime.cache_root.join("staging"))
+            .await
+            .unwrap()
+            .next_entry()
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(cache.budget.reserved_bytes(), image.allocated_bytes);
+    assert!(registry.state.blob_requests.load(AtomicOrdering::Relaxed) >= 2);
+}
+
+/// Durable owners block eviction and interrupted staging never appears as a completed disk.
+#[tokio::test]
+async fn image_cache_enforces_capacity_and_removes_interrupted_staging() {
+    if !enabled() {
+        return;
+    }
+
+    let artifact = Artifact::new(
+        if std::env::consts::ARCH == "aarch64" {
+            "arm64"
+        } else {
+            "amd64"
+        },
+        vec![simple_layer(&[("file", b"data")])],
+        json!({}),
+        false,
+    );
+    let registry = Registry::start(&artifact).await;
+    let (_directory, config, mut runtime, database) = fixture(&registry);
+    let cache = DiskCache::open(config.clone(), &runtime, database.clone())
+        .await
+        .unwrap();
+    let base = cache
+        .prepare(
+            artifact.digest.clone(),
+            std::env::consts::ARCH.into(),
+            session(&registry, &config).await,
+            None,
+        )
+        .await
+        .unwrap();
+    let private = cache
+        .private_copy(
+            ImageOwner {
+                workload_id: Uuid::new_v4(),
+                task_epoch: 1,
+                launch_attempt: 1,
+            },
+            &base,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let id = private.lease_id.unwrap();
+    runtime.storage_limit_bytes = base.allocated_bytes;
+    let abandoned = Uuid::new_v4();
+    cache
+        .store
+        .put(&LeaseRecord {
+            id: abandoned,
+            owner: ImageOwner {
+                workload_id: Uuid::new_v4(),
+                task_epoch: 1,
+                launch_attempt: 1,
+            },
+            cache_key: "00".repeat(32),
+            disk_bytes: 1 << 20,
+            ready: false,
+        })
+        .unwrap();
+    let abandoned_path = cache.instances.join(abandoned.to_string());
+    tokio::fs::create_dir(&abandoned_path).await.unwrap();
+    tokio::fs::write(abandoned_path.join("partial"), b"unfinished")
+        .await
+        .unwrap();
+    drop((base, private));
+    dropped(cache).await;
+    let incomplete = runtime
+        .cache_root
+        .join("staging")
+        .join(Uuid::new_v4().to_string());
+    tokio::fs::create_dir(&incomplete).await.unwrap();
+    tokio::fs::write(incomplete.join("partial"), b"unfinished")
+        .await
+        .unwrap();
+
+    let cache = DiskCache::open(config, &runtime, database).await.unwrap();
+    assert!(!incomplete.exists());
+    assert!(!abandoned_path.exists());
+    assert_eq!(cache.store.list().unwrap().len(), 1);
+    assert!(matches!(
+        cache.reserve(1).await,
+        Err(ImageError::Capacity(_))
+    ));
+    cache.release(id).await.unwrap();
+    let reservation = cache.reserve(runtime.storage_limit_bytes).await.unwrap();
+    assert!(cache.entries.lock().is_empty());
+    drop(reservation);
+    assert_eq!(cache.budget.reserved_bytes(), 0);
+}
+
+/// Checks prepared ext4 contents inside Firecracker and compares image process defaults with Docker.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "current_thread")]
+async fn image_cache_boots_verified_filesystem_and_matches_docker_process_defaults()
+-> anyhow::Result<()> {
+    if !enabled() || std::env::var_os("MANTISSA_RUN_GUEST_TESTS").is_none() {
+        return Ok(());
+    }
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let payload_directory = tempfile::tempdir()?;
+            let payload = payload_directory.path().join("payload");
+            let status = std::process::Command::new("rustc")
+                .args([
+                    "--edition=2024",
+                    "-C",
+                    "target-feature=+crt-static",
+                    "-C",
+                    "link-arg=-s",
+                    "-O",
+                ])
+                .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/guest/image.rs"))
+                .arg("-o")
+                .arg(&payload)
+                .status()?;
+            anyhow::ensure!(status.success(), "compile prepared-image guest fixture");
+            let artifact = Artifact::new(
+                if std::env::consts::ARCH == "aarch64" {
+                    "arm64"
+                } else {
+                    "amd64"
+                },
+                filesystem_layers(&std::fs::read(&payload)?),
+                json!({
+                    "Entrypoint": ["/payload"],
+                    "Cmd": ["process-default"],
+                    "Env": ["FIRST=image", "SECOND=retained"],
+                    "User": "app",
+                    "WorkingDir": "/work",
+                    "StopSignal": "SIGINT",
+                }),
+                true,
+            );
+            let registry = Registry::start(&artifact).await;
+            let (_directory, config, runtime, database) = fixture(&registry);
+            let cache = DiskCache::open(config.clone(), &runtime, database).await?;
+
+            let base = cache
+                .prepare(
+                    artifact.digest.clone(),
+                    std::env::consts::ARCH.into(),
+                    session(&registry, &config).await,
+                    None,
+                )
+                .await?;
+
+            assert_eq!(base.process.stop_signal, 2);
+
+            let tap = if std::env::var_os("MANTISSA_RUN_GUEST_NETWORK_TESTS").is_some() {
+                Some(crate::images::guest_fixture::Tap::create()?)
+            } else {
+                None
+            };
+
+            for command in [
+                vec!["filesystem".into()],
+                vec![],
+                vec!["process-override".into()],
+            ] {
+                let private = cache
+                    .private_copy(
+                        ImageOwner {
+                            workload_id: Uuid::new_v4(),
+                            task_epoch: 1,
+                            launch_attempt: 1,
+                        },
+                        &base,
+                        &CancellationToken::new(),
+                    )
+                    .await?;
+
+                let (mut vm, identity) =
+                    crate::images::guest_fixture::boot(tap.as_ref(), Some(&private.disk_path))?;
+                let client = crate::images::guest_fixture::ready(&mut vm, &identity).await?;
+                let filesystem = command.first().is_some_and(|value| value == "filesystem");
+                let environment: Vec<_> = base
+                    .process
+                    .environment(&["FIRST=override".into()])?
+                    .into_iter()
+                    .map(|entry| {
+                        let (name, value) = entry.split_once('=').unwrap();
+                        (name.to_string(), value.to_string())
+                    })
+                    .collect();
+
+                client
+                    .configure(&mantissa_guest::model::Configuration {
+                        command: base.process.arguments(&command)?,
+                        environment,
+                        directory: base.process.working_directory.clone(),
+                        uid: if filesystem { 0 } else { base.process.uid },
+                        gid: if filesystem { 0 } else { base.process.gid },
+                        networks: vec![],
+                        dns_servers: vec![],
+                    })
+                    .await?;
+                client.start().await?;
+
+                let output = tokio::time::timeout(Duration::from_secs(10), async {
+                    let mut cursor = 0;
+                    let mut bytes = Vec::new();
+
+                    loop {
+                        let batch = client.logs(cursor, true).await?;
+                        cursor = batch.next_cursor;
+
+                        for entry in batch.entries {
+                            bytes.extend(entry.bytes);
+                        }
+
+                        if batch.finished {
+                            return anyhow::Ok(bytes);
+                        }
+                    }
+                })
+                .await??;
+
+                let exited = tokio::time::timeout(Duration::from_secs(5), async {
+                    let mut tick = tokio::time::interval(Duration::from_millis(10));
+
+                    loop {
+                        let status = client.inspect().await?;
+                        if status.phase == mantissa_guest::model::Phase::Exited {
+                            return anyhow::Ok(status);
+                        }
+                        tick.tick().await;
+                    }
+                })
+                .await??;
+
+                assert_eq!(
+                    exited.exit_code,
+                    0,
+                    "guest fixture failed: {}",
+                    String::from_utf8_lossy(&output)
+                );
+                if filesystem {
+                    assert_eq!(output, b"image-filesystem-ok\n");
+                } else {
+                    let mode = command.first().map_or("process-default", String::as_str);
+                    assert_eq!(
+                        output,
+                        format!("{mode}:override:retained:/work:1234:5678\n").as_bytes()
+                    );
+
+                    if std::env::var_os("MANTISSA_RUN_IMAGE_DOCKER_TESTS").is_some() {
+                        let mut docker = tokio::process::Command::new("docker");
+                        docker
+                            .args(["run", "--rm", "--env", "FIRST=override"])
+                            .arg(format!("{}/application@{}", registry.host, artifact.digest))
+                            .args(&command);
+                        let result = docker.output().await?;
+                        assert!(
+                            result.status.success(),
+                            "Docker image fixture failed: {}",
+                            String::from_utf8_lossy(&result.stderr)
+                        );
+                        assert_eq!(result.stdout, output);
+                    }
+                }
+                drop((client, vm));
+                cache.release(private.lease_id.unwrap()).await?;
+            }
+
+            anyhow::Ok(())
+        })
+        .await
+}
+
+struct ScratchMount(PathBuf);
+
+impl Drop for ScratchMount {
+    /// Unmounts only the test's bounded scratch filesystem after disk and worker handles close.
+    fn drop(&mut self) {
+        let result = std::process::Command::new("umount").arg(&self.0).status();
+        assert!(
+            result.is_ok_and(|status| status.success()),
+            "unmount image scratch filesystem"
+        );
+    }
+}
+
+/// Physical ENOSPC must remove partial writable disks without losing their verified cached base.
+#[tokio::test]
+async fn image_cache_recovers_after_physical_disk_exhaustion() {
+    if !enabled() {
+        return;
+    }
+
+    let artifact = Artifact::new(
+        if std::env::consts::ARCH == "aarch64" {
+            "arm64"
+        } else {
+            "amd64"
+        },
+        vec![simple_layer(&[("file", b"data")])],
+        json!({}),
+        false,
+    );
+    let registry = Registry::start(&artifact).await;
+    let (directory, config, mut runtime, database) = fixture(&registry);
+    let scratch = directory.path().join("scratch");
+    tokio::fs::create_dir(&scratch).await.unwrap();
+    let status = std::process::Command::new("mount")
+        .args(["-t", "tmpfs", "-o", "size=48M", "tmpfs"])
+        .arg(&scratch)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let _mount = ScratchMount(scratch.clone());
+    runtime.cache_root = scratch.join("cache");
+    runtime.state_root = scratch.join("state");
+    let cache = DiskCache::open(config.clone(), &runtime, database)
+        .await
+        .unwrap();
+    let base = cache
+        .prepare(
+            artifact.digest.clone(),
+            std::env::consts::ARCH.into(),
+            session(&registry, &config).await,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let error = cache
+        .private_copy(
+            ImageOwner {
+                workload_id: Uuid::new_v4(),
+                task_epoch: 1,
+                launch_attempt: 1,
+            },
+            &base,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+
+    assert!(matches!(error, ImageError::Capacity(_)));
+    assert!(cache.store.list().unwrap().is_empty());
+    assert!(cache.leases.lock().is_empty());
+    assert_eq!(cache.budget.reserved_bytes(), base.allocated_bytes);
+    assert!(
+        cache
+            .cached(&artifact.digest, std::env::consts::ARCH)
+            .is_some()
+    );
+
+    let client = session(&registry, &config).await;
+    let (_, images, _) = client.resolve().await.unwrap();
+    let layer = &images[0].manifest.layers[0];
+    let filler = scratch.join("filler");
+    let downloaded = scratch.join("downloaded-layer");
+    {
+        use std::io::Write;
+        let mut file = std::fs::File::create(&filler).unwrap();
+        let error = file.write_all(&vec![0; 32 << 20]).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ENOSPC));
+    }
+
+    let error = client.download(layer, &downloaded).await.unwrap_err();
+    assert!(matches!(error, ImageError::Capacity(_)));
+    let metadata = scratch.join("full-metadata.json");
+    let error = write_json(&metadata, &json!({ "complete": true }))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ImageError::Capacity(_)));
+
+    tokio::fs::remove_file(&metadata).await.unwrap();
+    tokio::fs::remove_file(&downloaded).await.unwrap();
+    tokio::fs::remove_file(&filler).await.unwrap();
+
+    client.download(layer, &downloaded).await.unwrap();
+    assert_eq!(std::fs::metadata(downloaded).unwrap().len(), layer.size);
+    drop(base);
+    dropped(cache).await;
+}
+
+/// A changed completed disk fails verification before it can be handed to a new VM.
+#[tokio::test]
+async fn image_cache_rebuilds_corrupt_unowned_completed_disks() {
+    if !enabled() {
+        return;
+    }
+
+    let artifact = Artifact::new(
+        if std::env::consts::ARCH == "aarch64" {
+            "arm64"
+        } else {
+            "amd64"
+        },
+        vec![simple_layer(&[("file", b"data")])],
+        json!({}),
+        false,
+    );
+    let registry = Registry::start(&artifact).await;
+    let (_directory, config, runtime, database) = fixture(&registry);
+    let cache = DiskCache::open(config.clone(), &runtime, database.clone())
+        .await
+        .unwrap();
+    let base = cache
+        .prepare(
+            artifact.digest.clone(),
+            std::env::consts::ARCH.into(),
+            session(&registry, &config).await,
+            None,
+        )
+        .await
+        .unwrap();
+    let disk = base.disk_path.clone();
+    drop(base);
+    dropped(cache).await;
+    {
+        use tokio::io::AsyncWriteExt;
+        let mut file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .open(&disk)
+            .await
+            .unwrap();
+        file.write_all(b"changed").await.unwrap();
+        file.flush().await.unwrap();
+        file.sync_all().await.unwrap();
+    }
+
+    let cache = DiskCache::open(config.clone(), &runtime, database)
+        .await
+        .unwrap();
+    assert!(
+        cache
+            .cached(&artifact.digest, std::env::consts::ARCH)
+            .is_none()
+    );
+    let rebuilt = cache
+        .prepare(
+            artifact.digest.clone(),
+            std::env::consts::ARCH.into(),
+            session(&registry, &config).await,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(rebuilt.manifest_digest, artifact.digest);
+}
+
+/// Cancelling the final caller kills the complete tool process tree before staging and charges disappear.
+#[tokio::test]
+async fn image_cache_reaps_cancelled_worker_processes_before_releasing_storage() {
+    if !enabled() {
+        return;
+    }
+
+    let artifact = Artifact::new(
+        if std::env::consts::ARCH == "aarch64" {
+            "arm64"
+        } else {
+            "amd64"
+        },
+        vec![simple_layer(&[("file", b"data")])],
+        json!({}),
+        false,
+    );
+    let registry = Registry::start(&artifact).await;
+    let (directory, mut config, runtime, database) = fixture(&registry);
+    let tool = directory.path().join("blocked-umoci");
+    let script = b"#!/usr/bin/bash
+/usr/bin/env > /output/worker.environment
+/usr/bin/readlink /proc/self/ns/net > /output/worker.network
+/usr/bin/readlink /proc/self/ns/mnt > /output/worker.mount
+/usr/bin/readlink /proc/self/ns/pid > /output/worker.namespace
+/usr/bin/cat /proc/self/status > /output/worker.status
+/usr/bin/cat /proc/1/comm > /output/worker.init
+if [[ -e /sys/fs/cgroup || -e /root || -e /old-root ]]
+then
+    exit 23
+fi
+if [[ -w /input/request.json || -w /tools/mke2fs || -w /usr || -w / ]]
+then
+    exit 24
+fi
+printf '%s\\n' \"$$\" > /output/worker.pid
+/usr/bin/sleep 600 &
+wait
+";
+    tokio::fs::write(&tool, script).await.unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tokio::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755))
+            .await
+            .unwrap();
+    }
+    config.umoci = tool;
+    let cache = DiskCache::open(config.clone(), &runtime, database)
+        .await
+        .unwrap();
+    let active_cache = cache.clone();
+    let manifest = artifact.digest.clone();
+    let client = session(&registry, &config).await;
+    let active = tokio::spawn(async move {
+        active_cache
+            .prepare(manifest, std::env::consts::ARCH.into(), client, None)
+            .await
+    });
+    let stage = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut tick = tokio::time::interval(Duration::from_millis(10));
+
+        loop {
+            let mut stages = tokio::fs::read_dir(runtime.cache_root.join("staging"))
+                .await
+                .unwrap();
+
+            while let Some(stage) = stages.next_entry().await.unwrap() {
+                if stage.path().join("output/worker.pid").exists() {
+                    return stage.path();
+                }
+            }
+            tick.tick().await;
+        }
+    })
+    .await
+    .unwrap();
+    let environment = tokio::fs::read_to_string(stage.join("output/worker.environment"))
+        .await
+        .unwrap();
+    assert!(!environment.contains("DOCKER_CONFIG="));
+    assert!(!environment.contains("HOME="));
+    assert!(!environment.contains("MANTISSA_"));
+
+    for (record, namespace) in [("network", "net"), ("mount", "mnt"), ("namespace", "pid")] {
+        let isolated = tokio::fs::read_to_string(stage.join(format!("output/worker.{record}")))
+            .await
+            .unwrap();
+        assert_ne!(
+            isolated.trim(),
+            std::fs::read_link(format!("/proc/self/ns/{namespace}"))
+                .unwrap()
+                .to_str()
+                .unwrap()
+        );
+    }
+
+    let status = tokio::fs::read_to_string(stage.join("output/worker.status"))
+        .await
+        .unwrap();
+
+    for name in ["CapPrm:", "CapEff:", "CapBnd:"] {
+        let value = status
+            .lines()
+            .find_map(|line| line.strip_prefix(name))
+            .unwrap();
+        assert_eq!(value.trim(), "000000008000001b", "{name}: {status}");
+    }
+
+    assert!(status.lines().any(|line| line == "NoNewPrivs:\t1"));
+    let init = tokio::fs::read_to_string(stage.join("output/worker.init"))
+        .await
+        .unwrap();
+    assert_eq!(init.trim(), "mantissa");
+
+    assert!(cache.budget.reserved_bytes() > 0);
+    active.abort();
+    let _ = active.await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !cache.jobs.lock().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(cache.budget.reserved_bytes(), 0);
+    assert!(
+        tokio::fs::read_dir(runtime.cache_root.join("staging"))
+            .await
+            .unwrap()
+            .next_entry()
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let mut groups = tokio::fs::read_dir(&cache.workers.group).await.unwrap();
+
+    while let Some(group) = groups.next_entry().await.unwrap() {
+        assert!(
+            !group.file_type().await.unwrap().is_dir(),
+            "cancelled worker cgroup remains"
+        );
+    }
+}
+
+/// The kernel's worker memory limit must produce a capacity error and leave no partial disk.
+#[tokio::test]
+async fn image_cache_reports_worker_memory_exhaustion_without_losing_storage_ownership() {
+    if !enabled() {
+        return;
+    }
+
+    let artifact = Artifact::new(
+        if std::env::consts::ARCH == "aarch64" {
+            "arm64"
+        } else {
+            "amd64"
+        },
+        vec![simple_layer(&[("file", b"data")])],
+        json!({}),
+        false,
+    );
+    let registry = Registry::start(&artifact).await;
+    let (directory, mut config, mut runtime, database) = fixture(&registry);
+    let scratch = directory.path().join("scratch");
+    tokio::fs::create_dir(&scratch).await.unwrap();
+    let status = std::process::Command::new("mount")
+        .args(["-t", "tmpfs", "-o", "size=128M", "tmpfs"])
+        .arg(&scratch)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let _mount = ScratchMount(scratch.clone());
+    runtime.cache_root = scratch.join("cache");
+    runtime.state_root = scratch.join("state");
+    runtime.preparation_memory_bytes = 32 << 20;
+    config.disk_headroom_bytes = 64 << 20;
+    let cache = DiskCache::open(config.clone(), &runtime, database)
+        .await
+        .unwrap();
+
+    let error = cache
+        .prepare(
+            artifact.digest,
+            std::env::consts::ARCH.into(),
+            session(&registry, &config).await,
+            None,
+        )
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(error, ImageError::Capacity(_)),
+        "unexpected worker failure: {error}"
+    );
+    assert_eq!(cache.budget.reserved_bytes(), 0);
+    assert!(cache.entries.lock().is_empty());
+    assert!(cache.store.list().unwrap().is_empty());
+    dropped(cache).await;
+}
+
+/// Failed eviction must stop cache hits and retain its byte charge until the files are removed.
+#[tokio::test(flavor = "current_thread")]
+async fn image_cache_keeps_failed_evictions_unavailable_and_charged() {
+    if !enabled() {
+        return;
+    }
+
+    let artifact = Artifact::new(
+        if std::env::consts::ARCH == "aarch64" {
+            "arm64"
+        } else {
+            "amd64"
+        },
+        vec![simple_layer(&[("file", b"data")])],
+        json!({}),
+        false,
+    );
+    let registry = Registry::start(&artifact).await;
+    let (_directory, config, runtime, database) = fixture(&registry);
+    let cache = DiskCache::open(config.clone(), &runtime, database)
+        .await
+        .unwrap();
+    let base = cache
+        .prepare(
+            artifact.digest.clone(),
+            std::env::consts::ARCH.into(),
+            session(&registry, &config).await,
+            None,
+        )
+        .await
+        .unwrap();
+    let bytes = base.allocated_bytes;
+    let directory = base.disk_path.parent().unwrap().to_path_buf();
+    drop(base);
+
+    // A damaged entry which is now a regular file makes directory cleanup fail after eviction.
+    std::fs::remove_dir_all(&directory).unwrap();
+    std::fs::write(&directory, b"damaged cache entry").unwrap();
+
+    assert!(cache.reserve(runtime.storage_limit_bytes).await.is_err());
+    assert!(cache.entries.lock().is_empty());
+    assert!(
+        cache
+            .cached(&artifact.digest, std::env::consts::ARCH)
+            .is_none()
+    );
+    assert_eq!(cache.budget.reserved_bytes(), bytes);
+    let retired = cache.failed_cleanup.lock()[0].path.clone();
+    assert!(retired.is_file());
+    assert!(!directory.exists());
+
+    std::fs::remove_file(retired).unwrap();
+    let reservation = cache.reserve(runtime.storage_limit_bytes).await.unwrap();
+    assert!(cache.failed_cleanup.lock().is_empty());
+    drop(reservation);
+    assert_eq!(cache.budget.reserved_bytes(), 0);
+
+    let rebuilt = cache
+        .prepare(
+            artifact.digest.clone(),
+            std::env::consts::ARCH.into(),
+            session(&registry, &config).await,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(rebuilt.manifest_digest, artifact.digest);
+    assert!(rebuilt.disk_path.is_file());
+}
+
+/// An abandoned reply must finish cleanup before a retry can receive the same launch's disk.
+#[tokio::test(flavor = "current_thread")]
+async fn image_cache_cancelled_delivery_cannot_delete_a_retried_launch_disk() {
+    if !enabled() {
+        return;
+    }
+
+    let artifact = Artifact::new(
+        if std::env::consts::ARCH == "aarch64" {
+            "arm64"
+        } else {
+            "amd64"
+        },
+        vec![simple_layer(&[("file", b"data")])],
+        json!({}),
+        false,
+    );
+    let registry = Registry::start(&artifact).await;
+    let (_directory, config, runtime, database) = fixture(&registry);
+    let cache = DiskCache::open(config.clone(), &runtime, database)
+        .await
+        .unwrap();
+    let base = cache
+        .prepare(
+            artifact.digest,
+            std::env::consts::ARCH.into(),
+            session(&registry, &config).await,
+            None,
+        )
+        .await
+        .unwrap();
+    let owner = ImageOwner {
+        workload_id: Uuid::new_v4(),
+        task_epoch: 1,
+        launch_attempt: 1,
+    };
+    let first_cancellation = CancellationToken::new();
+    let mut first = Box::pin(cache.private_copy(owner, &base, &first_cancellation));
+    assert!(futures::poll!(first.as_mut()).is_pending());
+    let unclaimed = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(id) = cache
+                .leases
+                .lock()
+                .values()
+                .find_map(|(record, _)| record.ready.then_some(record.id))
+            {
+                return id;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // The result is buffered in the reply channel because the first caller has not polled again.
+    assert!(
+        cache.copies.try_lock().is_err(),
+        "unconfirmed disk delivery released ownership before cancellation cleanup ended"
+    );
+    let second_cancellation = CancellationToken::new();
+    let mut second = Box::pin(cache.private_copy(owner, &base, &second_cancellation));
+    assert!(futures::poll!(second.as_mut()).is_pending());
+    drop(first);
+    let received = tokio::time::timeout(Duration::from_secs(10), second)
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert_ne!(received.lease_id, Some(unclaimed));
+    assert!(received.disk_path.exists());
+    assert!(!cache.instances.join(unclaimed.to_string()).exists());
+    assert_eq!(cache.leases.lock().len(), 1);
+    assert!(
+        cache
+            .leases
+            .lock()
+            .get(&received.lease_id.unwrap())
+            .unwrap()
+            .0
+            .ready
+    );
+    cache.release(received.lease_id.unwrap()).await.unwrap();
+}

@@ -53,6 +53,10 @@ pub struct PreparedImage {
     pub disk_path: PathBuf,
     pub allocated_bytes: u64,
     pub cache_entry: String,
+    pub process: std::sync::Arc<crate::images::ImageProcess>,
+    pub lease_id: Option<Uuid>,
+    pub filesystem_uuid: String,
+    base: Option<std::sync::Arc<PreparedImage>>,
     storage: std::sync::Arc<super::resources::RuntimeStorageReservation>,
 }
 
@@ -60,7 +64,7 @@ pub struct PreparedImage {
 #[derive(Clone, Debug)]
 pub enum RuntimeImage {
     Oci(String),
-    Prepared(PreparedImage),
+    Prepared(std::sync::Arc<PreparedImage>),
 }
 
 impl Default for RuntimeImage {
@@ -128,8 +132,38 @@ impl PreparedImage {
             disk_path,
             allocated_bytes,
             cache_entry,
+            process: Default::default(),
+            lease_id: None,
+            filesystem_uuid: String::new(),
+            base: None,
             storage: std::sync::Arc::new(storage),
         }
+    }
+
+    /// Retains the verified base while assigning a distinct writable inode to one launch.
+    pub(crate) fn private_copy(
+        &self,
+        lease_id: Uuid,
+        path: PathBuf,
+        storage: super::resources::RuntimeStorageReservation,
+    ) -> Self {
+        Self {
+            manifest_digest: self.manifest_digest.clone(),
+            architecture: self.architecture.clone(),
+            disk_path: path,
+            allocated_bytes: self.allocated_bytes,
+            cache_entry: self.cache_entry.clone(),
+            process: self.process.clone(),
+            lease_id: Some(lease_id),
+            base: Some(std::sync::Arc::new(self.clone())),
+            storage: std::sync::Arc::new(storage),
+            filesystem_uuid: self.filesystem_uuid.clone(),
+        }
+    }
+
+    /// Prevents a VM from receiving the read-only cached base as its writable application disk.
+    pub fn is_private(&self) -> bool {
+        self.lease_id.is_some() && self.base.is_some()
     }
 
     /// Reports whether a cache entry is still retained by another launch or running instance.

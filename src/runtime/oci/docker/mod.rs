@@ -15,7 +15,7 @@ use crate::config;
 use crate::runtime::types::{RuntimeError, RuntimeResult};
 
 mod conversions;
-mod credentials;
+use crate::images::credentials;
 mod images;
 mod interactive;
 #[cfg(test)]
@@ -74,7 +74,7 @@ impl DockerRuntimeBackend {
             nono_helper_host_path: std::sync::Arc::new(parking_lot::RwLock::new(
                 nono_helper_host_path,
             )),
-            docker_config_path: credentials::docker_config_path(),
+            docker_config_path: credentials::config_path(),
         })
     }
 
@@ -85,7 +85,7 @@ impl DockerRuntimeBackend {
         Ok(Self {
             docker,
             nono_helper_host_path: std::sync::Arc::new(parking_lot::RwLock::new(None)),
-            docker_config_path: credentials::docker_config_path(),
+            docker_config_path: credentials::config_path(),
         })
     }
 

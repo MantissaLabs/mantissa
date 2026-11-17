@@ -53,6 +53,20 @@ impl RuntimeBuilder<'_> {
             local_node_name: self.local_node_name.clone(),
             scheduler: cluster.scheduler.clone(),
             runtime_set: cluster.runtime_set.clone(),
+            images: Some(self.options.images.clone().unwrap_or_else(|| {
+                #[cfg(feature = "testkit")]
+                if crate::runtime::testing::in_memory::use_in_memory_runtime_backend_from_env() {
+                    return crate::images::ImageService::test_images();
+                }
+
+                let configuration = config::global_config();
+
+                Arc::new(crate::images::ImageService::new(
+                    configuration.images,
+                    configuration.runtimes.microvm,
+                    Some(self.ctx.db.clone()),
+                ))
+            })),
             registry: cluster.registries.peers.clone(),
             service_registry: cluster.registries.services.clone(),
             network_registry: cluster.registries.networks.clone(),

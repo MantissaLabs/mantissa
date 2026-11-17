@@ -294,6 +294,7 @@ fn privileged_task_runtime_config() -> WorkloadRuntimeConfig {
 /// Start one real headless node with fast control-plane ticks for privileged dataplane tests.
 pub fn privileged_headless_config() -> HeadlessConfig {
     HeadlessConfig {
+        images: Some(mantissa::images::ImageService::test_images()),
         listen_addr: "127.0.0.1:0".to_string(),
         transport: HeadlessTransport::Inproc,
         root_schema_override: None,

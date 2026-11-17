@@ -1072,7 +1072,7 @@ impl ServiceController {
 
             match self
                 .workload_manager
-                .start_workloads_batch(vec![request])
+                .start_accepted_workloads_batch(vec![request])
                 .await
             {
                 Ok(specs) => {
@@ -1170,7 +1170,7 @@ impl ServiceController {
 
         let fallback_specs = self
             .workload_manager
-            .start_workloads_batch(vec![fallback])
+            .start_accepted_workloads_batch(vec![fallback])
             .await
             .map_err(|err| anyhow!("fallback placement failed: {err}"))?;
         if fallback_specs.len() != 1 {
@@ -1302,7 +1302,7 @@ impl ServiceController {
         );
 
         self.workload_manager
-            .start_workloads_batch(vec![request])
+            .start_accepted_workloads_batch(vec![request])
             .await
             .map_err(|err| {
                 anyhow!(

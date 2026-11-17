@@ -14,6 +14,7 @@ The system needs to be:
 ## General Guidelines
 
 - Avoid overly verbose and complex solutions, focus on simple solutions that could scale.
+- Avoid spawning external tools when Rust libraries can perform the operation. Always prefer a suitable Rust library over invoking a command, and check available libraries before adding an external tool dependency.
 - If a problem requires a complex implementation/solution, first work on proper abstractions before implementing it and ask for validation.
 - Always refactor your own code if there is a better way. Consider the runtime complexity of your solution and improve it if possible (example: you use an O(n) approach while an O(log(n)) or constant time approach is possible).
 - Use a hard cutover approach and never implement backward compatibility. If a new feature overlaps or make another part of the code completely obsolete, clean-up the obsolete part.

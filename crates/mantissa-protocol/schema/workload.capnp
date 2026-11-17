@@ -906,6 +906,17 @@ struct ResolvedExecution {
 
   sandboxPolicy @4 :SandboxPolicy;
   # Policy resolved for this immutable execution revision.
+
+  imagePlatforms @5 :List(ImagePlatformManifest);
+  # Linux manifests covered by the image or index authorized at submission.
+}
+
+struct ImagePlatformManifest {
+  architecture @0 :Text;
+  # Normalized Linux architecture used by node placement.
+
+  manifestDigest @1 :Text;
+  # Immutable application manifest, never a newly resolved tag.
 }
 
 struct SandboxPolicy {

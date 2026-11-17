@@ -127,7 +127,7 @@ impl AgentController {
     pub async fn submit(
         &self,
         name: impl Into<String>,
-        execution: ResolvedExecutionSpec,
+        mut execution: ResolvedExecutionSpec,
         execution_platform: crate::workload::model::ExecutionPlatform,
         isolation_mode: crate::workload::model::IsolationMode,
         isolation_profile: Option<String>,
@@ -143,6 +143,10 @@ impl AgentController {
         validate_agent_execution(&execution)?;
         self.network_prerequisites
             .ensure_required_networks("agent session submission", &required_networks)
+            .await?;
+
+        self.workload_manager
+            .resolve_execution(&mut execution, execution_platform)
             .await?;
 
         let mut session = AgentSessionSpecValue::new(
@@ -756,7 +760,11 @@ impl AgentController {
 
         match self
             .workload_manager
-            .start_workloads_with_admission_policy(run.admission_policy, group_id, vec![request])
+            .start_accepted_workloads_with_admission_policy(
+                run.admission_policy,
+                group_id,
+                vec![request],
+            )
             .await
         {
             Ok(mut started) => {

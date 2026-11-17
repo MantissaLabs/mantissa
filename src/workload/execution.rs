@@ -14,6 +14,14 @@ pub struct ResolvedExecution {
     pub boot_bundle_digest: Option<String>,
     pub preparation_format: u32,
     pub sandbox_policy: Option<RuntimeSandboxPolicy>,
+    pub image_platforms: Vec<ImagePlatformManifest>,
+}
+
+/// Platform manifests covered by the image or index authorized for a controller revision.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+pub struct ImagePlatformManifest {
+    pub architecture: String,
+    pub manifest_digest: String,
 }
 
 /// Platform manifests retained by one workload after its executing node is selected.
@@ -61,7 +69,7 @@ impl SelectedExecutionPlatform {
 }
 
 /// Normalizes the two architecture aliases used by OCI registries and Linux host discovery.
-fn canonical_architecture(architecture: &str) -> &str {
+pub(crate) fn canonical_architecture(architecture: &str) -> &str {
     match architecture {
         "amd64" => "x86_64",
         "arm64" => "aarch64",
@@ -70,6 +78,19 @@ fn canonical_architecture(architecture: &str) -> &str {
 }
 
 impl ResolvedExecution {
+    /// Selects only manifests covered by the accepted revision, without resolving its tag again.
+    pub(crate) fn platform(&self, architecture: &str) -> anyhow::Result<&ImagePlatformManifest> {
+        self.image_platforms
+            .iter()
+            .find(|platform| {
+                canonical_architecture(&platform.architecture)
+                    == canonical_architecture(architecture)
+            })
+            .ok_or_else(|| {
+                anyhow::anyhow!("accepted image has no manifest for this Linux architecture")
+            })
+    }
+
     /// Uses saved immutable digests for launch while retaining the submitted reference for display.
     pub(crate) fn runtime_image(&self, assignment: Option<&ExecutionAssignment>) -> String {
         let digest = assignment
@@ -93,6 +114,25 @@ impl ResolvedExecution {
             "resolved image source cannot be empty"
         );
         validate_digest(&self.image_digest)?;
+
+        anyhow::ensure!(
+            !self.image_platforms.is_empty() && self.image_platforms.len() <= 32,
+            "resolved image requires bounded platform manifests"
+        );
+        let mut architectures = std::collections::BTreeSet::new();
+
+        for platform in &self.image_platforms {
+            anyhow::ensure!(
+                architectures.insert(platform.architecture.as_str()),
+                "resolved image repeats a Linux architecture"
+            );
+            anyhow::ensure!(
+                ["x86_64", "aarch64"].contains(&platform.architecture.as_str()),
+                "unsupported resolved image architecture"
+            );
+            validate_digest(&platform.manifest_digest)?;
+        }
+
         if microvm {
             let digest = self.boot_bundle_digest.as_deref().ok_or_else(|| {
                 anyhow::anyhow!("resolved microVM execution requires a boot bundle digest")
@@ -138,6 +178,10 @@ pub(crate) fn test_execution_metadata()
         boot_bundle_digest: None,
         preparation_format: 0,
         sandbox_policy: Some(policy.clone()),
+        image_platforms: vec![ImagePlatformManifest {
+            architecture: "aarch64".into(),
+            manifest_digest: format!("sha256:{}", "cd".repeat(32)),
+        }],
     };
     let contract = RuntimeSupportProfile::default().contracts.remove(0);
     let resources = contract

@@ -279,6 +279,12 @@ EOF
 
       if [ "${ENABLE_NESTED_VIRT}" = "1" ]
       then
+        # Backports provides the maintained umoci release used for disk preparation.
+        echo 'deb https://deb.debian.org/debian trixie-backports main' | \
+          sudo tee /etc/apt/sources.list.d/mantissa-backports.list >/dev/null
+        sudo apt-get update
+        sudo apt-get install -y -t trixie-backports umoci
+
         bash /mantissa/scripts/install-firecracker.sh
 
         # Debian's udev rule grants KVM access to this group. The script closes

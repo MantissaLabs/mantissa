@@ -412,6 +412,7 @@ impl TestNode {
             gossip_channel_capacity: overrides.gossip_channel_capacity,
             task_runtime: overrides.task_runtime,
             runtime_set: None,
+            images: Some(mantissa::images::ImageService::test_images()),
             local_volume_root: None,
             master_key_kdf_params: None,
             store_gc_config: None,

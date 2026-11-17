@@ -1,11 +1,10 @@
-//! Resolves node-local Docker credentials before the runtime downloads an image.
+//! Node registry credentials shared by image resolution and runtime pulls.
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use bollard::auth::DockerCredentials;
 use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
@@ -19,7 +18,7 @@ const HELPER_TIMEOUT: Duration = Duration::from_secs(10);
 const HELPER_OUTPUT_MAX_BYTES: u64 = 64 * 1024;
 
 /// Finds the daemon user's Docker config so image pulls can reuse that user's registry logins.
-pub(super) fn docker_config_path() -> Option<PathBuf> {
+pub(crate) fn config_path() -> Option<PathBuf> {
     std::env::var_os("DOCKER_CONFIG")
         .filter(|directory| !directory.is_empty())
         .map(PathBuf::from)
@@ -28,7 +27,7 @@ pub(super) fn docker_config_path() -> Option<PathBuf> {
 }
 
 /// Reloads credentials for each pull so login, logout, and rotation need no daemon restart.
-pub(super) async fn resolve(
+pub(crate) async fn resolve(
     config_path: Option<&Path>,
     image: &str,
 ) -> RuntimeResult<Option<RegistryAuth>> {
@@ -36,8 +35,8 @@ pub(super) async fn resolve(
         return Ok(None);
     };
 
-    let bytes = match tokio::fs::read(path).await {
-        Ok(bytes) => Zeroizing::new(bytes),
+    let file = match tokio::fs::File::open(path).await {
+        Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => {
             return Err(RuntimeError::OperationFailed(format!(
@@ -46,6 +45,20 @@ pub(super) async fn resolve(
             )));
         }
     };
+
+    let mut bytes = Zeroizing::new(Vec::new());
+    file.take(1024 * 1024 + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|_| {
+            RuntimeError::OperationFailed("cannot read node registry credentials".into())
+        })?;
+
+    if bytes.len() > 1024 * 1024 {
+        return Err(RuntimeError::OperationFailed(
+            "node registry credential configuration exceeds its byte limit".into(),
+        ));
+    }
     if bytes.is_empty() {
         return Ok(None);
     }
@@ -93,6 +106,7 @@ async fn credentials_from_helper(
     let helper_error = |reason: &str| {
         RuntimeError::OperationFailed(format!("Docker credential helper {program}: {reason}"))
     };
+
     let mut child = command
         .arg("get")
         .stdin(Stdio::piped())
@@ -111,6 +125,7 @@ async fn credentials_from_helper(
             .write_all(registry.as_bytes())
             .await
             .map_err(|_| helper_error("cannot write registry address"))?;
+
         // Helpers read the registry address until EOF before answering the get request.
         drop(stdin);
 
@@ -163,6 +178,7 @@ async fn credentials_from_helper(
             identity_token: None,
             registry_token: None,
         };
+
         if response.username == "<token>" {
             // Docker helpers use this username to distinguish an identity token from a password.
             credentials.identity_token = Some(response.secret);
@@ -177,20 +193,6 @@ async fn credentials_from_helper(
     timeout(deadline, request)
         .await
         .map_err(|_| helper_error("credential lookup timed out"))?
-}
-
-impl From<&RegistryAuth> for DockerCredentials {
-    /// Converts shared credentials only at the Docker API boundary.
-    fn from(auth: &RegistryAuth) -> Self {
-        Self {
-            username: auth.username.clone(),
-            password: auth.password.clone(),
-            serveraddress: Some(auth.registry.clone()),
-            identitytoken: auth.identity_token.clone(),
-            registrytoken: auth.registry_token.clone(),
-            ..Default::default()
-        }
-    }
 }
 
 #[cfg(test)]

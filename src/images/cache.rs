@@ -1,0 +1,660 @@
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
+use std::time::Instant;
+
+use mantissa_store::database::Database;
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tokio::sync::{Semaphore, watch};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use crate::config::MicrovmRuntimeConfig;
+use crate::images::preparation::{ImageProcess, PREPARATION_FORMAT};
+use crate::runtime::records::PreparedImage;
+use crate::runtime::resources::{RuntimeStorageBudget, RuntimeStorageReservation};
+
+use super::config::ImagesConfig;
+use super::leases::LeaseRecord;
+use super::registry::RegistrySession;
+use super::worker::WorkerPool;
+use super::{ImageError, ImageResult};
+use crate::store::local::images::ImageLeaseStore;
+
+mod build;
+mod copies;
+
+const MIB: u64 = 1024 * 1024;
+
+/// Shared preparation stages describe actual cache work without carrying workload secrets.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PreparationPhase {
+    Downloading,
+    Verifying,
+    Preparing,
+}
+
+impl PreparationPhase {
+    /// Supplies concrete deployment progress while the existing workload phase remains Pulling.
+    pub(crate) fn description(self) -> &'static str {
+        match self {
+            Self::Downloading => "downloading application image",
+            Self::Verifying => "verifying application layers",
+            Self::Preparing => "preparing application filesystem",
+        }
+    }
+}
+
+/// One verified artifact completion marker, published atomically with its read-only disk.
+#[derive(Clone, Serialize, Deserialize)]
+struct Metadata {
+    key: String,
+    manifest: String,
+    architecture: String,
+    format: u32,
+    disk_bytes: u64,
+    disk_digest: String,
+    filesystem_uuid: String,
+    process: ImageProcess,
+}
+
+struct Entry {
+    image: PreparedImage,
+    used: Instant,
+}
+
+struct Job {
+    result: watch::Sender<Option<ImageResult<PreparedImage>>>,
+    waiters: AtomicUsize,
+    cancellation: CancellationToken,
+    progress: watch::Sender<PreparationPhase>,
+}
+
+/// A node owns one cache, preparation pool, and physical-byte budget across all workloads.
+pub struct DiskCache {
+    root: PathBuf,
+    instances: PathBuf,
+    configuration: Arc<ImagesConfig>,
+    budget: RuntimeStorageBudget,
+    workers: WorkerPool,
+    waiters: Arc<Semaphore>,
+    entries: Mutex<BTreeMap<String, Entry>>,
+    jobs: Mutex<HashMap<String, Arc<Job>>>,
+    leases: Mutex<HashMap<Uuid, (LeaseRecord, PreparedImage)>>,
+    copies: Arc<tokio::sync::Mutex<()>>,
+    store: ImageLeaseStore,
+    failed_cleanup: Mutex<Vec<Staging>>,
+    _lock: std::fs::File,
+}
+
+struct Staging {
+    path: PathBuf,
+    reservations: Vec<RuntimeStorageReservation>,
+    // An evicted base keeps its byte reservation until its directory has been removed.
+    _evicted_image: Option<PreparedImage>,
+}
+
+struct Waiter {
+    cache: Weak<DiskCache>,
+    job: Arc<Job>,
+}
+
+impl Drop for Waiter {
+    /// Cancels shared preparation only when its last interested caller leaves.
+    fn drop(&mut self) {
+        if let Some(cache) = self.cache.upgrade() {
+            let _jobs = cache.jobs.lock();
+            if self.job.waiters.fetch_sub(1, Ordering::AcqRel) == 1 {
+                self.job.cancellation.cancel();
+            }
+        }
+    }
+}
+
+impl DiskCache {
+    /// Restores all durable image references before allowing new allocation or eviction.
+    pub async fn open(
+        configuration: ImagesConfig,
+        runtime: &MicrovmRuntimeConfig,
+        database: Arc<Database>,
+    ) -> ImageResult<Arc<Self>> {
+        use std::os::fd::AsRawFd;
+        let configuration = Arc::new(configuration);
+
+        for path in [&runtime.cache_root, &runtime.state_root] {
+            tokio::fs::create_dir_all(path).await.map_err(cache_io)?;
+            if tokio::fs::symlink_metadata(path)
+                .await
+                .map_err(cache_io)?
+                .file_type()
+                .is_symlink()
+            {
+                return Err(ImageError::Preparation(
+                    "image roots cannot be symlinks".into(),
+                ));
+            }
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+                    .await
+                    .map_err(cache_io)?;
+            }
+        }
+
+        let root = runtime.cache_root.canonicalize().map_err(cache_io)?;
+        let instances = runtime
+            .state_root
+            .canonicalize()
+            .map_err(cache_io)?
+            .join("images");
+
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(root.join("cache.lock"))
+            .map_err(cache_io)?;
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(ImageError::Preparation(
+                "image cache is already owned by another daemon".into(),
+            ));
+        }
+
+        let workers = WorkerPool::new(
+            configuration.clone(),
+            &root,
+            runtime.preparation_cpu_millis,
+            runtime.preparation_memory_bytes,
+            runtime.max_parallel_preparations,
+        )
+        .await?;
+
+        for path in [
+            root.join("entries"),
+            root.join("staging"),
+            instances.clone(),
+        ] {
+            tokio::fs::create_dir_all(path).await.map_err(cache_io)?;
+        }
+
+        let cache = Arc::new(Self {
+            root,
+            instances,
+            configuration: configuration.clone(),
+            budget: RuntimeStorageBudget::new(runtime.storage_limit_bytes),
+            workers,
+            waiters: Arc::new(Semaphore::new(configuration.max_waiters)),
+            entries: Mutex::new(BTreeMap::new()),
+            jobs: Mutex::new(HashMap::new()),
+            leases: Mutex::new(HashMap::new()),
+            copies: Arc::new(tokio::sync::Mutex::new(())),
+            store: ImageLeaseStore::new(database).map_err(cache_io)?,
+            failed_cleanup: Mutex::new(Vec::new()),
+            _lock: lock,
+        });
+        cache.restore().await?;
+
+        Ok(cache)
+    }
+
+    /// Reconstructs base and writable-copy charges before removing interrupted preparation directories.
+    async fn restore(&self) -> ImageResult<()> {
+        let mut records = self.store.list().map_err(cache_io)?;
+
+        for record in records.iter().filter(|record| !record.ready) {
+            self.release(record.id).await?;
+        }
+
+        records.retain(|record| record.ready);
+        let owned: std::collections::HashSet<_> = records
+            .iter()
+            .map(|record| record.cache_key.as_str())
+            .collect();
+
+        let mut directories = tokio::fs::read_dir(self.root.join("entries"))
+            .await
+            .map_err(cache_io)?;
+
+        while let Some(directory) = directories.next_entry().await.map_err(cache_io)? {
+            let key = directory.file_name().to_string_lossy().into_owned();
+            validate_key(&key)?;
+            let image = match self.restore_base(&directory.path(), &key).await {
+                Ok(image) => image,
+                Err(error) if owned.contains(key.as_str()) => return Err(error),
+                Err(error) => {
+                    tracing::warn!(cache_key = %key, %error, "discarding an invalid unreferenced prepared disk");
+                    tokio::fs::remove_dir_all(directory.path())
+                        .await
+                        .map_err(cache_io)?;
+                    continue;
+                }
+            };
+
+            self.entries.lock().insert(
+                key,
+                Entry {
+                    image,
+                    used: Instant::now(),
+                },
+            );
+        }
+
+        for record in records {
+            validate_key(&record.cache_key)?;
+            let base = self
+                .entries
+                .lock()
+                .get(&record.cache_key)
+                .map(|entry| entry.image.clone())
+                .ok_or_else(|| {
+                    ImageError::Verification("image owner references a missing base disk".into())
+                })?;
+            if record.disk_bytes != base.allocated_bytes {
+                return Err(ImageError::Verification(
+                    "image owner disk allocation".into(),
+                ));
+            }
+
+            let reservation = self.budget.restore(record.disk_bytes).map_err(|_| {
+                ImageError::Verification("restored private disk accounting overflow".into())
+            })?;
+            let path = self
+                .instances
+                .join(record.id.to_string())
+                .join("application.ext4");
+            let metadata = tokio::fs::symlink_metadata(&path).await.map_err(cache_io)?;
+            if !metadata.is_file() || metadata.len() != record.disk_bytes {
+                return Err(ImageError::Verification("owned writable disk size".into()));
+            }
+
+            let image = base.private_copy(record.id, path, reservation);
+            self.leases.lock().insert(record.id, (record, image));
+        }
+
+        let mut staging = tokio::fs::read_dir(self.root.join("staging"))
+            .await
+            .map_err(cache_io)?;
+
+        while let Some(directory) = staging.next_entry().await.map_err(cache_io)? {
+            tokio::fs::remove_dir_all(directory.path())
+                .await
+                .map_err(cache_io)?;
+        }
+
+        Ok(())
+    }
+
+    /// Validates a completion marker and disk before restoring its immutable cache ownership.
+    async fn restore_base(&self, directory: &Path, key: &str) -> ImageResult<PreparedImage> {
+        if !tokio::fs::symlink_metadata(directory)
+            .await
+            .map_err(cache_io)?
+            .is_dir()
+        {
+            return Err(ImageError::Verification(
+                "cache entry is not a directory".into(),
+            ));
+        }
+
+        let metadata: Metadata = read_json(&directory.join("metadata.json")).await?;
+        if metadata.key != key || metadata.format != PREPARATION_FORMAT {
+            return Err(ImageError::Verification(
+                "prepared image completion marker".into(),
+            ));
+        }
+        crate::workload::execution::validate_digest(&metadata.manifest)
+            .map_err(|_| ImageError::Verification("cache source manifest digest".into()))?;
+        if !["x86_64", "aarch64"].contains(&metadata.architecture.as_str())
+            || Uuid::parse_str(&metadata.filesystem_uuid).is_err()
+        {
+            return Err(ImageError::Verification(
+                "cache architecture or filesystem identity".into(),
+            ));
+        }
+
+        let path = directory.join("application.ext4");
+        if file_digest(&path, metadata.disk_bytes).await? != metadata.disk_digest {
+            return Err(ImageError::Verification(
+                "prepared disk changed after publication".into(),
+            ));
+        }
+
+        let reservation = self.budget.restore(metadata.disk_bytes).map_err(|_| {
+            ImageError::Verification("restored base disk accounting overflow".into())
+        })?;
+        let mut image = PreparedImage::new(
+            metadata.manifest,
+            metadata.architecture,
+            path,
+            metadata.disk_bytes,
+            key.into(),
+            reservation,
+        );
+        image.process = metadata.process.into();
+        image.filesystem_uuid = metadata.filesystem_uuid;
+
+        Ok(image)
+    }
+
+    /// Returns a verified cached base without consulting credentials or contacting a registry.
+    pub(crate) fn cached(&self, manifest: &str, architecture: &str) -> Option<PreparedImage> {
+        let key = self.key(manifest, architecture);
+        self.entries.lock().get_mut(&key).map(|entry| {
+            entry.used = Instant::now();
+            entry.image.clone()
+        })
+    }
+
+    /// Shares one preparation per source key while retaining independent caller cancellation.
+    pub(super) async fn prepare(
+        self: &Arc<Self>,
+        manifest: String,
+        architecture: String,
+        session: RegistrySession,
+        progress: Option<watch::Sender<PreparationPhase>>,
+    ) -> ImageResult<PreparedImage> {
+        let _queue = self
+            .waiters
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| ImageError::Capacity("image preparation queue is full".into()))?;
+        let key = self.key(&manifest, &architecture);
+        let mut session = Some(session);
+
+        loop {
+            if let Some(image) = self.cached(&manifest, &architecture) {
+                return Ok(image);
+            }
+
+            let (job, start, cancelled) = {
+                let mut jobs = self.jobs.lock();
+                if let Some(job) = jobs.get(&key) {
+                    let cancelled = job.cancellation.is_cancelled();
+                    if !cancelled {
+                        job.waiters.fetch_add(1, Ordering::AcqRel);
+                    }
+
+                    (job.clone(), false, cancelled)
+                } else {
+                    if let Some(image) = self.cached(&manifest, &architecture) {
+                        return Ok(image);
+                    }
+
+                    let (result, _) = watch::channel(None);
+                    let job = Arc::new(Job {
+                        result,
+                        waiters: AtomicUsize::new(1),
+                        cancellation: CancellationToken::new(),
+                        progress: watch::channel(PreparationPhase::Downloading).0,
+                    });
+                    jobs.insert(key.clone(), job.clone());
+                    (job, true, false)
+                }
+            };
+
+            let mut result = job.result.subscribe();
+            if cancelled {
+                while result.borrow().is_none() {
+                    result.changed().await.map_err(|_| ImageError::Cancelled)?;
+                }
+
+                continue;
+            }
+
+            let _waiter = Waiter {
+                cache: Arc::downgrade(self),
+                job: job.clone(),
+            };
+
+            if start {
+                let session = session.take().ok_or_else(|| {
+                    ImageError::Preparation("preparation session was already used".into())
+                })?;
+                let cache = self.clone();
+                let key = key.clone();
+                let manifest = manifest.clone();
+                let architecture = architecture.clone();
+                let job = job.clone();
+
+                tokio::spawn(async move {
+                    let operation = async {
+                        for attempt in 0..3 {
+                            let value = cache
+                                .build(
+                                    &key,
+                                    &manifest,
+                                    &architecture,
+                                    &session,
+                                    &job.cancellation,
+                                    &job.progress,
+                                )
+                                .await;
+
+                            if !value.as_ref().is_err_and(|error| error.retryable()) || attempt == 2
+                            {
+                                return value;
+                            }
+
+                            tokio::select! {
+                                _ = job.cancellation.cancelled() => return Err(ImageError::Cancelled),
+                                _ = tokio::time::sleep(std::time::Duration::from_millis(200 << attempt)) => {}
+                            }
+                        }
+
+                        Err(ImageError::Cancelled)
+                    };
+
+                    tokio::pin!(operation);
+                    let value = tokio::select! {
+                        value = &mut operation => value,
+                        _ = tokio::time::sleep(std::time::Duration::from_secs(cache.configuration.deadline_secs)) => {
+                            job.cancellation.cancel();
+                            let _ = operation.await;
+                            Err(ImageError::Transport("image preparation deadline exceeded".into()))
+                        }
+                    };
+
+                    cache.jobs.lock().remove(&key);
+                    job.result.send_replace(Some(value));
+                });
+            }
+
+            let mut stages = job.progress.subscribe();
+
+            loop {
+                if let Some(progress) = &progress {
+                    progress.send_replace(*stages.borrow_and_update());
+                }
+
+                let value = result.borrow().clone();
+                if let Some(value) = value {
+                    return value;
+                }
+
+                tokio::select! {
+                    result = result.changed() => result.map_err(|_| ImageError::Cancelled)?,
+                    result = stages.changed() => result.map_err(|_| ImageError::Cancelled)?,
+                }
+            }
+        }
+    }
+
+    /// Keeps file deletion off Tokio threads without allowing another daemon to take over the cache.
+    async fn reserve(self: &Arc<Self>, bytes: u64) -> ImageResult<RuntimeStorageReservation> {
+        let cache = self.clone();
+        tokio::task::spawn_blocking(move || cache.reserve_after_cleanup(bytes))
+            .await
+            .map_err(|_| ImageError::Preparation("image storage allocation task failed".into()))?
+    }
+
+    /// Removes only unreferenced cache entries and keeps their charge if physical cleanup fails.
+    fn reserve_after_cleanup(&self, bytes: u64) -> ImageResult<RuntimeStorageReservation> {
+        self.failed_cleanup
+            .lock()
+            .retain(|staging| match std::fs::remove_dir_all(&staging.path) {
+                Ok(()) => false,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                Err(_) => true,
+            });
+
+        // A failed publication can still occupy its final path. Clear it before allowing reuse.
+        if !self.failed_cleanup.lock().is_empty() {
+            return Err(ImageError::Capacity(
+                "image files awaiting cleanup still occupy storage".into(),
+            ));
+        }
+
+        loop {
+            if let Ok(reservation) = self.budget.reserve(bytes) {
+                return Ok(reservation);
+            }
+
+            let mut entries = self.entries.lock();
+            let key = entries
+                .iter()
+                .filter(|(_, entry)| !entry.image.is_shared())
+                .min_by_key(|(_, entry)| entry.used)
+                .map(|(key, _)| key.clone())
+                .ok_or_else(|| ImageError::Capacity("local image storage exhausted".into()))?;
+
+            let path = self.root.join("staging").join(Uuid::new_v4().to_string());
+            std::fs::rename(self.root.join("entries").join(&key), &path).map_err(cache_io)?;
+            let entry = entries.remove(&key).ok_or_else(|| {
+                ImageError::Preparation("evicted image disappeared while locked".into())
+            })?;
+            drop(entries);
+
+            let staging = Staging {
+                path,
+                reservations: Vec::new(),
+                _evicted_image: Some(entry.image),
+            };
+            if let Err(error) = std::fs::remove_dir_all(&staging.path) {
+                self.failed_cleanup.lock().push(staging);
+                return Err(cache_io(error));
+            }
+        }
+    }
+
+    /// Cache identities contain filesystem settings and source manifests, never execution secrets.
+    fn key(&self, manifest: &str, architecture: &str) -> String {
+        let settings = format!(
+            "{PREPARATION_FORMAT}:{manifest}:{architecture}:ext4:4096:256:reserved=0:{}:{}:{}:{}:{}",
+            self.configuration.disk_headroom_bytes,
+            self.configuration.max_disk_bytes,
+            self.configuration.max_inodes,
+            self.configuration.max_expanded_bytes,
+            self.workers.fingerprint
+        );
+        blake3::hash(settings.as_bytes()).to_hex().to_string()
+    }
+}
+
+/// Rejects path-like cache identities before using completion markers or local ownership rows.
+fn validate_key(key: &str) -> ImageResult<()> {
+    if key.len() != 64 || !key.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(ImageError::Verification("invalid image cache key".into()));
+    }
+
+    Ok(())
+}
+
+/// Reports buffered write errors and syncs artifact metadata before atomic publication.
+async fn write_json(path: &Path, value: &impl Serialize) -> ImageResult<()> {
+    use tokio::io::AsyncWriteExt;
+    let bytes = serde_json::to_vec(value)
+        .map_err(|_| ImageError::Preparation("encode image metadata".into()))?;
+
+    let mut options = tokio::fs::OpenOptions::new();
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NOFOLLOW);
+    let mut file = options
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(path)
+        .await
+        .map_err(cache_io)?;
+
+    file.write_all(&bytes).await.map_err(cache_io)?;
+    file.flush().await.map_err(cache_io)?;
+    file.sync_all().await.map_err(cache_io)
+}
+
+/// Bounds marker reads before decoding image metadata recovered from disk.
+async fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> ImageResult<T> {
+    use tokio::io::AsyncReadExt;
+    let mut bytes = Vec::new();
+    let mut options = tokio::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NOFOLLOW);
+    options
+        .open(path)
+        .await
+        .map_err(cache_io)?
+        .take(2 * MIB + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(cache_io)?;
+
+    if bytes.len() as u64 > 2 * MIB {
+        return Err(ImageError::Limit("cached image metadata".into()));
+    }
+
+    serde_json::from_slice(&bytes)
+        .map_err(|_| ImageError::Verification("cached image metadata encoding".into()))
+}
+
+/// Hashes a regular disk file for publication and restart verification without mounting it.
+async fn file_digest(path: &Path, expected_bytes: u64) -> ImageResult<String> {
+    use tokio::io::AsyncReadExt;
+    let mut options = tokio::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NOFOLLOW);
+    let mut file = options.open(path).await.map_err(cache_io)?;
+    let metadata = file.metadata().await.map_err(cache_io)?;
+    if !metadata.is_file() || metadata.len() != expected_bytes {
+        return Err(ImageError::Verification(
+            "prepared disk is not a regular file with its reserved size".into(),
+        ));
+    }
+
+    let mut digest = Sha256::new();
+    let mut buffer = vec![0u8; 1024 * 1024];
+
+    loop {
+        let length = file.read(&mut buffer).await.map_err(cache_io)?;
+        if length == 0 {
+            break;
+        }
+
+        digest.update(&buffer[..length]);
+    }
+
+    Ok(format!("sha256:{:x}", digest.finalize()))
+}
+
+/// Makes rename and cleanup boundaries durable rather than relying on page-cache visibility.
+async fn sync_directory(path: &Path) -> ImageResult<()> {
+    tokio::fs::File::open(path)
+        .await
+        .map_err(cache_io)?
+        .sync_all()
+        .await
+        .map_err(cache_io)
+}
+
+/// Reports preparation I/O without exposing credentials or raw image configuration.
+fn cache_io(error: std::io::Error) -> ImageError {
+    ImageError::storage(error, "image cache filesystem operation")
+}
+
+#[cfg(test)]
+mod tests;

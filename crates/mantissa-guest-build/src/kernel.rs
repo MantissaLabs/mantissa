@@ -202,6 +202,7 @@ fn verify_config(path: &Path, arch: &str) -> Result<()> {
         "BINFMT_ELF",
         "DEVTMPFS",
         "EXT4_FS",
+        "EXT4_FS_SECURITY",
         "VIRTIO_MMIO",
         "VIRTIO_BLK",
         "VIRTIO_NET",

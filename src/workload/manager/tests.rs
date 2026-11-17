@@ -1279,6 +1279,7 @@ async fn setup_manager_with_workload_database(
     std::fs::create_dir_all(&local_volume_root).expect("create local volume root");
 
     let manager = WorkloadManager::new(WorkloadManagerConfig {
+        images: Some(crate::images::ImageService::test_images()),
         store: workload_store,
         tx,
         rx,
@@ -1341,7 +1342,7 @@ async fn local_agent_launch_builds_runtime_sandbox_policy() {
             task_id,
             task_name: "demo-agent",
             instance_name: "mantissa-demo-agent",
-            image: "ghcr.io/mantissa/demo-agent:latest",
+            image: &"ghcr.io/mantissa/demo-agent:latest".to_string().into(),
             execution_platform: ExecutionPlatform::Oci,
             isolation_mode: IsolationMode::Sandboxed,
             isolation_profile: Some("nono-default"),
@@ -2544,12 +2545,7 @@ async fn pull_image_for_task_retries_and_tracks_phase_progress() {
     }
 
     manager
-        .pull_image_for_task(
-            spec.id,
-            &spec.image,
-            &super::state::runtime_requirements(&spec),
-            None,
-        )
+        .pull_image_for_task(&spec)
         .await
         .expect("pull should succeed after retries");
 
@@ -2848,12 +2844,7 @@ async fn pull_image_for_task_skips_pull_when_image_exists_locally() {
         .insert(spec.image.clone());
 
     manager
-        .pull_image_for_task(
-            spec.id,
-            &spec.image,
-            &super::state::runtime_requirements(&spec),
-            None,
-        )
+        .pull_image_for_task(&spec)
         .await
         .expect("pull should be skipped when image exists locally");
 

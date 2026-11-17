@@ -127,6 +127,20 @@ ed25519-dalek = { version = "2", default-features = false, features = [
 # Container / MicroVMs / Task management
 bollard = "0.20.2"
 
+# This revision exposes transport control so manifest limits apply before buffering.
+oci-client = { git = "https://github.com/oras-project/rust-oci-client", rev = "014c445fdf9dee55680bb19de5d04eae5e4c127a", default-features = false }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream"] }
+http = "1"
+http-body = "1"
+http-body-util = "0.1"
+tower = { version = "0.5", default-features = false, features = ["util"] }
+
+sigstore-verify = { version = "=0.14.0", default-features = false }
+
+flate2 = { version = "1", default-features = false, features = ["rust_backend", "runtime_detection"] }
+# Archive inspection reads metadata. umoci applies ownership and extended attributes.
+tar = { version = "0.4", default-features = false }
+
 # Host inventory, filesystem, and platform helpers
 # used to fetch cpu system level information.
 raw-cpuid = "11.5.0"
@@ -178,7 +192,6 @@ rcgen = { version = "0.14", features = ["pem"] }
 rustls = "0.23.46"
 tokio-tungstenite = "0.27"
 tokio-rustls = "0.26"
-tower = { version = "0.5", features = ["util"] }
 
 # eBPF / Networking / Linux only dependencies
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -190,7 +203,8 @@ rtnetlink = { version = "0.18.1", default-features = false, features = ["tokio_s
 netlink-packet-route = "0.19"
 netlink-packet-utils = "0.5"
 netlink-packet-core = "0.8"
-nix = { version = "0.29", default-features = false, features = ["sched", "mount", "fs"] }
+nix = { version = "0.29", default-features = false, features = ["sched", "mount", "fs", "process"] }
+rustix = { version = "1.1.6", default-features = false, features = ["std", "thread"] }
 defguard_wireguard_rs = "0.12.3"
 iptables = "0.6"
 

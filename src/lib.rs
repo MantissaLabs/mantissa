@@ -12,6 +12,7 @@ pub mod crypto;
 pub mod dedupe;
 pub mod gossip;
 pub mod gpu;
+pub mod images;
 pub mod ingress;
 mod ip_family;
 pub mod jobs;

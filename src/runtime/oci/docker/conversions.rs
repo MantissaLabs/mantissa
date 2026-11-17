@@ -3,6 +3,8 @@
 //! These helpers isolate the Bollard-specific wire shapes from the generic
 //! runtime metadata used by the rest of the scheduler.
 
+use crate::runtime::registry_auth::RegistryAuth;
+use bollard::auth::DockerCredentials;
 use bollard::container::LogOutput;
 use bollard::errors::Error as BollardError;
 use bollard::service::{ContainerInspectResponse, MountPoint};
@@ -237,6 +239,20 @@ pub(super) fn apply_resource_limits(
     }
 
     Ok(())
+}
+
+impl From<&RegistryAuth> for DockerCredentials {
+    /// Converts shared credentials only at the Docker API boundary.
+    fn from(auth: &RegistryAuth) -> Self {
+        Self {
+            username: auth.username.clone(),
+            password: auth.password.clone(),
+            serveraddress: Some(auth.registry.clone()),
+            identitytoken: auth.identity_token.clone(),
+            registrytoken: auth.registry_token.clone(),
+            ..Default::default()
+        }
+    }
 }
 
 #[cfg(test)]

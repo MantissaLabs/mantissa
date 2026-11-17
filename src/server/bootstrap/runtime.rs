@@ -41,6 +41,7 @@ use tracing::{error, info, warn};
 pub struct BootstrapOptions {
     pub task_runtime: Option<WorkloadRuntimeConfig>,
     pub runtime_set: Option<RuntimeSet>,
+    pub images: Option<Arc<crate::images::ImageService>>,
     pub root_schema_override: Option<RootSchemaState>,
     pub local_volume_root: Option<PathBuf>,
     pub gossip_channel_capacity: usize,
@@ -73,6 +74,7 @@ impl Default for BootstrapOptions {
         Self {
             task_runtime: None,
             runtime_set: None,
+            images: None,
             root_schema_override: None,
             local_volume_root: None,
             gossip_channel_capacity: 128,

@@ -980,6 +980,12 @@ impl RuntimeSelection {
                         "prepared image architecture differs from the executing node".into(),
                     ));
                 }
+
+                if !image.is_private() {
+                    return Err(RuntimeError::OperationFailed(
+                        "microVM execution requires its own writable application disk".into(),
+                    ));
+                }
             }
             _ => {
                 return Err(RuntimeError::OperationFailed(
@@ -1190,7 +1196,7 @@ mod tests {
 
         let result = runtimes
             .create_instance(RuntimeCreateRequest {
-                image: RuntimeImage::Prepared(image),
+                image: RuntimeImage::Prepared(image.into()),
                 execution_platform: ExecutionPlatform::MicroVm,
                 isolation_profile: Some("firecracker".into()),
                 reservation: Some(

@@ -25,9 +25,9 @@ use crate::scheduler::{
 use crate::services::types::compute_service_id;
 use crate::volumes::VolumeAccessError;
 use crate::workload::model::{
-    ServiceGenerationProgressRecord, WorkloadAdmissionGroupPhase, WorkloadAdmissionGroupRecord,
-    WorkloadAdmissionState, WorkloadEvent, WorkloadOwner, WorkloadPhase, WorkloadRemoval,
-    WorkloadSecretReference, WorkloadServiceMetadata, WorkloadSpec, WorkloadStoreValue,
+    ExecutionPlatform, ServiceGenerationProgressRecord, WorkloadAdmissionGroupPhase,
+    WorkloadAdmissionGroupRecord, WorkloadAdmissionState, WorkloadEvent, WorkloadOwner,
+    WorkloadPhase, WorkloadRemoval, WorkloadServiceMetadata, WorkloadSpec, WorkloadStoreValue,
     WorkloadValue, compute_service_generation_progress_id,
     parse_workload_timestamp as parse_task_timestamp, select_best_admission_group_record,
     select_best_workload_value, select_removed_task_epoch, workload_event_id,
@@ -41,6 +41,12 @@ use super::{
     instance_remove_in_progress, launch::InstanceLaunchRequest,
     reservation::DEFAULT_PREPARED_LEASE_TTL_MS, spec_to_status, spec_to_value, value_to_spec,
 };
+
+/// A launch retains its selected backend together with that backend's prepared image input.
+pub(super) struct PreparedLaunchImage {
+    pub selected: crate::runtime::set::RuntimeSelection,
+    pub image: crate::runtime::records::RuntimeImage,
+}
 
 /// Snapshot of instances currently known by the local runtime.
 pub(super) struct RuntimeInventory {
@@ -1307,39 +1313,112 @@ impl WorkloadManager {
         Ok(spec)
     }
 
-    /// Pulls one image with timeout, bounded node-local concurrency, and jittered retries.
+    /// Reuses only previously authorized bytes and otherwise pulls the saved immutable manifest.
     pub(super) async fn pull_image_for_task(
         &self,
-        task_id: Uuid,
-        image: &str,
-        requirements: &RuntimeSupportContract,
-        registry_auth: Option<&WorkloadSecretReference>,
-    ) -> Result<crate::runtime::set::RuntimeSelection, anyhow::Error> {
-        let selected = self.runtime.runtime_set.select(requirements)?;
+        spec: &WorkloadSpec,
+    ) -> Result<PreparedLaunchImage, anyhow::Error> {
+        use crate::runtime::records::RuntimeImage;
 
-        // Validate the registry_auth secret before checking the image cache so a cached image
-        // cannot hide a missing secret or invalid registry credential configuration.
-        let mut auth = self.resolve_registry_auth(registry_auth, image).await?;
+        let task_id = spec.id;
+        let requirements = runtime_requirements(spec);
+        let selected = self.runtime.runtime_set.select(&requirements)?;
+        let resolved = spec.resolved_execution.as_ref();
+        anyhow::ensure!(
+            !self.runtime.images.requires_resolution() || resolved.is_some(),
+            "accepted workload has no immutable image choices"
+        );
 
-        match selected.image_present(image).await {
-            Ok(true) => {
-                debug!(
-                    target: "task",
-                    task = %task_id,
-                    image,
-                    "skipping image pull because image already exists locally"
-                );
-                return Ok(selected);
-            }
-            Ok(false) => {}
-            Err(err) => {
-                warn!(
-                    target: "task",
-                    task = %task_id,
-                    image,
-                    "failed to inspect local image cache before pull; falling back to pull: {err}"
-                );
-            }
+        if spec.execution_platform == ExecutionPlatform::MicroVm {
+            let resolved =
+                resolved.ok_or_else(|| anyhow!("microVM application image is unresolved"))?;
+            let base = match self.runtime.images.cached_application(resolved).await? {
+                Some(image) => image,
+                None => {
+                    let credentials = self
+                        .resolve_registry_auth(
+                            spec.registry_auth.as_ref(),
+                            &resolved.source_reference,
+                        )
+                        .await?;
+
+                    let (stages, mut progress) =
+                        tokio::sync::watch::channel(crate::images::PreparationPhase::Downloading);
+                    let preparation = self.runtime.images.prepare_application(
+                        resolved,
+                        credentials,
+                        Some(stages),
+                    );
+                    tokio::pin!(preparation);
+                    let mut reporting = true;
+
+                    loop {
+                        tokio::select! {
+                            result = &mut preparation => break result?,
+                            changed = progress.changed(), if reporting => {
+                                reporting = changed.is_ok();
+                                if reporting {
+                                    let stage = *progress.borrow_and_update();
+                                    let _ = self
+                                        .update_task_phase(
+                                            task_id,
+                                            WorkloadPhase::Pulling,
+                                            Some(stage.description().into()),
+                                            None
+                                        )
+                                        .await;
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+
+            let owner = crate::images::ImageOwner {
+                workload_id: spec.id,
+                task_epoch: spec.task_epoch,
+                launch_attempt: spec.launch_attempt,
+            };
+            let _ = self
+                .update_task_phase(
+                    task_id,
+                    WorkloadPhase::Pulling,
+                    Some("allocating private application disk".into()),
+                    None,
+                )
+                .await;
+            let image = self
+                .runtime
+                .images
+                .private_application(owner, &base)
+                .await?;
+
+            return Ok(PreparedLaunchImage {
+                selected,
+                image: RuntimeImage::Prepared(image.into()),
+            });
+        }
+
+        let image = resolved
+            .map(|resolved| resolved.runtime_image(spec.execution_assignment.as_ref()))
+            .unwrap_or_else(|| spec.image.clone());
+        let mut auth = if resolved.is_none() {
+            self.resolve_registry_auth(spec.registry_auth.as_ref(), &image)
+                .await?
+        } else {
+            None
+        };
+
+        if selected.image_present(&image).await.unwrap_or(false) {
+            return Ok(PreparedLaunchImage {
+                selected,
+                image: RuntimeImage::Oci(image),
+            });
+        }
+        if resolved.is_some() {
+            auth = self
+                .resolve_registry_auth(spec.registry_auth.as_ref(), &image)
+                .await?;
         }
 
         let _permit = self
@@ -1356,7 +1435,9 @@ impl WorkloadManager {
             // The first pull reuses the registry credentials validated above.
             // Retries reload the registry_auth secret to pick up credential rotation.
             if attempt > 1 {
-                auth = self.resolve_registry_auth(registry_auth, image).await?;
+                auth = self
+                    .resolve_registry_auth(spec.registry_auth.as_ref(), &image)
+                    .await?;
             }
 
             let _ = self
@@ -1370,11 +1451,16 @@ impl WorkloadManager {
 
             match timeout(
                 IMAGE_PULL_TIMEOUT,
-                selected.pull_image(image, auth.as_ref()),
+                selected.pull_image(&image, auth.as_ref()),
             )
             .await
             {
-                Ok(Ok(())) => return Ok(selected),
+                Ok(Ok(())) => {
+                    return Ok(PreparedLaunchImage {
+                        selected,
+                        image: RuntimeImage::Oci(image),
+                    });
+                }
                 Ok(Err(err)) => {
                     last_error = Some(anyhow::Error::new(err));
                 }
@@ -2972,21 +3058,8 @@ impl WorkloadManager {
         working = self.ensure_task_lease_commit(&working).await?;
         self.ensure_task_slot_reservations(&working).await?;
 
-        let runtime_image = working
-            .resolved_execution
-            .as_ref()
-            .map(|resolved| resolved.runtime_image(working.execution_assignment.as_ref()))
-            .unwrap_or_else(|| working.image.clone());
-        let selected_runtime = match self
-            .pull_image_for_task(
-                working.id,
-                &runtime_image,
-                &runtime_requirements(&working),
-                working.registry_auth.as_ref(),
-            )
-            .await
-        {
-            Ok(selected) => selected,
+        let prepared_image = match self.pull_image_for_task(&working).await {
+            Ok(image) => image,
             Err(error) => return Err(self.mark_task_failed(working, error).await),
         };
 
@@ -3051,7 +3124,7 @@ impl WorkloadManager {
         let instance_name = format!("mantissa-{}", working.id);
         let instance_id = match self
             .launch_task_instance(&InstanceLaunchRequest {
-                selected_runtime: Some(&selected_runtime),
+                selected_runtime: Some(&prepared_image.selected),
                 sandbox_policy: working
                     .resolved_execution
                     .as_ref()
@@ -3061,7 +3134,7 @@ impl WorkloadManager {
                 task_id: working.id,
                 task_name: &working.name,
                 instance_name: &instance_name,
-                image: &runtime_image,
+                image: &prepared_image.image,
                 execution_platform: working.execution_platform,
                 isolation_mode: working.isolation_mode,
                 isolation_profile: working.isolation_profile.as_deref(),
