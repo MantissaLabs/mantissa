@@ -8,10 +8,13 @@ pub(crate) use crate::network::naming::{bridge_name, host_iface_name, vxlan_name
 pub(crate) use crate::network::naming::{
     host_access_host_iface_name, host_access_peer_iface_name, instance_iface_name,
 };
-use crate::runtime::types::RuntimeAttachmentTarget;
+use crate::runtime::types::{RuntimeAttachmentTarget, RuntimeNetworkConfig};
 
 #[cfg(target_os = "linux")]
 mod linux;
+
+#[cfg(target_os = "linux")]
+pub(crate) use linux::{remove_owned_tap, tap_available, verify_owned_tap};
 
 #[cfg(target_os = "linux")]
 pub use linux::AttachmentProvisioner;
@@ -26,12 +29,8 @@ pub type PlatformAttachmentProvisioner = AttachmentProvisioner;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub struct AttachmentProvisioningRequest<'a> {
     pub bridge_name: &'a str,
-    pub mtu: u32,
-    pub attachment_id: Uuid,
+    pub network: &'a RuntimeNetworkConfig,
     pub attachment_target: &'a RuntimeAttachmentTarget,
-    pub assigned_ip: &'a str,
-    pub prefix: u8,
-    pub mac: &'a str,
 }
 
 #[async_trait]
@@ -39,7 +38,7 @@ pub trait AttachmentProvisionerApi: Send + Sync {
     /// Report whether the host-side attachment interface for this attachment still exists.
     async fn attachment_exists(&self, attachment_id: Uuid) -> Result<bool>;
 
-    /// Create or repair the veth pair and namespace configuration for one runtime attachment.
+    /// Connects the runtime attachment to its overlay bridge before traffic can be published.
     async fn ensure_attachment(&self, request: &AttachmentProvisioningRequest<'_>) -> Result<()>;
 
     /// Remove host-side attachment state when a workload leaves an overlay network.

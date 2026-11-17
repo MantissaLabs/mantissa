@@ -296,6 +296,22 @@ impl NetworkController {
         Ok(())
     }
 
+    /// Adds the bridge classifiers to a newly provisioned TAP before guest boot.
+    pub(crate) async fn ensure_runtime_port_programs(&self, network_id: Uuid) -> Result<()> {
+        let lock = self.realization_lock(network_id).await;
+        let _guard = lock.lock().await;
+        let mut spec = self
+            .inner
+            .registry
+            .get_spec(network_id)?
+            .filter(|spec| !spec.is_deleted())
+            .with_context(|| format!("network {network_id} disappeared during TAP setup"))?;
+        let (plan, _) = self.prepare_plan(&mut spec)?;
+        let interfaces = self.build_interface_context(&plan)?;
+
+        self.inner.bpf.ensure_network(&spec, &interfaces).await
+    }
+
     /// Return the local node's effective network realization state without writing replicated rows.
     pub async fn local_realization_state(
         &self,

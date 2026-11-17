@@ -1098,6 +1098,10 @@ impl WorkloadManager {
                 prefix: prefix.prefix,
                 mac: allocation.mac_address,
                 mtu,
+                resolver: crate::network::allocator::resolver_ip_address(
+                    &spec,
+                    self.local_node_id,
+                )?,
             });
         }
 
@@ -1174,19 +1178,11 @@ impl WorkloadManager {
                             network.network_id
                         )
                     })?;
-                let bridge = bridge_name(network.network_id);
-                let address = network.address.to_string();
                 if let Err(error) = self
                     .ensure_runtime_attachment_with_retry(
                         task_id,
                         instance_id,
-                        &network.network_id,
-                        &network.attachment_id,
-                        &bridge,
-                        network.mtu,
-                        &address,
-                        network.prefix,
-                        &network.mac,
+                        network,
                         &mut target,
                     )
                     .await
@@ -1257,33 +1253,23 @@ impl WorkloadManager {
             .with_context(|| format!("resolve network {network_id} target for workload {task_id}"))
     }
 
-    /// # Description:
-    ///
-    /// Provisions one runtime attachment and retries transient runtime lifecycle races by
-    /// refreshing the attachment target before each retry.
-    #[allow(clippy::too_many_arguments)]
+    /// Retries transient namespace errors with a fresh target and installs the
+    /// bridge classifiers a TAP needs before the guest can start.
     async fn ensure_runtime_attachment_with_retry(
         &self,
         task_id: Uuid,
         instance_id: &RuntimeInstanceRef,
-        network_id: &Uuid,
-        attachment_id: &Uuid,
-        bridge: &str,
-        mtu: u32,
-        assigned_ip: &str,
-        prefix: u8,
-        mac: &str,
+        network: &RuntimeNetworkConfig,
         attachment_target: &mut RuntimeAttachmentTarget,
     ) -> Result<()> {
+        let network_id = network.network_id;
+        let bridge = bridge_name(network_id);
+
         for attempt in 1..=ATTACHMENT_PROVISION_MAX_ATTEMPTS {
             let provisioning = AttachmentProvisioningRequest {
-                bridge_name: bridge,
-                mtu,
-                attachment_id: *attachment_id,
+                bridge_name: &bridge,
+                network,
                 attachment_target,
-                assigned_ip,
-                prefix,
-                mac,
             };
 
             match self
@@ -1292,7 +1278,15 @@ impl WorkloadManager {
                 .ensure_attachment(&provisioning)
                 .await
             {
-                Ok(()) => return Ok(()),
+                Ok(()) => {
+                    if matches!(attachment_target, RuntimeAttachmentTarget::TapDevice(_))
+                        && let Some(controller) = &self.networking.network_controller
+                    {
+                        controller.ensure_runtime_port_programs(network_id).await?;
+                    }
+
+                    return Ok(());
+                }
                 Err(err) => {
                     let retryable = is_retryable_attachment_provision_error(&err);
                     if !retryable || attempt >= ATTACHMENT_PROVISION_MAX_ATTEMPTS {
@@ -1304,7 +1298,7 @@ impl WorkloadManager {
                         target: "task",
                         task_id = %task_id,
                         network_id = %network_id,
-                        attachment = %attachment_id,
+                        attachment = %network.attachment_id,
                         bridge = %bridge,
                         instance = %instance_id.handle,
                         attachment_target = ?attachment_target,
@@ -1317,7 +1311,7 @@ impl WorkloadManager {
                     sleep(backoff).await;
 
                     match self
-                        .runtime_attachment_target_for_instance(task_id, instance_id, *network_id)
+                        .runtime_attachment_target_for_instance(task_id, instance_id, network_id)
                         .await
                     {
                         Ok(Some(refreshed_target)) => {

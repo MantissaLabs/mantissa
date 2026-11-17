@@ -13,7 +13,7 @@ mod linux {
         qdisc_detach_program,
     };
     use aya::programs::xdp::XdpLinkId;
-    use aya::programs::{SchedClassifier, Xdp, XdpMode};
+    use aya::programs::{ProgramError, SchedClassifier, Xdp, XdpMode};
     use aya::{Ebpf, EbpfLoader};
     use libc::if_nametoindex;
     use nix::mount::{MsFlags, mount};
@@ -1855,7 +1855,8 @@ mod linux {
     }
 
     impl Detachable for TcHandle {
-        /// Detach the retained TC classifier link id from its program before dropping the object.
+        /// Releases the classifier, including when deleting its TAP or veth
+        /// already removed the kernel attachment.
         fn detach(&mut self) -> Result<()> {
             if let Some(link_id) = self.link_id.take() {
                 let program = self
@@ -1865,10 +1866,18 @@ mod linux {
                 let classifier: &mut SchedClassifier = program.try_into().with_context(|| {
                     format!("program '{}' is not sched classifier", self.program_name)
                 })?;
-                classifier
-                    .detach(link_id)
-                    .with_context(|| format!("detach TC program '{}'", self.program_name))?;
+
+                match classifier.detach(link_id) {
+                    Ok(()) => {}
+                    Err(ProgramError::NetlinkError(error))
+                        if error.raw_os_error() == Some(libc::ENODEV) => {}
+                    Err(error) => {
+                        return Err(error)
+                            .with_context(|| format!("detach TC program '{}'", self.program_name));
+                    }
+                }
             }
+
             Ok(())
         }
     }

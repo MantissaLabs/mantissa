@@ -375,6 +375,21 @@ impl WorkloadManager {
                     let _ = self.mark_task_failed(working.clone(), reason).await;
                     return Ok(true);
                 }
+
+                if working.execution_platform == ExecutionPlatform::MicroVm
+                    && let Some(previous) =
+                        self.resolve_live_or_named_runtime_for_task(working).await?
+                {
+                    // A stopped VM still owns its slots and TAP reservations. Clear
+                    // publication and release that ownership before using them again.
+                    self.set_task_traffic_published(working.id, false).await?;
+                    self.remove_instance_bounded(&previous, false, true, Duration::from_secs(10))
+                        .await
+                        .context("remove stopped microVM before replacement")?;
+                    self.teardown_runtime_attachments(working.id, HashSet::new(), true)
+                        .await?;
+                }
+
                 warn!(
                     target: "task",
                     task = %working.id,

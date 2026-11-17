@@ -27,6 +27,7 @@ const BPF_PROGRAMS: &[&str] = &[
     "bridge_tc_egress_v6",
     "nodeport_tc_ingress",
     "nodeport_tc_egress",
+    "tap_guard",
 ];
 
 #[cfg(target_os = "linux")]

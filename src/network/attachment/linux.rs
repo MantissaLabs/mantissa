@@ -27,6 +27,10 @@ use super::{
 use async_trait::async_trait;
 use nix::sched::{CloneFlags, setns};
 
+mod tap;
+
+pub(crate) use tap::{remove_owned_tap, tap_available, verify_owned_tap};
+
 #[derive(Clone)]
 pub struct AttachmentProvisioner {
     handle: Option<Handle>,
@@ -103,28 +107,30 @@ impl AttachmentProvisioner {
             .is_some())
     }
 
-    /// Creates or re-creates one runtime attachment veth pair and wires its host side into the
-    /// requested bridge before moving the peer into the runtime namespace.
-    ///
-    /// When this method is called, the higher-level repair logic has already concluded that the
-    /// attachment is missing or stale. Any pre-existing host-side veth is therefore treated as
-    /// partial state and replaced so the peer can be recreated deterministically in the host
-    /// namespace before being moved into the runtime namespace again.
+    /// Reconnects an owned TAP to its bridge or rebuilds the veth pair for a
+    /// runtime namespace. A live VM retains the descriptor of its original TAP.
     pub async fn ensure_attachment(
         &self,
         request: &AttachmentProvisioningRequest<'_>,
     ) -> Result<()> {
         let Some(handle) = self.handle() else {
+            anyhow::ensure!(
+                !matches!(
+                    request.attachment_target,
+                    RuntimeAttachmentTarget::TapDevice(_)
+                ),
+                "TAP attachments require kernel network provisioning"
+            );
             debug!(
                 target: "task",
-                attachment = %request.attachment_id,
+                attachment = %request.network.attachment_id,
                 "skipping attachment provisioning; rtnetlink unavailable"
             );
             return Ok(());
         };
 
-        let host_if = host_iface_name(request.attachment_id);
-        let instance_if = instance_iface_name(request.attachment_id);
+        let host_if = host_iface_name(request.network.attachment_id);
+        let instance_if = instance_iface_name(request.network.attachment_id);
 
         let bridge_name = request.bridge_name;
         let bridge_index = self
@@ -132,11 +138,20 @@ impl AttachmentProvisioner {
             .await?
             .context("bridge missing while configuring attachment")?;
 
+        if let RuntimeAttachmentTarget::TapDevice(target) = request.attachment_target {
+            return tap::ensure(handle, bridge_index, request, target).await;
+        }
+
+        let netns_pid = namespace_pid_for_attachment_target(request.attachment_target)?;
         let host_index = match self.link_state(handle, &host_if).await? {
             Some(existing) => {
+                anyhow::ensure!(
+                    !tap::is_tap(&host_if),
+                    "existing TAP {host_if} belongs to a microVM launch"
+                );
                 debug!(
                     target: "task",
-                    attachment = %request.attachment_id,
+                    attachment = %request.network.attachment_id,
                     host_if = host_if,
                     host_index = existing.index,
                     host_controller = existing.controller,
@@ -163,17 +178,19 @@ impl AttachmentProvisioner {
             .await?
             .context("veth peer interface missing after creation")?;
 
-        if request.mtu > 0 {
+        if request.network.mtu > 0 {
             handle
                 .link()
                 .set(
                     LinkUnspec::new_with_index(host_index)
-                        .mtu(request.mtu)
+                        .mtu(request.network.mtu)
                         .build(),
                 )
                 .execute()
                 .await
-                .with_context(|| format!("failed to set mtu {} on {host_if}", request.mtu))?;
+                .with_context(|| {
+                    format!("failed to set mtu {} on {host_if}", request.network.mtu)
+                })?;
         }
 
         handle
@@ -194,7 +211,6 @@ impl AttachmentProvisioner {
             .await
             .with_context(|| format!("failed to bring {host_if} up"))?;
 
-        let netns_pid = namespace_pid_for_attachment_target(request.attachment_target)?;
         let netns_pid_u32: u32 = netns_pid
             .try_into()
             .context("runtime network namespace pid is negative")?;
@@ -214,10 +230,10 @@ impl AttachmentProvisioner {
 
         self.configure_instance_interface(
             instance_if.clone(),
-            request.mtu,
-            request.assigned_ip.to_string(),
-            request.prefix,
-            request.mac.to_string(),
+            request.network.mtu,
+            request.network.address,
+            request.network.prefix,
+            request.network.mac.clone(),
             netns_pid,
         )
         .await
@@ -231,14 +247,11 @@ impl AttachmentProvisioner {
         &self,
         iface: String,
         mtu: u32,
-        assigned_ip: String,
+        assigned_addr: IpAddr,
         prefix: u8,
         mac: String,
         network_namespace_pid: i32,
     ) -> Result<()> {
-        let assigned_addr = assigned_ip
-            .parse::<IpAddr>()
-            .context("invalid attachment IP address")?;
         let mac_bytes = parse_mac(&mac)?;
 
         spawn_blocking(move || {
@@ -257,12 +270,16 @@ impl AttachmentProvisioner {
         Ok(())
     }
 
-    /// Delete the host-side veth for one attachment, tolerating already-removed links.
+    /// Deletes container veths. TAPs retain their launch ownership until the VMM exits.
     pub async fn teardown_attachment(&self, attachment_id: Uuid) -> Result<()> {
         let Some(handle) = self.handle() else {
             return Ok(());
         };
         let host_if = host_iface_name(attachment_id);
+        if tap::is_tap(&host_if) {
+            return Ok(());
+        }
+
         if let Some(index) = self.link_index(handle, &host_if).await?
             && let Err(err) = handle.link().del(index).execute().await
         {
@@ -884,9 +901,7 @@ fn namespace_pid_for_attachment_target(target: &RuntimeAttachmentTarget) -> Resu
         RuntimeAttachmentTarget::NetworkNamespacePath(path) => Err(anyhow!(
             "network-namespace path attachment targets are not supported by the linux provisioner yet: {path}"
         )),
-        RuntimeAttachmentTarget::TapDevice(name) => Err(anyhow!(
-            "tap-device attachment targets are not supported by the linux provisioner: {name}"
-        )),
+        RuntimeAttachmentTarget::TapDevice(_) => Err(anyhow!("TAPs have no runtime namespace PID")),
     }
 }
 

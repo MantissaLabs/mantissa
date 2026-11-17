@@ -18,6 +18,7 @@ use crate::workload::execution::ResolvedExecution;
 static PRIVILEGED_TEST: Mutex<()> = Mutex::const_new(());
 
 mod admission;
+mod networking;
 
 struct Fixture {
     _directory: tempfile::TempDir,

@@ -71,6 +71,14 @@ impl FirecrackerRuntimeBackend {
             "application and boot files do not match the host architecture"
         );
         let mut configuration = guest_configuration(&base, &request, resources)?;
+        let egress = self
+            .egress_for(request.networks.iter().map(|network| network.network_id))
+            .cloned();
+
+        if let Some(policy) = &egress {
+            configure_default_route(&mut configuration, &request.networks, policy)?;
+        }
+
         configuration.validate()?;
 
         let _creation = self.inner.creation.lock().await;
@@ -167,6 +175,15 @@ impl FirecrackerRuntimeBackend {
             guest_build: boot.configuration.programs.build.clone(),
             image_digest: image.manifest_digest.clone(),
             host_boot_id: self.inner.host_boot_id,
+            egress,
+            networks: request
+                .networks
+                .into_iter()
+                .map(|config| state::Network {
+                    config,
+                    link_index: 0,
+                })
+                .collect(),
         };
         let record = RuntimeInstanceRecord {
             workload_id: launch.workload_id,
@@ -191,6 +208,7 @@ impl FirecrackerRuntimeBackend {
             image: Some(image),
             boot: Some(boot),
             configuration: Some(configuration),
+            tap_provisioning: Arc::new(Mutex::new(TapProvisioning::Create)),
             removed: false,
             _storage: storage,
         };
@@ -216,6 +234,43 @@ impl FirecrackerRuntimeBackend {
     }
 }
 
+/// Uses the selected overlay's reserved resolver address as the guest gateway.
+/// The attachment provisioner enables forwarding only for the permitted destinations.
+fn configure_default_route(
+    configuration: &mut Configuration,
+    networks: &[RuntimeNetworkConfig],
+    policy: &MicrovmEgressConfig,
+) -> Result<()> {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    let network = networks
+        .iter()
+        .find(|network| network.network_id == policy.network_id)
+        .context("microVM egress network is missing from the launch")?;
+
+    for destination in &policy.destinations {
+        let destination = crate::network::allocator::parse_overlay_cidr(destination)?;
+        ensure!(
+            destination.base_ip.is_ipv4() == network.address.is_ipv4(),
+            "microVM egress destinations must match the selected network's address family"
+        );
+    }
+
+    let destination = if network.address.is_ipv4() {
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+    } else {
+        IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+    };
+    configuration.routes.push(mantissa_guest::model::Route {
+        mac: guest_mac(&network.mac)?,
+        destination,
+        prefix: 0,
+        gateway: Some(network.resolver),
+    });
+
+    Ok(())
+}
+
 /// Rejects unsupported features before creating a record, cgroup, or VM process.
 fn validate_request(request: &RuntimeCreateRequest) -> Result<()> {
     ensure!(
@@ -228,17 +283,23 @@ fn validate_request(request: &RuntimeCreateRequest) -> Result<()> {
         "unsupported Firecracker execution contract"
     );
     ensure!(
-        request.required_features.is_empty()
+        request
+            .required_features
+            .iter()
+            .all(|feature| feature == NETWORK_ATTACHMENTS)
             && request.sandbox_policy.is_none()
             && !request.tty
             && !request.open_stdin
             && request.ports.is_empty()
             && request.attachments.is_empty()
-            && request.networks.is_empty()
-            && request.dns_servers.as_ref().is_none_or(Vec::is_empty)
             && request.gpu_device_ids.as_ref().is_none_or(Vec::is_empty),
         "Firecracker launch requests an unimplemented feature"
     );
+    ensure!(
+        request.networks.is_empty() || crate::network::attachment::tap_available(),
+        "microVM networking requires TAP provisioning and the BPF guard"
+    );
+
     ensure!(
         !request.name.is_empty() && request.name.len() <= 255 && !request.name.contains('\0'),
         "invalid microVM name"
@@ -272,7 +333,77 @@ fn validate_request(request: &RuntimeCreateRequest) -> Result<()> {
         "microVM scheduler slots contain duplicate identities"
     );
 
+    validate_networks(launch.workload_id, &request.networks)
+}
+
+/// Checks the reserved network identities and rejects ambiguous connected routes before launch.
+fn validate_networks(workload_id: Uuid, networks: &[RuntimeNetworkConfig]) -> Result<()> {
+    ensure!(
+        networks.len() <= 8,
+        "microVM supports up to eight network attachments"
+    );
+    let mut ids = BTreeSet::new();
+    let mut macs = BTreeSet::new();
+
+    for (index, network) in networks.iter().enumerate() {
+        let attachment =
+            crate::network::types::compute_network_attachment_id(workload_id, network.network_id);
+        ensure!(
+            network.attachment_id == attachment
+                && network.host_interface == crate::network::naming::host_iface_name(attachment)
+                && ids.insert(network.network_id)
+                && macs.insert(guest_mac(&network.mac)?),
+            "microVM network attachment identity is invalid or repeated"
+        );
+        ensure!(
+            network.prefix != 0
+                && !network.address.is_unspecified()
+                && !network.address.is_multicast()
+                && network.address != network.resolver
+                && same_prefix(network.address, network.resolver, network.prefix),
+            "microVM network resolver must be on the attached subnet"
+        );
+
+        for other in &networks[..index] {
+            ensure!(
+                !same_prefix(
+                    network.address,
+                    other.address,
+                    network.prefix.min(other.prefix)
+                ),
+                "microVM attached subnets overlap"
+            );
+        }
+    }
+
     Ok(())
+}
+
+/// Compares the common network bits without combining IPv4 and IPv6 routes.
+fn same_prefix(first: std::net::IpAddr, second: std::net::IpAddr, prefix: u8) -> bool {
+    use std::net::IpAddr;
+
+    match (first, second) {
+        (IpAddr::V4(first), IpAddr::V4(second)) if (1..=32).contains(&prefix) => {
+            (u32::from(first) ^ u32::from(second)) >> (32 - prefix) == 0
+        }
+        (IpAddr::V6(first), IpAddr::V6(second)) if (1..=128).contains(&prefix) => {
+            (u128::from(first) ^ u128::from(second)) >> (128 - prefix) == 0
+        }
+        _ => false,
+    }
+}
+
+/// Uses the same MAC bytes for the Firecracker NIC and the guest supervisor.
+fn guest_mac(mac: &str) -> Result<[u8; 6]> {
+    let bytes = mac
+        .split(':')
+        .map(|part| u8::from_str_radix(part, 16))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+
+    bytes
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("microVM network MAC must have six bytes"))
 }
 
 /// Combines verified image defaults with this launch's overrides without saving plaintext to disk.
@@ -294,6 +425,23 @@ fn guest_configuration(
         })
         .collect::<Result<Vec<_>>>()?;
     let file = File::open(&image.disk_path)?;
+    let networks = request
+        .networks
+        .iter()
+        .map(|network| {
+            Ok(mantissa_guest::model::Network {
+                mac: guest_mac(&network.mac)?,
+                address: network.address,
+                prefix: network.prefix,
+                mtu: network.mtu,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let dns_servers = request
+        .networks
+        .iter()
+        .map(|network| network.resolver)
+        .collect();
 
     Ok(Configuration {
         command,
@@ -313,8 +461,8 @@ fn guest_configuration(
             memory_bytes: resources.application_memory_bytes,
             processes: 128,
         },
-        networks: Vec::new(),
-        dns_servers: Vec::new(),
+        networks,
+        dns_servers,
         mounts: Vec::new(),
         routes: Vec::new(),
         secrets: Vec::new(),

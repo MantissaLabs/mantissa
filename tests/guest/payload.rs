@@ -1,9 +1,10 @@
 use std::env;
 use std::fs;
 use std::io::{self, Write};
-use std::net::{Ipv4Addr, Ipv6Addr, TcpListener};
+use std::net::{Ipv4Addr, Ipv6Addr, TcpListener, TcpStream};
 use std::os::unix::process::CommandExt;
 use std::process::Command;
+use std::time::Duration;
 
 /// Exercises guest process, environment, and network behavior without adding
 /// test tools to the initramfs.
@@ -11,6 +12,10 @@ fn main() {
     let mode = std::env::args().nth(1);
 
     match mode.as_deref() {
+        Some("serve-overlay") => {
+            serve_overlay();
+            return;
+        }
         Some("configuration") => {
             check_configuration();
             return;
@@ -154,6 +159,33 @@ fn main() {
 
     loop {
         std::thread::park();
+    }
+}
+
+/// Checks that the host firewall blocks new guest connections, then serves
+/// replies to verify that host-initiated connections still work.
+fn serve_overlay() {
+    let host_socket = env::args()
+        .nth(2)
+        .expect("host socket reserved by the TAP test")
+        .parse()
+        .expect("parse host socket");
+    let denied = TcpStream::connect_timeout(&host_socket, Duration::from_millis(500));
+
+    assert_eq!(
+        denied
+            .expect_err("guest reached a protected host socket")
+            .kind(),
+        io::ErrorKind::TimedOut
+    );
+
+    let listener = TcpListener::bind("[::]:18081").expect("bind guest overlay listener");
+
+    for connection in listener.incoming() {
+        let mut connection = connection.expect("accept overlay probe");
+        connection
+            .write_all(b"guest overlay\n")
+            .expect("reply to overlay probe");
     }
 }
 

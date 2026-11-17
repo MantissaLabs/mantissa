@@ -941,6 +941,17 @@ pub struct MicrovmRuntimeConfig {
     pub max_parallel_starts: usize,
     pub startup_timeout_secs: u64,
     pub stop_timeout_secs: u64,
+    pub egress: Option<MicrovmEgressConfig>,
+}
+
+/// Opts a single attached overlay into routed egress through an operator-selected uplink.
+/// The host forwarding and firewall policy must permit traffic through that uplink.
+/// IPv6 requires the operator to route the overlay prefix back to this node.
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+pub struct MicrovmEgressConfig {
+    pub network_id: uuid::Uuid,
+    pub uplink: String,
+    pub destinations: Vec<String>,
 }
 
 impl Default for MicrovmRuntimeConfig {
@@ -968,6 +979,7 @@ impl Default for MicrovmRuntimeConfig {
             max_parallel_starts: 4,
             startup_timeout_secs: 30,
             stop_timeout_secs: 10,
+            egress: None,
         }
     }
 }
@@ -1066,6 +1078,24 @@ impl RuntimeRegistryConfig {
                     && (1..=32).contains(&microvm.overhead.max_vcpus),
                 "microVM admission requires a complete measured runtime allowance"
             );
+        }
+
+        if let Some(egress) = &microvm.egress {
+            anyhow::ensure!(
+                !egress.network_id.is_nil()
+                    && !egress.uplink.is_empty()
+                    && egress.uplink.len() < 16
+                    && egress.uplink != "lo"
+                    && egress.uplink.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.')
+                    })
+                    && (1..=64).contains(&egress.destinations.len()),
+                "microVM egress requires a network, an uplink, and up to 64 destination CIDRs"
+            );
+
+            for destination in &egress.destinations {
+                crate::network::allocator::parse_overlay_cidr(destination)?;
+            }
         }
 
         Ok(())

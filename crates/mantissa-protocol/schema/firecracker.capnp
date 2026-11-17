@@ -57,6 +57,49 @@ struct FirecrackerState {
 
   hostBootId @17 :Data;
   # Host boot saved before spawn, including the crash window without a VMM PID.
+
+  networks @18 :List(FirecrackerNetwork);
+  # Reserved TAP attachments and the kernel links opened by this boot.
+
+  egress @19 :FirecrackerEgress;
+  # Host routing policy retained with the launch so adoption cannot broaden access.
+}
+
+struct FirecrackerEgress {
+  networkId @0 :Data;
+  # Declared overlay selected for the guest's default route.
+
+  uplink @1 :Text;
+  # Host interface to which the forwarding policy confines outbound traffic.
+
+  destinations @2 :List(Text);
+  # Destination CIDRs reachable through that uplink.
+}
+
+struct FirecrackerNetwork {
+  networkId @0 :Data;
+  # 16-byte UUID of the overlay that the guest joins.
+
+  attachmentId @1 :Data;
+  # 16-byte UUID of the reservation used to name the host TAP.
+
+  address @2 :Text;
+  # Reserved guest IPv4 or IPv6 address enforced by the TAP source filter.
+
+  prefix @3 :UInt8;
+  # Subnet prefix length in bits used for the guest's connected route.
+
+  mac @4 :Text;
+  # Ethernet address shared by the Firecracker NIC and the TAP source filter.
+
+  mtu @5 :UInt32;
+  # Maximum IP packet size in bytes applied to both the guest NIC and host TAP.
+
+  resolver @6 :Text;
+  # Host access address for DNS and the default route when egress is enabled.
+
+  linkIndex @7 :UInt32;
+  # Zero until the host provisions the TAP. A new index requires a new VM boot.
 }
 
 struct InstanceLabel {

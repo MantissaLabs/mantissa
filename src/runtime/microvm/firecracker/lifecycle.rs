@@ -2,7 +2,7 @@ use super::*;
 
 pub(super) enum Mutation {
     Prepare,
-    Configure,
+    Configure(Vec<RuntimeNetworkConfig>),
     Start,
     Stop(Option<Duration>),
     Remove(bool),
@@ -26,7 +26,7 @@ impl FirecrackerRuntimeBackend {
 
         match operation {
             Mutation::Prepare => self.prepare(instance).await,
-            Mutation::Configure => self.configure(instance).await,
+            Mutation::Configure(networks) => self.configure(instance, &networks).await,
             Mutation::Start => self.start(instance).await,
             Mutation::Stop(timeout) => self.stop(instance, timeout).await,
             Mutation::Remove(force) => self.remove(instance, force).await,
@@ -119,12 +119,41 @@ impl FirecrackerRuntimeBackend {
     }
 
     /// Boots verified files and delivers configuration while keeping the application stopped.
-    async fn configure(&self, instance: &mut Instance) -> RuntimeResult<()> {
-        if matches!(
+    async fn configure(
+        &self,
+        instance: &mut Instance,
+        networks: &[RuntimeNetworkConfig],
+    ) -> RuntimeResult<()> {
+        let booted = matches!(
             instance.state.stage,
             Stage::Configured | Stage::Starting | Stage::Running
-        ) {
+        );
+
+        if !instance
+            .state
+            .networks
+            .iter()
+            .map(|network| &network.config)
+            .eq(networks)
+        {
+            let reason = "microVM network settings changed, a new launch is required";
+
+            if booted {
+                self.stop_for_network_change(instance, reason).await?;
+            }
+
+            return Err(failure(reason));
+        }
+
+        if booted {
             self.refresh(instance).await?;
+
+            if instance.state.stage == Stage::Stopped {
+                return Err(failure(
+                    "microVM stopped before its attachments could be refreshed",
+                ));
+            }
+
             return Ok(());
         }
 
@@ -137,6 +166,18 @@ impl FirecrackerRuntimeBackend {
         self.owned_process(instance)
             .map_err(failure)?
             .ok_or_else(|| failure("VMM exited before configuration"))?;
+        *instance.tap_provisioning.lock().await = TapProvisioning::Repair;
+
+        for index in 0..instance.state.networks.len() {
+            let network = &instance.state.networks[index].config;
+            let target = instance.tap_target(network.network_id);
+            let link_index = crate::network::attachment::verify_owned_tap(network, &target)
+                .await
+                .map_err(failure)?
+                .ok_or_else(|| failure("reserved microVM TAP is missing"))?;
+            instance.state.networks[index].link_index = link_index;
+        }
+
         self.save(instance, Stage::Booting)?;
         let configuration = instance
             .configuration
@@ -184,13 +225,26 @@ impl FirecrackerRuntimeBackend {
                     "uds_path": "/vsock",
                 }),
             ),
-            (
-                "/actions",
-                serde_json::json!({ "action_type": "InstanceStart" }),
-            ),
         ] {
             api.put(path, &value).await?;
         }
+
+        for (index, network) in networks.iter().enumerate() {
+            let nic = format!("net{index}");
+            let path = format!("/network-interfaces/{nic}");
+            let settings = serde_json::json!({
+                "iface_id": nic,
+                "host_dev_name": network.host_interface,
+                "guest_mac": network.mac,
+            });
+            api.put(&path, &settings).await?;
+        }
+
+        api.put(
+            "/actions",
+            &serde_json::json!({ "action_type": "InstanceStart" }),
+        )
+        .await?;
 
         let endpoint = self.endpoint(instance);
         let ready = tokio::time::timeout(endpoint.timeout, async {
@@ -239,6 +293,8 @@ impl FirecrackerRuntimeBackend {
         self.owned_process(instance)
             .map_err(failure)?
             .ok_or_else(|| failure("VMM exited before application start"))?;
+        self.check_launch_networks(instance).await?;
+
         let observed = self.guest_status(instance, Operation::Inspect).await?;
 
         if observed.phase != Phase::Configured {
@@ -273,8 +329,56 @@ impl FirecrackerRuntimeBackend {
             instance.state.stage,
             Stage::Configured | Stage::Starting | Stage::Running
         ) {
+            if let Err(error) = self.check_launch_networks(instance).await {
+                return self
+                    .stop_for_network_change(instance, &error.to_string())
+                    .await;
+            }
+
             let status = self.guest_status(instance, Operation::Inspect).await?;
             self.observe(instance, status)?;
+        }
+
+        Ok(())
+    }
+
+    /// Stops a guest whose network reservation is no longer usable. Reconcile
+    /// can replace it even if the application confirms exit during shutdown.
+    async fn stop_for_network_change(
+        &self,
+        instance: &mut Instance,
+        reason: &str,
+    ) -> RuntimeResult<()> {
+        self.stop(instance, Some(Duration::ZERO)).await?;
+        instance.state.exit_code = None;
+        instance.state.error = reason.into();
+
+        self.save(instance, Stage::Stopped)
+    }
+
+    /// Requires the original TAPs and admitted egress policy before application
+    /// start or adoption. Firecracker retains the old descriptors after link deletion.
+    async fn check_launch_networks(&self, instance: &Instance) -> RuntimeResult<()> {
+        let networks = &instance.state.networks;
+        let configured = self.egress_for(networks.iter().map(|network| network.config.network_id));
+
+        if configured != instance.state.egress.as_ref() {
+            return Err(failure(
+                "microVM egress policy changed, a new launch is required",
+            ));
+        }
+
+        for network in networks {
+            let target = instance.tap_target(network.config.network_id);
+            let link = crate::network::attachment::verify_owned_tap(&network.config, &target)
+                .await
+                .map_err(failure)?;
+
+            if link != Some(network.link_index) {
+                return Err(failure(
+                    "microVM lost its original TAP, a new launch is required",
+                ));
+            }
         }
 
         Ok(())
@@ -354,10 +458,21 @@ impl FirecrackerRuntimeBackend {
             return Err(failure("running microVM cannot be removed without force"));
         }
 
+        // Wait for host provisioning before revoking stale targets so a delayed
+        // caller cannot recreate a TAP after the jail's UID has been released.
+        *instance.tap_provisioning.lock().await = TapProvisioning::Closed;
+
         if alive || !matches!(instance.state.stage, Stage::Stopped | Stage::Removing) {
             self.stop(instance, Some(Duration::ZERO)).await?;
         }
         self.save(instance, Stage::Removing)?;
+        for network in &instance.state.networks {
+            let target = instance.tap_target(network.config.network_id);
+            crate::network::attachment::remove_owned_tap(network.config.attachment_id, &target)
+                .await
+                .map_err(failure)?;
+        }
+
         let paths = instance.paths.clone();
         tokio::task::spawn_blocking(move || host::cleanup(&paths))
             .await
@@ -496,6 +611,7 @@ impl FirecrackerRuntimeBackend {
                 image: None,
                 boot: None,
                 configuration: None,
+                tap_provisioning: Arc::new(Mutex::new(TapProvisioning::Repair)),
                 removed: false,
                 _storage: storage,
             };

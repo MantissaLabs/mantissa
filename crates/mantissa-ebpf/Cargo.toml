@@ -60,3 +60,9 @@ name = "nodeport_tc_egress"
 path = "src/bin/nodeport_tc_egress.rs"
 test = false
 bench = false
+
+[[bin]]
+name = "tap_guard"
+path = "src/bin/tap_guard.rs"
+test = false
+bench = false

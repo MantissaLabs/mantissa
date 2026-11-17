@@ -243,6 +243,7 @@ pub struct RuntimeNetworkConfig {
     pub prefix: u8,
     pub mac: String,
     pub mtu: u32,
+    pub resolver: IpAddr,
 }
 
 /// Runtime-neutral host port binding passed to OCI-like backends.
@@ -325,7 +326,37 @@ pub struct RuntimeStateInfo {
 pub enum RuntimeAttachmentTarget {
     NetworkNamespacePid(i32),
     NetworkNamespacePath(String),
-    TapDevice(String),
+    TapDevice(RuntimeTapTarget),
+}
+
+/// Identifies the only host user and runtime launch allowed to use a TAP.
+#[derive(Clone, Debug)]
+pub struct RuntimeTapTarget {
+    pub launch_id: uuid::Uuid,
+    pub uid: u32,
+    pub egress: Option<crate::config::MicrovmEgressConfig>,
+    pub(crate) provisioning: std::sync::Arc<tokio::sync::Mutex<TapProvisioning>>,
+}
+
+impl PartialEq for RuntimeTapTarget {
+    /// Compares the launch and its shared permission without taking the provisioning lock.
+    fn eq(&self, other: &Self) -> bool {
+        self.launch_id == other.launch_id
+            && self.uid == other.uid
+            && self.egress == other.egress
+            && std::sync::Arc::ptr_eq(&self.provisioning, &other.provisioning)
+    }
+}
+
+impl Eq for RuntimeTapTarget {}
+
+/// Serializes link provisioning with boot and cleanup because callers hold
+/// targets after the backend returns. A live guest retains its TAP descriptor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TapProvisioning {
+    Create,
+    Repair,
+    Closed,
 }
 
 /// One runtime network endpoint surfaced by inspect responses.

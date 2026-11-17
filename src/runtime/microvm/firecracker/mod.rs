@@ -11,7 +11,7 @@ use parking_lot::RwLock;
 use tokio::sync::{Mutex, Semaphore};
 use uuid::Uuid;
 
-use crate::config::MicrovmRuntimeConfig;
+use crate::config::{MicrovmEgressConfig, MicrovmRuntimeConfig};
 use crate::images::{ImageService, PreparedBoot};
 use crate::runtime::records::{PreparedImage, RuntimeImage, RuntimeInstanceRecord};
 use crate::runtime::registry_auth::RegistryAuth;
@@ -35,6 +35,8 @@ use guest::{Endpoint, Guests, Operation, Reply};
 use host::{Paths, Tools};
 use process::OwnedProcess;
 use state::{Stage, State};
+
+const NETWORK_ATTACHMENTS: &str = "network-attachments";
 
 /// Jailer resources and durable ownership are shared across all runtime callers.
 /// Dropping a handle closes host connections without terminating surviving VMs.
@@ -75,11 +77,38 @@ struct Instance {
     image: Option<Arc<PreparedImage>>,
     boot: Option<Arc<PreparedBoot>>,
     configuration: Option<Configuration>,
+    tap_provisioning: Arc<Mutex<TapProvisioning>>,
     removed: bool,
     _storage: RuntimeStorageReservation,
 }
 
+impl Instance {
+    /// Grants the TAP only to this jail and permits creation before guest boot.
+    fn tap_target(&self, network_id: Uuid) -> RuntimeTapTarget {
+        RuntimeTapTarget {
+            launch_id: self.record.launch_id,
+            uid: self.state.uid,
+            provisioning: Arc::clone(&self.tap_provisioning),
+            egress: self
+                .state
+                .egress
+                .as_ref()
+                .filter(|egress| egress.network_id == network_id)
+                .cloned(),
+        }
+    }
+}
+
 impl FirecrackerRuntimeBackend {
+    /// Uses the node's egress policy only when the workload declared its selected overlay.
+    fn egress_for(&self, mut networks: impl Iterator<Item = Uuid>) -> Option<&MicrovmEgressConfig> {
+        self.inner
+            .config
+            .egress
+            .as_ref()
+            .filter(|policy| networks.any(|network| network == policy.network_id))
+    }
+
     /// Restores identities and byte charges before this backend can advertise admission.
     pub async fn register(
         config: MicrovmRuntimeConfig,
@@ -367,14 +396,29 @@ impl RuntimeBackend for FirecrackerRuntimeBackend {
         self.mutate(runtime_id, lifecycle::Mutation::Prepare).await
     }
 
-    /// TAP attachment is introduced by the network integration step, so none is exposed yet.
+    /// Lets the network layer provision only TAPs reserved for this launch.
     async fn network_attachment_target(
         &self,
         runtime_id: &str,
-        _network_id: Uuid,
+        network_id: Uuid,
     ) -> RuntimeResult<Option<RuntimeAttachmentTarget>> {
-        self.instance(runtime_id)?;
-        Ok(None)
+        let instance = self.instance(runtime_id)?;
+        let instance = instance.lock().await;
+
+        if !matches!(
+            instance.state.stage,
+            Stage::Prepared | Stage::Configured | Stage::Starting | Stage::Running
+        ) {
+            return Ok(None);
+        }
+
+        let reserved = instance
+            .state
+            .networks
+            .iter()
+            .any(|network| network.config.network_id == network_id);
+
+        Ok(reserved.then(|| RuntimeAttachmentTarget::TapDevice(instance.tap_target(network_id))))
     }
 
     /// Boots and configures the guest even for workloads without network attachments.
@@ -383,14 +427,11 @@ impl RuntimeBackend for FirecrackerRuntimeBackend {
         runtime_id: &str,
         networks: &[RuntimeNetworkConfig],
     ) -> RuntimeResult<()> {
-        if !networks.is_empty() {
-            return Err(failure(
-                "Firecracker network attachments are not implemented",
-            ));
-        }
-
-        self.mutate(runtime_id, lifecycle::Mutation::Configure)
-            .await
+        self.mutate(
+            runtime_id,
+            lifecycle::Mutation::Configure(networks.to_vec()),
+        )
+        .await
     }
 
     /// Starts only the application after the guest has accepted its complete configuration.
@@ -528,7 +569,7 @@ impl RuntimeBackend for FirecrackerRuntimeBackend {
         health
     }
 
-    /// Advertises only basic launches until networking, volumes, and process streams are integrated.
+    /// Advertises TAP support only when the node has the device and guard needed to provision it.
     fn advertised_support(&self) -> RuntimeSupportProfile {
         if !self.inner.ready.load(Ordering::Acquire) {
             return RuntimeSupportProfile::from_contracts([]);
@@ -536,7 +577,8 @@ impl RuntimeBackend for FirecrackerRuntimeBackend {
 
         RuntimeSupportProfile::from_firecracker_contracts(
             self.inner.config.overhead,
-            [] as [&str; 0],
+            std::iter::once(NETWORK_ATTACHMENTS)
+                .filter(|_| crate::network::attachment::tap_available()),
             false,
         )
     }

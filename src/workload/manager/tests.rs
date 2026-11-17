@@ -787,9 +787,10 @@ impl AttachmentProvisionerApi for FakeAttachmentProvisioner {
         Ok(guard.contains(&attachment_id))
     }
 
+    /// Tracks the kernel link by the same attachment ID used during rollback.
     async fn ensure_attachment(&self, request: &AttachmentProvisioningRequest<'_>) -> Result<()> {
         let mut guard = self.attachments.lock().await;
-        guard.insert(request.attachment_id);
+        guard.insert(request.network.attachment_id);
         Ok(())
     }
 
@@ -843,9 +844,10 @@ impl AttachmentProvisionerApi for FlakyAttachmentProvisioner {
         Ok(guard.contains(&attachment_id))
     }
 
+    /// Records a recreated link so repair can observe it on the next pass.
     async fn ensure_attachment(&self, request: &AttachmentProvisioningRequest<'_>) -> Result<()> {
         let mut guard = self.attachments.lock().await;
-        guard.insert(request.attachment_id);
+        guard.insert(request.network.attachment_id);
         Ok(())
     }
 
@@ -916,6 +918,7 @@ impl AttachmentProvisionerApi for RetryingAttachmentProvisioner {
         Ok(guard.contains(&attachment_id))
     }
 
+    /// Records the link after the injected failure count has been exhausted.
     async fn ensure_attachment(&self, request: &AttachmentProvisioningRequest<'_>) -> Result<()> {
         self.ensure_calls
             .lock()
@@ -932,7 +935,7 @@ impl AttachmentProvisionerApi for RetryingAttachmentProvisioner {
         drop(remaining);
 
         let mut guard = self.attachments.lock().await;
-        guard.insert(request.attachment_id);
+        guard.insert(request.network.attachment_id);
         Ok(())
     }
 
@@ -1013,6 +1016,7 @@ impl AttachmentProvisionerApi for BlockingAttachmentProvisioner {
         Ok(guard.contains(&attachment_id))
     }
 
+    /// Holds provisioning at the test barrier to expose launch ordering.
     async fn ensure_attachment(&self, request: &AttachmentProvisioningRequest<'_>) -> Result<()> {
         if self.entered_count.fetch_add(1, Ordering::SeqCst) == 0 {
             self.entered.notify_waiters();
@@ -1022,7 +1026,7 @@ impl AttachmentProvisionerApi for BlockingAttachmentProvisioner {
         }
 
         let mut guard = self.attachments.lock().await;
-        guard.insert(request.attachment_id);
+        guard.insert(request.network.attachment_id);
         Ok(())
     }
 
@@ -13273,7 +13277,14 @@ async fn setup_staged_network_launch() -> (
             .unwrap();
         backend.network_targets.lock().await.insert(
             network.id,
-            RuntimeAttachmentTarget::TapDevice(format!("tap-{name}")),
+            RuntimeAttachmentTarget::TapDevice(crate::runtime::types::RuntimeTapTarget {
+                launch_id: network.id,
+                uid: 3000,
+                egress: None,
+                provisioning: Arc::new(tokio::sync::Mutex::new(
+                    crate::runtime::types::TapProvisioning::Create,
+                )),
+            }),
         );
         networks.push(network.id);
     }
@@ -13356,12 +13367,18 @@ async fn runtime_network_configuration_precedes_payload_and_readiness() {
         }
 
         let targets = provisioner.ensure_calls.lock().await.clone();
+        let expected = backend.network_targets.lock().await;
 
         assert_eq!(targets.len(), 2);
-        assert!(targets.contains(&RuntimeAttachmentTarget::TapDevice("tap-first".to_string())));
-        assert!(targets.contains(&RuntimeAttachmentTarget::TapDevice(
-            "tap-second".to_string()
-        )));
+
+        for network in &create.networks {
+            let target = &expected[&network.network_id];
+            assert!(
+                targets.contains(target),
+                "missing target for network {}",
+                network.network_id
+            );
+        }
 
         barrier.wait().await;
     };
