@@ -1,0 +1,323 @@
+use std::fs::File;
+
+use anyhow::{Context, Result, ensure};
+use mantissa_guest::model::{ApplicationDisk, Configuration, Limits};
+
+use super::*;
+
+impl FirecrackerRuntimeBackend {
+    /// Validates launch ownership and saves it before allocating any jail resources.
+    pub(super) async fn create(&self, request: RuntimeCreateRequest) -> Result<String> {
+        let tools = self.tools()?;
+        ensure!(
+            self.inner.ready.load(Ordering::Acquire),
+            "Firecracker image delivery or KVM is unavailable"
+        );
+        validate_request(&request)?;
+        let launch = request
+            .launch
+            .as_ref()
+            .context("microVM launch identity is missing")?;
+        let resources = request
+            .reservation
+            .context("microVM resource reservation is missing")?;
+        ensure!(
+            resources
+                == self.inner.config.overhead.reserve(
+                    resources.application_cpu_millis,
+                    resources.application_memory_bytes,
+                    true,
+                )?,
+            "microVM reservation does not match the admitted runtime allowance"
+        );
+        ensure!(
+            resources.application_memory_bytes > 0,
+            "microVM application memory must be bounded"
+        );
+        ensure!(
+            request.resource_limits
+                == ResourceLimits::from_requests(
+                    resources.application_cpu_millis,
+                    resources.application_memory_bytes,
+                ),
+            "application limits differ from the admitted resource reservation"
+        );
+
+        let RuntimeImage::Prepared(image) = &request.image else {
+            anyhow::bail!("microVM requires a prepared application disk");
+        };
+        let base = self.inner.images.application_base(image).await?;
+        let owner = crate::images::ImageOwner {
+            workload_id: launch.workload_id,
+            task_epoch: launch.task_epoch,
+            launch_attempt: launch.attempt,
+        };
+
+        let requested_boot = request
+            .boot
+            .as_ref()
+            .context("verified microVM boot files are missing")?;
+        let boot = self
+            .inner
+            .images
+            .prepare_boot(
+                &requested_boot.index_digest,
+                &requested_boot.manifest_digest,
+            )
+            .await?;
+        ensure!(
+            boot.configuration.programs.architecture == base.architecture
+                && base.architecture == std::env::consts::ARCH,
+            "application and boot files do not match the host architecture"
+        );
+        let mut configuration = guest_configuration(&base, &request, resources)?;
+        configuration.validate()?;
+
+        let _creation = self.inner.creation.lock().await;
+        if let Some(existing) = self.inner.catalog.read().names.get(&request.name).copied() {
+            ensure!(
+                existing == owner,
+                "microVM name belongs to another workload attempt that still needs cleanup"
+            );
+            return Err(RuntimeError::backend(Some(409), "microVM name already exists").into());
+        }
+        ensure!(
+            !self.inner.catalog.read().owners.contains(&owner),
+            "microVM workload attempt already owns an instance"
+        );
+        {
+            let catalog = self.inner.catalog.read();
+            ensure!(
+                launch
+                    .slot_ids
+                    .iter()
+                    .all(|slot| !catalog.slots.contains_key(slot)),
+                "scheduler slots are still owned by another microVM instance"
+            );
+        }
+        let uid = self
+            .inner
+            .catalog
+            .read()
+            .free_uids
+            .first()
+            .copied()
+            .context("microVM host identity range is exhausted")?;
+        let cid = self
+            .inner
+            .catalog
+            .read()
+            .free_cids
+            .first()
+            .copied()
+            .context("microVM vsock address range is exhausted")?;
+        ensure!(
+            nix::unistd::User::from_uid(nix::unistd::Uid::from_raw(uid))?.is_none()
+                && nix::unistd::Group::from_gid(nix::unistd::Gid::from_raw(uid))?.is_none(),
+            "microVM host identity is assigned to a host account"
+        );
+
+        let handle = Uuid::new_v4();
+        let paths = Paths::new(&self.inner.config, self.inner.node_id, handle, 1)?;
+
+        // The jailer copies its executable for each VM. Shared boot files and the private
+        // application disk retain their own image-service reservations.
+        let bytes = tools
+            .bytes
+            .checked_add(64 * 1024)
+            .context("jail storage charge overflow")?;
+        let storage = self
+            .inner
+            .images
+            .reserve_runtime_storage(bytes, false)
+            .await?;
+        let created = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs() as i64;
+        let image = Arc::new(self.inner.images.private_application(owner, &base).await?);
+        let lease_id = image
+            .lease_id
+            .context("private application lease is missing")?;
+        let serial =
+            File::open(&image.disk_path).and_then(|file| mantissa_guest::drive_serial(&file));
+
+        match serial {
+            Ok(serial) => configuration.application.serial = serial,
+            Err(error) => {
+                self.inner.images.release_application(lease_id).await?;
+                return Err(error).context("read private application disk identity");
+            }
+        }
+
+        let state = State {
+            stage: Stage::Created,
+            name: request.name.clone(),
+            labels: request.labels.unwrap_or_default(),
+            uid,
+            cid,
+            application_lease: lease_id,
+            boot_index: boot.index_digest.clone(),
+            boot_manifest: boot.manifest_digest.clone(),
+            executable_digest: tools.digest.clone(),
+            created,
+            guest_pid: 0,
+            exit_code: None,
+            error: String::new(),
+            attempt: launch.attempt,
+            guest_build: boot.configuration.programs.build.clone(),
+            image_digest: image.manifest_digest.clone(),
+            host_boot_id: self.inner.host_boot_id,
+        };
+        let record = RuntimeInstanceRecord {
+            workload_id: launch.workload_id,
+            task_epoch: launch.task_epoch,
+            launch_id: handle,
+            runtime: RuntimeInstanceRef::new("firecracker", handle.to_string()),
+            boot_generation: 1,
+            process: None,
+            owned_paths: paths.owned_paths(),
+            attachments: Vec::new(),
+            slot_ids: launch.slot_ids.clone(),
+            gpu_device_ids: Vec::new(),
+            resources,
+            reserved_storage_bytes: bytes,
+            backend_state: state.encode(),
+        };
+        let saved = self.inner.store.put(&record);
+        let instance = Instance {
+            record,
+            state,
+            paths,
+            image: Some(image),
+            boot: Some(boot),
+            configuration: Some(configuration),
+            removed: false,
+            _storage: storage,
+        };
+        let mut catalog = self.inner.catalog.write();
+        catalog.free_uids.remove(&uid);
+        catalog.free_cids.remove(&cid);
+        catalog.owners.insert(owner);
+
+        for slot in &launch.slot_ids {
+            catalog.slots.insert(*slot, launch.workload_id);
+        }
+
+        catalog.names.insert(request.name, owner);
+        catalog
+            .instances
+            .insert(handle.to_string(), Arc::new(Mutex::new(instance)));
+
+        // Even an uncertain database write retains its disk and identity in inventory.
+        // Cleanup can retry without leaving a private copy owned by no controller.
+        saved?;
+
+        Ok(handle.to_string())
+    }
+}
+
+/// Rejects unsupported features before creating a record, cgroup, or VM process.
+fn validate_request(request: &RuntimeCreateRequest) -> Result<()> {
+    ensure!(
+        request.execution_platform == ExecutionPlatform::MicroVm
+            && request.isolation_mode == IsolationMode::Standard
+            && request
+                .isolation_profile
+                .as_deref()
+                .is_none_or(|profile| profile == "firecracker"),
+        "unsupported Firecracker execution contract"
+    );
+    ensure!(
+        request.required_features.is_empty()
+            && request.sandbox_policy.is_none()
+            && !request.tty
+            && !request.open_stdin
+            && request.ports.is_empty()
+            && request.attachments.is_empty()
+            && request.networks.is_empty()
+            && request.dns_servers.as_ref().is_none_or(Vec::is_empty)
+            && request.gpu_device_ids.as_ref().is_none_or(Vec::is_empty),
+        "Firecracker launch requests an unimplemented feature"
+    );
+    ensure!(
+        !request.name.is_empty() && request.name.len() <= 255 && !request.name.contains('\0'),
+        "invalid microVM name"
+    );
+    let labels = request.labels.as_ref();
+    ensure!(
+        labels.is_none_or(|labels| labels.len() <= 64
+            && labels.iter().all(|(key, value)| {
+                key.len() <= 255
+                    && value.len() <= 512
+                    && !key.contains('\0')
+                    && !value.contains('\0')
+            })),
+        "microVM ownership labels exceed their limits"
+    );
+    let launch = request
+        .launch
+        .as_ref()
+        .context("microVM launch identity is missing")?;
+    ensure!(
+        !launch.workload_id.is_nil() && !launch.slot_ids.is_empty(),
+        "invalid microVM workload ownership"
+    );
+    let distinct = launch
+        .slot_ids
+        .iter()
+        .copied()
+        .collect::<std::collections::HashSet<_>>();
+    ensure!(
+        distinct.len() == launch.slot_ids.len(),
+        "microVM scheduler slots contain duplicate identities"
+    );
+
+    Ok(())
+}
+
+/// Combines verified image defaults with this launch's overrides without saving plaintext to disk.
+fn guest_configuration(
+    image: &PreparedImage,
+    request: &RuntimeCreateRequest,
+    resources: crate::runtime::resources::RuntimeReservation,
+) -> Result<Configuration> {
+    let process = &image.process;
+    let command = process.arguments(request.command.as_deref().unwrap_or_default())?;
+    let environment = process
+        .environment(request.env_vars.as_deref().unwrap_or_default())?
+        .into_iter()
+        .map(|value| {
+            let (name, value) = value
+                .split_once('=')
+                .context("invalid application environment")?;
+            Ok((name.to_owned(), value.to_owned()))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let file = File::open(&image.disk_path)?;
+
+    Ok(Configuration {
+        command,
+        environment,
+        directory: process.working_directory.clone(),
+        uid: process.uid,
+        gid: process.gid,
+        groups: process.supplementary_gids.clone(),
+        stop_signal: process.stop_signal,
+        application: ApplicationDisk {
+            drive_id: mantissa_guest::model::APPLICATION_DRIVE_ID.into(),
+            serial: mantissa_guest::drive_serial(&file)?,
+            filesystem_uuid: image.filesystem_uuid.clone(),
+        },
+        limits: Limits {
+            cpu_millis: resources.application_cpu_millis,
+            memory_bytes: resources.application_memory_bytes,
+            processes: 128,
+        },
+        networks: Vec::new(),
+        dns_servers: Vec::new(),
+        mounts: Vec::new(),
+        routes: Vec::new(),
+        secrets: Vec::new(),
+        sandbox: None,
+    })
+}

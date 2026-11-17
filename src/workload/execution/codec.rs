@@ -89,6 +89,9 @@ pub(crate) fn write_metadata(
             let mut target = platforms.reborrow().get(index as u32);
             target.set_architecture(&platform.architecture);
             target.set_manifest_digest(&platform.manifest_digest);
+            target.set_boot_manifest_digest(
+                platform.boot_manifest_digest.as_deref().unwrap_or_default(),
+            );
         }
 
         if let Some(policy) = &resolved.sandbox_policy {
@@ -124,6 +127,10 @@ pub(crate) fn read_metadata(
                     Ok(super::ImagePlatformManifest {
                         architecture: platform.get_architecture()?.to_str()?.into(),
                         manifest_digest: platform.get_manifest_digest()?.to_str()?.into(),
+                        boot_manifest_digest: {
+                            let digest = platform.get_boot_manifest_digest()?.to_str()?;
+                            (!digest.is_empty()).then(|| digest.to_owned())
+                        },
                     })
                 })
                 .collect::<capnp::Result<_>>()?,

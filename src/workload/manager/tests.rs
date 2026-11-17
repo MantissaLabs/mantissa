@@ -1079,6 +1079,59 @@ async fn setup_manager() -> (
     setup_manager_with_forwarding(None, None).await
 }
 
+/// Deleted task rows cannot release slots still owned by a VM awaiting cleanup.
+#[tokio::test]
+async fn runtime_ownership_survives_workload_slot_reconciliation() {
+    use crate::runtime::testing::InMemoryRuntimeBackend;
+
+    let (mut manager, scheduler, _runtime, _networks) = setup_manager().await;
+    let backend = Arc::new(InMemoryRuntimeBackend::default());
+    let runtimes = RuntimeSet::singleton("in-memory", backend.clone());
+    manager.runtime.runtime_set = runtimes.clone();
+    scheduler.set_runtime_set(runtimes);
+    scheduler
+        .init_slots([SlotSpec::new(1, SlotCapacity::new(1000, 64 << 20, 0))])
+        .await
+        .expect("initialize scheduler");
+    let task = Uuid::new_v4();
+    let reserved = scheduler
+        .reserve_slots(
+            0,
+            vec![SlotReservationRequest {
+                slot_id: 1,
+                owner: manager.local_node_id,
+                task_id: Some(task),
+                group_id: None,
+            }],
+        )
+        .await
+        .expect("reserve orphaned VM capacity");
+    backend.set_owned_slots(std::collections::BTreeMap::from([(1, task)]));
+
+    manager.cleanup_orphaned_slots().await;
+    manager
+        .reconcile_local_slot_reservations()
+        .await
+        .expect("retain VM capacity without its task row");
+    let retained = scheduler
+        .snapshot()
+        .await
+        .expect("read retained reservations")
+        .expect("scheduler snapshot");
+
+    assert_eq!(retained, reserved, "workload repair freed a VM's capacity");
+
+    backend.set_owned_slots(Default::default());
+    manager.cleanup_orphaned_slots().await;
+    let released = scheduler
+        .snapshot()
+        .await
+        .expect("read released reservations")
+        .expect("scheduler snapshot");
+
+    assert!(matches!(released.slots[0].state, SlotState::Free));
+}
+
 /// Persists one admission group record for tests that exercise crash recovery gates.
 async fn persist_test_admission_group(
     manager: &WorkloadManager,
@@ -1352,6 +1405,10 @@ async fn local_agent_launch_builds_runtime_sandbox_policy() {
     manager
         .launch_task_instance(&super::launch::InstanceLaunchRequest {
             selected_runtime: None,
+            boot: None,
+            task_epoch: 1,
+            launch_attempt: 1,
+            slot_ids: &[],
             sandbox_policy: None,
             execution_assignment: None,
             task_id,

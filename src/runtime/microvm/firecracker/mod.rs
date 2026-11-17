@@ -1,0 +1,548 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use anyhow::{Result, ensure};
+use async_trait::async_trait;
+use mantissa_guest::model::{Configuration, Identity, Phase, Status};
+use parking_lot::RwLock;
+use tokio::sync::{Mutex, Semaphore};
+use uuid::Uuid;
+
+use crate::config::MicrovmRuntimeConfig;
+use crate::images::{ImageService, PreparedBoot};
+use crate::runtime::records::{PreparedImage, RuntimeImage, RuntimeInstanceRecord};
+use crate::runtime::registry_auth::RegistryAuth;
+use crate::runtime::resources::RuntimeStorageReservation;
+use crate::runtime::types::*;
+use crate::store::local::runtime::RuntimeInstanceStore;
+use crate::workload::model::{ExecutionPlatform, IsolationMode};
+
+mod api;
+mod configuration;
+mod guest;
+mod host;
+mod lifecycle;
+mod process;
+mod state;
+
+#[cfg(all(test, feature = "firecracker-tests"))]
+mod tests;
+
+use guest::{Endpoint, Guests, Operation, Reply};
+use host::{Paths, Tools};
+use process::OwnedProcess;
+use state::{Stage, State};
+
+/// Jailer resources and durable ownership are shared across all runtime callers.
+/// Dropping a handle closes host connections without terminating surviving VMs.
+#[derive(Clone)]
+pub struct FirecrackerRuntimeBackend {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    config: MicrovmRuntimeConfig,
+    node_id: Uuid,
+    host_boot_id: Uuid,
+    tools: RwLock<Result<Arc<Tools>, String>>,
+    images: Arc<ImageService>,
+    store: RuntimeInstanceStore,
+    catalog: RwLock<Catalog>,
+    creation: Mutex<()>,
+    operations: Arc<Semaphore>,
+    guests: Guests,
+    ready: AtomicBool,
+    _lock: File,
+}
+
+#[derive(Default)]
+struct Catalog {
+    instances: BTreeMap<String, Arc<Mutex<Instance>>>,
+    names: BTreeMap<String, crate::images::ImageOwner>,
+    free_uids: BTreeSet<u32>,
+    free_cids: BTreeSet<u32>,
+    owners: BTreeSet<crate::images::ImageOwner>,
+    slots: BTreeMap<u64, Uuid>,
+}
+
+struct Instance {
+    record: RuntimeInstanceRecord,
+    state: State,
+    paths: Paths,
+    image: Option<Arc<PreparedImage>>,
+    boot: Option<Arc<PreparedBoot>>,
+    configuration: Option<Configuration>,
+    removed: bool,
+    _storage: RuntimeStorageReservation,
+}
+
+impl FirecrackerRuntimeBackend {
+    /// Restores identities and byte charges before this backend can advertise admission.
+    pub async fn register(
+        config: MicrovmRuntimeConfig,
+        node_id: Uuid,
+        store: RuntimeInstanceStore,
+        images: Arc<ImageService>,
+    ) -> Result<Self> {
+        ensure!(
+            !node_id.is_nil(),
+            "Firecracker requires a local node identity"
+        );
+        ensure!(
+            config.uid_start > 0
+                && (1..=65_536).contains(&config.max_instances)
+                && config
+                    .uid_start
+                    .checked_add(config.max_instances)
+                    .is_some_and(|end| end < u32::MAX)
+                && config.max_parallel_starts > 0
+                && config.max_parallel_starts <= config.max_instances as usize
+                && (1..=300).contains(&config.startup_timeout_secs)
+                && (1..=300).contains(&config.stop_timeout_secs),
+            "invalid Firecracker identity range or lifecycle concurrency"
+        );
+        let configuration = crate::config::RuntimeRegistryConfig {
+            microvm: config.clone(),
+            ..Default::default()
+        };
+        configuration.validate()?;
+        let checked = config.clone();
+        let (tools, lock) = tokio::task::spawn_blocking(move || {
+            let lock = host::initialize(&checked, node_id)?;
+            let tools = Tools::check(&checked)
+                .map(Arc::new)
+                .map_err(|error| format!("{error:#}"));
+
+            Ok::<_, anyhow::Error>((tools, lock))
+        })
+        .await??;
+        let host_boot_id = procfs::sys::kernel::random::boot_id()?.parse()?;
+        let image_health = images.restore_runtime_images().await;
+        let ready = image_health.is_ok() && tools.is_ok();
+
+        if let Err(error) = &tools {
+            tracing::warn!(target: "task", "Firecracker launch tools are unavailable, retaining VM recovery: {error}");
+        }
+
+        if let Err(error) = image_health {
+            tracing::warn!(target: "task", "Firecracker image delivery is unavailable, retaining VM cleanup: {error}");
+        }
+
+        let free_uids = (config.uid_start..config.uid_start + config.max_instances).collect();
+        let free_cids = (3..3 + config.max_instances).collect();
+        let backend = Self {
+            inner: Arc::new(Inner {
+                operations: Arc::new(Semaphore::new(config.max_parallel_starts)),
+                config,
+                node_id,
+                host_boot_id,
+                tools: RwLock::new(tools),
+                images,
+                store,
+                catalog: RwLock::new(Catalog {
+                    free_uids,
+                    free_cids,
+                    ..Default::default()
+                }),
+                creation: Mutex::new(()),
+                guests: Guests::new().await.map_err(anyhow::Error::from)?,
+                ready: AtomicBool::new(ready),
+                _lock: lock,
+            }),
+        };
+
+        backend.restore().await?;
+
+        Ok(backend)
+    }
+
+    /// Requires verified tools for new launches while existing VMs use their saved process identity.
+    fn tools(&self) -> RuntimeResult<Arc<Tools>> {
+        self.inner.tools.read().as_ref().cloned().map_err(failure)
+    }
+
+    /// Finds only owned instances, including terminal records retained for cleanup.
+    fn instance(&self, handle: &str) -> RuntimeResult<Arc<Mutex<Instance>>> {
+        self.inner
+            .catalog
+            .read()
+            .instances
+            .get(handle)
+            .cloned()
+            .ok_or_else(|| RuntimeError::NotFound(handle.into()))
+    }
+
+    /// Persists the operation before its side effects and before reporting completion.
+    fn save(&self, instance: &mut Instance, stage: Stage) -> RuntimeResult<()> {
+        let previous = instance.state.stage;
+        instance.state.stage = stage;
+        instance.record.backend_state = instance.state.encode();
+
+        if let Err(error) = self.inner.store.put(&instance.record) {
+            instance.state.stage = previous;
+            return Err(failure(error));
+        }
+
+        Ok(())
+    }
+
+    /// Keeps launch mutations alive after caller cancellation, with bounded concurrency.
+    async fn mutate(&self, handle: &str, operation: lifecycle::Mutation) -> RuntimeResult<()> {
+        let permit = self
+            .inner
+            .operations
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| failure("Firecracker lifecycle queue is full"))?;
+        let instance = self.instance(handle)?;
+        let backend = self.clone();
+
+        tokio::spawn(async move {
+            let _permit = permit;
+            let mut instance = instance.lock().await;
+            backend.apply(&mut instance, operation).await
+        })
+        .await
+        .map_err(failure)?
+    }
+
+    /// Checks process ownership afresh before every VM control operation or signal.
+    fn owned_process(&self, instance: &Instance) -> Result<Option<OwnedProcess>> {
+        let process = if let Some(identity) = instance.record.process {
+            OwnedProcess::open(
+                identity,
+                self.inner.host_boot_id,
+                instance.state.uid,
+                &instance.paths.root,
+                &instance.paths.cgroup,
+            )?
+        } else {
+            None
+        };
+
+        if process.is_none() {
+            ensure!(
+                process::members(&instance.paths.cgroup)?.is_empty(),
+                "microVM cgroup is occupied without a verified owner"
+            );
+        }
+
+        Ok(process)
+    }
+
+    /// Addresses a boot using both the saved guest build and a unique launch identity.
+    fn endpoint(&self, instance: &Instance) -> Endpoint {
+        Endpoint {
+            socket: instance.paths.root.join("vsock"),
+            identity: Identity::for_build(
+                instance.state.guest_build.clone(),
+                instance.paths.id.clone(),
+            ),
+            timeout: Duration::from_secs(self.inner.config.startup_timeout_secs),
+        }
+    }
+
+    /// Converts the guest protocol reply without permitting a host PID to escape inspection.
+    async fn guest_status(
+        &self,
+        instance: &Instance,
+        operation: Operation,
+    ) -> RuntimeResult<Status> {
+        match self
+            .inner
+            .guests
+            .request(self.endpoint(instance), operation)
+            .await?
+        {
+            Reply::Status(status) => Ok(status),
+            _ => Err(failure("unexpected guest status reply")),
+        }
+    }
+
+    /// Retains actual application results while distinguishing a stopped process from a stopped VMM.
+    fn observe(&self, instance: &mut Instance, status: Status) -> RuntimeResult<()> {
+        let stage = match status.phase {
+            Phase::AwaitingConfiguration => {
+                return Err(failure("guest lost its accepted configuration"));
+            }
+            Phase::Configured => Stage::Configured,
+            Phase::Running | Phase::Stopping | Phase::Exited => Stage::Running,
+        };
+        let exit_code = if status.phase == Phase::Exited {
+            Some(status.exit_code)
+        } else {
+            instance.state.exit_code
+        };
+
+        if instance.state.stage == stage
+            && instance.state.guest_pid == status.pid
+            && instance.state.exit_code == exit_code
+            && instance.state.error.is_empty()
+        {
+            return Ok(());
+        }
+
+        instance.state.guest_pid = status.pid;
+        instance.state.exit_code = exit_code;
+        instance.state.error.clear();
+
+        self.save(instance, stage)
+    }
+
+    /// Builds runtime inventory from durable host ownership and the latest guest observation.
+    fn info(&self, instance: &Instance) -> RuntimeInfo {
+        let state = &instance.state;
+        let running = state.stage == Stage::Running && state.exit_code.is_none();
+        let status = if state.stage == Stage::Conflict {
+            "error"
+        } else if state.stage == Stage::Stopped || state.exit_code.is_some() {
+            "exited"
+        } else if running {
+            "running"
+        } else {
+            "created"
+        };
+
+        RuntimeInfo {
+            id: instance.record.runtime.handle.clone(),
+            name: state.name.clone(),
+            image: state.image_digest.clone(),
+            labels: state.labels.clone(),
+            status: status.into(),
+            state: RuntimeStateInfo {
+                raw_status: Some(status.into()),
+                running: (state.stage != Stage::Conflict).then_some(running),
+                pid: None,
+                exit_code: state.exit_code,
+                error: (!state.error.is_empty()).then(|| state.error.clone()),
+            },
+            created: state.created,
+            config: RuntimeConfigInfo { tty: Some(false) },
+            ..Default::default()
+        }
+    }
+}
+
+#[async_trait]
+impl RuntimeBackend for FirecrackerRuntimeBackend {
+    /// Includes incomplete cleanup so failed or deleted workloads cannot free capacity under a VMM.
+    fn owned_slots(&self) -> RuntimeResult<BTreeMap<u64, Uuid>> {
+        Ok(self.inner.catalog.read().slots.clone())
+    }
+
+    /// Looks up one durable reservation without locking a VM that may still be booting.
+    fn owns_slot(&self, slot_id: u64) -> RuntimeResult<bool> {
+        Ok(self.inner.catalog.read().slots.contains_key(&slot_id))
+    }
+
+    /// Records the private disk and launch identity before a jail or host process can exist.
+    async fn create_instance(&self, request: RuntimeCreateRequest) -> RuntimeResult<RuntimeHandle> {
+        let permit = self
+            .inner
+            .operations
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| failure("Firecracker lifecycle queue is full"))?;
+        let backend = self.clone();
+
+        tokio::spawn(async move {
+            let _permit = permit;
+            backend
+                .create(request)
+                .await
+                .map_err(|error| match error.downcast::<RuntimeError>() {
+                    Ok(error) => error,
+                    Err(error) => failure(error),
+                })
+        })
+        .await
+        .map_err(failure)?
+    }
+
+    /// Starts only the jailed VMM API, leaving the guest and application unstarted.
+    async fn prepare_instance(&self, runtime_id: &str) -> RuntimeResult<()> {
+        self.mutate(runtime_id, lifecycle::Mutation::Prepare).await
+    }
+
+    /// TAP attachment is introduced by the network integration step, so none is exposed yet.
+    async fn network_attachment_target(
+        &self,
+        runtime_id: &str,
+        _network_id: Uuid,
+    ) -> RuntimeResult<Option<RuntimeAttachmentTarget>> {
+        self.instance(runtime_id)?;
+        Ok(None)
+    }
+
+    /// Boots and configures the guest even for workloads without network attachments.
+    async fn configure_instance_networks(
+        &self,
+        runtime_id: &str,
+        networks: &[RuntimeNetworkConfig],
+    ) -> RuntimeResult<()> {
+        if !networks.is_empty() {
+            return Err(failure(
+                "Firecracker network attachments are not implemented",
+            ));
+        }
+
+        self.mutate(runtime_id, lifecycle::Mutation::Configure)
+            .await
+    }
+
+    /// Starts only the application after the guest has accepted its complete configuration.
+    async fn start_instance(&self, runtime_id: &str) -> RuntimeResult<()> {
+        self.mutate(runtime_id, lifecycle::Mutation::Start).await
+    }
+
+    /// Stops the application, then confirms VMM exit before attachments can be released.
+    async fn stop_instance(
+        &self,
+        runtime_id: &str,
+        timeout: Option<Duration>,
+    ) -> RuntimeResult<()> {
+        self.mutate(runtime_id, lifecycle::Mutation::Stop(timeout))
+            .await
+    }
+
+    /// Requires a new launch because plaintext configuration is not persisted for replay.
+    async fn restart_instance(
+        &self,
+        _runtime_id: &str,
+        _timeout: Option<Duration>,
+    ) -> RuntimeResult<()> {
+        Err(failure(
+            "Firecracker restart requires a new workload launch",
+        ))
+    }
+
+    /// Completes durable cleanup before returning the host identity or storage reservation.
+    async fn remove_instance(
+        &self,
+        runtime_id: &str,
+        force: bool,
+        _remove_volumes: bool,
+    ) -> RuntimeResult<()> {
+        if matches!(self.instance(runtime_id), Err(RuntimeError::NotFound(_))) {
+            return Ok(());
+        }
+
+        self.mutate(runtime_id, lifecycle::Mutation::Remove(force))
+            .await
+    }
+
+    /// Refreshes guests with bounded concurrency so one unavailable guest cannot hide
+    /// other instances or consume an unbounded number of control requests.
+    async fn list_instances(&self, _scope: RuntimeListScope) -> RuntimeResult<Vec<RuntimeInfo>> {
+        use futures::stream::{self, StreamExt};
+
+        let instances = self
+            .inner
+            .catalog
+            .read()
+            .instances
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        let result = stream::iter(instances)
+            .map(|instance| async move {
+                let mut instance = instance.lock().await;
+                let observation = self.refresh(&mut instance).await;
+                let mut info = self.info(&instance);
+
+                if let Err(error) = observation {
+                    info.status = "unknown".into();
+                    info.state.raw_status = Some("unknown".into());
+                    info.state.running = None;
+                    info.state.error = Some(error.to_string());
+                }
+
+                info
+            })
+            .buffer_unordered(16)
+            .collect()
+            .await;
+
+        Ok(result)
+    }
+
+    /// Refreshes guest state only after verifying the host process still belongs to this boot.
+    async fn inspect_instance(&self, runtime_id: &str) -> RuntimeResult<RuntimeInfo> {
+        let instance = self.instance(runtime_id)?;
+        let mut instance = instance.lock().await;
+        self.refresh(&mut instance).await?;
+
+        Ok(self.info(&instance))
+    }
+
+    /// Keeps registry authorization and preparation in the image service rather than the VMM.
+    async fn pull_image(
+        &self,
+        _image: &str,
+        _registry_auth: Option<&RegistryAuth>,
+    ) -> RuntimeResult<()> {
+        Err(failure(
+            "Firecracker requires an image-service prepared application disk",
+        ))
+    }
+
+    /// Rechecks KVM availability without scanning instances or changing their ownership.
+    async fn check_health(&self) -> RuntimeResult<()> {
+        let retry_tools = self.inner.tools.read().is_err();
+
+        if retry_tools {
+            let config = self.inner.config.clone();
+            let tools = tokio::task::spawn_blocking(move || {
+                Tools::check(&config)
+                    .map(Arc::new)
+                    .map_err(|error| format!("{error:#}"))
+            })
+            .await
+            .map_err(failure)?;
+            *self.inner.tools.write() = tools;
+        }
+
+        if let Err(error) = self.tools() {
+            self.inner.ready.store(false, Ordering::Release);
+            return Err(error);
+        }
+
+        if let Err(error) = self.inner.images.restore_runtime_images().await {
+            self.inner.ready.store(false, Ordering::Release);
+            return Err(failure(error));
+        }
+
+        let health = tokio::task::spawn_blocking(|| {
+            kvm_ioctls::Kvm::new()
+                .and_then(|kvm| kvm.create_vm())
+                .map(|_| ())
+                .map_err(failure)
+        })
+        .await
+        .map_err(failure)?;
+        self.inner.ready.store(health.is_ok(), Ordering::Release);
+
+        health
+    }
+
+    /// Advertises only basic launches until networking, volumes, and process streams are integrated.
+    fn advertised_support(&self) -> RuntimeSupportProfile {
+        if !self.inner.ready.load(Ordering::Acquire) {
+            return RuntimeSupportProfile::from_contracts([]);
+        }
+
+        RuntimeSupportProfile::from_firecracker_contracts(
+            self.inner.config.overhead,
+            [] as [&str; 0],
+            false,
+        )
+    }
+}
+
+/// Keeps host lifecycle failures separate from application exit codes and configuration contents.
+fn failure(error: impl std::fmt::Display) -> RuntimeError {
+    RuntimeError::OperationFailed(format!("Firecracker: {error:#}"))
+}

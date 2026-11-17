@@ -41,6 +41,7 @@ pub(super) struct ClusterComponents {
     pub network_sync: NetworkSyncNotifications,
     pub service_reconcile_trigger: ServiceReconcileTrigger,
     pub runtime_set: RuntimeSet,
+    pub images: Arc<crate::images::ImageService>,
 }
 
 /// Master-key publication and the notification shared with replication and reconciliation.
@@ -126,7 +127,8 @@ impl RuntimeBuilder<'_> {
         );
 
         let scheduler = self.build_scheduler(registry.clone()).await?;
-        let runtime_set = self.build_runtime_set().await?;
+        let images = self.build_image_service();
+        let runtime_set = self.build_runtime_set(images.clone()).await?;
         scheduler.set_runtime_set(runtime_set.clone());
         let mut runtime_support = runtime_set.advertised_support();
         runtime_support.generation =
@@ -189,6 +191,7 @@ impl RuntimeBuilder<'_> {
             },
             service_reconcile_trigger,
             runtime_set,
+            images,
         })
     }
 
@@ -233,7 +236,10 @@ impl RuntimeBuilder<'_> {
     }
 
     /// Resolves the injected or configured runtime so topology advertises its capabilities.
-    async fn build_runtime_set(&self) -> BootstrapResult<RuntimeSet> {
+    async fn build_runtime_set(
+        &self,
+        images: Arc<crate::images::ImageService>,
+    ) -> BootstrapResult<RuntimeSet> {
         if let Some(runtime_set) = &self.options.runtime_set {
             return Ok(runtime_set.clone());
         }
@@ -267,10 +273,21 @@ impl RuntimeBuilder<'_> {
         let retain_microvm = configuration.microvm.enabled
             || crate::store::local::runtime::runtime_backend_known(&self.ctx.db, "firecracker")?;
         if retain_microvm {
-            unavailable.push((
-                "firecracker",
-                "Firecracker backend is not installed in this binary".to_string(),
-            ));
+            #[cfg(target_os = "linux")]
+            match crate::runtime::microvm::firecracker::FirecrackerRuntimeBackend::register(
+                configuration.microvm.clone(),
+                self.ctx.self_id,
+                self.stores.runtime_instances.clone(),
+                images.clone(),
+            )
+            .await
+            {
+                Ok(backend) => registrations.push(("firecracker", Arc::new(backend))),
+                Err(error) => unavailable.push(("firecracker", error.to_string())),
+            }
+
+            #[cfg(not(target_os = "linux"))]
+            unavailable.push(("firecracker", "Firecracker requires Linux".into()));
         }
 
         let mut runtimes = RuntimeSet::new(registrations)?;
@@ -292,6 +309,26 @@ impl RuntimeBuilder<'_> {
         }
 
         Ok(runtimes)
+    }
+
+    /// Shares one image cache between backend recovery and later workload launches.
+    fn build_image_service(&self) -> Arc<crate::images::ImageService> {
+        if let Some(images) = &self.options.images {
+            return images.clone();
+        }
+
+        #[cfg(feature = "testkit")]
+        if use_in_memory_runtime_backend_from_env() {
+            return crate::images::ImageService::test_images();
+        }
+
+        let configuration = config::global_config();
+
+        Arc::new(crate::images::ImageService::new(
+            configuration.images,
+            configuration.runtimes.microvm,
+            Some(self.ctx.db.clone()),
+        ))
     }
 }
 

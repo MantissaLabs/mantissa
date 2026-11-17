@@ -22,6 +22,7 @@ pub struct ResolvedExecution {
 pub struct ImagePlatformManifest {
     pub architecture: String,
     pub manifest_digest: String,
+    pub boot_manifest_digest: Option<String>,
 }
 
 /// Platform manifests retained by one workload after its executing node is selected.
@@ -131,6 +132,17 @@ impl ResolvedExecution {
                 "unsupported resolved image architecture"
             );
             validate_digest(&platform.manifest_digest)?;
+
+            if microvm {
+                validate_digest(platform.boot_manifest_digest.as_deref().ok_or_else(|| {
+                    anyhow::anyhow!("resolved microVM platform requires a boot manifest")
+                })?)?;
+            } else {
+                anyhow::ensure!(
+                    platform.boot_manifest_digest.is_none(),
+                    "OCI platform cannot select a boot manifest"
+                );
+            }
         }
 
         if microvm {
@@ -181,6 +193,7 @@ pub(crate) fn test_execution_metadata()
         image_platforms: vec![ImagePlatformManifest {
             architecture: "aarch64".into(),
             manifest_digest: format!("sha256:{}", "cd".repeat(32)),
+            boot_manifest_digest: None,
         }],
     };
     let contract = RuntimeSupportProfile::default().contracts.remove(0);

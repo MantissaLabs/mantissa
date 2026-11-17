@@ -926,6 +926,7 @@ pub struct MicrovmRuntimeConfig {
     pub enabled: bool,
     pub boot_bundle: Option<String>,
     pub boot_signatures: crate::images::config::SignaturePolicy,
+    pub boot_credentials: Option<std::path::PathBuf>,
     pub firecracker: std::path::PathBuf,
     pub jailer: std::path::PathBuf,
     pub state_root: std::path::PathBuf,
@@ -934,6 +935,12 @@ pub struct MicrovmRuntimeConfig {
     pub storage_limit_bytes: u64,
     pub preparation_cpu_millis: u64,
     pub preparation_memory_bytes: u64,
+    pub overhead: crate::runtime::resources::RuntimeOverhead,
+    pub uid_start: u32,
+    pub max_instances: u32,
+    pub max_parallel_starts: usize,
+    pub startup_timeout_secs: u64,
+    pub stop_timeout_secs: u64,
 }
 
 impl Default for MicrovmRuntimeConfig {
@@ -946,6 +953,7 @@ impl Default for MicrovmRuntimeConfig {
                 required: true,
                 ..Default::default()
             },
+            boot_credentials: None,
             firecracker: "firecracker".into(),
             jailer: "jailer".into(),
             state_root: "/var/lib/mantissa/microvm".into(),
@@ -954,6 +962,12 @@ impl Default for MicrovmRuntimeConfig {
             storage_limit_bytes: 20 * 1024 * 1024 * 1024,
             preparation_cpu_millis: 100,
             preparation_memory_bytes: 128 * 1024 * 1024,
+            overhead: Default::default(),
+            uid_start: 3_000_000,
+            max_instances: 1024,
+            max_parallel_starts: 4,
+            startup_timeout_secs: 30,
+            stop_timeout_secs: 10,
         }
     }
 }
@@ -1030,6 +1044,29 @@ impl RuntimeRegistryConfig {
             !microvm.firecracker.as_os_str().is_empty() && !microvm.jailer.as_os_str().is_empty(),
             "microVM binary locations cannot be empty"
         );
+
+        anyhow::ensure!(
+            microvm.uid_start > 0
+                && (1..=65_536).contains(&microvm.max_instances)
+                && microvm
+                    .uid_start
+                    .checked_add(microvm.max_instances)
+                    .is_some_and(|end| end < u32::MAX)
+                && microvm.max_parallel_starts > 0
+                && microvm.max_parallel_starts <= microvm.max_instances as usize
+                && (1..=300).contains(&microvm.startup_timeout_secs)
+                && (1..=300).contains(&microvm.stop_timeout_secs),
+            "microVM identity range, concurrency, or operation deadlines are invalid"
+        );
+
+        if microvm.overhead.generation != 0 {
+            anyhow::ensure!(
+                microvm.overhead.guest_memory_bytes > 0
+                    && microvm.overhead.host_memory_bytes > 0
+                    && (1..=32).contains(&microvm.overhead.max_vcpus),
+                "microVM admission requires a complete measured runtime allowance"
+            );
+        }
 
         Ok(())
     }

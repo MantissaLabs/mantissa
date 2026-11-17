@@ -216,16 +216,37 @@ impl Scheduler {
             .await
     }
 
-    /// Releases slots and GPU devices in a single optimistic transaction.
+    /// Releases slots and GPU devices while retaining capacity owned by durable runtime instances.
+    /// The shared guard orders this transaction before any new VMM's final reservation check.
     pub async fn free_resources(
         &self,
         expected_version: u64,
         slots: Vec<SlotId>,
         gpu_device_ids: Vec<String>,
     ) -> Result<SchedulerSnapshot, SchedulerError> {
+        let runtimes = self.runtime_set.read().clone();
+        let _release = match &runtimes {
+            Some(runtimes) => Some(runtimes.slot_release_guard().await),
+            None => None,
+        };
         let state_guard = self.lock_recovered_state().await?;
         let slot_ids: BTreeSet<SlotId> = slots.into_iter().collect();
         let gpu_ids: BTreeSet<String> = gpu_device_ids.into_iter().collect();
+
+        if let Some(runtimes) = &runtimes {
+            for slot_id in &slot_ids {
+                if runtimes
+                    .owns_slot(*slot_id)
+                    .map_err(SchedulerError::RuntimeOwnership)?
+                {
+                    return Err(SchedulerError::RuntimeOwnership(
+                        crate::runtime::types::RuntimeError::OperationFailed(format!(
+                            "slot {slot_id} remains owned until instance cleanup completes"
+                        )),
+                    ));
+                }
+            }
+        }
 
         if slot_ids.is_empty() && gpu_ids.is_empty() {
             return self

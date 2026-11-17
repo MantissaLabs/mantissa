@@ -1,25 +1,33 @@
-/// Identifies the exact guest wire fields accepted by this host and supervisor. A changed
-/// contract requires rebuilt artifacts without retaining an older protocol path.
-pub const PROTOCOL: &str = "9f16f701bf52e04cf0158a0c7e1f023fcfd044226a7c3af4630710893500324c";
+/// Names the application drive in both guest configuration and Firecracker's HTTP API.
+/// Its characters must satisfy the API's resource identifier rules.
+pub const APPLICATION_DRIVE_ID: &str = "mantissa_application";
+
+/// Identifies the guest wire fields and fixed application drive accepted by this host
+/// and supervisor. A changed contract requires rebuilt artifacts.
+pub const PROTOCOL: &str = "d7742f592e21b393181663d75a85fce02fec4948dc1376973290dbc0cccdc254";
 
 #[cfg(test)]
 mod tests {
     use sha2::{Digest, Sha256};
 
-    use super::PROTOCOL;
+    use super::{APPLICATION_DRIVE_ID, PROTOCOL};
 
-    /// Records the current wire contract so changed fields cannot reuse an older guest
-    /// identity.
+    /// Records wire fields and the application drive name so incompatible artifacts
+    /// cannot pass the guest handshake.
     #[test]
     fn wire_contract_matches_protocol_identity() {
         let schema = include_str!("../../mantissa-protocol/schema/guest.capnp");
         let expected = PROTOCOL;
 
-        assert_eq!(fingerprint(schema), expected);
+        assert_eq!(fingerprint(schema, APPLICATION_DRIVE_ID), expected);
         assert_ne!(
-            fingerprint(&schema.replace("timeoutMillis :UInt32", "timeoutMillis :UInt64")),
+            fingerprint(
+                &schema.replace("timeoutMillis :UInt32", "timeoutMillis :UInt64"),
+                APPLICATION_DRIVE_ID
+            ),
             expected
         );
+        assert_ne!(fingerprint(schema, "another_application"), expected);
     }
 
     /// Schema comments and layout do not change protocol compatibility.
@@ -28,19 +36,25 @@ mod tests {
         let schema = include_str!("../../mantissa-protocol/schema/guest.capnp");
 
         assert_eq!(
-            fingerprint(schema),
-            fingerprint(&format!("# extra explanation\n{schema}\n"))
+            fingerprint(schema, APPLICATION_DRIVE_ID),
+            fingerprint(
+                &format!("# extra explanation\n{schema}\n"),
+                APPLICATION_DRIVE_ID
+            )
         );
     }
 
-    /// Removes comments and whitespace before recording the current schema's wire fields.
-    fn fingerprint(schema: &str) -> String {
+    /// Records wire fields and the fixed drive name while ignoring schema formatting.
+    fn fingerprint(schema: &str, application_drive: &str) -> String {
         let fields = schema
             .lines()
             .flat_map(|line| line.split('#').next().into_iter().flat_map(str::chars))
             .filter(|character| !character.is_whitespace())
             .collect::<String>();
 
-        format!("{:x}", Sha256::digest(fields.as_bytes()))
+        format!(
+            "{:x}",
+            Sha256::digest(format!("{fields}{application_drive}").as_bytes())
+        )
     }
 }

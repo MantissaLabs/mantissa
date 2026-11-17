@@ -222,7 +222,11 @@ impl RegistrySession {
             return Err(ImageError::Limit("manifest bytes".into()));
         }
         verify_bytes(&raw, &digest, descriptor.map(|value| value.size))?;
-        if descriptor.is_some_and(|expected| expected.digest != digest) {
+        if descriptor.is_some_and(|expected| expected.digest != digest)
+            || reference
+                .digest()
+                .is_some_and(|expected| expected != digest)
+        {
             return Err(ImageError::Verification(
                 "manifest descriptor digest".into(),
             ));

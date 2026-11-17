@@ -46,6 +46,7 @@ use super::{
 pub(super) struct PreparedLaunchImage {
     pub selected: crate::runtime::set::RuntimeSelection,
     pub image: crate::runtime::records::RuntimeImage,
+    pub boot: Option<std::sync::Arc<crate::images::PreparedBoot>>,
 }
 
 /// Snapshot of instances currently known by the local runtime.
@@ -1332,6 +1333,26 @@ impl WorkloadManager {
         if spec.execution_platform == ExecutionPlatform::MicroVm {
             let resolved =
                 resolved.ok_or_else(|| anyhow!("microVM application image is unresolved"))?;
+            let platform = spec
+                .execution_assignment
+                .as_ref()
+                .and_then(|assignment| assignment.platform.as_ref())
+                .ok_or_else(|| anyhow!("microVM application has no selected platform"))?;
+            let boot = self
+                .runtime
+                .images
+                .prepare_boot(
+                    resolved
+                        .boot_bundle_digest
+                        .as_deref()
+                        .ok_or_else(|| anyhow!("microVM boot index is unresolved"))?,
+                    platform
+                        .boot_manifest_digest
+                        .as_deref()
+                        .ok_or_else(|| anyhow!("microVM boot manifest is unresolved"))?,
+                )
+                .await?;
+
             let base = match self.runtime.images.cached_application(resolved).await? {
                 Some(image) => image,
                 None => {
@@ -1374,28 +1395,10 @@ impl WorkloadManager {
                 }
             };
 
-            let owner = crate::images::ImageOwner {
-                workload_id: spec.id,
-                task_epoch: spec.task_epoch,
-                launch_attempt: spec.launch_attempt,
-            };
-            let _ = self
-                .update_task_phase(
-                    task_id,
-                    WorkloadPhase::Pulling,
-                    Some("allocating private application disk".into()),
-                    None,
-                )
-                .await;
-            let image = self
-                .runtime
-                .images
-                .private_application(owner, &base)
-                .await?;
-
             return Ok(PreparedLaunchImage {
                 selected,
-                image: RuntimeImage::Prepared(image.into()),
+                image: RuntimeImage::Prepared(base.into()),
+                boot: Some(boot),
             });
         }
 
@@ -1413,6 +1416,7 @@ impl WorkloadManager {
             return Ok(PreparedLaunchImage {
                 selected,
                 image: RuntimeImage::Oci(image),
+                boot: None,
             });
         }
         if resolved.is_some() {
@@ -1459,6 +1463,7 @@ impl WorkloadManager {
                     return Ok(PreparedLaunchImage {
                         selected,
                         image: RuntimeImage::Oci(image),
+                        boot: None,
                     });
                 }
                 Ok(Err(err)) => {
@@ -2076,6 +2081,7 @@ impl WorkloadManager {
     pub(super) async fn collect_local_slot_ids(&self) -> Result<HashSet<SlotId>, anyhow::Error> {
         let task_index = self.load_workload_value_index().await?;
         let mut slots = HashSet::new();
+        slots.extend(self.runtime.runtime_set.owned_slots()?.keys().copied());
         for value in task_index.values() {
             if value.node_id == self.local_node_id {
                 if value.slot_ids.is_empty() {
@@ -3125,6 +3131,10 @@ impl WorkloadManager {
         let instance_id = match self
             .launch_task_instance(&InstanceLaunchRequest {
                 selected_runtime: Some(&prepared_image.selected),
+                boot: prepared_image.boot.as_ref(),
+                task_epoch: working.task_epoch,
+                launch_attempt: working.launch_attempt,
+                slot_ids: &working.slot_ids,
                 sandbox_policy: working
                     .resolved_execution
                     .as_ref()
@@ -4366,7 +4376,11 @@ impl WorkloadManager {
                 .map(|record| (record.id, record.phase))
                 .collect();
 
-            let mut desired: HashMap<SlotId, Uuid> = HashMap::new();
+            let runtime_slots = self.runtime.runtime_set.owned_slots()?;
+            let mut desired: HashMap<SlotId, Uuid> = runtime_slots
+                .iter()
+                .map(|(slot, task)| (*slot, *task))
+                .collect();
             let mut desired_gpus: HashMap<String, Uuid> = HashMap::new();
 
             // Keep the currently reserved local owner as a deterministic tie-breaker for
@@ -4433,6 +4447,14 @@ impl WorkloadManager {
                 };
 
                 for slot_id in &value.slot_ids {
+                    if runtime_slots
+                        .get(slot_id)
+                        .is_some_and(|owner| *owner != task_id)
+                    {
+                        conflicting_tasks.insert(task_id);
+                        continue;
+                    }
+
                     let Some(existing) = desired.get(slot_id).copied() else {
                         desired.insert(*slot_id, task_id);
                         continue;

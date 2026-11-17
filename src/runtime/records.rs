@@ -60,7 +60,7 @@ pub struct PreparedImage {
     storage: std::sync::Arc<super::resources::RuntimeStorageReservation>,
 }
 
-/// Backend input keeps ordinary OCI references distinct from node-prepared application disks.
+/// Backend input keeps OCI references distinct from verified bases used to allocate private VM disks.
 #[derive(Clone, Debug)]
 pub enum RuntimeImage {
     Oci(String),
@@ -96,6 +96,16 @@ impl RuntimeImage {
 pub struct RuntimeProcessIdentity {
     pub pid: u32,
     pub start_time_ticks: u64,
+    pub host_boot_id: Uuid,
+}
+
+/// Workload attempt saved before a backend acquires host resources for that launch.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RuntimeLaunchIdentity {
+    pub workload_id: Uuid,
+    pub task_epoch: u64,
+    pub attempt: u64,
+    pub slot_ids: Vec<u64>,
 }
 
 /// Local recovery record for a runtime instance and the resources it owns.
@@ -114,6 +124,9 @@ pub struct RuntimeInstanceRecord {
     pub gpu_device_ids: Vec<String>,
     pub resources: RuntimeReservation,
     pub reserved_storage_bytes: u64,
+
+    /// Recovery bytes interpreted only by the backend named by runtime.backend_kind.
+    pub backend_state: Vec<u8>,
 }
 
 impl PreparedImage {

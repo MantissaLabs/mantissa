@@ -225,14 +225,15 @@ impl StartIntent {
             if let Some(platform) = &assignment.platform {
                 if !platform.matches_architecture(architecture)
                     || platform.image_manifest_digest != image.manifest_digest
+                    || platform.boot_manifest_digest != image.boot_manifest_digest
                 {
                     return None;
                 }
-            } else if self.execution_platform == ExecutionPlatform::Oci {
+            } else {
                 assignment.platform = Some(crate::workload::execution::SelectedExecutionPlatform {
                     architecture: image.architecture.clone(),
                     image_manifest_digest: image.manifest_digest.clone(),
-                    boot_manifest_digest: None,
+                    boot_manifest_digest: image.boot_manifest_digest.clone(),
                 });
             }
         }

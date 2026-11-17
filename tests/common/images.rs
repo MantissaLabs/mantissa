@@ -28,6 +28,96 @@ pub struct Artifact {
 }
 
 impl Artifact {
+    /// Supplies valid boot metadata for admission tests without pretending these tiny
+    /// payloads can boot a guest. Privileged runtime tests use a real signed bundle.
+    pub fn boot_metadata() -> Self {
+        use mantissa_guest::artifact::*;
+
+        let hash = digest(b"metadata fixture")
+            .trim_start_matches("sha256:")
+            .to_owned();
+        let descriptor = |media: &str| Descriptor {
+            media_type: media.into(),
+            digest: format!("sha256:{hash}"),
+            size: 1,
+        };
+        let architecture = std::env::consts::ARCH;
+        let configuration = BootConfiguration {
+            release: "test".into(),
+            programs: Programs {
+                architecture: architecture.into(),
+                protocol: mantissa_guest::PROTOCOL.into(),
+                build: hash.clone(),
+                supervisor_sha256: hash.clone(),
+                sandbox_sha256: hash.clone(),
+            },
+            kernel_version: "test".into(),
+            kernel: descriptor(KERNEL_MEDIA_TYPE),
+            kernel_configuration: descriptor(KERNEL_CONFIG_MEDIA_TYPE),
+            initramfs: descriptor(INITRAMFS_MEDIA_TYPE),
+            firecracker_versions: vec![release().unwrap().firecracker],
+            components: ["linux", "mantissa-guest-init", "mantissa-sandbox-init"]
+                .into_iter()
+                .map(|name| Component {
+                    name: name.into(),
+                    version: "test".into(),
+                    sha256: hash.clone(),
+                })
+                .collect(),
+            provenance: Provenance {
+                source_repository: "test".into(),
+                source_revision: None,
+                dependency_lock_sha256: hash,
+                tools: BTreeMap::from([("builder".into(), "test".into())]),
+            },
+        };
+        let bytes = serde_json::to_vec(&configuration).unwrap();
+        let manifest = BootManifest {
+            schema_version: 2,
+            media_type: MANIFEST_MEDIA_TYPE.into(),
+            artifact_type: ARTIFACT_TYPE.into(),
+            config: Descriptor {
+                media_type: CONFIG_MEDIA_TYPE.into(),
+                digest: digest(&bytes),
+                size: bytes.len() as u64,
+            },
+            layers: vec![
+                configuration.kernel,
+                configuration.kernel_configuration,
+                configuration.initramfs,
+            ],
+        };
+        let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
+        let index = BootIndex {
+            schema_version: 2,
+            media_type: INDEX_MEDIA_TYPE.into(),
+            artifact_type: ARTIFACT_TYPE.into(),
+            manifests: vec![PlatformManifest {
+                media_type: MANIFEST_MEDIA_TYPE.into(),
+                digest: digest(&manifest_bytes),
+                size: manifest_bytes.len() as u64,
+                platform: Platform {
+                    os: "linux".into(),
+                    architecture: if architecture == "aarch64" {
+                        "arm64".into()
+                    } else {
+                        "amd64".into()
+                    },
+                },
+            }],
+        };
+        let index_bytes = serde_json::to_vec(&index).unwrap();
+
+        Self {
+            digest: digest(&index_bytes),
+            manifest: index_bytes,
+            blobs: BTreeMap::from([
+                (digest(&bytes), bytes),
+                (digest(&manifest_bytes), manifest_bytes),
+            ]),
+        }
+    }
+
     /// Covers source layer digests and process defaults with one immutable OCI manifest.
     pub fn new(
         architecture: &str,

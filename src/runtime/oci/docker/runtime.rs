@@ -71,6 +71,8 @@ impl RuntimeBackend for DockerRuntimeBackend {
             dns_servers,
             gpu_device_ids,
             networks: _,
+            boot: _,
+            launch: _,
         } = request;
         let crate::runtime::records::RuntimeImage::Oci(image) = image else {
             return Err(RuntimeError::OperationFailed(

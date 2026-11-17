@@ -63,3 +63,7 @@ cargo --config "$runner" test --locked -p mantissa --features firecracker-tests 
   --test guest -- --nocapture --test-threads=1
 cargo --config "$runner" test --locked -p mantissa --features firecracker-tests \
   --lib image_cache_boots_verified_filesystem_and_matches_docker_process_defaults -- --nocapture
+cargo --config "$runner" test --locked -p mantissa --features firecracker-tests \
+  --lib firecracker_ -- --nocapture --test-threads=1
+cargo --config "$runner" test --locked -p mantissa --features firecracker-tests \
+  --lib runtime_ownership -- --nocapture --test-threads=1

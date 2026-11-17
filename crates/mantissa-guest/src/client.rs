@@ -19,6 +19,12 @@ pub struct Client {
 }
 
 impl Client {
+    /// Lets connection owners discard terminated RPC clients without treating an
+    /// individual rejected request as a transport failure.
+    pub fn is_closed(&self) -> bool {
+        self._driver.is_finished()
+    }
+
     /// Opens the Firecracker vsock connection and verifies the expected guest identity.
     /// The deadline covers both the socket connection and the readiness handshake.
     pub async fn connect(socket: &Path, expected: &Identity, deadline: Duration) -> Result<Self> {
@@ -63,7 +69,7 @@ impl Client {
 
     /// Sends the validated workload configuration before the host requests start.
     pub async fn configure(&self, configuration: &Configuration) -> Result<()> {
-        crate::linux::validate(configuration)?;
+        configuration.validate()?;
 
         let mut request = self.session.configure_request();
         codec::put_configuration(request.get().init_configuration(), configuration)?;

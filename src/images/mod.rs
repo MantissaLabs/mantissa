@@ -1,6 +1,7 @@
 //! Resolves accepted image revisions and prepares node-local application disks.
 //! Registry credentials stay here and never enter workload records or preparation workers.
 
+mod boot;
 mod cache;
 pub mod config;
 pub(crate) mod credentials;
@@ -14,6 +15,7 @@ mod signatures;
 mod transport;
 mod worker;
 
+pub use boot::PreparedBoot;
 pub(crate) use cache::PreparationPhase;
 pub use error::{ImageError, ImageResult};
 pub use leases::ImageOwner;
@@ -25,7 +27,7 @@ mod tests;
 
 #[cfg(test)]
 #[path = "../../tests/common/images.rs"]
-mod fixtures;
+pub(crate) mod fixtures;
 
 #[cfg(all(test, target_os = "linux", feature = "firecracker-tests"))]
 #[path = "../../tests/common/guest.rs"]

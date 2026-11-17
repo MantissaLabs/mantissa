@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Instant;
 
+use super::ImageOwner;
 use mantissa_store::database::Database;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -485,11 +486,28 @@ impl DiskCache {
     }
 
     /// Keeps file deletion off Tokio threads without allowing another daemon to take over the cache.
-    async fn reserve(self: &Arc<Self>, bytes: u64) -> ImageResult<RuntimeStorageReservation> {
+    pub(super) async fn reserve(
+        self: &Arc<Self>,
+        bytes: u64,
+    ) -> ImageResult<RuntimeStorageReservation> {
         let cache = self.clone();
         tokio::task::spawn_blocking(move || cache.reserve_after_cleanup(bytes))
             .await
             .map_err(|_| ImageError::Preparation("image storage allocation task failed".into()))?
+    }
+
+    /// Restores boot-file charges before new image work can consume their physical space.
+    pub(super) fn restore_storage(&self, bytes: u64) -> ImageResult<RuntimeStorageReservation> {
+        self.budget
+            .restore(bytes)
+            .map_err(|error| ImageError::Capacity(error.to_string()))
+    }
+
+    /// Recovers only completed writable disks whose durable lease still belongs to a launch.
+    pub(super) fn application_lease(&self, id: Uuid, owner: ImageOwner) -> Option<PreparedImage> {
+        self.leases.lock().get(&id).and_then(|(record, image)| {
+            (record.ready && record.owner == owner).then(|| image.clone())
+        })
     }
 
     /// Removes only unreferenced cache entries and keeps their charge if physical cleanup fails.

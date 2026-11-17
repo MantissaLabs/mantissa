@@ -14,7 +14,7 @@ struct InstanceRecord {
   # Distinguishes separate attempts for the same workload.
 
   backendKind @3 :Text;
-  # Registered backend used for inspection and cleanup.
+  # Selects the backend for inspection, cleanup, and decoding backendState.
 
   handle @4 :Text;
   # Backend-local instance identity.
@@ -45,6 +45,10 @@ struct InstanceRecord {
 
   reservedStorageBytes @13 :UInt64;
   # Physical byte reservation reconstructed before new admission.
+
+  backendState @14 :Data;
+  # Only the backend selected by backendKind interprets these recovery bytes.
+  # Never contains plaintext launch configuration.
 }
 
 struct ProcessIdentity {
@@ -53,6 +57,9 @@ struct ProcessIdentity {
 
   startTimeTicks @1 :UInt64;
   # Prevents an old record from adopting a reused PID.
+
+  hostBootId @2 :Data;
+  # Prevents process adoption across host reboots even when PID and start time repeat.
 }
 
 struct Attachment {

@@ -22,6 +22,7 @@ pub(super) fn encode(record: &RuntimeInstanceRecord) -> Vec<u8> {
     builder.set_handle(&record.runtime.handle);
     builder.set_boot_generation(record.boot_generation);
     builder.set_reserved_storage_bytes(record.reserved_storage_bytes);
+    builder.set_backend_state(&record.backend_state);
     write_resources(&record.resources, builder.reborrow().init_resources());
     record
         .resources
@@ -32,6 +33,7 @@ pub(super) fn encode(record: &RuntimeInstanceRecord) -> Vec<u8> {
         let mut target = builder.reborrow().init_process();
         target.set_pid(process.pid);
         target.set_start_time_ticks(process.start_time_ticks);
+        target.set_host_boot_id(process.host_boot_id.as_bytes());
     }
 
     let mut paths = builder
@@ -105,6 +107,7 @@ fn decode_record(
         Some(RuntimeProcessIdentity {
             pid: value.get_pid(),
             start_time_ticks: value.get_start_time_ticks(),
+            host_boot_id: read_uuid(value.get_host_boot_id()?)?,
         })
     } else {
         None
@@ -152,6 +155,7 @@ fn decode_record(
             .collect::<capnp::Result<_>>()?,
         resources,
         reserved_storage_bytes: reader.get_reserved_storage_bytes(),
+        backend_state: reader.get_backend_state()?.to_vec(),
     })
 }
 

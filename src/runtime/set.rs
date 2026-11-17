@@ -57,9 +57,48 @@ pub struct RuntimeInventorySnapshot {
 #[derive(Clone)]
 pub struct RuntimeSet {
     entries: Arc<Vec<RuntimeSetEntry>>,
+    slot_releases: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl RuntimeSet {
+    /// Orders the final pre-boot reservation check after in-flight slot releases.
+    /// Acquire this before scheduler state locks so the two operations cannot deadlock.
+    pub(crate) async fn slot_release_guard(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.slot_releases.lock().await
+    }
+
+    /// Keeps durable runtime ownership authoritative while task records are being repaired.
+    /// An unavailable backend blocks release because its surviving instances are unknown.
+    pub fn owned_slots(&self) -> RuntimeResult<std::collections::BTreeMap<u64, uuid::Uuid>> {
+        let mut slots = std::collections::BTreeMap::new();
+
+        for entry in self.entries.iter() {
+            for (slot, workload) in entry.backend()?.owned_slots()? {
+                if slots
+                    .insert(slot, workload)
+                    .is_some_and(|previous| previous != workload)
+                {
+                    return Err(RuntimeError::OperationFailed(
+                        "runtime instances disagree about scheduler slot ownership".into(),
+                    ));
+                }
+            }
+        }
+
+        Ok(slots)
+    }
+
+    /// Checks all retained backends, including disabled backends that still own instances.
+    pub fn owns_slot(&self, slot_id: u64) -> RuntimeResult<bool> {
+        for entry in self.entries.iter() {
+            if entry.backend()?.owns_slot(slot_id)? {
+                return Ok(true);
+            }
+        }
+
+        Ok(false)
+    }
+
     /// Builds one runtime set from the provided backend registrations.
     pub fn new<I, S>(registrations: I) -> Result<Self, RuntimeError>
     where
@@ -93,6 +132,7 @@ impl RuntimeSet {
 
         Ok(Self {
             entries: Arc::new(entries),
+            slot_releases: Arc::new(tokio::sync::Mutex::new(())),
         })
     }
 
@@ -981,9 +1021,9 @@ impl RuntimeSelection {
                     ));
                 }
 
-                if !image.is_private() {
+                if image.is_private() {
                     return Err(RuntimeError::OperationFailed(
-                        "microVM execution requires its own writable application disk".into(),
+                        "microVM execution requires a verified base image so its backend owns private disk allocation".into(),
                     ));
                 }
             }

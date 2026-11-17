@@ -783,6 +783,67 @@ async fn reserve_slots_version_mismatch() {
     }
 }
 
+/// Durable runtime ownership survives task deletion and blocks capacity release until cleanup.
+#[tokio::test]
+async fn runtime_ownership_keeps_scheduler_slots_reserved_until_cleanup() {
+    use crate::runtime::set::RuntimeSet;
+    use crate::runtime::testing::InMemoryRuntimeBackend;
+
+    let (scheduler, _directory) = make_scheduler().await;
+    let backend = Arc::new(InMemoryRuntimeBackend::default());
+    let runtimes = RuntimeSet::singleton("in-memory", backend.clone());
+    scheduler.set_runtime_set(runtimes.clone());
+    scheduler
+        .init_slots([SlotSpec::new(1, SlotCapacity::new(1000, 64 << 20, 0))])
+        .await
+        .expect("initialize scheduler");
+    let task = Uuid::new_v4();
+    let reserved = scheduler
+        .reserve_slots(
+            0,
+            vec![SlotReservationRequest {
+                slot_id: 1,
+                owner: Uuid::new_v4(),
+                task_id: Some(task),
+                group_id: None,
+            }],
+        )
+        .await
+        .expect("reserve task capacity");
+    let guard = runtimes.slot_release_guard().await;
+    let release = scheduler.free_slots(reserved.version, [1]);
+    tokio::pin!(release);
+
+    assert!(
+        futures::poll!(release.as_mut()).is_pending(),
+        "release ignored the pre-boot reservation barrier"
+    );
+    backend.set_owned_slots(std::collections::BTreeMap::from([(1, task)]));
+    drop(guard);
+
+    assert!(matches!(
+        release.await,
+        Err(SchedulerError::RuntimeOwnership(_))
+    ));
+    let retained = scheduler
+        .snapshot()
+        .await
+        .expect("read retained capacity")
+        .expect("scheduler snapshot");
+    assert_eq!(
+        retained, reserved,
+        "failed release changed scheduler capacity"
+    );
+
+    backend.set_owned_slots(Default::default());
+    let released = scheduler
+        .free_slots(reserved.version, [1])
+        .await
+        .expect("release after runtime cleanup");
+
+    assert!(matches!(released.slots[0].state, SlotState::Free));
+}
+
 /// Stale peer support cannot reserve any slots after the local backend is withdrawn.
 #[tokio::test]
 async fn prepare_task_leases_rechecks_runtime_health_before_mutation() {

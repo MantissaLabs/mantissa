@@ -1,5 +1,7 @@
 #[cfg(target_os = "linux")]
 pub mod guest;
+#[cfg(target_os = "linux")]
+pub mod microvm;
 pub mod oci;
 pub mod records;
 pub mod registry_auth;

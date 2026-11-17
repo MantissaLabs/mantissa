@@ -211,6 +211,8 @@ impl Default for RuntimeExecOptions {
 pub struct RuntimeCreateRequest {
     pub name: String,
     pub image: super::records::RuntimeImage,
+    pub boot: Option<std::sync::Arc<crate::images::PreparedBoot>>,
+    pub launch: Option<super::records::RuntimeLaunchIdentity>,
     pub execution_platform: ExecutionPlatform,
     pub isolation_mode: IsolationMode,
     pub isolation_profile: Option<String>,
@@ -427,6 +429,17 @@ pub enum RuntimeEvent {
 /// Interface for backend-specific runtime management operations.
 #[async_trait]
 pub trait RuntimeBackend {
+    /// Retains scheduler capacity for durable instances until their cleanup completes,
+    /// including instances whose workload record was deleted or marked failed.
+    fn owned_slots(&self) -> RuntimeResult<std::collections::BTreeMap<u64, uuid::Uuid>> {
+        Ok(Default::default())
+    }
+
+    /// Lets individual release operations check ownership without copying full inventory.
+    fn owns_slot(&self, slot_id: u64) -> RuntimeResult<bool> {
+        Ok(self.owned_slots()?.contains_key(&slot_id))
+    }
+
     /// Creates one new runtime instance and returns its backend handle.
     async fn create_instance(&self, request: RuntimeCreateRequest) -> RuntimeResult<RuntimeHandle>;
 

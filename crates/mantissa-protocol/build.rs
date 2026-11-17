@@ -10,6 +10,7 @@ fn main() {
         .file("schema/task.capnp")
         .file("schema/workload.capnp")
         .file("schema/runtime.capnp")
+        .file("schema/firecracker.capnp")
         .file("schema/images.capnp")
         .file("schema/jobs.capnp")
         .file("schema/agents.capnp")

@@ -353,6 +353,10 @@ impl WorkloadManager {
             let instance_id = self
                 .launch_task_instance(&InstanceLaunchRequest {
                     selected_runtime: Some(&prepared_image.selected),
+                    boot: prepared_image.boot.as_ref(),
+                    task_epoch: spec.task_epoch,
+                    launch_attempt: spec.launch_attempt,
+                    slot_ids: &spec.slot_ids,
                     sandbox_policy: plan
                         .resolved_execution
                         .as_ref()

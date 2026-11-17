@@ -514,16 +514,24 @@ impl WorkloadManager {
         }
     }
 
-    /// Releases the provided local slots and GPUs, logging but otherwise ignoring failures.
+    /// Releases local capacity after runtime cleanup, retaining slots whose VM still owns resources.
     pub(super) async fn release_local_resources(&self, resources: &ReservedResources) {
         if resources.slots.is_empty() && resources.gpu_device_ids.is_empty() {
             return;
         }
 
+        let owned = match self.runtime.runtime_set.owned_slots() {
+            Ok(owned) => owned,
+            Err(error) => {
+                warn!(target: "task", "local resource release waits for runtime ownership: {error}");
+                return;
+            }
+        };
+
         let mut slot_seen = HashSet::new();
         let mut slots = Vec::new();
         for slot_id in &resources.slots {
-            if slot_seen.insert(*slot_id) {
+            if !owned.contains_key(slot_id) && slot_seen.insert(*slot_id) {
                 slots.push(*slot_id);
             }
         }

@@ -917,6 +917,9 @@ struct ImagePlatformManifest {
 
   manifestDigest @1 :Text;
   # Immutable application manifest, never a newly resolved tag.
+
+  bootManifestDigest @2 :Text;
+  # Matching boot manifest covered by the approved index, or empty for OCI execution.
 }
 
 struct SandboxPolicy {

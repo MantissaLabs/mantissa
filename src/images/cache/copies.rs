@@ -12,6 +12,27 @@ use crate::runtime::records::PreparedImage;
 use super::{DiskCache, Metadata, cache_io, read_json, sync_directory, write_json};
 
 impl DiskCache {
+    /// Runtime recovery calls this before admission, when no launch can still be acquiring a lease.
+    /// A VM cannot exist without a saved runtime record that protects its private disk here.
+    pub(in crate::images) async fn release_orphans(
+        &self,
+        owned: &std::collections::BTreeSet<Uuid>,
+    ) -> ImageResult<()> {
+        let orphaned = self
+            .leases
+            .lock()
+            .keys()
+            .filter(|id| !owned.contains(id))
+            .copied()
+            .collect::<Vec<_>>();
+
+        for id in orphaned {
+            self.release(id).await?;
+        }
+
+        Ok(())
+    }
+
     /// Owns copy cancellation until the isolated worker exits and its staging files are removed.
     pub async fn private_copy(
         self: &Arc<Self>,

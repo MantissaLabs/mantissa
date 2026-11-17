@@ -25,6 +25,7 @@ pub struct ImageService {
     transfers: Arc<Semaphore>,
     submissions: Arc<Semaphore>,
     cache: OnceCell<Arc<DiskCache>>,
+    boot_cache: OnceCell<Arc<super::boot::BootCache>>,
     #[cfg(any(test, feature = "testkit"))]
     test_images: bool,
 }
@@ -43,6 +44,7 @@ impl ImageService {
             runtime,
             database,
             cache: OnceCell::new(),
+            boot_cache: OnceCell::new(),
             #[cfg(any(test, feature = "testkit"))]
             test_images: false,
         }
@@ -171,6 +173,32 @@ impl ImageService {
             }
         }
 
+        let mut platforms: Vec<_> = images
+            .into_iter()
+            .map(|image| ImagePlatformManifest {
+                architecture: image.architecture,
+                manifest_digest: image.digest,
+                boot_manifest_digest: None,
+            })
+            .collect();
+
+        if platform == ExecutionPlatform::MicroVm {
+            let source = self.runtime.boot_bundle.as_deref().ok_or_else(|| {
+                ImageError::Unsupported("microVM boot bundle is not configured".into())
+            })?;
+            let session = self.boot_session(source).await?;
+            tokio::time::timeout(
+                Duration::from_secs(self.configuration.deadline_secs),
+                super::boot::resolve_platforms(
+                    &session,
+                    &self.runtime.boot_signatures,
+                    &mut platforms,
+                ),
+            )
+            .await
+            .map_err(|_| ImageError::Transport("boot authorization deadline exceeded".into()))??;
+        }
+
         let resolved = ResolvedExecution {
             source_reference: execution.image.clone(),
             image_digest: digest,
@@ -181,13 +209,7 @@ impl ImageService {
                 0
             },
             sandbox_policy: execution.sandbox_policy.clone(),
-            image_platforms: images
-                .into_iter()
-                .map(|image| ImagePlatformManifest {
-                    architecture: image.architecture,
-                    manifest_digest: image.digest,
-                })
-                .collect(),
+            image_platforms: platforms,
         };
 
         resolved
@@ -261,9 +283,139 @@ impl ImageService {
             .await
     }
 
+    /// Accepts only this node's verified read-only base before the backend allocates a private disk.
+    pub(crate) async fn application_base(
+        &self,
+        offered: &PreparedImage,
+    ) -> ImageResult<PreparedImage> {
+        let cache = self.disk_cache().await?;
+        let base = cache
+            .cached(&offered.manifest_digest, &offered.architecture)
+            .filter(|base| !offered.is_private() && base.disk_path == offered.disk_path)
+            .ok_or_else(|| {
+                ImageError::Verification(
+                    "runtime image is not a verified base in this node's cache".into(),
+                )
+            })?;
+
+        Ok(base)
+    }
+
+    /// Reclaims private copies left before runtime ownership was saved, only during backend startup.
+    pub(crate) async fn release_orphaned_applications(
+        &self,
+        owned: &std::collections::BTreeSet<uuid::Uuid>,
+    ) -> ImageResult<()> {
+        self.disk_cache().await?.release_orphans(owned).await
+    }
+
     /// Releases a private disk after the backend has confirmed that its VM has exited.
     pub async fn release_application(&self, lease_id: uuid::Uuid) -> ImageResult<()> {
         self.disk_cache().await?.release(lease_id).await
+    }
+
+    /// Recovers a durable private-disk lease before a surviving VMM is adopted.
+    pub(crate) async fn application_lease(
+        &self,
+        id: uuid::Uuid,
+        owner: ImageOwner,
+    ) -> ImageResult<PreparedImage> {
+        self.disk_cache()
+            .await?
+            .application_lease(id, owner)
+            .ok_or_else(|| {
+                ImageError::Verification(
+                    "runtime application disk lease is missing or incomplete".into(),
+                )
+            })
+    }
+
+    /// Selects only the boot files saved with this workload's architecture assignment.
+    pub(crate) async fn prepare_boot(
+        &self,
+        index_digest: &str,
+        manifest_digest: &str,
+    ) -> ImageResult<Arc<super::PreparedBoot>> {
+        let cache = self.boot_cache().await?;
+
+        if let Some(prepared) = cache.cached(index_digest, manifest_digest)? {
+            return Ok(prepared);
+        }
+
+        let configured = self.runtime.boot_bundle.as_deref().ok_or_else(|| {
+            ImageError::Unsupported("microVM boot bundle is not configured".into())
+        })?;
+        let reference: oci_client::Reference = configured
+            .parse()
+            .map_err(|_| ImageError::Unsupported("invalid configured boot reference".into()))?;
+        let source = reference.clone_with_digest(index_digest.to_owned()).whole();
+        let session = self.boot_session(&source).await?;
+
+        tokio::time::timeout(
+            Duration::from_secs(self.configuration.deadline_secs),
+            cache.prepare(session, manifest_digest),
+        )
+        .await
+        .map_err(|_| ImageError::Transport("boot download deadline exceeded".into()))?
+    }
+
+    /// Restores boot and application storage charges before runtime recovery admits new work.
+    pub(crate) async fn restore_runtime_images(&self) -> ImageResult<()> {
+        self.boot_cache().await?;
+
+        Ok(())
+    }
+
+    /// Charges jail files to the same node budget as prepared disks and boot files.
+    pub(crate) async fn reserve_runtime_storage(
+        &self,
+        bytes: u64,
+        restoring: bool,
+    ) -> ImageResult<crate::runtime::resources::RuntimeStorageReservation> {
+        let cache = self.disk_cache().await?;
+
+        if restoring {
+            cache.restore_storage(bytes)
+        } else {
+            cache.reserve(bytes).await
+        }
+    }
+
+    /// Keeps signed boot content under the same physical budget as application preparation.
+    async fn boot_cache(&self) -> ImageResult<Arc<super::boot::BootCache>> {
+        self.boot_cache
+            .get_or_try_init(|| async {
+                super::boot::BootCache::open(
+                    self.runtime.cache_root.join("boot"),
+                    self.disk_cache().await?,
+                    self.runtime.boot_signatures.clone(),
+                    self.configuration.max_waiters,
+                )
+                .await
+            })
+            .await
+            .cloned()
+    }
+
+    /// Uses operator boot credentials independently of the workload's application login.
+    async fn boot_session(&self, source: &str) -> ImageResult<RegistrySession> {
+        let default_path = super::credentials::config_path();
+        let path = self
+            .runtime
+            .boot_credentials
+            .as_deref()
+            .or(default_path.as_deref());
+        let credentials = super::credentials::resolve(path, source)
+            .await
+            .map_err(|_| ImageError::Authorization("node boot credential lookup failed".into()))?;
+
+        RegistrySession::new(
+            source,
+            credentials.as_ref(),
+            self.configuration.clone(),
+            self.transfers.clone(),
+        )
+        .await
     }
 
     /// Opens durable cache ownership before any later preparation can evict a base image.

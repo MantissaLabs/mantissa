@@ -79,22 +79,22 @@ impl RuntimeInstanceStore {
         with_write_tx(&self.db, |tx| {
             tx.open_table(INSTANCES)
                 .map_err(into_io)?
-                .insert(*record.workload_id.as_bytes(), bytes.as_slice())
+                .insert(*record.launch_id.as_bytes(), bytes.as_slice())
                 .map_err(into_io)?;
             Ok(())
         })
     }
 
     /// Returns saved ownership so recovery can distinguish an old process from PID reuse.
-    pub fn get(&self, workload_id: Uuid) -> io::Result<Option<RuntimeInstanceRecord>> {
+    pub fn get(&self, launch_id: Uuid) -> io::Result<Option<RuntimeInstanceRecord>> {
         with_read_tx(&self.db, |tx| {
             let table = tx.open_table(INSTANCES).map_err(into_io)?;
             table
-                .get(*workload_id.as_bytes())
+                .get(*launch_id.as_bytes())
                 .map_err(into_io)?
                 .map(|value| {
                     let record = codec::decode(value.value())?;
-                    if record.workload_id != workload_id {
+                    if record.launch_id != launch_id {
                         return Err(io::Error::other(
                             "runtime instance ownership key does not match its record",
                         ));
@@ -114,7 +114,7 @@ impl RuntimeInstanceStore {
             for row in table.iter().map_err(into_io)? {
                 let (key, value) = row.map_err(into_io)?;
                 let record: RuntimeInstanceRecord = codec::decode(value.value())?;
-                if record.workload_id.as_bytes() != &key.value() {
+                if record.launch_id.as_bytes() != &key.value() {
                     return Err(io::Error::other(
                         "runtime instance ownership key does not match its record",
                     ));
@@ -127,11 +127,11 @@ impl RuntimeInstanceStore {
     }
 
     /// Drops ownership only after runtime and attachment cleanup has completed.
-    pub fn remove(&self, workload_id: Uuid) -> io::Result<()> {
+    pub fn remove(&self, launch_id: Uuid) -> io::Result<()> {
         with_write_tx(&self.db, |tx| {
             tx.open_table(INSTANCES)
                 .map_err(into_io)?
-                .remove(*workload_id.as_bytes())
+                .remove(*launch_id.as_bytes())
                 .map_err(into_io)?;
             Ok(())
         })
@@ -144,7 +144,8 @@ mod tests {
     use crate::runtime::resources::RuntimeOverhead;
     use crate::runtime::types::RuntimeInstanceRef;
 
-    /// Publications and instance ownership remain local and survive reopening the database.
+    /// Local publication order and ownership survive reopening the database.
+    /// The shared store preserves each backend's recovery bytes without decoding them.
     #[test]
     fn runtime_ownership_and_publication_order_survive_restart() {
         let directory = tempfile::tempdir().expect("runtime store directory");
@@ -159,6 +160,7 @@ mod tests {
             process: Some(crate::runtime::records::RuntimeProcessIdentity {
                 pid: 100,
                 start_time_ticks: 200,
+                host_boot_id: Uuid::new_v4(),
             }),
             owned_paths: vec!["/var/lib/mantissa/microvm/instance".into()],
             attachments: vec![
@@ -185,6 +187,7 @@ mod tests {
                 .reserve(1000, 1024, false)
                 .expect("reserve test resources"),
             reserved_storage_bytes: 4096,
+            backend_state: b"first backend's recovery bytes".to_vec(),
         };
 
         {
@@ -208,13 +211,44 @@ mod tests {
         );
         assert!(runtime_backend_known(&database, "firecracker").expect("saved backend"));
         assert_eq!(
-            store.get(workload_id).expect("read instance"),
+            store.get(record.launch_id).expect("read instance"),
             Some(record.clone())
         );
-        assert_eq!(store.list().expect("list instance ownership"), vec![record]);
+        assert_eq!(
+            store.list().expect("list instance ownership"),
+            vec![record.clone()]
+        );
 
-        store.remove(workload_id).expect("remove cleaned instance");
-        store.remove(workload_id).expect("repeat completed cleanup");
+        let mut next_attempt = record.clone();
+        next_attempt.launch_id = Uuid::new_v4();
+        next_attempt.runtime = RuntimeInstanceRef::new("example-vmm", "instance");
+        next_attempt.backend_state = b"another backend's recovery bytes".to_vec();
+        store
+            .put(&next_attempt)
+            .expect("save another workload attempt");
+
+        assert_eq!(store.list().expect("list both workload attempts").len(), 2);
+        assert_eq!(
+            store.get(record.launch_id).expect("read original launch"),
+            Some(record.clone())
+        );
+        assert_eq!(
+            store
+                .get(next_attempt.launch_id)
+                .expect("read other backend"),
+            Some(next_attempt.clone())
+        );
+
+        store
+            .remove(next_attempt.launch_id)
+            .expect("remove later attempt");
+
+        store
+            .remove(record.launch_id)
+            .expect("remove cleaned instance");
+        store
+            .remove(record.launch_id)
+            .expect("repeat completed cleanup");
 
         assert!(store.list().expect("list after cleanup").is_empty());
     }

@@ -304,6 +304,7 @@ pub fn record_scheduler_expired_leases_reaped(count: usize) {
 /// Maps a scheduler error into one bounded metrics reason.
 pub fn scheduler_error_reason(error: &SchedulerError) -> &'static str {
     match error {
+        SchedulerError::RuntimeOwnership(_) => "runtime_ownership",
         SchedulerError::RuntimeUnavailable { .. } => "runtime_unavailable",
         SchedulerError::Store(_) => "store_error",
         SchedulerError::AlreadyInitialized { .. } => "already_initialized",

@@ -240,16 +240,29 @@ async fn image_service_keeps_accepted_offline_access_separate_from_new_authoriza
     );
     let registry = Registry::start(&artifact).await;
     *registry.state.authorization.lock() = Some(format!("Basic {}", STANDARD.encode("user:old")));
+    let boot_artifact = Artifact::boot_metadata();
+    let boot_registry = Registry::start(&boot_artifact).await;
     let directory = tempfile::tempdir_in("/var/tmp").unwrap();
     let runtime = MicrovmRuntimeConfig {
         cache_root: directory.path().join("cache"),
         state_root: directory.path().join("runtime"),
-        boot_bundle: Some(format!("operator.example/boot@sha256:{}", "ab".repeat(32))),
+        boot_bundle: Some(format!(
+            "{}/application@{}",
+            boot_registry.host, boot_artifact.digest
+        )),
+        boot_signatures: super::config::SignaturePolicy::default(),
         preparation_cpu_millis: 1000,
         preparation_memory_bytes: 256 << 20,
         ..Default::default()
     };
-    let config = configuration(&registry);
+    let mut config = configuration(&registry);
+    config.registries.insert(
+        boot_registry.host.clone(),
+        RegistryConfig {
+            allow_http: true,
+            ..Default::default()
+        },
+    );
     let database = Arc::new(
         mantissa_store::database::Database::create(directory.path().join("state.redb")).unwrap(),
     );

@@ -28,6 +28,8 @@ pub struct InMemoryRuntimeBackend {
     instances: AsyncMutex<HashMap<String, InMemoryRuntimeEntry>>,
     names: AsyncMutex<HashMap<String, String>>,
     default_usage: AsyncMutex<InMemoryRuntimeUsage>,
+    #[cfg(test)]
+    owned_slots: parking_lot::RwLock<std::collections::BTreeMap<u64, uuid::Uuid>>,
 }
 
 #[derive(Clone)]
@@ -47,6 +49,12 @@ struct InMemoryRuntimeUsage {
 }
 
 impl InMemoryRuntimeBackend {
+    /// Models durable VM ownership independently of task rows when testing scheduler recovery.
+    #[cfg(test)]
+    pub(crate) fn set_owned_slots(&self, slots: std::collections::BTreeMap<u64, uuid::Uuid>) {
+        *self.owned_slots.write() = slots;
+    }
+
     /// Builds one not-found error for the named runtime handle.
     fn not_found(runtime_id: &str) -> RuntimeError {
         RuntimeError::NotFound(runtime_id.to_string())
@@ -86,6 +94,12 @@ pub fn new_in_memory_runtime_backend() -> Arc<dyn RuntimeBackend + Send + Sync> 
 
 #[async_trait]
 impl RuntimeBackend for InMemoryRuntimeBackend {
+    /// Supplies explicitly retained capacity for scheduler and workload repair regressions.
+    #[cfg(test)]
+    fn owned_slots(&self) -> RuntimeResult<std::collections::BTreeMap<u64, uuid::Uuid>> {
+        Ok(self.owned_slots.read().clone())
+    }
+
     /// Creates one synthetic in-memory runtime entry.
     async fn create_instance(&self, request: RuntimeCreateRequest) -> RuntimeResult<String> {
         {

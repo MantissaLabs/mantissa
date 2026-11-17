@@ -1,0 +1,634 @@
+use super::*;
+
+pub(super) enum Mutation {
+    Prepare,
+    Configure,
+    Start,
+    Stop(Option<Duration>),
+    Remove(bool),
+}
+
+impl FirecrackerRuntimeBackend {
+    /// Serializes mutations for one instance while unrelated VMs continue independently.
+    pub(super) async fn apply(
+        &self,
+        instance: &mut Instance,
+        operation: Mutation,
+    ) -> RuntimeResult<()> {
+        if instance.removed {
+            return match operation {
+                Mutation::Remove(_) => Ok(()),
+                _ => Err(RuntimeError::NotFound(
+                    instance.record.runtime.handle.clone(),
+                )),
+            };
+        }
+
+        match operation {
+            Mutation::Prepare => self.prepare(instance).await,
+            Mutation::Configure => self.configure(instance).await,
+            Mutation::Start => self.start(instance).await,
+            Mutation::Stop(timeout) => self.stop(instance, timeout).await,
+            Mutation::Remove(force) => self.remove(instance, force).await,
+        }
+    }
+
+    /// Creates the bounded jail and VMM API before any guest workload can run.
+    async fn prepare(&self, instance: &mut Instance) -> RuntimeResult<()> {
+        if matches!(
+            instance.state.stage,
+            Stage::Prepared | Stage::Configured | Stage::Starting | Stage::Running
+        ) {
+            self.owned_process(instance)
+                .map_err(failure)?
+                .ok_or_else(|| failure("prepared VMM has exited"))?;
+            return Ok(());
+        }
+
+        if instance.state.stage != Stage::Created {
+            return Err(failure(
+                "interrupted microVM preparation requires cleanup and a new launch",
+            ));
+        }
+
+        let image = instance
+            .image
+            .clone()
+            .ok_or_else(|| failure("application disk is unavailable"))?;
+        let boot = instance
+            .boot
+            .clone()
+            .ok_or_else(|| failure("boot files are unavailable"))?;
+        let tools = self.tools()?;
+        self.save(instance, Stage::Preparing)?;
+        let paths = instance.paths.clone();
+        let resources = instance.record.resources;
+        let uid = instance.state.uid;
+        let timeout = Duration::from_secs(self.inner.config.startup_timeout_secs);
+        tokio::task::spawn_blocking(move || {
+            host::prepare(&paths, &tools, &image, &boot, resources, uid, timeout)
+        })
+        .await
+        .map_err(failure)?
+        .map_err(failure)?;
+
+        let api = api::Api::new(&instance.paths.root.join("api.sock"))?;
+        let expected_version = mantissa_guest::artifact::release()
+            .map_err(failure)?
+            .firecracker;
+        let deadline = Duration::from_secs(self.inner.config.startup_timeout_secs);
+        tokio::time::timeout(deadline, async {
+            loop {
+                if let Ok(info) = api.inspect().await {
+                    if info.id != instance.paths.id
+                        || info.vmm_version != expected_version
+                        || info.state != "Not started"
+                    {
+                        return Err(failure("VMM API identity or initial state is incorrect"));
+                    }
+
+                    return Ok(());
+                }
+
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .map_err(|_| RuntimeError::Timeout)??;
+        let (identity, _process) = OwnedProcess::discover(
+            self.inner.host_boot_id,
+            uid,
+            &instance.paths.root,
+            &instance.paths.cgroup,
+        )
+        .map_err(failure)?
+        .ok_or_else(|| failure("jailer API is ready without an owned VMM process"))?;
+        instance.record.process = Some(identity);
+        self.save(instance, Stage::Preparing)?;
+        let actual_digest =
+            mantissa_guest::artifact::sha256(&instance.paths.root.join("firecracker"))
+                .map_err(failure)?;
+
+        if actual_digest != instance.state.executable_digest {
+            return Err(failure(
+                "jailed Firecracker executable does not match the verified host tool",
+            ));
+        }
+
+        self.save(instance, Stage::Prepared)
+    }
+
+    /// Boots verified files and delivers configuration while keeping the application stopped.
+    async fn configure(&self, instance: &mut Instance) -> RuntimeResult<()> {
+        if matches!(
+            instance.state.stage,
+            Stage::Configured | Stage::Starting | Stage::Running
+        ) {
+            self.refresh(instance).await?;
+            return Ok(());
+        }
+
+        if instance.state.stage != Stage::Prepared {
+            return Err(failure(
+                "microVM must be prepared before guest configuration",
+            ));
+        }
+
+        self.owned_process(instance)
+            .map_err(failure)?
+            .ok_or_else(|| failure("VMM exited before configuration"))?;
+        self.save(instance, Stage::Booting)?;
+        let configuration = instance
+            .configuration
+            .take()
+            .ok_or_else(|| failure("plaintext launch configuration is no longer available"))?;
+        let api = api::Api::new(&instance.paths.root.join("api.sock"))?;
+        let resources = instance.record.resources;
+        let arguments = mantissa_guest::boot_arguments(&instance.paths.id).map_err(failure)?;
+        let application_drive = mantissa_guest::model::APPLICATION_DRIVE_ID;
+        let application_path = format!("/drives/{application_drive}");
+
+        for (path, value) in [
+            (
+                "/machine-config",
+                serde_json::json!({
+                    "vcpu_count": resources.vcpus,
+                    "mem_size_mib": resources.guest_memory_bytes / (1024 * 1024),
+                    "smt": false,
+                    "track_dirty_pages": false,
+                }),
+            ),
+            (
+                "/boot-source",
+                serde_json::json!({
+                    "kernel_image_path": "/boot/kernel",
+                    "initrd_path": "/boot/initramfs.cpio",
+                    "boot_args": arguments,
+                }),
+            ),
+            (
+                application_path.as_str(),
+                serde_json::json!({
+                    "drive_id": application_drive,
+                    "path_on_host": "/application.ext4",
+                    "is_root_device": false,
+                    "is_read_only": false,
+                    "cache_type": "Writeback",
+                    "io_engine": "Sync",
+                }),
+            ),
+            (
+                "/vsock",
+                serde_json::json!({
+                    "guest_cid": instance.state.cid,
+                    "uds_path": "/vsock",
+                }),
+            ),
+            (
+                "/actions",
+                serde_json::json!({ "action_type": "InstanceStart" }),
+            ),
+        ] {
+            api.put(path, &value).await?;
+        }
+
+        let endpoint = self.endpoint(instance);
+        let ready = tokio::time::timeout(endpoint.timeout, async {
+            loop {
+                match self
+                    .inner
+                    .guests
+                    .request(endpoint.clone(), Operation::Inspect)
+                    .await
+                {
+                    Ok(Reply::Status(status)) => return Ok(status),
+                    Ok(_) => return Err(failure("unexpected guest readiness reply")),
+                    Err(_) => tokio::time::sleep(Duration::from_millis(25)).await,
+                }
+            }
+        })
+        .await
+        .map_err(|_| RuntimeError::Timeout)??;
+
+        if ready.phase != Phase::AwaitingConfiguration {
+            return Err(failure("new guest has already accepted a configuration"));
+        }
+
+        match self
+            .inner
+            .guests
+            .request(endpoint, Operation::Configure(Box::new(configuration)))
+            .await?
+        {
+            Reply::Configured => self.save(instance, Stage::Configured),
+            _ => Err(failure("unexpected guest configuration reply")),
+        }
+    }
+
+    /// Inspects first so an uncertain previous start can never execute the application twice.
+    async fn start(&self, instance: &mut Instance) -> RuntimeResult<()> {
+        if !matches!(
+            instance.state.stage,
+            Stage::Configured | Stage::Starting | Stage::Running
+        ) {
+            return Err(failure(
+                "microVM guest is not configured for application start",
+            ));
+        }
+
+        self.owned_process(instance)
+            .map_err(failure)?
+            .ok_or_else(|| failure("VMM exited before application start"))?;
+        let observed = self.guest_status(instance, Operation::Inspect).await?;
+
+        if observed.phase != Phase::Configured {
+            return self.observe(instance, observed);
+        }
+
+        self.save(instance, Stage::Starting)?;
+        let started = self.guest_status(instance, Operation::Start).await?;
+        self.observe(instance, started)
+    }
+
+    /// Distinguishes actual application exit from VM failure during reconciliation.
+    pub(super) async fn refresh(&self, instance: &mut Instance) -> RuntimeResult<()> {
+        if matches!(
+            instance.state.stage,
+            Stage::Created | Stage::Stopped | Stage::Removing | Stage::Conflict
+        ) {
+            return Ok(());
+        }
+
+        let process = self.owned_process(instance).map_err(failure)?;
+
+        if process.is_none() {
+            if instance.state.exit_code.is_none() {
+                instance.state.error = "VMM exited without a confirmed application result".into();
+            }
+
+            return self.save(instance, Stage::Stopped);
+        }
+
+        if matches!(
+            instance.state.stage,
+            Stage::Configured | Stage::Starting | Stage::Running
+        ) {
+            let status = self.guest_status(instance, Operation::Inspect).await?;
+            self.observe(instance, status)?;
+        }
+
+        Ok(())
+    }
+
+    /// Confirms process death before callers can detach disks or release the host identity.
+    async fn stop(&self, instance: &mut Instance, timeout: Option<Duration>) -> RuntimeResult<()> {
+        self.discover_interrupted_spawn(instance).await?;
+        let process = self.owned_process(instance).map_err(failure)?;
+
+        if instance.state.stage == Stage::Stopped && process.is_none() {
+            return Ok(());
+        }
+
+        let previous = instance.state.stage;
+        self.save(instance, Stage::Stopping)?;
+
+        if let Some(process) = process {
+            if matches!(
+                previous,
+                Stage::Configured | Stage::Starting | Stage::Running | Stage::Stopping
+            ) {
+                let maximum = Duration::from_secs(self.inner.config.stop_timeout_secs);
+                let grace = timeout.unwrap_or(maximum).min(maximum);
+
+                let stopped = tokio::time::timeout(
+                    grace,
+                    self.guest_status(instance, Operation::Stop(grace)),
+                )
+                .await;
+
+                match stopped {
+                    Ok(Ok(status)) if status.phase == Phase::Exited => {
+                        instance.state.guest_pid = status.pid;
+                        instance.state.exit_code = Some(status.exit_code);
+                    }
+                    _ if instance.state.exit_code.is_none() => {
+                        instance.state.error =
+                            "guest did not confirm application shutdown before VMM termination"
+                                .into();
+                    }
+                    _ => {}
+                }
+            }
+
+            process.terminate().await.map_err(failure)?;
+        }
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !process::members(&instance.paths.cgroup)
+                .map_err(failure)?
+                .is_empty()
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+
+            Ok::<_, RuntimeError>(())
+        })
+        .await
+        .map_err(|_| RuntimeError::Timeout)??;
+
+        self.inner
+            .guests
+            .request(self.endpoint(instance), Operation::Disconnect)
+            .await?;
+        instance.configuration = None;
+        instance.record.process = None;
+        self.save(instance, Stage::Stopped)
+    }
+
+    /// Deletes mounted files and the private disk before dropping the durable ownership record.
+    async fn remove(&self, instance: &mut Instance, force: bool) -> RuntimeResult<()> {
+        self.discover_interrupted_spawn(instance).await?;
+        let alive = self.owned_process(instance).map_err(failure)?.is_some();
+
+        if alive && !force && instance.state.exit_code.is_none() {
+            return Err(failure("running microVM cannot be removed without force"));
+        }
+
+        if alive || !matches!(instance.state.stage, Stage::Stopped | Stage::Removing) {
+            self.stop(instance, Some(Duration::ZERO)).await?;
+        }
+        self.save(instance, Stage::Removing)?;
+        let paths = instance.paths.clone();
+        tokio::task::spawn_blocking(move || host::cleanup(&paths))
+            .await
+            .map_err(failure)?
+            .map_err(failure)?;
+        self.inner
+            .images
+            .release_application(instance.state.application_lease)
+            .await
+            .map_err(failure)?;
+        self.inner
+            .store
+            .remove(instance.record.launch_id)
+            .map_err(failure)?;
+        instance.removed = true;
+        instance.image = None;
+        instance.boot = None;
+
+        let mut catalog = self.inner.catalog.write();
+        catalog.instances.remove(&instance.record.runtime.handle);
+        catalog.names.remove(&instance.state.name);
+        catalog.owners.remove(&crate::images::ImageOwner {
+            workload_id: instance.record.workload_id,
+            task_epoch: instance.record.task_epoch,
+            launch_attempt: instance.state.attempt,
+        });
+        for slot in &instance.record.slot_ids {
+            catalog.slots.remove(slot);
+        }
+
+        let range = self.inner.config.uid_start
+            ..self.inner.config.uid_start + self.inner.config.max_instances;
+
+        if range.contains(&instance.state.uid) {
+            catalog.free_uids.insert(instance.state.uid);
+        }
+
+        if (3..3 + self.inner.config.max_instances).contains(&instance.state.cid) {
+            catalog.free_cids.insert(instance.state.cid);
+        }
+
+        Ok(())
+    }
+
+    /// Resolves the spawn-to-record crash window only from the recorded cgroup.
+    /// The jailer may still be dropping privileges, so recovery waits for that bounded transition.
+    async fn discover_interrupted_spawn(&self, instance: &mut Instance) -> RuntimeResult<()> {
+        if instance.state.stage != Stage::Preparing || instance.record.process.is_some() {
+            return Ok(());
+        }
+
+        if instance.state.host_boot_id != self.inner.host_boot_id {
+            if !process::members(&instance.paths.cgroup)
+                .map_err(failure)?
+                .is_empty()
+            {
+                return Err(failure(
+                    "a previous host boot cannot own the current cgroup processes",
+                ));
+            }
+
+            return Ok(());
+        }
+
+        let deadline = tokio::time::Instant::now()
+            + Duration::from_secs(self.inner.config.startup_timeout_secs);
+        let discovered = loop {
+            match OwnedProcess::discover(
+                self.inner.host_boot_id,
+                instance.state.uid,
+                &instance.paths.root,
+                &instance.paths.cgroup,
+            ) {
+                Ok(process) => break process,
+                Err(error) if tokio::time::Instant::now() >= deadline => {
+                    return Err(failure(error));
+                }
+                Err(_) => tokio::time::sleep(Duration::from_millis(25)).await,
+            }
+        };
+
+        if let Some((identity, _process)) = discovered {
+            let digest = mantissa_guest::artifact::sha256(&instance.paths.root.join("firecracker"))
+                .map_err(failure)?;
+
+            if digest != instance.state.executable_digest {
+                return Err(failure(
+                    "interrupted VMM executable does not match its saved owner",
+                ));
+            }
+
+            instance.record.process = Some(identity);
+            self.save(instance, Stage::Preparing)?;
+        }
+
+        Ok(())
+    }
+
+    /// Rebuilds the complete identity catalog before reconnecting or cleaning any VM.
+    pub(super) async fn restore(&self) -> Result<()> {
+        let records = self.inner.store.list()?;
+        let mut instances = Vec::new();
+        let mut used_uids = BTreeSet::new();
+        let mut used_cids = BTreeSet::new();
+        let mut owned_disks = BTreeSet::new();
+
+        for record in records
+            .into_iter()
+            .filter(|record| record.runtime.backend_kind == "firecracker")
+        {
+            let state = State::decode(&record.backend_state)?;
+            let handle = Uuid::parse_str(&record.runtime.handle)?;
+            ensure!(
+                handle == record.launch_id,
+                "microVM handle does not match its launch identity"
+            );
+            let paths = Paths::new(
+                &self.inner.config,
+                self.inner.node_id,
+                handle,
+                record.boot_generation,
+            )?;
+            ensure!(
+                record.owned_paths == paths.owned_paths(),
+                "microVM owned paths do not match their configured root"
+            );
+            let storage = self
+                .inner
+                .images
+                .reserve_runtime_storage(record.reserved_storage_bytes, true)
+                .await?;
+            let instance = Instance {
+                record,
+                state,
+                paths,
+                image: None,
+                boot: None,
+                configuration: None,
+                removed: false,
+                _storage: storage,
+            };
+            let mut catalog = self.inner.catalog.write();
+            ensure!(
+                !catalog.names.contains_key(&instance.state.name),
+                "duplicate recovered microVM name"
+            );
+            ensure!(
+                used_uids.insert(instance.state.uid) && used_cids.insert(instance.state.cid),
+                "duplicate recovered microVM host identity"
+            );
+            catalog.free_uids.remove(&instance.state.uid);
+            catalog.free_cids.remove(&instance.state.cid);
+            for slot in &instance.record.slot_ids {
+                ensure!(
+                    catalog
+                        .slots
+                        .insert(*slot, instance.record.workload_id)
+                        .is_none(),
+                    "duplicate recovered microVM scheduler slot"
+                );
+            }
+
+            ensure!(
+                catalog.owners.insert(crate::images::ImageOwner {
+                    workload_id: instance.record.workload_id,
+                    task_epoch: instance.record.task_epoch,
+                    launch_attempt: instance.state.attempt,
+                }) && owned_disks.insert(instance.state.application_lease),
+                "duplicate recovered microVM disk ownership"
+            );
+            catalog.names.insert(
+                instance.state.name.clone(),
+                crate::images::ImageOwner {
+                    workload_id: instance.record.workload_id,
+                    task_epoch: instance.record.task_epoch,
+                    launch_attempt: instance.state.attempt,
+                },
+            );
+            let handle = instance.record.runtime.handle.clone();
+            let instance = Arc::new(Mutex::new(instance));
+            catalog.instances.insert(handle, instance.clone());
+            instances.push(instance);
+        }
+
+        self.inner
+            .images
+            .release_orphaned_applications(&owned_disks)
+            .await?;
+
+        for instance in instances {
+            let mut instance = instance.lock().await;
+
+            if let Err(error) = self.recover(&mut instance).await {
+                tracing::error!(target: "task", handle = %instance.record.runtime.handle, "microVM recovery requires attention: {error}");
+                instance.state.error = error.to_string().chars().take(1024).collect();
+                let stage = if instance.state.stage == Stage::Preparing
+                    && instance.record.process.is_none()
+                {
+                    Stage::Preparing
+                } else {
+                    Stage::Conflict
+                };
+                self.save(&mut instance, stage)?;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Adopts only a matching live guest, without replaying plaintext or starting it again.
+    async fn recover(&self, instance: &mut Instance) -> Result<()> {
+        self.discover_interrupted_spawn(instance).await?;
+        let process = self.owned_process(instance)?;
+
+        if process.is_some() {
+            let digest =
+                mantissa_guest::artifact::sha256(&instance.paths.root.join("firecracker"))?;
+            ensure!(
+                digest == instance.state.executable_digest,
+                "recovered VMM executable has changed"
+            );
+        }
+
+        instance.image = self
+            .inner
+            .images
+            .application_lease(
+                instance.state.application_lease,
+                crate::images::ImageOwner {
+                    workload_id: instance.record.workload_id,
+                    task_epoch: instance.record.task_epoch,
+                    launch_attempt: instance.state.attempt,
+                },
+            )
+            .await
+            .ok()
+            .map(Arc::new);
+
+        match instance.state.stage {
+            Stage::Configured | Stage::Starting | Stage::Running if process.is_some() => {
+                let boot = self
+                    .inner
+                    .images
+                    .prepare_boot(&instance.state.boot_index, &instance.state.boot_manifest)
+                    .await?;
+                ensure!(
+                    boot.configuration.programs.build == instance.state.guest_build,
+                    "recovered guest build does not match its boot artifact"
+                );
+                ensure!(
+                    instance.image.is_some(),
+                    "surviving VMM application disk lease is missing"
+                );
+                instance.boot = Some(boot);
+
+                // A temporary connection error leaves the live VM recoverable by the next
+                // inspection. Host identity errors above remain isolated as conflicts.
+                if let Err(error) = self.refresh(instance).await {
+                    instance.state.error = error.to_string().chars().take(1024).collect();
+                    self.save(instance, instance.state.stage)?;
+                }
+            }
+            Stage::Removing => self.remove(instance, true).await?,
+            Stage::Stopped | Stage::Conflict => {}
+            _ => {
+                instance.state.error =
+                    "microVM launch was interrupted before durable application start".into();
+                self.stop(instance, Some(Duration::ZERO)).await?;
+            }
+        }
+
+        Ok(())
+    }
+}

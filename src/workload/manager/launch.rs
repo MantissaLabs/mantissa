@@ -26,6 +26,10 @@ use super::{
 
 /// Shared launch inputs used by single-task and batch local startup paths.
 pub(super) struct InstanceLaunchRequest<'a> {
+    pub boot: Option<&'a std::sync::Arc<crate::images::PreparedBoot>>,
+    pub task_epoch: u64,
+    pub launch_attempt: u64,
+    pub slot_ids: &'a [u64],
     pub sandbox_policy: Option<&'a RuntimeSandboxPolicy>,
     pub execution_assignment: Option<&'a crate::workload::execution::ExecutionAssignment>,
     pub selected_runtime: Option<&'a crate::runtime::set::RuntimeSelection>,
@@ -227,6 +231,13 @@ impl WorkloadManager {
             );
         }
         let create_request = RuntimeCreateRequest {
+            boot: request.boot.cloned(),
+            launch: Some(crate::runtime::records::RuntimeLaunchIdentity {
+                workload_id: request.task_id,
+                task_epoch: request.task_epoch,
+                attempt: request.launch_attempt,
+                slot_ids: request.slot_ids.to_vec(),
+            }),
             name: request.instance_name.to_string(),
             image: request.image.clone(),
             execution_platform: request.execution_platform,
@@ -314,6 +325,10 @@ impl WorkloadManager {
         };
 
         let startup = async {
+            if request.execution_platform == ExecutionPlatform::MicroVm {
+                self.validate_microvm_slot_ownership(request).await?;
+            }
+
             match self
                 .runtime
                 .runtime_set
@@ -344,6 +359,36 @@ impl WorkloadManager {
         }
 
         Ok(instance_id)
+    }
+
+    /// Waits for older slot releases, then checks the committed reservation before a VMM can run.
+    /// Later releases see the new runtime record and retain its slots until cleanup completes.
+    async fn validate_microvm_slot_ownership(
+        &self,
+        request: &InstanceLaunchRequest<'_>,
+    ) -> anyhow::Result<()> {
+        let _release = self.runtime.runtime_set.slot_release_guard().await;
+        let snapshot = self.core.scheduler.snapshot().await?.ok_or_else(|| {
+            anyhow!("scheduler snapshot is unavailable before microVM preparation")
+        })?;
+        let owned = snapshot
+            .slots
+            .iter()
+            .filter(|slot| {
+                matches!(&slot.state, crate::scheduler::SlotState::Reserved(owner)
+                if owner.owner == self.local_node_id && owner.task_id == Some(request.task_id))
+            })
+            .map(|slot| slot.slot_id)
+            .collect::<std::collections::HashSet<_>>();
+
+        for slot_id in request.slot_ids {
+            anyhow::ensure!(
+                owned.contains(slot_id),
+                "microVM task no longer owns scheduler slot {slot_id}"
+            );
+        }
+
+        Ok(())
     }
 }
 

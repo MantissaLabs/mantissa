@@ -1,6 +1,6 @@
 use std::net::IpAddr;
 
-pub const APPLICATION_DRIVE_ID: &str = "mantissa-application";
+pub use crate::protocol::APPLICATION_DRIVE_ID;
 pub(crate) const MAX_SECRET_BYTES: usize = 1024 * 1024;
 pub(crate) const MAX_CONFIGURATION_BYTES: usize = 2 * 1024 * 1024;
 
@@ -122,6 +122,14 @@ pub struct Configuration {
     pub limits: Limits,
     pub secrets: Vec<SecretFile>,
     pub sandbox: Option<mantissa_sandbox_policy::RuntimeSandboxPolicy>,
+}
+
+impl Configuration {
+    /// Lets hosts reject invalid guest settings before allocating a VM, using the same
+    /// validation that protects supervisor configuration over RPC.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        crate::linux::validate(self)
+    }
 }
 
 /// Workload lifecycle observed by the supervisor across host reconnects.
