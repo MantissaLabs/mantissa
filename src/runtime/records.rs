@@ -123,6 +123,8 @@ pub struct RuntimeLaunchIdentity {
     pub workload_id: Uuid,
     pub task_epoch: u64,
     pub attempt: u64,
+    /// Authorizes replacing the boot of the previous attempt on the same node assignment.
+    pub previous_attempt: Option<u64>,
     pub slot_ids: Vec<u64>,
 }
 

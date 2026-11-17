@@ -23,6 +23,7 @@ use crate::scheduler::{
     SlotState,
 };
 use crate::services::types::compute_service_id;
+use crate::store::local::runtime::WorkloadRestart;
 use crate::volumes::VolumeAccessError;
 use crate::workload::model::{
     ExecutionPlatform, ServiceGenerationProgressRecord, WorkloadAdmissionGroupPhase,
@@ -32,9 +33,7 @@ use crate::workload::model::{
     parse_workload_timestamp as parse_task_timestamp, select_best_admission_group_record,
     select_best_workload_value, select_removed_task_epoch, workload_event_id,
 };
-use crate::workload::types::{
-    WorkloadLivenessProbe, WorkloadLivenessProbeKind, WorkloadRestartPolicyKind,
-};
+use crate::workload::types::{WorkloadLivenessProbe, WorkloadLivenessProbeKind};
 
 use super::{
     LocalServiceReplica, LocalServiceRuntimeUsageSample, WorkloadManager,
@@ -264,11 +263,10 @@ fn should_publish_service_progress_for_phase(phase: &WorkloadPhase) -> bool {
 }
 
 impl WorkloadManager {
-    /// Validates a task marked as running and synchronizes local runtime cache state.
+    /// Reconciles the inspected instance with the current workload attempt.
     ///
-    /// Returns `Ok(true)` when the task is already healthy and no further start work is needed.
-    /// Returns `Ok(false)` when reconciliation should continue (for example if runtime restart
-    /// is required because the running instance is missing).
+    /// Returns true to end this pass for a healthy workload, a terminal result,
+    /// or a retry whose deadline is still pending.
     pub(super) async fn reconcile_recorded_running_task(
         &self,
         working: &mut WorkloadSpec,
@@ -296,29 +294,21 @@ impl WorkloadManager {
                     || "running task instance missing locally".to_owned(),
                     RuntimeTerminal::reason,
                 );
-                if let Err(error) = self
-                    .record_terminal_observation_for_current_launch(working.id, Some(reason))
-                    .await
+                let latest = self
+                    .record_terminal_observation_for_current_launch(working, Some(reason))
+                    .await?;
+                if latest.node_id != self.local_node_id
+                    || latest.task_epoch != working.task_epoch
+                    || latest.launch_attempt != working.launch_attempt
+                    || latest.state != WorkloadPhase::Running
                 {
-                    warn!(
-                        target: "task",
-                        task = %working.id,
-                        "failed to persist terminal runtime observation: {error:#}"
-                    );
+                    return Ok(true);
                 }
+                *working = latest;
 
-                if let Some(terminal) = terminal {
-                    if restart_policy_applies(working, terminal.failed()) {
-                        if let RuntimeTerminal::Exited { code, .. } = terminal {
-                            crate::observability::metrics::record_runtime_task_exit(code, true);
-                        }
-                        crate::observability::metrics::record_runtime_restart("exit_policy");
-                        warn!(
-                            target: "task",
-                            task = %working.id,
-                            "instance stopped unexpectedly, restarting per workload policy"
-                        );
-                    } else {
+                let retry = if let Some(terminal) = terminal {
+                    let retry = self.schedule_restart(working, terminal.failed())?;
+                    if retry.is_none() {
                         match terminal {
                             RuntimeTerminal::Exited { code, detail } => {
                                 crate::observability::metrics::record_runtime_task_exit(
@@ -334,48 +324,31 @@ impl WorkloadManager {
 
                         return Ok(true);
                     }
-                }
-                // Reload once before transitioning to `Pending` so stale running snapshots do not
-                // overwrite a newer terminal transition (for example, runtime-exit failure).
-                if let Ok(latest) = self.load_spec(working.id).await {
-                    if latest.node_id != self.local_node_id {
-                        *working = latest;
-                        return Ok(true);
+
+                    if let RuntimeTerminal::Exited { code, .. } = terminal {
+                        crate::observability::metrics::record_runtime_task_exit(code, true);
                     }
-                    if latest.state != working.state {
-                        *working = latest;
-                        if matches!(
-                            working.state,
-                            WorkloadPhase::Running
-                                | WorkloadPhase::Stopping
-                                | WorkloadPhase::Stopped
-                                | WorkloadPhase::Failed
-                        ) {
-                            return Ok(true);
-                        }
-                        return Ok(false);
-                    }
-                    if latest.phase_version != working.phase_version {
-                        // Allow phase-only updates (such as terminal observation markers) to
-                        // refresh the local snapshot without suppressing the pending restart.
-                        *working = latest;
-                    }
-                }
+
+                    retry
+                } else {
+                    None
+                };
+
                 if self.should_block_local_service_runtime(working) {
                     let reason = anyhow!(
                         "service task runtime restart suppressed while node {} is draining",
                         self.local_node_id
                     );
-                    let _ = self.mark_task_failed(working.clone(), reason).await;
+                    self.mark_task_failed(working.clone(), reason).await;
+
                     return Ok(true);
                 }
 
-                if working.execution_platform == ExecutionPlatform::MicroVm
+                self.set_task_traffic_published(working.id, false).await?;
+                if retry.is_none()
+                    && working.execution_platform == ExecutionPlatform::MicroVm
                     && let Some(previous) = observation.map(|instance| instance.runtime)
                 {
-                    // A stopped VM still owns its slots and TAP reservations. Clear
-                    // publication and release that ownership before using them again.
-                    self.set_task_traffic_published(working.id, false).await?;
                     self.remove_instance_bounded(&previous, false, true, Duration::from_secs(10))
                         .await
                         .context("remove stopped microVM before replacement")?;
@@ -383,29 +356,51 @@ impl WorkloadManager {
                         .await?;
                 }
 
-                warn!(
-                    target: "task",
-                    task = %working.id,
-                    "running task instance missing locally; restarting task runtime"
-                );
-                crate::observability::metrics::record_runtime_restart("missing_instance");
-                working.phase_version = working.phase_version.saturating_add(1);
-                working.state = WorkloadPhase::Pending;
-                working.phase_reason = None;
-                working.phase_progress = None;
-                working.updated_at = Utc::now().to_rfc3339();
-                self.persist_spec(working).await?;
-                if let Err(err) = self
+                let mut next = working.clone();
+                next.launch_attempt = next
+                    .launch_attempt
+                    .checked_add(1)
+                    .context("workload launch attempts exhausted")?;
+                next.phase_version = next.phase_version.saturating_add(1);
+                next.state = WorkloadPhase::Pending;
+                next.phase_reason = retry.map(|_| "waiting for workload restart".to_owned());
+                next.phase_progress = None;
+                next.updated_at = Utc::now().to_rfc3339();
+
+                if !self.persist_running_update(working, &next).await? {
+                    if self
+                        .try_load_spec(working.id)
+                        .await?
+                        .is_none_or(|latest| latest.task_epoch != working.task_epoch)
+                    {
+                        WorkloadRestart::remove(
+                            &self.runtime.database,
+                            working.id,
+                            working.task_epoch,
+                        )?;
+                    }
+                    return Ok(true);
+                }
+
+                *working = next;
+                let reason = if retry.is_some() {
+                    "exit_policy"
+                } else {
+                    "missing_instance"
+                };
+                crate::observability::metrics::record_runtime_restart(reason);
+                if let Err(error) = self
                     .enqueue_gossip(WorkloadEvent::UpsertSpec(Box::new(working.clone())))
                     .await
                 {
                     warn!(
                         target: "task",
                         task = %working.id,
-                        "failed to broadcast pending restart state: {err}"
+                        "failed to broadcast pending restart state: {error}"
                     );
                 }
-                Ok(false)
+
+                Ok(retry.is_some_and(|retry| retry.ready_at_ms > super::unix_ms(Utc::now())))
             }
             Err(err) => {
                 if working.execution_platform == ExecutionPlatform::MicroVm
@@ -560,10 +555,7 @@ impl WorkloadManager {
         self.rollback_instance_launch(instance_id, "liveness probe failure")
             .await;
         if let Err(err) = self
-            .record_terminal_observation_for_current_launch(
-                working.id,
-                Some(failure_reason.clone()),
-            )
+            .record_terminal_observation_for_current_launch(working, Some(failure_reason.clone()))
             .await
         {
             warn!(
@@ -1224,6 +1216,7 @@ impl WorkloadManager {
             return Ok(false);
         }
         debug_assert!(changed || already_removed);
+        WorkloadRestart::remove(&self.runtime.database, id, removed_through_epoch)?;
         self.evict_cached_spec(id);
         Ok(true)
     }
@@ -1268,7 +1261,11 @@ impl WorkloadManager {
         let state_changed = spec.state != state;
         if state_changed {
             spec.phase_version = spec.phase_version.saturating_add(1);
-            if matches!(state, WorkloadPhase::Pulling) {
+            if matches!(state, WorkloadPhase::Pulling)
+                && self
+                    .restart_for_launch(task_id, spec.task_epoch, spec.launch_attempt)?
+                    .is_none()
+            {
                 // Pulling marks the start of one concrete launch attempt.
                 spec.launch_attempt = spec.launch_attempt.saturating_add(1);
             }
@@ -1297,28 +1294,36 @@ impl WorkloadManager {
 
     /// Records a terminal runtime observation for the task's current launch attempt.
     ///
-    /// Runtime `die` events and reconcile fallback both call this helper so service-level
-    /// crash-loop accounting has one durable signal even when terminal snapshots are brief.
-    /// The observation is deduplicated per launch attempt.
+    /// Service controllers count one result per launch, even if reconciliation inspects it again.
     pub(super) async fn record_terminal_observation_for_current_launch(
         &self,
-        task_id: Uuid,
+        current: &WorkloadSpec,
         reason: Option<String>,
     ) -> Result<WorkloadSpec, anyhow::Error> {
-        let mut spec = self.load_spec(task_id).await?;
-        if spec.last_terminal_observed_launch == Some(spec.launch_attempt) {
+        let task_id = current.id;
+        let spec = self.load_spec(task_id).await?;
+        if spec.task_epoch != current.task_epoch
+            || spec.launch_attempt != current.launch_attempt
+            || spec.node_id != current.node_id
+            || spec.state != WorkloadPhase::Running
+            || spec.last_terminal_observed_launch == Some(spec.launch_attempt)
+        {
             return Ok(spec);
         }
 
-        spec.phase_version = spec.phase_version.saturating_add(1);
-        spec.last_terminal_observed_launch = Some(spec.launch_attempt);
-        spec.phase_reason = reason.filter(|value| !value.trim().is_empty());
-        spec.phase_progress = None;
-        spec.updated_at = Utc::now().to_rfc3339();
-        self.persist_spec(&spec).await?;
+        let mut next = spec.clone();
+        next.phase_version = next.phase_version.saturating_add(1);
+        next.last_terminal_observed_launch = Some(next.launch_attempt);
+        next.phase_reason = reason.filter(|value| !value.trim().is_empty());
+        next.phase_progress = None;
+        next.updated_at = Utc::now().to_rfc3339();
+        if !self.persist_running_update(&spec, &next).await? {
+            return self.load_spec(task_id).await;
+        }
+
         if let Err(err) = self
             .enqueue_gossip_best_effort(WorkloadEvent::UpsertStatus(Box::new(spec_to_status(
-                &spec,
+                &next,
             ))))
             .await
         {
@@ -1328,7 +1333,7 @@ impl WorkloadManager {
                 "failed to record terminal observation gossip: {err}"
             );
         }
-        Ok(spec)
+        Ok(next)
     }
 
     /// Reuses only previously authorized bytes and otherwise pulls the saved immutable manifest.
@@ -2232,7 +2237,7 @@ impl WorkloadManager {
                 .await?;
         }
 
-        self.stop_local_task_resources(&spec).await?;
+        self.stop_local_task_resources(&spec, false).await?;
 
         if !matches!(updated.state, WorkloadPhase::Stopped) {
             updated.phase_version = updated.phase_version.saturating_add(1);
@@ -2295,11 +2300,21 @@ impl WorkloadManager {
             ));
         };
 
-        self.stop_local_task_resources(spec).await
+        let preserve_retry = spec.execution_platform == ExecutionPlatform::MicroVm
+            && spec.state == WorkloadPhase::Pending
+            && self
+                .restart_for_launch(spec.id, spec.task_epoch, spec.launch_attempt)?
+                .is_some();
+
+        self.stop_local_task_resources(spec, preserve_retry).await
     }
 
     /// Stops and removes one task's local runtime-owned resources without editing its task row.
-    async fn stop_local_task_resources(&self, spec: &WorkloadSpec) -> Result<(), anyhow::Error> {
+    async fn stop_local_task_resources(
+        &self,
+        spec: &WorkloadSpec,
+        preserve_retry: bool,
+    ) -> Result<(), anyhow::Error> {
         let id = spec.id;
         let identifier_entry = {
             let mut guard = self.local_state.local_instances.lock().await;
@@ -2342,8 +2357,10 @@ impl WorkloadManager {
         let stop_deadline =
             Instant::now() + self.effective_task_stop_timeout(spec.termination_grace_period_secs);
         if let Some(instance_identifier) = instance_identifier.as_ref() {
-            self.run_pre_stop_hook(spec, instance_identifier, stop_deadline)
-                .await;
+            if !preserve_retry {
+                self.run_pre_stop_hook(spec, instance_identifier, stop_deadline)
+                    .await;
+            }
 
             match self
                 .stop_instance_bounded(instance_identifier, remaining_stop_timeout(stop_deadline))
@@ -2357,19 +2374,26 @@ impl WorkloadManager {
                 }
             }
 
-            self.remove_instance_bounded(
-                instance_identifier,
-                false,
-                true,
-                remaining_stop_timeout(stop_deadline),
-            )
-            .await
-            .map_err(|err| {
-                anyhow::anyhow!(
-                    "failed to remove instance {} while stopping task {id}: {err}",
-                    instance_identifier.handle
+            let remaining = remaining_stop_timeout(stop_deadline);
+            if preserve_retry {
+                timeout(
+                    remaining,
+                    self.runtime
+                        .runtime_set
+                        .release_stopped_boot(instance_identifier),
                 )
-            })?;
+                .await
+                .context("release stopped microVM before storage shutdown")??;
+            } else {
+                self.remove_instance_bounded(instance_identifier, false, true, remaining)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "remove instance {} while stopping task {id}",
+                            instance_identifier.handle
+                        )
+                    })?;
+            }
         }
 
         self.cleanup_secret_artifacts(id).await;
@@ -3025,8 +3049,17 @@ impl WorkloadManager {
             return Ok(());
         }
 
-        let mut working = self.try_load_spec(spec.id).await?.unwrap_or(spec);
-        if working.node_id != self.local_node_id {
+        let Some(mut working) = self.try_load_spec(spec.id).await? else {
+            return Ok(());
+        };
+        if working.node_id != self.local_node_id || !accepts_runtime_reconcile(&working.state) {
+            return Ok(());
+        }
+        if working.state != WorkloadPhase::Running
+            && self
+                .restart_for_launch(working.id, working.task_epoch, working.launch_attempt)?
+                .is_some_and(|retry| retry.ready_at_ms > super::unix_ms(Utc::now()))
+        {
             return Ok(());
         }
         if let Err(err) = self.ensure_task_volumes_accessible(&working.volumes).await {
@@ -3041,12 +3074,6 @@ impl WorkloadManager {
             return Ok(());
         }
 
-        if matches!(
-            working.state,
-            WorkloadPhase::Stopping | WorkloadPhase::Stopped | WorkloadPhase::Failed
-        ) {
-            return Ok(());
-        }
         if self.should_block_local_service_runtime(&working) {
             let reason = anyhow!(
                 "service task launch suppressed while node {} is draining",
@@ -3067,14 +3094,14 @@ impl WorkloadManager {
         };
 
         // Drive a single state transition to `Creating` once image pull has completed.
-        working = self.try_load_spec(working.id).await?.unwrap_or(working);
+        let Some(latest) = self.try_load_spec(working.id).await? else {
+            return Ok(());
+        };
+        working = latest;
         if self.reconcile_recorded_running_task(&mut working).await? {
             return Ok(());
         }
-        if matches!(
-            working.state,
-            WorkloadPhase::Stopping | WorkloadPhase::Stopped | WorkloadPhase::Failed
-        ) {
+        if !accepts_runtime_reconcile(&working.state) {
             return Ok(());
         }
         if working.node_id != self.local_node_id {
@@ -3153,7 +3180,6 @@ impl WorkloadManager {
                 gpu_count: working.gpu_count,
                 gpu_device_ids: &working.gpu_device_ids,
                 truncate_gpu_device_ids: true,
-                restart_policy: working.restart_policy.as_ref(),
                 env: &working.env,
                 secret_files: &working.secret_files,
                 volume_mounts: &working.volumes,
@@ -3165,6 +3191,13 @@ impl WorkloadManager {
         {
             Ok(instance_id) => instance_id,
             Err(err) => {
+                if matches!(
+                    err.downcast_ref::<RuntimeError>(),
+                    Some(RuntimeError::CleanupPending(_))
+                ) {
+                    return Err(err);
+                }
+
                 let err = if is_volume_access_error(&err) {
                     self.mark_task_volume_unavailable(working, err).await
                 } else {
@@ -3891,6 +3924,19 @@ impl WorkloadManager {
             }
 
             let spec = value_to_spec(task_id, value.clone());
+
+            if spec.execution_platform == ExecutionPlatform::MicroVm
+                && matches!(spec.state, WorkloadPhase::Exited(_) | WorkloadPhase::Failed)
+            {
+                inventory.remove(&instance);
+                if let Err(error) = self
+                    .remove_instance_bounded(&instance.runtime, true, true, Duration::from_secs(10))
+                    .await
+                {
+                    warn!(target: "task", task = %task_id, "failed to clean up terminal microVM: {error:#}");
+                }
+                continue;
+            }
 
             if value.admission_group_id.is_some()
                 && !self.admission_group_allows_adoption(&spec).await?
@@ -4948,17 +4994,16 @@ fn workload_revision(value: &WorkloadValue) -> Option<&str> {
     }
 }
 
-/// Applies the task's restart policy to a completed application or a runtime failure.
-pub(super) fn restart_policy_applies(spec: &WorkloadSpec, failed: bool) -> bool {
-    let Some(policy) = spec.restart_policy.as_ref() else {
-        return false;
-    };
-
-    match policy.name {
-        WorkloadRestartPolicyKind::No => false,
-        WorkloadRestartPolicyKind::Always | WorkloadRestartPolicyKind::UnlessStopped => true,
-        WorkloadRestartPolicyKind::OnFailure => failed,
-    }
+/// Allows a stale reconcile pass to proceed only while the workload still wants a runtime.
+fn accepts_runtime_reconcile(state: &WorkloadPhase) -> bool {
+    matches!(
+        state,
+        WorkloadPhase::Pending
+            | WorkloadPhase::Pulling
+            | WorkloadPhase::Creating
+            | WorkloadPhase::VolumeUnavailable
+            | WorkloadPhase::Running
+    )
 }
 
 /// Returns one bounded metrics label for a liveness probe kind.

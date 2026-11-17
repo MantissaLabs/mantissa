@@ -11,7 +11,8 @@ use mantissa::runtime::set::RuntimeSet;
 use mantissa::runtime::testing::IN_MEMORY_RUNTIME_BACKEND_KIND;
 use mantissa::runtime::types::{
     RuntimeAttachmentTarget, RuntimeBackend, RuntimeCapabilities, RuntimeCreateRequest,
-    RuntimeError, RuntimeEvent, RuntimeInfo, RuntimeListScope, RuntimeNetworkConfig, RuntimeResult,
+    RuntimeError, RuntimeEvents, RuntimeInfo, RuntimeListScope, RuntimeNetworkConfig,
+    RuntimeResult,
 };
 use mantissa::server::headless::{HeadlessConfig, HeadlessKeys, HeadlessNode, HeadlessTransport};
 use mantissa::task::types::{TaskStateFilter, TaskValue};
@@ -1357,8 +1358,8 @@ struct ControllableExitRuntimeBackend {
     inner: InMemoryRuntimeBackend,
     runtime_ids_by_workload: AsyncMutex<HashMap<Uuid, String>>,
     exit_codes_by_workload: AsyncMutex<HashMap<Uuid, i32>>,
-    runtime_events_tx: AsyncMutex<Option<tokio::sync::mpsc::UnboundedSender<RuntimeEvent>>>,
-    pending_runtime_events: AsyncMutex<Vec<RuntimeEvent>>,
+    runtime_events_tx: AsyncMutex<Option<RuntimeEvents>>,
+    pending_runtime_events: AsyncMutex<Vec<String>>,
     emitted_exits: AsyncMutex<Vec<(Uuid, i32)>>,
 }
 
@@ -1407,19 +1408,15 @@ impl ControllableExitRuntimeBackend {
             .insert(workload_id, exit_code);
         self.inner.stop_instance(&runtime_id, None).await?;
 
-        let event = RuntimeEvent::TaskExited {
-            task_id: workload_id,
-            exit_code,
-        };
         self.emitted_exits
             .lock()
             .await
             .push((workload_id, exit_code));
         let sender = self.runtime_events_tx.lock().await.clone();
         if let Some(sender) = sender {
-            let _ = sender.send(event);
+            sender.changed(&runtime_id);
         } else {
-            self.pending_runtime_events.lock().await.push(event);
+            self.pending_runtime_events.lock().await.push(runtime_id);
         }
         Ok(())
     }
@@ -1428,7 +1425,7 @@ impl ControllableExitRuntimeBackend {
 /// Adds controlled exit codes to in-memory runtime snapshots seen by reconciliation.
 ///
 /// The shared in-memory backend only knows whether an instance is running. This wrapper carries the
-/// exit code supplied by the test so fallback runtime inspection agrees with the lifecycle event.
+/// exit code supplied by the test so reconciliation can read it through inspect.
 fn apply_controlled_exit_code(info: &mut RuntimeInfo, exit_codes_by_workload: &HashMap<Uuid, i32>) {
     let Some(workload_id) = info
         .labels
@@ -1572,21 +1569,16 @@ impl RuntimeBackend for ControllableExitRuntimeBackend {
         capabilities
     }
 
-    async fn watch_runtime_events(
-        &self,
-        events_tx: tokio::sync::mpsc::UnboundedSender<RuntimeEvent>,
-    ) -> Result<(), RuntimeError> {
+    async fn watch_runtime_events(&self, events_tx: RuntimeEvents) -> Result<(), RuntimeError> {
         let pending = {
             let mut pending = self.pending_runtime_events.lock().await;
             std::mem::take(&mut *pending)
         };
         *self.runtime_events_tx.lock().await = Some(events_tx.clone());
         for event in pending {
-            let _ = events_tx.send(event);
+            events_tx.changed(&event);
         }
-        while !events_tx.is_closed() {
-            sleep(Duration::from_millis(50)).await;
-        }
+        events_tx.closed().await;
         Ok(())
     }
 }

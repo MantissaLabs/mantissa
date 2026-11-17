@@ -3,7 +3,6 @@ use std::collections::{HashMap, HashSet};
 use anyhow::{Context, Result};
 use chrono::Utc;
 use mantissa_store::uuid_key::UuidKey;
-use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::time::{Duration, MissedTickBehavior, interval, sleep};
 use tracing::{debug, warn};
 use uuid::Uuid;
@@ -19,9 +18,7 @@ use crate::network::types::{
     compute_network_attachment_id,
 };
 use crate::network::wireguard;
-use crate::runtime::types::{
-    RuntimeAttachmentTarget, RuntimeEvent, RuntimeInstanceRef, RuntimeNetworkConfig,
-};
+use crate::runtime::types::{RuntimeAttachmentTarget, RuntimeInstanceRef, RuntimeNetworkConfig};
 use crate::timing::jittered_interval;
 use crate::workload::model::{
     WorkloadEvent, WorkloadPhase, WorkloadServiceMetadata, WorkloadStatus, WorkloadStoreValue,
@@ -343,12 +340,19 @@ impl WorkloadManager {
         gossip_flush_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut runtime_reconcile_pending = false;
         let mut gossip_flush_pending = false;
-        let (runtime_events_tx, mut runtime_events_rx) = unbounded_channel();
+        let (runtime_events_tx, mut runtime_events_rx) = tokio::sync::mpsc::channel(64);
         let mut runtime_events_enabled = self.runtime.runtime_set.has_lifecycle_events();
         if runtime_events_enabled {
             let manager = self.clone();
             tokio::task::spawn_local(async move {
-                manager.watch_runtime_event_stream(runtime_events_tx).await;
+                if let Err(error) = manager
+                    .runtime
+                    .runtime_set
+                    .watch_runtime_events(runtime_events_tx)
+                    .await
+                {
+                    warn!(target: "task", "runtime event watchers stopped: {error}");
+                }
             });
         }
 
@@ -399,18 +403,8 @@ impl WorkloadManager {
                 }
                 event = runtime_events_rx.recv(), if runtime_events_enabled => {
                     match event {
-                        Some(RuntimeEvent::InstanceStateChanged) => {
-                            runtime_reconcile_pending = true;
-                        }
-                        Some(RuntimeEvent::TaskExited { task_id, exit_code }) => {
-                            if let Err(err) = self.handle_runtime_task_exit(task_id, exit_code).await {
-                                warn!(
-                                    target: "task",
-                                    task = %task_id,
-                                    exit_code,
-                                    "failed to process runtime exit signal: {err:#}"
-                                );
-                            }
+                        Some(instance) => {
+                            debug!(target: "task", backend = instance.backend_kind, handle = instance.handle, "runtime instance changed");
                             runtime_reconcile_pending = true;
                         }
                         None => {
@@ -436,110 +430,6 @@ impl WorkloadManager {
                         _ => {}
                     }
                 }
-            }
-        }
-    }
-
-    /// Handles one runtime-reported task exit so non-restartable crashes become terminal state.
-    async fn handle_runtime_task_exit(&self, task_id: Uuid, exit_code: i32) -> Result<()> {
-        // Intentional process stops during daemon quiescence are not workload exit observations.
-        // The barrier makes an earlier genuine exit finish before shutdown starts draining tasks.
-        let _launch_guard = self.local_state.local_launch_barrier.read().await;
-        if self
-            .local_state
-            .shutdown_started
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
-            return Ok(());
-        }
-
-        let mut spec = match self.load_spec(task_id).await {
-            Ok(spec) => spec,
-            Err(_) => return Ok(()),
-        };
-
-        if spec.node_id != self.local_node_id {
-            return Ok(());
-        }
-        if matches!(
-            spec.state,
-            WorkloadPhase::Stopping | WorkloadPhase::Stopped | WorkloadPhase::Failed
-        ) {
-            return Ok(());
-        }
-
-        let reason = if exit_code == 0 {
-            "instance exited with status code 0 and restart policy disabled".to_string()
-        } else {
-            format!("instance exited with status code {exit_code}")
-        };
-        if let Err(err) = self
-            .record_terminal_observation_for_current_launch(task_id, Some(reason.clone()))
-            .await
-        {
-            warn!(
-                target: "task",
-                task = %task_id,
-                exit_code,
-                "failed to persist runtime terminal observation: {err:#}"
-            );
-        } else if let Ok(latest) = self.load_spec(task_id).await {
-            spec = latest;
-        }
-
-        if spec.node_id != self.local_node_id {
-            return Ok(());
-        }
-        if self.should_block_local_service_runtime(&spec) {
-            let reason = format!(
-                "instance exited with status code {exit_code} while node {} is draining",
-                self.local_node_id
-            );
-            let _ = self.mark_task_failed(spec, anyhow::anyhow!(reason)).await;
-            return Ok(());
-        }
-
-        let restartable = super::state::restart_policy_applies(&spec, exit_code != 0);
-        crate::observability::metrics::record_runtime_task_exit(exit_code, restartable);
-        if restartable {
-            debug!(
-                target: "task",
-                task = %task_id,
-                exit_code,
-                "runtime reported instance exit that is restartable by policy"
-            );
-            return Ok(());
-        }
-
-        self.mark_task_exited(spec, exit_code, Some(reason)).await;
-        Ok(())
-    }
-
-    /// Watches runtime lifecycle events and reconnects the stream when it drops.
-    async fn watch_runtime_event_stream(&self, events_tx: UnboundedSender<RuntimeEvent>) {
-        loop {
-            let result = self
-                .runtime
-                .runtime_set
-                .watch_runtime_events(events_tx.clone())
-                .await;
-            if events_tx.is_closed() {
-                return;
-            }
-            if let Err(err) = result {
-                warn!(
-                    target: "task",
-                    "runtime event stream failed; retrying: {err}"
-                );
-            } else {
-                warn!(
-                    target: "task",
-                    "runtime event stream ended; reconnecting"
-                );
-            }
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            if events_tx.is_closed() {
-                return;
             }
         }
     }

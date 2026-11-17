@@ -22,16 +22,15 @@ use bollard::query_parameters::{
 };
 use futures::StreamExt;
 use log::{debug, info, trace, warn};
-use tokio::sync::mpsc::{Receiver as MpscReceiver, Sender as MpscSender, UnboundedSender};
+use tokio::sync::mpsc::{Receiver as MpscReceiver, Sender as MpscSender};
 
 use crate::runtime::registry_auth::RegistryAuth;
 use crate::runtime::types::RuntimeSupportContract;
 use crate::runtime::types::{
     RuntimeAttachOptions, RuntimeAttachmentTarget, RuntimeBackend, RuntimeCapabilities,
-    RuntimeCreateRequest, RuntimeError, RuntimeEvent, RuntimeExecOptions, RuntimeExecResult,
+    RuntimeCreateRequest, RuntimeError, RuntimeEvents, RuntimeExecOptions, RuntimeExecResult,
     RuntimeInfo, RuntimeListScope, RuntimeLogFrame, RuntimeLogsOptions, RuntimeNetworkConfig,
     RuntimePortBinding, RuntimeResult, RuntimeSupportProfile, RuntimeUsageSample,
-    WorkloadRestartPolicyKind,
 };
 use crate::workload::model::{ExecutionPlatform, IsolationMode};
 
@@ -68,7 +67,6 @@ impl RuntimeBackend for DockerRuntimeBackend {
             ports,
             mut attachments,
             block_volumes,
-            restart_policy,
             resource_limits,
             reservation: _,
             dns_servers,
@@ -107,23 +105,14 @@ impl RuntimeBackend for DockerRuntimeBackend {
             .prepare_sandboxed_create(&image, command, env_vars, labels, volumes, sandbox_policy)
             .await?;
 
-        // Configure host settings
-        let mut host_config = HostConfig::default();
-
-        // Set restart policy if provided
-        if let Some(policy) = restart_policy {
-            let name = match policy.name {
-                WorkloadRestartPolicyKind::No => RestartPolicyNameEnum::NO,
-                WorkloadRestartPolicyKind::Always => RestartPolicyNameEnum::ALWAYS,
-                WorkloadRestartPolicyKind::OnFailure => RestartPolicyNameEnum::ON_FAILURE,
-                WorkloadRestartPolicyKind::UnlessStopped => RestartPolicyNameEnum::UNLESS_STOPPED,
-            };
-
-            host_config.restart_policy = Some(RestartPolicy {
-                name: Some(name),
-                maximum_retry_count: policy.max_retry_count.map(i64::from),
-            });
-        }
+        // Mantissa records the application result before deciding whether to run it again.
+        let mut host_config = HostConfig {
+            restart_policy: Some(RestartPolicy {
+                name: Some(RestartPolicyNameEnum::NO),
+                maximum_retry_count: None,
+            }),
+            ..Default::default()
+        };
 
         super::conversions::apply_resource_limits(&mut host_config, &resource_limits)?;
 
@@ -458,6 +447,7 @@ impl RuntimeBackend for DockerRuntimeBackend {
 
         Ok(RuntimeUsageSample {
             runtime_id,
+            boot_generation: None,
             sampled_at_unix_ms: current_unix_ms(),
             cpu_usage_nanos,
             memory_current_bytes,
@@ -688,10 +678,7 @@ impl RuntimeBackend for DockerRuntimeBackend {
     }
 
     /// Reports workload exits and lifecycle changes so their owners can reconcile them.
-    async fn watch_runtime_events(
-        &self,
-        events_tx: UnboundedSender<RuntimeEvent>,
-    ) -> RuntimeResult<()> {
+    async fn watch_runtime_events(&self, events: RuntimeEvents) -> RuntimeResult<()> {
         let mut filters: HashMap<String, Vec<String>> = HashMap::new();
         filters.insert("type".to_string(), vec!["container".to_string()]);
         let options = EventsOptions {
@@ -717,42 +704,23 @@ impl RuntimeBackend for DockerRuntimeBackend {
                 continue;
             }
 
-            let attributes = event
-                .actor
-                .as_ref()
-                .and_then(|actor| actor.attributes.as_ref());
-            if attributes.is_some_and(|attrs| {
-                attrs.get(SANDBOX_CHECK_LABEL).map(String::as_str) == Some("true")
-            }) {
+            let Some(actor) = event.actor else {
+                continue;
+            };
+            let Some(attributes) = actor.attributes else {
+                continue;
+            };
+            if attributes.get(SANDBOX_CHECK_LABEL).map(String::as_str) == Some("true")
+                || !attributes
+                    .get(WORKLOAD_ID_LABEL)
+                    .is_some_and(|value| uuid::Uuid::parse_str(value).is_ok())
+            {
                 continue;
             }
 
-            let workload_id = attributes
-                .and_then(|attrs| attrs.get(WORKLOAD_ID_LABEL))
-                .and_then(|value| uuid::Uuid::parse_str(value).ok());
-            if workload_id.is_none() {
-                continue;
-            }
-
-            if action == "die" {
-                let exit_code = event
-                    .actor
-                    .as_ref()
-                    .and_then(|actor| actor.attributes.as_ref())
-                    .and_then(|attrs| attrs.get("exitCode"))
-                    .and_then(|value| value.parse::<i32>().ok())
-                    .unwrap_or(1);
-
-                if let Some(task_id) = workload_id
-                    && events_tx
-                        .send(RuntimeEvent::TaskExited { task_id, exit_code })
-                        .is_err()
-                {
-                    return Ok(());
-                }
-            }
-
-            if events_tx.send(RuntimeEvent::InstanceStateChanged).is_err() {
+            if let Some(handle) = actor.id
+                && !events.changed(&handle)
+            {
                 return Ok(());
             }
         }

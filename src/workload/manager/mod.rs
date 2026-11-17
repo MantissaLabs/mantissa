@@ -64,6 +64,7 @@ mod local;
 mod planner;
 mod remote_advisory;
 mod reservation;
+mod restart;
 mod runtime;
 mod secrets;
 mod state;
@@ -500,6 +501,7 @@ struct WorkloadManagerCore {
 struct WorkloadManagerRuntime {
     // Runtime registry used for create/start/stop/inspect/pull flows.
     runtime_set: RuntimeSet,
+    database: Arc<mantissa_store::database::Database>,
     images: Arc<crate::images::ImageService>,
     // Node-local semaphore that bounds concurrent image pulls.
     pull_limiter: Arc<Semaphore>,
@@ -751,6 +753,7 @@ impl Deref for WorkloadStartRequest {
 #[derive(Clone)]
 pub struct WorkloadManagerConfig {
     pub store: WorkloadStore,
+    pub database: Arc<mantissa_store::database::Database>,
     pub tx: Sender<Message>,
     pub rx: Receiver<Message>,
     pub local_node_id: Uuid,
@@ -774,9 +777,11 @@ pub struct WorkloadManagerConfig {
 }
 
 impl WorkloadManager {
+    /// Wires the scheduler and node-local runtime records into workload reconciliation.
     pub fn new(config: WorkloadManagerConfig) -> Self {
         let WorkloadManagerConfig {
             store,
+            database,
             tx,
             rx,
             local_node_id,
@@ -827,6 +832,7 @@ impl WorkloadManager {
             },
             runtime: WorkloadManagerRuntime {
                 runtime_set,
+                database,
                 images: images.unwrap_or_else(|| {
                     let configuration = crate::config::global_config();
 

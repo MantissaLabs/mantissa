@@ -5,6 +5,7 @@ pub(super) enum Mutation {
     Configure(Vec<RuntimeNetworkConfig>),
     Start,
     Stop(Option<Duration>),
+    ReleaseStoppedBoot,
     Remove(bool),
 }
 
@@ -29,6 +30,12 @@ impl FirecrackerRuntimeBackend {
             Mutation::Configure(networks) => self.configure(instance, &networks).await,
             Mutation::Start => self.start(instance).await,
             Mutation::Stop(timeout) => self.stop(instance, timeout).await,
+            Mutation::ReleaseStoppedBoot if instance.state.stage == Stage::Stopped => {
+                self.cleanup_boot(instance).await
+            }
+            Mutation::ReleaseStoppedBoot => {
+                Err(failure("microVM must stop before releasing its boot"))
+            }
             Mutation::Remove(force) => self.remove(instance, force).await,
         }
     }
@@ -336,6 +343,7 @@ impl FirecrackerRuntimeBackend {
             return self.observe(instance, observed);
         }
 
+        instance.state.awaiting_start = false;
         self.save(instance, Stage::Starting)?;
         let started = self.guest_status(instance, Operation::Start).await?;
         self.observe(instance, started)
@@ -425,7 +433,11 @@ impl FirecrackerRuntimeBackend {
     }
 
     /// Confirms process death before callers can detach disks or release the host identity.
-    async fn stop(&self, instance: &mut Instance, timeout: Option<Duration>) -> RuntimeResult<()> {
+    pub(super) async fn stop(
+        &self,
+        instance: &mut Instance,
+        timeout: Option<Duration>,
+    ) -> RuntimeResult<()> {
         self.discover_interrupted_spawn(instance).await?;
         let process = self.owned_process(instance).map_err(failure)?;
 
@@ -499,27 +511,13 @@ impl FirecrackerRuntimeBackend {
             return Err(failure("running microVM cannot be removed without force"));
         }
 
-        // Wait for host provisioning before revoking stale targets so a delayed
-        // caller cannot recreate a TAP after the jail's UID has been released.
-        *instance.tap_provisioning.lock().await = TapProvisioning::Closed;
-
         if alive || !matches!(instance.state.stage, Stage::Stopped | Stage::Removing) {
             self.stop(instance, Some(Duration::ZERO)).await?;
         }
         self.save(instance, Stage::Removing)?;
-        for network in &instance.state.networks {
-            let target = instance.tap_target(network.config.network_id);
-            crate::network::attachment::remove_owned_tap(network.config.attachment_id, &target)
-                .await
-                .map_err(failure)?;
-        }
-
-        let paths = instance.paths.clone();
-        tokio::task::spawn_blocking(move || host::cleanup(&paths))
+        self.cleanup_boot(instance)
             .await
-            .map_err(failure)?
-            .map_err(failure)?;
-        self.release_launch_volumes(instance).await?;
+            .map_err(super::restart::cleanup_pending)?;
         self.inner
             .images
             .release_application(instance.state.application_lease)
@@ -536,11 +534,9 @@ impl FirecrackerRuntimeBackend {
         let mut catalog = self.inner.catalog.write();
         catalog.instances.remove(&instance.record.runtime.handle);
         catalog.names.remove(&instance.state.name);
-        catalog.owners.remove(&crate::images::ImageOwner {
-            workload_id: instance.record.workload_id,
-            task_epoch: instance.record.task_epoch,
-            launch_attempt: instance.state.attempt,
-        });
+        catalog
+            .owners
+            .remove(&(instance.record.workload_id, instance.record.task_epoch));
         for slot in &instance.record.slot_ids {
             catalog.slots.remove(slot);
         }
@@ -680,11 +676,10 @@ impl FirecrackerRuntimeBackend {
             }
 
             ensure!(
-                catalog.owners.insert(crate::images::ImageOwner {
-                    workload_id: instance.record.workload_id,
-                    task_epoch: instance.record.task_epoch,
-                    launch_attempt: instance.state.attempt,
-                }) && owned_disks.insert(instance.state.application_lease),
+                catalog
+                    .owners
+                    .insert((instance.record.workload_id, instance.record.task_epoch))
+                    && owned_disks.insert(instance.state.application_lease),
                 "duplicate recovered microVM disk ownership"
             );
             catalog.names.insert(
@@ -708,10 +703,13 @@ impl FirecrackerRuntimeBackend {
             if let Err(error) = self.recover(&mut instance).await {
                 tracing::error!(target: "task", handle = %instance.record.runtime.handle, "microVM recovery requires attention: {error}");
                 instance.state.error = error.to_string().chars().take(1024).collect();
-                let stage = if instance.state.stage == Stage::Preparing
-                    && instance.record.process.is_none()
+                let stage = if matches!(
+                    error.downcast_ref::<RuntimeError>(),
+                    Some(RuntimeError::CleanupPending(_))
+                ) || (instance.state.stage == Stage::Preparing
+                    && instance.record.process.is_none())
                 {
-                    Stage::Preparing
+                    instance.state.stage
                 } else {
                     Stage::Conflict
                 };
@@ -744,7 +742,7 @@ impl FirecrackerRuntimeBackend {
                 crate::images::ImageOwner {
                     workload_id: instance.record.workload_id,
                     task_epoch: instance.record.task_epoch,
-                    launch_attempt: instance.state.attempt,
+                    launch_attempt: instance.state.disk_attempt,
                 },
             )
             .await
@@ -775,19 +773,28 @@ impl FirecrackerRuntimeBackend {
                     self.save(instance, instance.state.stage)?;
                 }
             }
+            Stage::Preparing | Stage::Prepared | Stage::Booting | Stage::Configured => {
+                // Only the application start operation can cross Configured.
+                // A new boot can safely accept fresh configuration for this attempt.
+                self.replace_boot(instance, instance.state.clone()).await?;
+            }
             Stage::Removing => self.remove(instance, true).await?,
-            Stage::Stopped | Stage::Conflict => {}
-            _ => {
-                instance.state.error =
-                    "microVM launch was interrupted before durable application start".into();
+            Stage::Created | Stage::Stopped | Stage::Conflict => {}
+            Stage::Starting | Stage::Running | Stage::Stopping => {
+                if instance.state.exit_code.is_none() && instance.state.error.is_empty() {
+                    instance.state.error =
+                        "VMM exited without a confirmed application result".into();
+                }
+
                 self.stop(instance, Some(Duration::ZERO)).await?;
             }
         }
 
         if instance.state.stage == Stage::Stopped && !instance.state.volumes.is_empty() {
-            // Publication may still name this workload after a daemon crash.
-            // Finish stopped drive ownership here so a new launch can claim it.
-            self.remove(instance, false).await?;
+            // Release the old writer before a workload can claim it again.
+            self.cleanup_boot(instance)
+                .await
+                .map_err(super::restart::cleanup_pending)?;
         }
 
         Ok(())

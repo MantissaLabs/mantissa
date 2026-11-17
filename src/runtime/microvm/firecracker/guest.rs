@@ -24,6 +24,7 @@ pub(super) struct Endpoint {
     pub socket: PathBuf,
     pub identity: Identity,
     pub timeout: Duration,
+    pub boot_generation: u64,
 }
 
 pub(super) enum Operation {

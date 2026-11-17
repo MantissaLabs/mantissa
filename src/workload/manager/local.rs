@@ -378,7 +378,6 @@ impl WorkloadManager {
                     gpu_count: plan.requested_gpu_count,
                     gpu_device_ids: &plan.gpu_device_ids,
                     truncate_gpu_device_ids: false,
-                    restart_policy: plan.restart_policy.as_ref(),
                     env: &plan.env,
                     secret_files: &plan.secret_files,
                     volume_mounts: &plan.volumes,

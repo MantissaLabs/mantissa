@@ -29,6 +29,7 @@ mod host;
 mod io;
 mod lifecycle;
 mod process;
+mod restart;
 mod state;
 mod volumes;
 
@@ -76,7 +77,7 @@ struct Catalog {
     names: BTreeMap<String, String>,
     free_uids: BTreeSet<u32>,
     free_cids: BTreeSet<u32>,
-    owners: BTreeSet<crate::images::ImageOwner>,
+    owners: BTreeSet<(Uuid, u64)>,
     slots: BTreeMap<u64, Uuid>,
 }
 
@@ -292,6 +293,7 @@ impl FirecrackerRuntimeBackend {
                 instance.paths.id.clone(),
             ),
             timeout: Duration::from_secs(self.inner.config.startup_timeout_secs),
+            boot_generation: instance.record.boot_generation,
         }
     }
 
@@ -484,6 +486,12 @@ impl RuntimeBackend for FirecrackerRuntimeBackend {
         timeout: Option<Duration>,
     ) -> RuntimeResult<()> {
         self.mutate(runtime_id, lifecycle::Mutation::Stop(timeout))
+            .await
+    }
+
+    /// Releases the old VMM's resources so shutdown can stop storage before the next boot.
+    async fn release_stopped_boot(&self, runtime_id: &str) -> RuntimeResult<()> {
+        self.mutate(runtime_id, lifecycle::Mutation::ReleaseStoppedBoot)
             .await
     }
 

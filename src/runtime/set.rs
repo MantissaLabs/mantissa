@@ -1,13 +1,13 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::mpsc::{Receiver as MpscReceiver, Sender as MpscSender, UnboundedSender};
+use tokio::sync::mpsc::{Receiver as MpscReceiver, Sender as MpscSender};
 use tracing::warn;
 
 use crate::runtime::registry_auth::RegistryAuth;
 use crate::runtime::types::{
     RuntimeAttachOptions, RuntimeAttachmentTarget, RuntimeBackend, RuntimeCapabilities,
-    RuntimeCreateRequest, RuntimeError, RuntimeEvent, RuntimeExecOptions, RuntimeExecResult,
+    RuntimeCreateRequest, RuntimeError, RuntimeEvents, RuntimeExecOptions, RuntimeExecResult,
     RuntimeInfo, RuntimeInstanceRef, RuntimeListScope, RuntimeLogFrame, RuntimeLogsOptions,
     RuntimeNetworkConfig, RuntimeResult, RuntimeSupportContract, RuntimeSupportProfile,
     RuntimeUsageSample,
@@ -447,6 +447,13 @@ impl RuntimeSet {
         }
     }
 
+    /// Lets daemon shutdown release devices without deleting the disk reserved for a pending retry.
+    pub async fn release_stopped_boot(&self, runtime: &RuntimeInstanceRef) -> RuntimeResult<()> {
+        self.backend_for_runtime(runtime)?
+            .release_stopped_boot(&runtime.handle)
+            .await
+    }
+
     /// Restarts one known runtime instance.
     pub async fn restart_instance(
         &self,
@@ -807,7 +814,7 @@ impl RuntimeSet {
     /// Owns per-backend event streams through downtime and stops them when the manager closes.
     pub async fn watch_runtime_events(
         &self,
-        events_tx: UnboundedSender<RuntimeEvent>,
+        events_tx: MpscSender<RuntimeInstanceRef>,
     ) -> RuntimeResult<()> {
         let mut watchers = tokio::task::JoinSet::new();
         for entry in self.entries.iter() {
@@ -819,15 +826,15 @@ impl RuntimeSet {
             }
             let backend = backend.clone();
             let availability = entry.unavailable.clone();
-            let events_tx = events_tx.clone();
+            let events = RuntimeEvents::new(entry.kind.clone(), events_tx.clone());
             watchers.spawn(async move {
                 tokio::select! {
-                    _ = events_tx.closed() => {}
+                    _ = events.closed() => {}
                     _ = async {
                         loop {
                             // Release the health lock before waiting on a stream that may stay open.
                             let available = availability.read().is_none();
-                            if available && let Err(error) = backend.watch_runtime_events(events_tx.clone()).await {
+                            if available && let Err(error) = backend.watch_runtime_events(events.clone()).await {
                                 warn!(target: "task", "runtime event watcher disconnected: {error}");
                             }
                             tokio::time::sleep(Duration::from_secs(5)).await;
@@ -1287,7 +1294,7 @@ mod tests {
         runtimes
             .set_unavailable("test", Some("backend stopped".into()))
             .expect("withdraw driver");
-        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
         drop(receiver);
 
         let result = tokio::time::timeout(

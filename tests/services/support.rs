@@ -23,8 +23,8 @@ pub(crate) use mantissa::runtime::set::RuntimeSet;
 pub(crate) use mantissa::runtime::testing::IN_MEMORY_RUNTIME_BACKEND_KIND;
 pub(crate) use mantissa::runtime::types::{
     RuntimeAttachmentTarget, RuntimeBackend, RuntimeCapabilities, RuntimeCreateRequest,
-    RuntimeError, RuntimeEvent, RuntimeInfo, RuntimeListScope, RuntimeNetworkConfig, RuntimeResult,
-    RuntimeUsageSample,
+    RuntimeError, RuntimeEvents, RuntimeInfo, RuntimeListScope, RuntimeNetworkConfig,
+    RuntimeResult, RuntimeUsageSample,
 };
 pub(crate) use mantissa::scheduler::SlotReservationRequest;
 pub(crate) use mantissa::scheduler::SlotState;
@@ -1520,8 +1520,8 @@ impl RuntimeBackend for SlowCreateRuntimeBackend {
 pub(crate) struct ExitSignalRuntimeBackend {
     inner: InMemoryRuntimeBackend,
     task_ids_by_container: AsyncMutex<HashMap<String, Uuid>>,
-    runtime_events_tx: AsyncMutex<Option<tokio::sync::mpsc::UnboundedSender<RuntimeEvent>>>,
-    pending_runtime_events: AsyncMutex<Vec<RuntimeEvent>>,
+    runtime_events_tx: AsyncMutex<Option<RuntimeEvents>>,
+    pending_runtime_events: AsyncMutex<Vec<String>>,
 }
 
 #[async_trait]
@@ -1577,16 +1577,17 @@ impl RuntimeBackend for ExitSignalRuntimeBackend {
             .await
             .get(container_id)
             .copied();
-        if let Some(task_id) = task_id {
-            let event = RuntimeEvent::TaskExited {
-                task_id,
-                exit_code: 255,
-            };
+        if task_id.is_some() {
+            self.inner.stop_instance(container_id, None).await?;
+
             let sender = self.runtime_events_tx.lock().await.clone();
             if let Some(sender) = sender {
-                let _ = sender.send(event);
+                sender.changed(container_id);
             } else {
-                self.pending_runtime_events.lock().await.push(event);
+                self.pending_runtime_events
+                    .lock()
+                    .await
+                    .push(container_id.to_owned());
             }
         }
 
@@ -1630,7 +1631,12 @@ impl RuntimeBackend for ExitSignalRuntimeBackend {
     }
 
     async fn inspect_instance(&self, container_id: &str) -> Result<RuntimeInfo, RuntimeError> {
-        self.inner.inspect_instance(container_id).await
+        let mut info = self.inner.inspect_instance(container_id).await?;
+        if info.state.running == Some(false) && info.state.raw_status.as_deref() == Some("exited") {
+            info.state.exit_code = Some(255);
+        }
+
+        Ok(info)
     }
 
     async fn pull_image(
@@ -1648,21 +1654,16 @@ impl RuntimeBackend for ExitSignalRuntimeBackend {
         }
     }
 
-    async fn watch_runtime_events(
-        &self,
-        events_tx: tokio::sync::mpsc::UnboundedSender<RuntimeEvent>,
-    ) -> Result<(), RuntimeError> {
+    async fn watch_runtime_events(&self, events_tx: RuntimeEvents) -> Result<(), RuntimeError> {
         let pending = {
             let mut pending = self.pending_runtime_events.lock().await;
             std::mem::take(&mut *pending)
         };
         *self.runtime_events_tx.lock().await = Some(events_tx.clone());
         for event in pending {
-            let _ = events_tx.send(event);
+            events_tx.changed(&event);
         }
-        while !events_tx.is_closed() {
-            sleep(Duration::from_millis(50)).await;
-        }
+        events_tx.closed().await;
         Ok(())
     }
 }

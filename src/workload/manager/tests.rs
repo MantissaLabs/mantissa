@@ -1351,6 +1351,7 @@ async fn setup_manager_with_workload_database(
     let manager = WorkloadManager::new(WorkloadManagerConfig {
         images: Some(crate::images::ImageService::test_images()),
         store: workload_store,
+        database: task_db,
         tx,
         rx,
         local_node_id: actor,
@@ -1425,7 +1426,6 @@ async fn local_agent_launch_preserves_typed_sandbox_policy() {
             gpu_count: 0,
             gpu_device_ids: &gpu_device_ids,
             truncate_gpu_device_ids: false,
-            restart_policy: None,
             env: &env,
             secret_files: &[],
             volume_mounts: &[],
@@ -4432,6 +4432,141 @@ async fn reconcile_running_task_marks_exited_when_container_exits_without_restar
         matches!(slot.state, SlotState::Free),
         "exited task should release its reserved slot"
     );
+}
+
+/// Only a confirmed exit consumes a retry and the persisted deadline gates its next launch.
+#[tokio::test]
+async fn reconcile_running_task_honors_durable_restart_limit_and_deadline() {
+    use crate::store::local::runtime::WorkloadRestart;
+
+    let (manager, scheduler, runtime, _) = setup_manager().await;
+    scheduler
+        .init_slots(vec![SlotSpec::new(1, SlotCapacity::new(500, 128 << 20, 0))])
+        .await
+        .expect("initialize restart capacity");
+    let policy = WorkloadRestartPolicy {
+        name: WorkloadRestartPolicyKind::OnFailure,
+        max_retry_count: Some(1),
+    };
+    let original = manager
+        .start_workload("retry-once", "image", vec![], 200, 64 << 20, Some(policy))
+        .await
+        .expect("launch workload with one retry");
+
+    record_mock_exit(&runtime, 7).await;
+    let mut pending = original.clone();
+    manager
+        .reconcile_recorded_running_task(&mut pending)
+        .await
+        .expect("schedule retry");
+    let mut retry = WorkloadRestart::load(&manager.runtime.database, original.id)
+        .expect("load durable restart")
+        .expect("scheduled retry");
+
+    assert_eq!(pending.state, WorkloadPhase::Pending);
+    assert_eq!(pending.launch_attempt, original.launch_attempt + 1);
+    assert_eq!(retry.retries, 1);
+    assert_eq!(retry.previous_attempt, original.launch_attempt);
+
+    retry.ready_at_ms = u64::MAX;
+    retry
+        .save(&manager.runtime.database, original.id)
+        .expect("extend retry deadline fixture");
+    manager
+        .ensure_task_running(pending.clone())
+        .await
+        .expect("reconcile before deadline");
+
+    assert_eq!(runtime.created.lock().await.len(), 1);
+
+    retry.ready_at_ms = 0;
+    retry
+        .save(&manager.runtime.database, original.id)
+        .expect("expire retry deadline fixture");
+    manager
+        .ensure_task_running(pending)
+        .await
+        .expect("launch after deadline");
+    let restarted = manager
+        .load_spec(original.id)
+        .await
+        .expect("load restarted workload");
+
+    assert_eq!(restarted.state, WorkloadPhase::Running);
+    assert_eq!(runtime.created.lock().await.len(), 2);
+
+    record_mock_exit(&runtime, 13).await;
+    manager
+        .reconcile_local_task(restarted)
+        .await
+        .expect("reconcile exhausted retry");
+    let finished = manager
+        .load_spec(original.id)
+        .await
+        .expect("load terminal workload");
+
+    assert_eq!(finished.state, WorkloadPhase::Exited(13));
+    assert_eq!(runtime.created.lock().await.len(), 2);
+}
+
+/// A stale reconcile pass must honor the stored stop intent even after its retry is due.
+#[tokio::test]
+async fn reconcile_running_task_respects_stop_during_restart_backoff() {
+    use crate::store::local::runtime::WorkloadRestart;
+
+    let (manager, _scheduler, runtime, _) = setup_manager().await;
+    let mut pending = test_task_spec(&manager, "stopping-before-retry");
+    pending.launch_attempt = 2;
+    pending.restart_policy = Some(WorkloadRestartPolicy {
+        name: WorkloadRestartPolicyKind::Always,
+        max_retry_count: None,
+    });
+    manager
+        .persist_spec(&pending)
+        .await
+        .expect("save pending workload");
+    let retry = WorkloadRestart {
+        task_epoch: pending.task_epoch,
+        previous_attempt: 1,
+        retries: 1,
+        ready_at_ms: 0,
+    };
+    retry
+        .save(&manager.runtime.database, pending.id)
+        .expect("save due retry");
+
+    manager
+        .request_workload_stop(pending.id)
+        .await
+        .expect("record operator stop");
+    manager
+        .ensure_task_running(pending.clone())
+        .await
+        .expect("reconcile stale pending attempt");
+    let current = manager
+        .load_spec(pending.id)
+        .await
+        .expect("load stopping workload");
+
+    assert_eq!(current.state, WorkloadPhase::Stopping);
+    assert!(runtime.created.lock().await.is_empty());
+}
+
+/// Makes inspect return a real exit for the most recently started mock container.
+async fn record_mock_exit(runtime: &MockRuntimeBackend, code: i32) {
+    let id = runtime
+        .created
+        .lock()
+        .await
+        .last()
+        .cloned()
+        .expect("started container");
+    let mut inventory = runtime.inspect.lock().await;
+    let info = inventory.get_mut(&id).expect("inspect started container");
+
+    info.state.running = Some(false);
+    info.state.raw_status = Some("exited".into());
+    info.state.exit_code = Some(code);
 }
 
 #[tokio::test]

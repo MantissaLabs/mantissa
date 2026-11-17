@@ -47,7 +47,7 @@ struct FirecrackerState {
   # Bounded recovery failure without application configuration.
 
   attempt @14 :UInt64;
-  # Workload launch attempt that supplied this instance's private disk.
+  # Original workload launch attempt that owns this instance's private disk.
 
   guestBuild @15 :Text;
   # Supervisor build checked before reconnecting to a surviving guest.
@@ -66,6 +66,12 @@ struct FirecrackerState {
 
   volumes @20 :List(FirecrackerVolume);
   # Generations potentially claimed by this launch, saved before asking storage for a device.
+
+  retryCount @21 :UInt64;
+  # Policy retries that kept this disk. Added to the original attempt to identify the current launch.
+
+  awaitingStart @22 :Bool;
+  # The host has yet to send an application start request for this boot.
 }
 
 struct FirecrackerVolume {

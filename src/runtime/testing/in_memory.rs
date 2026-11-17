@@ -401,6 +401,7 @@ impl RuntimeBackend for InMemoryRuntimeBackend {
         let usage = *self.default_usage.lock().await;
         Ok(RuntimeUsageSample {
             runtime_id: id,
+            boot_generation: None,
             sampled_at_unix_ms: current_unix_time_millis(),
             cpu_usage_nanos: usage.cpu_usage_nanos,
             memory_current_bytes: usage.memory_current_bytes,

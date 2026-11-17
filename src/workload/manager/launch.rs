@@ -4,14 +4,14 @@ use tracing::{debug, warn};
 use uuid::Uuid;
 
 use crate::runtime::types::{
-    ResourceLimits, RuntimeCreateRequest, RuntimeInstanceRef, RuntimeNetworkConfig,
+    ResourceLimits, RuntimeCreateRequest, RuntimeError, RuntimeInstanceRef, RuntimeNetworkConfig,
     RuntimePortBinding, RuntimePortProtocol, RuntimeSandboxPolicy, RuntimeSupportContract,
 };
 use crate::workload::model::{
     ExecutionPlatform, IsolationMode, WorkloadEnvironmentVariable as TaskEnvironmentVariable,
     WorkloadOwner, WorkloadSecretFile, WorkloadVolumeMount as TaskVolumeMount,
 };
-use crate::workload::types::{WorkloadPortBinding, WorkloadPortProtocol, WorkloadRestartPolicy};
+use crate::workload::types::{WorkloadPortBinding, WorkloadPortProtocol};
 
 use super::{
     WorkloadManager, instance_already_running, is_name_conflict, wrap_create_error,
@@ -42,7 +42,6 @@ pub(super) struct InstanceLaunchRequest<'a> {
     pub gpu_count: u32,
     pub gpu_device_ids: &'a [String],
     pub truncate_gpu_device_ids: bool,
-    pub restart_policy: Option<&'a WorkloadRestartPolicy>,
     pub env: &'a [TaskEnvironmentVariable],
     pub secret_files: &'a [WorkloadSecretFile],
     pub volume_mounts: &'a [TaskVolumeMount],
@@ -108,7 +107,13 @@ impl WorkloadManager {
         }
         .await;
 
-        if result.is_err()
+        let release_network_reservations = result.as_ref().is_err_and(|error| {
+            !matches!(
+                error.downcast_ref::<RuntimeError>(),
+                Some(RuntimeError::CleanupPending(_))
+            )
+        });
+        if release_network_reservations
             && let Err(error) = self
                 .teardown_runtime_attachments(
                     request.task_id,
@@ -131,7 +136,6 @@ impl WorkloadManager {
         networks: Vec<RuntimeNetworkConfig>,
         selected_runtime: &crate::runtime::set::RuntimeSelection,
     ) -> Result<RuntimeInstanceRef, anyhow::Error> {
-        let restart_policy = request.restart_policy.cloned();
         let resource_limits =
             ResourceLimits::from_requests(request.cpu_millis, request.memory_bytes);
 
@@ -212,12 +216,20 @@ impl WorkloadManager {
                 profile.trim().to_string(),
             );
         }
+
+        let previous_attempt = if request.execution_platform == ExecutionPlatform::MicroVm {
+            self.restart_for_launch(request.task_id, request.task_epoch, request.launch_attempt)?
+                .map(|retry| retry.previous_attempt)
+        } else {
+            None
+        };
         let create_request = RuntimeCreateRequest {
             boot: request.boot.cloned(),
             launch: Some(crate::runtime::records::RuntimeLaunchIdentity {
                 workload_id: request.task_id,
                 task_epoch: request.task_epoch,
                 attempt: request.launch_attempt,
+                previous_attempt,
                 slot_ids: request.slot_ids.to_vec(),
             }),
             name: request.instance_name.to_string(),
@@ -246,7 +258,6 @@ impl WorkloadManager {
                 .collect(),
             attachments,
             block_volumes,
-            restart_policy,
             resource_limits,
             reservation: request
                 .execution_assignment

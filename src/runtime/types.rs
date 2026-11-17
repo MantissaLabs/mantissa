@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use thiserror::Error;
-use tokio::sync::mpsc::{Receiver as MpscReceiver, Sender as MpscSender, UnboundedSender};
+use tokio::sync::mpsc::{Receiver as MpscReceiver, Sender as MpscSender};
 
 use crate::runtime::registry_auth::RegistryAuth;
 use crate::workload::model::{ExecutionPlatform, IsolationMode};
@@ -28,6 +28,9 @@ pub enum RuntimeError {
 
     #[error("Runtime operation timeout")]
     Timeout,
+
+    #[error("Previous runtime boot cleanup is pending: {0}")]
+    CleanupPending(String),
 
     #[error("Runtime operation failed: {0}")]
     OperationFailed(String),
@@ -227,7 +230,6 @@ pub struct RuntimeCreateRequest {
     pub ports: Vec<RuntimePortBinding>,
     pub attachments: Vec<super::records::RuntimeAttachment>,
     pub block_volumes: Vec<super::records::RuntimeBlockVolume>,
-    pub restart_policy: Option<WorkloadRestartPolicy>,
     pub resource_limits: ResourceLimits,
     pub reservation: Option<super::resources::RuntimeReservation>,
     pub dns_servers: Option<Vec<String>>,
@@ -402,6 +404,7 @@ pub struct RuntimeInfo {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RuntimeUsageSample {
     pub runtime_id: String,
+    pub boot_generation: Option<u64>,
     pub sampled_at_unix_ms: u64,
     pub cpu_usage_nanos: u64,
     pub memory_current_bytes: u64,
@@ -462,11 +465,40 @@ impl RuntimeCapabilities {
 
 pub use super::support::{RuntimeSupportContract, RuntimeSupportProfile};
 
-/// Runtime lifecycle events used by task reconciliation.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum RuntimeEvent {
-    InstanceStateChanged,
-    TaskExited { task_id: uuid::Uuid, exit_code: i32 },
+/// Bounded notifications identify which runtime to inspect for current state.
+#[derive(Clone)]
+pub struct RuntimeEvents {
+    backend_kind: String,
+    sender: MpscSender<RuntimeInstanceRef>,
+}
+
+impl RuntimeEvents {
+    /// Binds a driver's reports to the backend identity assigned by RuntimeSet.
+    pub(crate) fn new(backend_kind: String, sender: MpscSender<RuntimeInstanceRef>) -> Self {
+        Self {
+            backend_kind,
+            sender,
+        }
+    }
+
+    /// Queues a reconciliation hint. A full queue already has work to trigger a scan.
+    pub fn changed(&self, handle: &str) -> bool {
+        use tokio::sync::mpsc::error::TrySendError;
+
+        match self.sender.try_reserve() {
+            Ok(permit) => {
+                permit.send(RuntimeInstanceRef::new(self.backend_kind.clone(), handle));
+                true
+            }
+            Err(TrySendError::Full(_)) => true,
+            Err(TrySendError::Closed(_)) => false,
+        }
+    }
+
+    /// Lets drivers stop waiting for events once workload management shuts down.
+    pub async fn closed(&self) {
+        self.sender.closed().await;
+    }
 }
 
 /// Interface for backend-specific runtime management operations.
@@ -513,6 +545,13 @@ pub trait RuntimeBackend {
     /// Stops one existing runtime instance.
     async fn stop_instance(&self, runtime_id: &str, timeout: Option<Duration>)
     -> RuntimeResult<()>;
+
+    /// Drops a stopped VM's device access while its authorized retry still owns the private disk.
+    async fn release_stopped_boot(&self, _runtime_id: &str) -> RuntimeResult<()> {
+        Err(RuntimeError::OperationFailed(
+            "runtime does not support retaining a stopped boot's disk".into(),
+        ))
+    }
 
     /// Executes one non-interactive command inside one running instance.
     async fn exec_instance(
@@ -620,10 +659,7 @@ pub trait RuntimeBackend {
     }
 
     /// Streams runtime lifecycle events into the provided queue until the stream ends.
-    async fn watch_runtime_events(
-        &self,
-        _events_tx: UnboundedSender<RuntimeEvent>,
-    ) -> RuntimeResult<()> {
+    async fn watch_runtime_events(&self, _events: RuntimeEvents) -> RuntimeResult<()> {
         Ok(())
     }
 }

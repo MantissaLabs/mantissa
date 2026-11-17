@@ -400,6 +400,7 @@ pub fn runtime_error_reason(error: &RuntimeError) -> &'static str {
         } => "backend_error",
         RuntimeError::NotFound(_) => "not_found",
         RuntimeError::Timeout => "timeout",
+        RuntimeError::CleanupPending(_) => "cleanup_pending",
         RuntimeError::OperationFailed(_) => "operation_failed",
     }
 }

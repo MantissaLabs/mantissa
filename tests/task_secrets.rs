@@ -444,6 +444,7 @@ async fn setup_workload_manager() -> TestHarness {
     let local_volume_root = tempdir().expect("local volume root");
 
     let manager = WorkloadManager::new(WorkloadManagerConfig {
+        database: task_db,
         images: Some(mantissa::images::ImageService::test_images()),
         store: workload_store,
         tx,

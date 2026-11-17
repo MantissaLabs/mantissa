@@ -8,7 +8,7 @@ use common::testkit::{RuntimeBackendOverrideGuard, TestNode};
 use mantissa::runtime::testing::InMemoryRuntimeBackend;
 use mantissa::runtime::types::{
     RuntimeAttachOptions, RuntimeAttachmentTarget, RuntimeBackend, RuntimeCreateRequest,
-    RuntimeEvent, RuntimeExecOptions, RuntimeExecResult, RuntimeInfo, RuntimeListScope,
+    RuntimeEvents, RuntimeExecOptions, RuntimeExecResult, RuntimeInfo, RuntimeListScope,
     RuntimeLogFrame, RuntimeLogsOptions, RuntimeNetworkConfig, RuntimeResult,
     RuntimeSupportContract, RuntimeSupportProfile,
 };
@@ -24,7 +24,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex as AsyncMutex;
-use tokio::sync::mpsc::{Receiver as MpscReceiver, Sender as MpscSender, UnboundedSender};
+use tokio::sync::mpsc::{Receiver as MpscReceiver, Sender as MpscSender};
 use uuid::Uuid;
 
 const OVERCOMMITTED_CPU_MILLIS: u64 = 500_000;
@@ -860,11 +860,8 @@ impl RuntimeBackend for RecordingRuntimeBackend {
     }
 
     /// Forwards lifecycle watch requests to the wrapped backend.
-    async fn watch_runtime_events(
-        &self,
-        events_tx: UnboundedSender<RuntimeEvent>,
-    ) -> RuntimeResult<()> {
-        self.inner.watch_runtime_events(events_tx).await
+    async fn watch_runtime_events(&self, events: RuntimeEvents) -> RuntimeResult<()> {
+        self.inner.watch_runtime_events(events).await
     }
 }
 

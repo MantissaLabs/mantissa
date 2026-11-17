@@ -47,6 +47,7 @@ impl RuntimeBuilder<'_> {
 
         let workload_manager = WorkloadManager::new(WorkloadManagerConfig {
             store: self.stores.workloads.clone(),
+            database: self.ctx.db.clone(),
             tx: self.gossip_sender.clone(),
             rx: channels.workloads,
             local_node_id: self.ctx.self_id,

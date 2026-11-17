@@ -24,6 +24,25 @@ fn main() {
             commit_volume_probe();
             return;
         }
+        Some("write-restart-marker") => {
+            let mut file = fs::File::create("/restart-marker").expect("open private disk marker");
+            file.write_all(b"first boot")
+                .expect("write private disk marker");
+            file.sync_all().expect("flush private disk marker");
+            fs::File::open("/")
+                .expect("open private disk directory")
+                .sync_all()
+                .expect("flush private disk directory");
+            std::process::exit(7);
+        }
+        Some("read-restart-marker") => {
+            let marker = fs::read("/restart-marker").expect("read marker from the first boot");
+            let greeting = env::var("GREETING").expect("read refreshed launch environment");
+
+            assert_eq!(marker, b"first boot");
+            assert_eq!(greeting, "second boot");
+            return;
+        }
         Some("check-launch-secrets") => {
             check_launch_secrets();
             return;

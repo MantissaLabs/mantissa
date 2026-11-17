@@ -209,6 +209,7 @@ impl FirecrackerRuntimeBackend {
     /// Returns guest counters separately from VMM usage, which can disappear during cleanup.
     pub(super) async fn guest_usage(&self, runtime_id: &str) -> RuntimeResult<RuntimeUsageSample> {
         let (endpoint, cgroup) = self.io_endpoint(runtime_id).await?;
+        let boot_generation = endpoint.boot_generation;
         let guest = self.inner.guests.request(endpoint, Operation::Usage);
         let host = tokio::task::spawn_blocking(move || mantissa_guest::cgroup_usage(&cgroup));
         let (reply, host) = tokio::join!(guest, host);
@@ -218,6 +219,7 @@ impl FirecrackerRuntimeBackend {
 
         Ok(RuntimeUsageSample {
             runtime_id: runtime_id.to_owned(),
+            boot_generation: Some(boot_generation),
             sampled_at_unix_ms: guest.sampled_at_unix_ms,
             cpu_usage_nanos: guest.cpu_usage_nanos,
             memory_current_bytes: guest.memory_current_bytes,

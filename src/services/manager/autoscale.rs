@@ -753,7 +753,8 @@ impl AutoscaleLocalSampleStore {
         let Some((previous, _)) = previous else {
             return 0;
         };
-        if current.sampled_at_unix_ms <= previous.sampled_at_unix_ms
+        if current.boot_generation != previous.boot_generation
+            || current.sampled_at_unix_ms <= previous.sampled_at_unix_ms
             || current.cpu_usage_nanos < previous.cpu_usage_nanos
         {
             return 0;
@@ -2377,6 +2378,7 @@ mod tests {
             },
             usage: RuntimeUsageSample {
                 runtime_id: "container-1".to_string(),
+                boot_generation: None,
                 sampled_at_unix_ms,
                 cpu_usage_nanos,
                 memory_current_bytes,

@@ -3,6 +3,7 @@ use std::fs::File;
 use anyhow::{Context, Result, ensure};
 use mantissa_guest::model::{ApplicationDisk, Configuration, Limits};
 
+use super::restart::BootConfiguration;
 use super::*;
 
 impl FirecrackerRuntimeBackend {
@@ -90,23 +91,40 @@ impl FirecrackerRuntimeBackend {
 
         configuration.validate()?;
 
-        let _creation = self.inner.creation.lock().await;
+        let creation = self.inner.creation.lock().await;
         let existing = self.inner.catalog.read().names.get(&request.name).cloned();
         if let Some(existing) = existing {
+            drop(creation);
+
             let instance = self.instance(&existing)?;
-            let instance = instance.lock().await;
+            let mut instance = instance.lock().await;
 
             ensure!(
-                instance.record.workload_id == owner.workload_id
-                    && instance.record.task_epoch == owner.task_epoch
-                    && instance.state.attempt == owner.launch_attempt,
-                "microVM name belongs to another workload attempt that still needs cleanup"
+                !instance.removed
+                    && instance.record.workload_id == owner.workload_id
+                    && instance.record.task_epoch == owner.task_epoch,
+                "microVM name belongs to another workload assignment"
             );
-            return Err(RuntimeError::backend(Some(409), "microVM name already exists").into());
+
+            return Box::pin(self.reuse_instance(
+                &mut instance,
+                request,
+                BootConfiguration {
+                    configuration,
+                    boot,
+                    egress,
+                },
+            ))
+            .await;
         }
         ensure!(
-            !self.inner.catalog.read().owners.contains(&owner),
-            "microVM workload attempt already owns an instance"
+            !self
+                .inner
+                .catalog
+                .read()
+                .owners
+                .contains(&(owner.workload_id, owner.task_epoch)),
+            "microVM workload assignment already owns an instance"
         );
         {
             let catalog = self.inner.catalog.read();
@@ -187,6 +205,8 @@ impl FirecrackerRuntimeBackend {
             exit_code: None,
             error: String::new(),
             attempt: launch.attempt,
+            disk_attempt: launch.attempt,
+            awaiting_start: true,
             guest_build: boot.configuration.programs.build.clone(),
             image_digest: image.manifest_digest.clone(),
             host_boot_id: self.inner.host_boot_id,
@@ -236,7 +256,7 @@ impl FirecrackerRuntimeBackend {
         let mut catalog = self.inner.catalog.write();
         catalog.free_uids.remove(&uid);
         catalog.free_cids.remove(&cid);
-        catalog.owners.insert(owner);
+        catalog.owners.insert((owner.workload_id, owner.task_epoch));
 
         for slot in &launch.slot_ids {
             catalog.slots.insert(*slot, launch.workload_id);

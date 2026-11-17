@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use mantissa_protocol::firecracker_capnp as wire;
 use mantissa_volume::catalog::ReplicaKey;
 use uuid::Uuid;
@@ -10,14 +10,14 @@ use crate::runtime::types::RuntimeNetworkConfig;
 pub(super) use wire::FirecrackerStage as Stage;
 
 /// Retains the admitted network plan and identifies the exact link opened by the VMM.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct Network {
     pub config: RuntimeNetworkConfig,
     pub link_index: u32,
 }
 
 /// Backend recovery data contains identities and results, never plaintext launch settings.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct State {
     pub stage: Stage,
     pub name: String,
@@ -33,6 +33,8 @@ pub(super) struct State {
     pub exit_code: Option<i32>,
     pub error: String,
     pub attempt: u64,
+    pub disk_attempt: u64,
+    pub awaiting_start: bool,
     pub guest_build: String,
     pub image_digest: String,
     pub host_boot_id: Uuid,
@@ -59,7 +61,9 @@ impl State {
         target.set_has_exit_code(self.exit_code.is_some());
         target.set_exit_code(self.exit_code.unwrap_or_default());
         target.set_error(&self.error);
-        target.set_attempt(self.attempt);
+        target.set_attempt(self.disk_attempt);
+        target.set_retry_count(self.attempt.saturating_sub(self.disk_attempt));
+        target.set_awaiting_start(self.awaiting_start);
         target.set_guest_build(&self.guest_build);
         target.set_image_digest(&self.image_digest);
         target.set_host_boot_id(self.host_boot_id.as_bytes());
@@ -185,6 +189,10 @@ impl State {
             source.get_uid() != 0 && source.get_cid() > 2,
             "invalid microVM host identity"
         );
+        let disk_attempt = source.get_attempt();
+        let attempt = disk_attempt
+            .checked_add(source.get_retry_count())
+            .context("microVM launch attempts overflow")?;
 
         Ok(Self {
             stage: source.get_stage()?,
@@ -200,7 +208,9 @@ impl State {
             guest_pid: source.get_guest_pid(),
             exit_code: source.get_has_exit_code().then_some(source.get_exit_code()),
             error: source.get_error()?.to_str()?.to_owned(),
-            attempt: source.get_attempt(),
+            attempt,
+            disk_attempt,
+            awaiting_start: source.get_awaiting_start(),
             guest_build: source.get_guest_build()?.to_str()?.to_owned(),
             image_digest: source.get_image_digest()?.to_str()?.to_owned(),
             host_boot_id: Uuid::from_slice(source.get_host_boot_id()?)?,
@@ -253,6 +263,8 @@ mod tests {
             exit_code: Some(7),
             error: String::new(),
             attempt: 2,
+            disk_attempt: 1,
+            awaiting_start: false,
             guest_build: "verified-supervisor-build".into(),
             image_digest: "accepted-application-digest".into(),
             host_boot_id: Uuid::new_v4(),

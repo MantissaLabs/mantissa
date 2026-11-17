@@ -14,6 +14,76 @@ const INSTANCES: TableDefinition<[u8; 16], &'static [u8]> =
     TableDefinition::new("runtime_instances_local");
 const GENERATION: TableDefinition<&'static str, u64> =
     TableDefinition::new("runtime_publication_local");
+const RESTARTS: TableDefinition<[u8; 16], (u64, u64, u32, u64)> =
+    TableDefinition::new("workload_restarts_local");
+
+/// Retry history for the current node assignment, independent of application launch data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WorkloadRestart {
+    pub task_epoch: u64,
+    pub previous_attempt: u64,
+    pub retries: u32,
+    pub ready_at_ms: u64,
+}
+
+impl WorkloadRestart {
+    /// Loads the decision that must survive daemon downtime before a stopped workload can restart.
+    pub(crate) fn load(db: &Database, id: Uuid) -> io::Result<Option<Self>> {
+        with_read_tx(db, |tx| {
+            let table = match tx.open_table(RESTARTS) {
+                Ok(table) => table,
+                Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+                Err(error) => return Err(into_io(error)),
+            };
+
+            Ok(table.get(*id.as_bytes()).map_err(into_io)?.map(|value| {
+                let (task_epoch, previous_attempt, retries, ready_at_ms) = value.value();
+
+                Self {
+                    task_epoch,
+                    previous_attempt,
+                    retries,
+                    ready_at_ms,
+                }
+            }))
+        })
+    }
+
+    /// Commits the retry before the workload phase can announce its next launch.
+    pub(crate) fn save(self, db: &Database, id: Uuid) -> io::Result<()> {
+        with_write_tx(db, |tx| {
+            let value = (
+                self.task_epoch,
+                self.previous_attempt,
+                self.retries,
+                self.ready_at_ms,
+            );
+            tx.open_table(RESTARTS)
+                .map_err(into_io)?
+                .insert(*id.as_bytes(), value)
+                .map_err(into_io)?;
+
+            Ok(())
+        })
+    }
+
+    /// Removes retry history once this node has accepted workload deletion.
+    pub(crate) fn remove(db: &Database, id: Uuid, through_epoch: u64) -> io::Result<()> {
+        with_write_tx(db, |tx| {
+            let mut table = tx.open_table(RESTARTS).map_err(into_io)?;
+            let obsolete = table
+                .get(*id.as_bytes())
+                .map_err(into_io)?
+                .is_some_and(|value| value.value().0 <= through_epoch);
+
+            if obsolete {
+                table.remove(*id.as_bytes()).map_err(into_io)?;
+            }
+
+            Ok(())
+        })
+    }
+}
 
 /// Advances the local owner's durable publication order before support is advertised.
 /// Malformed or exhausted counters fail startup rather than reviving an older advertisement.

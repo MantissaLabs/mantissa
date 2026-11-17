@@ -248,20 +248,18 @@ async fn sandbox_check_events_do_not_change_workload_state() {
         nono_helper_host_path: std::sync::Arc::new(parking_lot::RwLock::new(None)),
         docker_config_path: None,
     };
-    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (tx, mut rx) = mpsc::channel(2);
+    let events = crate::runtime::types::RuntimeEvents::new("docker".into(), tx);
 
     backend
-        .watch_runtime_events(tx)
+        .watch_runtime_events(events)
         .await
         .expect("event stream");
 
-    assert!(
-        matches!(rx.try_recv(), Ok(crate::runtime::types::RuntimeEvent::TaskExited { task_id, exit_code: 0 }) if task_id == owner)
+    assert_eq!(
+        rx.try_recv().expect("workload change"),
+        crate::runtime::types::RuntimeInstanceRef::new("docker", "container")
     );
-    assert!(matches!(
-        rx.try_recv(),
-        Ok(crate::runtime::types::RuntimeEvent::InstanceStateChanged)
-    ));
     assert!(
         rx.try_recv().is_err(),
         "checks must not emit workload events"
@@ -403,6 +401,9 @@ async fn docker_create_selects_sandboxing_from_each_request() {
     assert_eq!(check["Labels"]["mantissa.sandbox.check"], "true");
     assert_eq!(sandboxed["Labels"]["mantissa.sandbox.check"], "false");
     assert_eq!(check["Env"], sandboxed["Env"]);
+
+    assert_eq!(standard["HostConfig"]["RestartPolicy"]["Name"], "no");
+    assert_eq!(sandboxed["HostConfig"]["RestartPolicy"]["Name"], "no");
 
     assert!(standard["Entrypoint"].is_null());
     assert!(standard["Labels"]["mantissa.sandbox.enabled"].is_null());

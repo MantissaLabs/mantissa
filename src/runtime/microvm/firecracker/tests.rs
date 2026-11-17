@@ -256,6 +256,7 @@ impl Fixture {
                 workload_id,
                 task_epoch: 1,
                 attempt: 1,
+                previous_attempt: None,
                 slot_ids: vec![
                     self.next_slot
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -357,6 +358,7 @@ async fn firecracker_runtime_adopts_the_same_running_application() -> Result<()>
             .await?;
         let instance = backend.instance(&reference.handle)?;
         let mut instance = instance.lock().await;
+        instance.state.awaiting_start = false;
         backend.save(&mut instance, Stage::Starting)?;
         let started = backend.guest_status(&instance, Operation::Start).await?;
         ensure!(
@@ -482,7 +484,7 @@ async fn firecracker_runtime_enforces_the_same_policy_for_start_and_exec() -> Re
         request.isolation_mode = IsolationMode::Sandboxed;
         request.isolation_profile = Some("firecracker-nono".into());
         request.required_features = vec!["sandbox-policy".into(), "exec".into()];
-        request.command = Some(vec!["/payload".into(), "sandbox-main".into()]);
+        request.command = Some(vec!["sandbox-main".into()]);
         request.sandbox_policy = Some(RuntimeSandboxPolicy {
             network: RuntimeSandboxNetworkMode::Blocked,
             filesystem: vec![RuntimeSandboxPathRule::directory(
@@ -514,6 +516,129 @@ async fn firecracker_runtime_enforces_the_same_policy_for_start_and_exec() -> Re
     let cleanup = fixture.cleanup(&backend).await;
 
     result.and(cleanup)
+}
+
+/// Reopening the backend before and during a retry keeps the private disk and fences the old boot.
+#[tokio::test]
+async fn firecracker_runtime_restarts_with_the_same_private_disk() -> Result<()> {
+    if !enabled() {
+        return Ok(());
+    }
+
+    let _serial = PRIVILEGED_TEST.lock().await;
+    let mut fixture = Fixture::new().await?;
+    let backend = fixture.backend().await?;
+    let mut request = fixture.request("restart-private-disk").await?;
+    request.command = Some(vec!["write-restart-marker".into()]);
+    let handle = backend.create_instance(request.clone()).await?;
+    let first = async {
+        start_and_wait_for_exit(&backend, &handle, 7)
+            .await
+            .context("run first boot")?;
+        fixture
+            .store
+            .get(handle.parse()?)?
+            .context("saved first boot")
+    }
+    .await;
+    if first.is_err() {
+        fixture.cleanup(&backend).await?;
+    }
+    let first = first?;
+
+    drop(backend);
+    fixture.reopen_images();
+    let backend = fixture.backend().await?;
+    let launch = request.launch.as_mut().context("launch identity")?;
+    launch.previous_attempt = Some(launch.attempt);
+    launch.attempt += 1;
+    request.command = Some(vec!["read-restart-marker".into()]);
+    request.env_vars = Some(vec!["GREETING=second boot".to_owned()].into());
+
+    let restarted = async {
+        let restarted = backend.create_instance(request.clone()).await?;
+        ensure!(restarted == handle, "retry changed the runtime handle");
+
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    if restarted.is_err() {
+        fixture.cleanup(&backend).await?;
+    }
+    restarted?;
+
+    drop(backend);
+    fixture.reopen_images();
+    let backend = fixture.backend().await?;
+    let result = async {
+        let recovered = backend.create_instance(request).await?;
+        ensure!(
+            recovered == handle,
+            "daemon recovery changed the runtime handle"
+        );
+        let second = fixture
+            .store
+            .get(handle.parse()?)?
+            .context("saved replacement boot")?;
+        let first_state = State::decode(&first.backend_state)?;
+        let second_state = State::decode(&second.backend_state)?;
+
+        ensure!(
+            second_state.application_lease == first_state.application_lease,
+            "retry allocated a new application disk"
+        );
+        ensure!(
+            second.boot_generation == first.boot_generation + 1,
+            "retry must advance the boot generation exactly once"
+        );
+        ensure!(second.process.is_none(), "new boot already owns a process");
+
+        let old_boot_paths = first
+            .owned_paths
+            .iter()
+            .filter(|path| !second.owned_paths.contains(path));
+        for path in old_boot_paths {
+            ensure!(!path.exists(), "old boot still owns {}", path.display());
+        }
+
+        start_and_wait_for_exit(&backend, &handle, 0)
+            .await
+            .context("run replacement boot")
+    }
+    .await;
+    let cleanup = fixture.cleanup(&backend).await;
+
+    result.and(cleanup)
+}
+
+/// Starts one boot and waits for inspect to retain its real application result.
+async fn start_and_wait_for_exit(
+    backend: &FirecrackerRuntimeBackend,
+    handle: &str,
+    expected_code: i32,
+) -> Result<()> {
+    backend.prepare_instance(handle).await?;
+    backend.configure_instance_networks(handle, &[]).await?;
+    backend.start_instance(handle).await?;
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let info = backend.inspect_instance(handle).await?;
+            if let Some(code) = info.state.exit_code {
+                ensure!(
+                    code == expected_code,
+                    "unexpected application exit: {info:?}"
+                );
+                return Ok::<_, anyhow::Error>(());
+            }
+
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .context("wait for application exit")??;
+
+    Ok(())
 }
 
 /// A revoked boot signer blocks admission while keeping verified host-process cleanup available.
