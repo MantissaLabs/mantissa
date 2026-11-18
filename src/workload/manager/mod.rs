@@ -2564,7 +2564,8 @@ impl WorkloadManager {
     /// Streams log frames for one locally owned workload into the provided bounded channel.
     ///
     /// The RPC layer uses this to connect a local runtime log stream to a Cap'n Proto sink
-    /// without exposing transport-specific concerns to the runtime abstraction.
+    /// without exposing transport-specific concerns to the runtime abstraction. The assigned
+    /// backend can still serve retained logs when it cannot admit new workloads.
     pub async fn stream_local_workload_logs(
         &self,
         id: Uuid,
@@ -2578,14 +2579,6 @@ impl WorkloadManager {
                 spec.node_id
             ));
         }
-        if !self
-            .workload_runtime_capabilities(&spec)
-            .map(|capabilities| capabilities.logs)
-            .unwrap_or(false)
-        {
-            return Err(anyhow!("runtime backend does not support log streaming"));
-        }
-
         let runtime = match self.resolve_live_instance_ref_for_task(&spec).await {
             Ok(Some(runtime)) => {
                 self.local_state
@@ -2603,6 +2596,15 @@ impl WorkloadManager {
                 ));
             }
         };
+
+        if !self
+            .runtime
+            .runtime_set
+            .capabilities_for_runtime(&runtime)
+            .is_some_and(|capabilities| capabilities.logs)
+        {
+            return Err(anyhow!("runtime backend does not support log streaming"));
+        }
 
         self.runtime
             .runtime_set

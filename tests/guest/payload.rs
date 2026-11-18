@@ -33,6 +33,7 @@ fn main() {
                 .expect("open private disk directory")
                 .sync_all()
                 .expect("flush private disk directory");
+            println!("first boot");
             std::process::exit(7);
         }
         Some("read-restart-marker") => {
@@ -41,6 +42,7 @@ fn main() {
 
             assert_eq!(marker, b"first boot");
             assert_eq!(greeting, "second boot");
+            println!("{greeting}");
             return;
         }
         Some("check-launch-secrets") => {

@@ -475,6 +475,8 @@ impl FirecrackerRuntimeBackend {
                     }
                     _ => {}
                 }
+
+                self.checkpoint_logs_before_stop(instance).await;
             }
 
             process.terminate().await.map_err(failure)?;

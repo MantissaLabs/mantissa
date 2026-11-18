@@ -528,13 +528,32 @@ async fn firecracker_runtime_restarts_with_the_same_private_disk() -> Result<()>
     let _serial = PRIVILEGED_TEST.lock().await;
     let mut fixture = Fixture::new().await?;
     let backend = fixture.backend().await?;
-    let mut request = fixture.request("restart-private-disk").await?;
+    let name = "restart-private-disk";
+    let mut request = fixture.request(name).await?;
     request.command = Some(vec!["write-restart-marker".into()]);
     let handle = backend.create_instance(request.clone()).await?;
     let first = async {
         start_and_wait_for_exit(&backend, &handle, 7)
             .await
             .context("run first boot")?;
+
+        let history = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                backend.list_instances(RuntimeListScope::All).await?;
+                drop(backend.inner.log_capture.acquire().await?);
+
+                if let Some(history) = backend.inner.logs.read(&handle)? {
+                    return Ok::<_, anyhow::Error>(history);
+                }
+            }
+        })
+        .await
+        .context("wait for the first boot log checkpoint")??;
+        ensure!(
+            history.chunks.len() == 1 && history.chunks[0].bytes == b"first boot\n",
+            "inventory did not retain the first boot's output"
+        );
+
         fixture
             .store
             .get(handle.parse()?)?
@@ -603,12 +622,69 @@ async fn firecracker_runtime_restarts_with_the_same_private_disk() -> Result<()>
 
         start_and_wait_for_exit(&backend, &handle, 0)
             .await
-            .context("run replacement boot")
+            .context("run replacement boot")?;
+
+        let options = RuntimeLogsOptions {
+            follow: true,
+            ..Default::default()
+        };
+        let lines = application_logs(&backend, &handle, options).await?;
+        ensure!(
+            lines == "first boot\nsecond boot\n",
+            "unexpected boot output: {lines:?}"
+        );
+
+        Ok::<_, anyhow::Error>(())
     }
     .await;
     let cleanup = fixture.cleanup(&backend).await;
+    result.and(cleanup)?;
 
-    result.and(cleanup)
+    drop(backend);
+    fixture.reopen_images();
+    let backend = fixture.backend().await?;
+
+    let lines = application_logs(&backend, name, RuntimeLogsOptions::default()).await?;
+    assert_eq!(lines, "first boot\nsecond boot\n");
+
+    let last_line = RuntimeLogsOptions {
+        follow: true,
+        tail: "1".into(),
+        ..Default::default()
+    };
+    let lines = application_logs(&backend, &handle, last_line).await?;
+    assert_eq!(lines, "second boot\n");
+
+    fixture.cleanup(&backend).await
+}
+
+/// Reads output through the runtime API so retention also exercises name and handle resolution.
+async fn application_logs(
+    backend: &FirecrackerRuntimeBackend,
+    runtime: &str,
+    options: RuntimeLogsOptions,
+) -> Result<String> {
+    let (sender, mut receiver) = tokio::sync::mpsc::channel::<RuntimeLogFrame>(1);
+    let read = async {
+        let mut bytes = Vec::new();
+        while let Some(frame) = receiver.recv().await {
+            assert_eq!(frame.stream, RuntimeLogStream::StdOut);
+            bytes.extend(frame.message);
+        }
+
+        String::from_utf8(bytes)
+    };
+
+    let (stream, output) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(
+            backend.stream_instance_logs(runtime, &options, sender),
+            read
+        )
+    })
+    .await?;
+    stream?;
+
+    Ok(output?)
 }
 
 /// Starts one boot and waits for inspect to retain its real application result.

@@ -9,6 +9,8 @@ use crate::runtime::records::RuntimeInstanceRecord;
 use crate::store::tx::{into_io, with_read_tx, with_write_tx};
 
 mod codec;
+#[cfg(target_os = "linux")]
+pub(crate) mod logs;
 
 const INSTANCES: TableDefinition<[u8; 16], &'static [u8]> =
     TableDefinition::new("runtime_instances_local");
@@ -133,6 +135,12 @@ pub struct RuntimeInstanceStore {
 }
 
 impl RuntimeInstanceStore {
+    /// Opens the Firecracker application log tables when that backend is registered.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn logs(&self, max_instances: u32) -> io::Result<logs::RuntimeLogStore> {
+        logs::RuntimeLogStore::new(self.db.clone(), max_instances)
+    }
+
     /// Opens the local instance table before runtime recovery starts.
     pub fn new(db: Arc<Database>) -> io::Result<Self> {
         with_write_tx(&db, |tx| {

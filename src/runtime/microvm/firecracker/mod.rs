@@ -28,6 +28,7 @@ mod guest;
 mod host;
 mod io;
 mod lifecycle;
+mod logs;
 mod process;
 mod restart;
 mod state;
@@ -65,6 +66,8 @@ struct Inner {
     creation: Mutex<()>,
     operations: Arc<Semaphore>,
     log_readers: Semaphore,
+    log_capture: Arc<Semaphore>,
+    logs: crate::store::local::runtime::logs::RuntimeLogStore,
     guests: Guests,
     ready: AtomicBool,
     sandbox_unavailable: AtomicBool,
@@ -175,10 +178,13 @@ impl FirecrackerRuntimeBackend {
 
         let free_uids = (config.uid_start..config.uid_start + config.max_instances).collect();
         let free_cids = (3..3 + config.max_instances).collect();
+        let logs = store.logs(config.max_instances)?;
         let backend = Self {
             inner: Arc::new(Inner {
                 operations: Arc::new(Semaphore::new(config.max_parallel_starts)),
-                log_readers: Semaphore::new(io::MAX_LOG_READERS),
+                log_readers: Semaphore::new(logs::MAX_LOG_READERS),
+                log_capture: Arc::new(Semaphore::new(1)),
+                logs,
                 config,
                 node_id,
                 host_boot_id,
@@ -568,24 +574,34 @@ impl RuntimeBackend for FirecrackerRuntimeBackend {
             .values()
             .cloned()
             .collect::<Vec<_>>();
-        let result = stream::iter(instances)
+        let capture = self.inner.log_capture.clone().try_acquire_owned().ok();
+        let collect_logs = capture.is_some();
+        let (result, targets): (Vec<_>, Vec<_>) = stream::iter(instances)
             .map(|instance| async move {
                 let mut instance = instance.lock().await;
                 let observation = self.refresh(&mut instance).await;
                 let mut info = self.info(&instance);
 
-                if let Err(error) = observation {
+                let target = if let Err(error) = observation {
                     info.status = "unknown".into();
                     info.state.raw_status = Some("unknown".into());
                     info.state.running = None;
                     info.state.error = Some(error.to_string());
-                }
+                    None
+                } else {
+                    (collect_logs && instance.state.stage == Stage::Running)
+                        .then(|| self.log_target(&instance))
+                };
 
-                info
+                (info, target)
             })
             .buffer_unordered(16)
-            .collect()
+            .unzip()
             .await;
+
+        if let Some(permit) = capture {
+            self.collect_logs(permit, targets.into_iter().flatten().collect());
+        }
 
         Ok(result)
     }
