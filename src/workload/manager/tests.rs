@@ -4472,6 +4472,57 @@ async fn reconcile_running_task_honors_durable_restart_limit_and_deadline() {
     assert_eq!(runtime.created.lock().await.len(), 2);
 }
 
+/// A fenced VMM with no application result consumes one on-failure retry.
+#[tokio::test]
+async fn reconcile_running_microvm_retries_after_guest_control_is_lost() {
+    let (manager, _scheduler, runtime, _) = setup_manager().await;
+    let mut task = test_task_spec(&manager, "lost-guest-control");
+    task.state = WorkloadPhase::Running;
+    task.launch_attempt = 1;
+    task.execution_platform = ExecutionPlatform::MicroVm;
+    task.restart_policy = Some(WorkloadRestartPolicy {
+        name: WorkloadRestartPolicyKind::OnFailure,
+        max_retry_count: Some(1),
+    });
+    manager.persist_spec(&task).await.unwrap();
+
+    let name = format!("mantissa-{}", task.id);
+    let mut stopped = running_runtime_info("fenced-vmm", &name, &task.image);
+    stopped.status = "dead".into();
+    stopped.state = RuntimeStateInfo {
+        raw_status: Some("dead".into()),
+        running: Some(false),
+        error: Some("Guest control unavailable after reconnect attempts".into()),
+        ..Default::default()
+    };
+    runtime
+        .inspect
+        .lock()
+        .await
+        .insert(stopped.id.clone(), stopped.clone());
+    *runtime.listed.lock().await = vec![stopped];
+
+    manager.reconcile_local_runtime_inventory().await.unwrap();
+    let mut pending = task.clone();
+    manager
+        .reconcile_recorded_running_task(&mut pending)
+        .await
+        .unwrap();
+
+    let pending = manager.load_spec(task.id).await.unwrap();
+    assert_eq!(pending.state, WorkloadPhase::Pending);
+    assert_eq!(pending.launch_attempt, task.launch_attempt + 1);
+    assert_eq!(
+        pending.last_terminal_observed_launch,
+        Some(task.launch_attempt)
+    );
+    let retry = manager
+        .restart_for_launch(task.id, task.task_epoch, pending.launch_attempt)
+        .unwrap()
+        .expect("persisted retry after the loss of guest control");
+    assert_eq!(retry.retries, 1);
+}
+
 /// A stale reconcile pass must honor the stored stop intent even after its retry is due.
 #[tokio::test]
 async fn reconcile_running_task_respects_stop_during_restart_backoff() {
@@ -5818,6 +5869,96 @@ async fn reconcile_inventory_skips_tasks_with_an_active_reconcile() {
             .contains_key(&spec.id),
         "the next inventory pass must adopt the still-running instance"
     );
+}
+
+/// Keeps a service address reserved during a guest outage and republishes it after repair.
+#[tokio::test]
+async fn reconcile_inventory_restores_microvm_service_traffic_after_guest_reconnect() {
+    let (manager, _scheduler, runtime, networks) = setup_manager().await;
+    let network = NetworkSpecValue::new(NetworkSpecDraft {
+        name: "guest-service".into(),
+        description: String::new(),
+        driver: NetworkDriver::Vxlan,
+        subnet_cidr: "10.53.0.0/24".into(),
+        vni: 0,
+        mtu: 0,
+        sealed: false,
+        bpf_programs: Vec::new(),
+    });
+    networks.upsert_spec(network.clone()).await.unwrap();
+    networks
+        .upsert_peer_state(NetworkPeerStateValue::new(
+            network.id,
+            manager.local_node_id,
+            &manager.local_node_name,
+            NetworkPeerState::Ready,
+            None,
+        ))
+        .await
+        .unwrap();
+
+    let mut task = test_task_spec(&manager, "guest-service-backend");
+    task.state = WorkloadPhase::Running;
+    task.launch_attempt = 1;
+    task.execution_platform = ExecutionPlatform::MicroVm;
+    task.networks = vec![network.id];
+    task.owner = Some(WorkloadOwner::ServiceReplica(WorkloadServiceMetadata::new(
+        "guest-service",
+        "backend",
+        1,
+    )));
+    manager.persist_spec(&task).await.unwrap();
+
+    let name = format!("mantissa-{}", task.id);
+    let live = running_runtime_info("guest-service-runtime", &name, &task.image);
+    runtime
+        .inspect
+        .lock()
+        .await
+        .insert(live.id.clone(), live.clone());
+    let runtime_ref = RuntimeInstanceRef::new("mock", &live.id);
+    manager
+        .ensure_runtime_attachments(task.id, &runtime_ref, &task.networks, task.service_owner())
+        .await
+        .unwrap();
+    manager
+        .ensure_task_service_traffic_ready(task.id)
+        .await
+        .unwrap();
+    let initial = networks.list_attachments_for_task(task.id).unwrap();
+    let [initial] = initial.as_slice() else {
+        panic!("expected one attachment for the running service");
+    };
+    assert!(initial.is_ready() && initial.traffic_published);
+
+    let mut unreachable = live.clone();
+    unreachable.status = "unknown".into();
+    unreachable.state.raw_status = Some("unknown".into());
+    unreachable.state.running = None;
+    *runtime.listed.lock().await = vec![unreachable];
+
+    manager.reconcile_local_runtime_inventory().await.unwrap();
+
+    let withdrawn = networks.list_attachments_for_task(task.id).unwrap();
+    let [withdrawn] = withdrawn.as_slice() else {
+        panic!("the outage must retain the service attachment");
+    };
+    assert_eq!(withdrawn.state, NetworkAttachmentState::Error);
+    assert!(!withdrawn.traffic_published);
+    assert_eq!(withdrawn.assigned_ip, initial.assigned_ip);
+    assert!(runtime.removed.lock().await.is_empty());
+
+    *runtime.listed.lock().await = vec![live];
+    manager.reconcile_local_runtime_inventory().await.unwrap();
+
+    let recovered = networks.list_attachments_for_task(task.id).unwrap();
+    let [recovered] = recovered.as_slice() else {
+        panic!("expected one attachment after reconnecting to the guest");
+    };
+    assert!(recovered.is_ready() && recovered.traffic_published);
+    assert_eq!(recovered.instance_id, initial.instance_id);
+    assert_eq!(recovered.assigned_ip, initial.assigned_ip);
+    assert!(runtime.removed.lock().await.is_empty());
 }
 
 #[tokio::test]

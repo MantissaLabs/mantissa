@@ -32,6 +32,9 @@ pub enum RuntimeError {
     #[error("Workload startup deadline exceeded while {0}")]
     StartupTimeout(&'static str),
 
+    #[error("Guest control unavailable: {0}")]
+    GuestControlUnavailable(String),
+
     #[error("Previous runtime boot cleanup is pending: {0}")]
     CleanupPending(String),
 

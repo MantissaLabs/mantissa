@@ -94,6 +94,7 @@ struct Instance {
     boot: Option<Arc<PreparedBoot>>,
     configuration: Option<Configuration>,
     deadline: StartupDeadline,
+    guest_unreachable_since: Option<tokio::time::Instant>,
     volume_requests: Vec<RuntimeBlockVolume>,
     tap_provisioning: Arc<Mutex<TapProvisioning>>,
     removed: bool,

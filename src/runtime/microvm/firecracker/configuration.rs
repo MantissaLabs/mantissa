@@ -279,6 +279,7 @@ impl FirecrackerRuntimeBackend {
             boot: Some(boot),
             configuration: Some(configuration),
             deadline,
+            guest_unreachable_since: None,
             volume_requests: request.block_volumes,
             tap_provisioning: Arc::new(Mutex::new(TapProvisioning::Create)),
             removed: false,

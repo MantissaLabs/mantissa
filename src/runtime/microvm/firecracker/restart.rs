@@ -168,6 +168,7 @@ impl FirecrackerRuntimeBackend {
         instance.state = state;
         instance.record = record;
         instance.paths = paths;
+        instance.guest_unreachable_since = None;
         instance.tap_provisioning = Arc::new(Mutex::new(TapProvisioning::Create));
 
         Ok(())

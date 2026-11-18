@@ -3979,6 +3979,18 @@ impl WorkloadManager {
                 guard.insert(task_id, instance_id.clone());
             }
 
+            // Keep the VMM handle so the next reconcile can inspect the same boot.
+            // Traffic readiness requires a confirmed running application.
+            if spec.execution_platform == ExecutionPlatform::MicroVm
+                && spec.state == WorkloadPhase::Running
+                && !Self::instance_is_running(&instance.info)
+            {
+                if !spec.networks.is_empty() {
+                    self.withdraw_unreachable_guest_attachments(task_id).await?;
+                }
+                continue;
+            }
+
             if matches!(value.state, WorkloadPhase::Running)
                 && !value.volumes.is_empty()
                 && let Err(err) = self.publish_task_volume_mounts(&spec).await

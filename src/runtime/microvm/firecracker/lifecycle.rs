@@ -1,5 +1,8 @@
 use super::*;
 
+/// Gives a running guest several reconciliation passes to recover its control connection.
+pub(super) const GUEST_CONTROL_GRACE: Duration = Duration::from_secs(15);
+
 pub(super) enum Mutation {
     Prepare,
     Configure(Vec<RuntimeNetworkConfig>),
@@ -425,7 +428,7 @@ impl FirecrackerRuntimeBackend {
             .await?
     }
 
-    /// Distinguishes actual application exit from VM failure during reconciliation.
+    /// Preserves confirmed exits and stops a verified VMM when guest control cannot recover.
     pub(super) async fn refresh(&self, instance: &mut Instance) -> RuntimeResult<()> {
         if instance.state.startup_failed
             || matches!(
@@ -437,35 +440,62 @@ impl FirecrackerRuntimeBackend {
         }
 
         let process = self.owned_process(instance).map_err(failure)?;
+        if instance.state.stage == Stage::Stopping {
+            return self.finish_stop(instance, process).await;
+        }
 
-        if process.is_none() {
-            if instance.state.exit_code.is_none() {
+        let Some(process) = process else {
+            if instance.state.exit_code.is_none() && instance.state.error.is_empty() {
                 instance.state.error = "VMM exited without a confirmed application result".into();
             }
 
             return self.save(instance, Stage::Stopped);
+        };
+
+        if instance.state.exit_code.is_some()
+            || !matches!(
+                instance.state.stage,
+                Stage::Configured | Stage::Starting | Stage::Running
+            )
+        {
+            return Ok(());
         }
 
-        if matches!(
-            instance.state.stage,
-            Stage::Configured | Stage::Starting | Stage::Running
-        ) {
-            if let Err(error) = self.check_launch_networks(instance).await {
-                return self
-                    .stop_for_attachment_change(instance, &error.to_string())
-                    .await;
-            }
-            if let Err(error) = self.check_launch_volumes(instance).await {
-                return self
-                    .stop_for_attachment_change(instance, &error.to_string())
-                    .await;
-            }
-
-            let status = self.guest_status(instance, Operation::Inspect).await?;
-            self.observe(instance, status)?;
+        if let Err(error) = self.check_launch_networks(instance).await {
+            return self
+                .stop_for_attachment_change(instance, &error.to_string())
+                .await;
+        }
+        if let Err(error) = self.check_launch_volumes(instance).await {
+            return self
+                .stop_for_attachment_change(instance, &error.to_string())
+                .await;
         }
 
-        Ok(())
+        match self.guest_status(instance, Operation::Inspect).await {
+            Ok(status) => {
+                instance.guest_unreachable_since = None;
+                self.observe(instance, status)
+            }
+            Err(error @ RuntimeError::GuestControlUnavailable(_))
+                if matches!(instance.state.stage, Stage::Starting | Stage::Running) =>
+            {
+                let since = instance
+                    .guest_unreachable_since
+                    .get_or_insert_with(tokio::time::Instant::now);
+                if since.elapsed() < GUEST_CONTROL_GRACE {
+                    return Err(error);
+                }
+
+                instance.state.error = format!("{error} after reconnect attempts")
+                    .chars()
+                    .take(1024)
+                    .collect();
+                self.save(instance, Stage::Stopping)?;
+                self.finish_stop(instance, Some(process)).await
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Stops a guest whose network or volume is no longer usable. Reconcile
@@ -526,37 +556,45 @@ impl FirecrackerRuntimeBackend {
         let previous = instance.state.stage;
         self.save(instance, Stage::Stopping)?;
 
-        if let Some(process) = process {
-            if matches!(
+        if process.is_some()
+            && matches!(
                 previous,
-                Stage::Configured | Stage::Starting | Stage::Running | Stage::Stopping
-            ) {
-                let maximum = Duration::from_secs(self.inner.config.stop_timeout_secs);
-                let grace = timeout.unwrap_or(maximum).min(maximum);
+                Stage::Configured | Stage::Starting | Stage::Running
+            )
+        {
+            let maximum = Duration::from_secs(self.inner.config.stop_timeout_secs);
+            let grace = timeout.unwrap_or(maximum).min(maximum);
 
-                let stopped = tokio::time::timeout(
-                    grace,
-                    self.guest_status(instance, Operation::Stop(grace)),
-                )
-                .await;
+            let stopped =
+                tokio::time::timeout(grace, self.guest_status(instance, Operation::Stop(grace)))
+                    .await;
 
-                match stopped {
-                    Ok(Ok(status)) if status.phase == Phase::Exited => {
-                        instance.state.guest_pid = status.pid;
-                        instance.state.exit_code = Some(status.exit_code);
-                        self.save(instance, Stage::Stopping)?;
-                    }
-                    _ if instance.state.exit_code.is_none() && !instance.state.startup_failed => {
-                        instance.state.error =
-                            "guest did not confirm application shutdown before VMM termination"
-                                .into();
-                    }
-                    _ => {}
+            match stopped {
+                Ok(Ok(status)) if status.phase == Phase::Exited => {
+                    instance.state.guest_pid = status.pid;
+                    instance.state.exit_code = Some(status.exit_code);
+                    self.save(instance, Stage::Stopping)?;
                 }
-
-                self.checkpoint_logs_before_stop(instance).await;
+                _ if instance.state.exit_code.is_none() && !instance.state.startup_failed => {
+                    instance.state.error =
+                        "guest did not confirm application shutdown before VMM termination".into();
+                }
+                _ => {}
             }
 
+            self.checkpoint_logs_before_stop(instance).await;
+        }
+
+        self.finish_stop(instance, process).await
+    }
+
+    /// Finishes a saved stop before reporting termination or allowing cleanup to release devices.
+    async fn finish_stop(
+        &self,
+        instance: &mut Instance,
+        process: Option<OwnedProcess>,
+    ) -> RuntimeResult<()> {
+        if let Some(process) = process {
             process.terminate().await.map_err(failure)?;
         }
 
@@ -579,6 +617,7 @@ impl FirecrackerRuntimeBackend {
             .await?;
         instance.configuration = None;
         instance.record.process = None;
+        instance.guest_unreachable_since = None;
         self.save(instance, Stage::Stopped)
     }
 
@@ -730,6 +769,7 @@ impl FirecrackerRuntimeBackend {
                 boot: None,
                 configuration: None,
                 deadline: StartupDeadline::after(Duration::ZERO),
+                guest_unreachable_since: None,
                 volume_requests: Vec::new(),
                 tap_provisioning: Arc::new(Mutex::new(TapProvisioning::Repair)),
                 removed: false,
@@ -881,7 +921,9 @@ impl FirecrackerRuntimeBackend {
                         "VMM exited without a confirmed application result".into();
                 }
 
-                self.stop(instance, Some(Duration::ZERO)).await?;
+                self.stop(instance, Some(Duration::ZERO))
+                    .await
+                    .map_err(super::restart::cleanup_pending)?;
             }
         }
 

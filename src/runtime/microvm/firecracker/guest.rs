@@ -207,6 +207,15 @@ async fn run(mut request: Request, clients: Rc<RefCell<BTreeMap<String, Connecti
         return;
     }
 
+    let health_check = matches!(request.operation, Operation::Inspect);
+    // Only a failed connection or guest RPC counts against the guest health budget.
+    let report_failure = |error: RuntimeError| {
+        if health_check {
+            RuntimeError::GuestControlUnavailable(error.to_string())
+        } else {
+            error
+        }
+    };
     let slot = {
         let mut clients = clients.borrow_mut();
 
@@ -243,13 +252,12 @@ async fn run(mut request: Request, clients: Rc<RefCell<BTreeMap<String, Connecti
                 remove_slot(&mut clients.borrow_mut(), &key, &slot);
             }
             if let Some(Err(error)) = abandoned {
-                let _ = request.response.send(Err(error));
+                let _ = request.response.send(Err(report_failure(error)));
             }
             return;
         }
     };
 
-    let health_check = matches!(request.operation, Operation::Inspect);
     let result = tokio::select! {
         result = call(&client, request.operation) => result,
         _ = request.response.closed() => return,
@@ -261,7 +269,7 @@ async fn run(mut request: Request, clients: Rc<RefCell<BTreeMap<String, Connecti
         remove_slot(&mut clients.borrow_mut(), &key, &slot);
     }
 
-    let _ = request.response.send(result);
+    let _ = request.response.send(result.map_err(report_failure));
 }
 
 /// Retires only the observed slot because another request may already have reconnected.

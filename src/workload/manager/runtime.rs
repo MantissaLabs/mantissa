@@ -45,7 +45,7 @@ const ATTACHMENT_PROVISION_RETRY_BASE_MS: u64 = 50;
 const ATTACHMENT_PROVISION_RETRY_MAX_MS: u64 = 800;
 
 impl WorkloadManager {
-    /// Keeps the guest's address reserved while withdrawing traffic until inspect can reconnect.
+    /// Keeps the guest's address reserved while blocking traffic until attachment repair succeeds.
     pub(super) async fn withdraw_unreachable_guest_attachments(&self, task: Uuid) -> Result<()> {
         let attachments = self
             .networking
@@ -58,9 +58,13 @@ impl WorkloadManager {
             }
 
             let network_id = attachment.network_id;
-            attachment.set_traffic_published(false);
+            // Services publish again through their readiness check. Standalone tasks
+            // keep their publication setting and become routable when the link is ready.
+            if attachment.service_name.is_some() {
+                attachment.set_traffic_published(false);
+            }
             attachment.set_state(
-                NetworkAttachmentState::Configuring,
+                NetworkAttachmentState::Error,
                 Some("guest control is unavailable".into()),
             );
             self.networking
