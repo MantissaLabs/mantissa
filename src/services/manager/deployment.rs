@@ -2114,13 +2114,15 @@ impl ServiceController {
             }
         };
 
-        timeout(healthy_deadline, launch).await.map_err(|_| {
-            ServiceDeploymentHealthyDeadlineExceeded {
+        // Keep the launch future on the heap so nested admission and runtime startup
+        // can run within the service controller thread's stack.
+        timeout(healthy_deadline, Box::pin(launch))
+            .await
+            .map_err(|_| ServiceDeploymentHealthyDeadlineExceeded {
                 context: context_label,
                 healthy_deadline_secs: healthy_deadline.as_secs(),
                 task_count,
-            }
-        })?
+            })?
     }
 
     /// Publishes task traffic after attachment rows exist so cutover only exposes ready endpoints.
