@@ -26,6 +26,7 @@ mod api;
 mod configuration;
 mod guest;
 mod host;
+mod interactive;
 mod io;
 mod lifecycle;
 mod logs;
@@ -511,6 +512,18 @@ impl RuntimeBackend for FirecrackerRuntimeBackend {
         self.exec_guest(runtime_id, command, timeout).await
     }
 
+    /// Streams an exec command through the same guest policy as probes and captured exec.
+    async fn exec_instance_stream(
+        &self,
+        runtime_id: &str,
+        options: &RuntimeExecOptions,
+        output: tokio::sync::mpsc::Sender<RuntimeLogFrame>,
+        input: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    ) -> RuntimeResult<RuntimeExecResult> {
+        self.exec_guest_stream(runtime_id, options, output, input)
+            .await
+    }
+
     /// Reads application stdout and stderr without using the Firecracker kernel console.
     async fn stream_instance_logs(
         &self,
@@ -530,6 +543,7 @@ impl RuntimeBackend for FirecrackerRuntimeBackend {
     fn capabilities(&self) -> RuntimeCapabilities {
         RuntimeCapabilities {
             exec: true,
+            interactive_exec: true,
             logs: true,
             ..Default::default()
         }

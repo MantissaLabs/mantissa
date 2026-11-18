@@ -33,6 +33,10 @@ interface Session {
 
   usage @6 () -> (sample :Usage);
   # Read counters for the application cgroup without including guest init or allocated RAM.
+
+  execStream @7 (request :StreamExecRequest) -> (process :ExecStream);
+  # Start one command under the workload policy and grant access to its standard streams.
+  # Releasing the capability or closing its connection cancels the command.
 }
 
 struct ExecRequest {
@@ -44,6 +48,81 @@ struct ExecRequest {
 
   timeoutMillis @2 :UInt32;
   # Deadline for the command, including collection of its output.
+}
+
+struct StreamExecRequest {
+  id @0 :Data;
+  # Unique 16-byte host request UUID. The host never replays an uncertain exec.
+
+  command @1 :List(Text);
+  # Program name followed by its arguments.
+
+  stdin @2 :Bool;
+  # Allocate a writable input pipe or accept input on the terminal.
+
+  stdout @3 :Bool;
+  # Return standard output when using pipes.
+
+  stderr @4 :Bool;
+  # Return standard error when using pipes.
+
+  terminal @5 :TerminalSize;
+  # Allocate a pseudoterminal when present, combining standard output and error.
+}
+
+struct TerminalSize {
+  width @0 :UInt16;
+  # Nonzero number of terminal columns.
+
+  height @1 :UInt16;
+  # Nonzero number of terminal rows.
+}
+
+# One admitted exec, owned by its dedicated guest connection.
+interface ExecStream {
+  read @0 () -> (frame :ExecFrame);
+  # Wait for a bounded output chunk or for both output streams to close.
+
+  write @1 (bytes :Data) -> ();
+  # Write at most 16 KiB to the command's input.
+
+  closeInput @2 () -> ();
+  # Close the input pipe or deliver EOF through the terminal's canonical mode.
+
+  resize @3 (size :TerminalSize) -> ();
+  # Apply new dimensions to the pseudoterminal.
+
+  wait @4 () -> (exitCode :Int32);
+  # Return the retained exit status after reaping the child and stopping its descendants.
+}
+
+struct ExecFrame {
+  union {
+    end @0 :Void;
+    # The process has closed its output streams.
+
+    chunk @1 :ExecChunk;
+    # One chunk available on the selected stream.
+  }
+}
+
+struct ExecChunk {
+  output @0 :ExecOutput;
+  # Pipe or combined terminal that produced these bytes.
+
+  bytes @1 :Data;
+  # At most 16 KiB of raw output.
+}
+
+enum ExecOutput {
+  stdout @0;
+  # Bytes from standard output when using pipes.
+
+  stderr @1;
+  # Bytes from standard error when using pipes.
+
+  terminal @2;
+  # Combined terminal output, including input echo when enabled.
 }
 
 struct Usage {

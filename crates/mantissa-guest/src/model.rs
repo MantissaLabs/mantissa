@@ -217,6 +217,52 @@ pub struct ExecResult {
     pub stderr: Vec<u8>,
 }
 
+/// Limits each interactive write or read independently of socket and pipe buffers.
+pub const EXEC_STREAM_CHUNK_BYTES: usize = 16 * 1024;
+
+/// Dimensions sent to a command that shares one terminal for stdout and stderr.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TerminalSize {
+    pub width: u16,
+    pub height: u16,
+}
+
+impl TerminalSize {
+    /// Rejects zero-sized terminals before applying dimensions or starting a child.
+    pub(crate) fn validate(self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.width > 0 && self.height > 0,
+            "terminal size must be nonzero"
+        );
+
+        Ok(())
+    }
+}
+
+/// Stdio choices supplied with a command that uses the existing workload policy.
+pub struct StreamExecRequest {
+    pub command: Vec<String>,
+    pub stdin: bool,
+    pub stdout: bool,
+    pub stderr: bool,
+    pub terminal: Option<TerminalSize>,
+}
+
+/// Identifies a separate pipe or the combined output of a terminal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExecOutput {
+    Stdout,
+    Stderr,
+    Terminal,
+}
+
+/// Bounded output from one interactive command.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ExecChunk {
+    pub output: ExecOutput,
+    pub bytes: Vec<u8>,
+}
+
 /// Application or VMM counters read from one cgroup at a known time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Usage {

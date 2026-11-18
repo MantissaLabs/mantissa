@@ -1,0 +1,157 @@
+use mantissa_guest::client::{Client, ExecStream};
+use mantissa_guest::model::{EXEC_STREAM_CHUNK_BYTES, ExecOutput, StreamExecRequest, TerminalSize};
+use tokio::sync::mpsc;
+
+use super::*;
+
+const INPUT_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub(super) struct ExecIo {
+    pub options: RuntimeExecOptions,
+    pub output: mpsc::Sender<RuntimeLogFrame>,
+    pub input: mpsc::Receiver<Vec<u8>>,
+}
+
+impl FirecrackerRuntimeBackend {
+    /// Hands one verified boot and the bounded task channels to the guest RPC executor.
+    pub(super) async fn exec_guest_stream(
+        &self,
+        runtime_id: &str,
+        options: &RuntimeExecOptions,
+        output: mpsc::Sender<RuntimeLogFrame>,
+        input: mpsc::Receiver<Vec<u8>>,
+    ) -> RuntimeResult<RuntimeExecResult> {
+        let (endpoint, _) = self.io_endpoint(runtime_id).await?;
+        let io = ExecIo {
+            options: options.clone(),
+            output,
+            input,
+        };
+        let reply = self
+            .inner
+            .guests
+            .request(endpoint, Operation::ExecStream(io))
+            .await?;
+        let Reply::ExecStream(exit_code) = reply else {
+            return Err(failure("unexpected streamed guest exec reply"));
+        };
+
+        Ok(RuntimeExecResult {
+            exit_code: exit_code.map(i64::from),
+        })
+    }
+}
+
+/// Keeps the connection dedicated so aborting the bridge cancels exactly one exec.
+pub(super) async fn run_exec_stream(endpoint: &Endpoint, io: ExecIo) -> RuntimeResult<Reply> {
+    let ExecIo {
+        options,
+        output,
+        input,
+    } = io;
+    let terminal = options.tty.then(|| TerminalSize {
+        width: options.tty_width.filter(|width| *width > 0).unwrap_or(80),
+        height: options
+            .tty_height
+            .filter(|height| *height > 0)
+            .unwrap_or(24),
+    });
+    let request = StreamExecRequest {
+        command: options.command,
+        stdin: options.stdin,
+        stdout: options.stdout,
+        stderr: options.stderr,
+        terminal,
+    };
+
+    tokio::select! {
+        result = bridge(endpoint, &request, &output, input) => result,
+        _ = output.closed() => Ok(Reply::ExecStream(None)),
+    }
+}
+
+/// Sends one start request with its own ID, then streams input and output independently.
+async fn bridge(
+    endpoint: &Endpoint,
+    request: &StreamExecRequest,
+    output: &mpsc::Sender<RuntimeLogFrame>,
+    input: mpsc::Receiver<Vec<u8>>,
+) -> RuntimeResult<Reply> {
+    let client = Client::connect(&endpoint.socket, &endpoint.identity, endpoint.timeout)
+        .await
+        .map_err(failure)?;
+    let start = client.exec_stream(Uuid::new_v4(), request);
+    let stream = tokio::time::timeout(endpoint.timeout, start)
+        .await
+        .map_err(uncertain_exec)?
+        .map_err(uncertain_exec)?;
+
+    let drain = drain_output(&stream, request, output);
+    if !request.stdin {
+        return drain.await;
+    }
+
+    tokio::pin!(drain);
+    tokio::select! {
+        result = &mut drain => result,
+        result = forward_input(&stream, input) => {
+            result?;
+            drain.await
+        }
+    }
+}
+
+/// Delivers one frame at a time, leaving further output in the guest under backpressure.
+async fn drain_output(
+    stream: &ExecStream,
+    request: &StreamExecRequest,
+    output: &mpsc::Sender<RuntimeLogFrame>,
+) -> RuntimeResult<Reply> {
+    while let Some(frame) = stream.read().await.map_err(uncertain_exec)? {
+        let channel = match frame.output {
+            ExecOutput::Stdout if request.stdout => RuntimeLogStream::StdOut,
+            ExecOutput::Stderr if request.stderr => RuntimeLogStream::StdErr,
+            ExecOutput::Terminal if request.stdout || request.stderr => RuntimeLogStream::Console,
+            _ => continue,
+        };
+        let frame = RuntimeLogFrame {
+            stream: channel,
+            message: frame.bytes,
+        };
+
+        if output.send(frame).await.is_err() {
+            return Ok(Reply::ExecStream(None));
+        }
+    }
+
+    let exit_code = stream.wait().await.map_err(uncertain_exec)?;
+
+    Ok(Reply::ExecStream(Some(exit_code)))
+}
+
+/// Applies backpressure until the guest accepts each chunk, then delivers stdin EOF.
+async fn forward_input(
+    stream: &ExecStream,
+    mut input: mpsc::Receiver<Vec<u8>>,
+) -> RuntimeResult<()> {
+    while let Some(bytes) = input.recv().await {
+        for chunk in bytes.chunks(EXEC_STREAM_CHUNK_BYTES) {
+            tokio::time::timeout(INPUT_TIMEOUT, stream.write(chunk))
+                .await
+                .map_err(uncertain_exec)?
+                .map_err(uncertain_exec)?;
+        }
+    }
+
+    tokio::time::timeout(INPUT_TIMEOUT, stream.close_input())
+        .await
+        .map_err(uncertain_exec)?
+        .map_err(uncertain_exec)
+}
+
+/// Retains transport failures as indeterminate outcomes instead of replaying the command.
+fn uncertain_exec(error: impl std::fmt::Display) -> RuntimeError {
+    failure(format_args!(
+        "guest exec may have run, but its result could not be confirmed: {error}"
+    ))
+}

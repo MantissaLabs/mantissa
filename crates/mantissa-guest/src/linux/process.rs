@@ -44,6 +44,7 @@ pub(crate) fn prepare_child(
     command: &mut Command,
     configuration: &Configuration,
     guest: bool,
+    terminal: bool,
 ) -> Result<()> {
     let directory = CString::new(configuration.directory.as_str())?;
     let uid = configuration.uid;
@@ -72,7 +73,12 @@ pub(crate) fn prepare_child(
     // Only prepared values and async-signal-safe kernel operations are used after fork.
     unsafe {
         command.pre_exec(move || {
-            if libc::setpgid(0, 0) != 0 {
+            if terminal {
+                // The session leader must own its terminal for job control and resize signals.
+                if libc::setsid() < 0 || libc::ioctl(libc::STDOUT_FILENO, libc::TIOCSCTTY, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            } else if libc::setpgid(0, 0) != 0 {
                 return Err(io::Error::last_os_error());
             }
             if !guest {

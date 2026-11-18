@@ -3,11 +3,13 @@ use std::time::Duration;
 
 use anyhow::Result;
 use capnp_rpc::rpc_twoparty_capnp::Side;
-use mantissa_protocol::guest::{guest, session};
+use mantissa_protocol::guest::{exec_stream, guest, session};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::sync::CancellationToken;
 
 use crate::connection::Connection;
+use crate::interactive::ExecSession;
+use crate::model::StreamExecRequest;
 use crate::{Supervisor, codec, model::Identity};
 
 struct Bootstrap {
@@ -186,6 +188,99 @@ impl session::Server for Session {
         sample.set_sampled_at_unix_ms(usage.sampled_at_unix_ms);
         sample.set_cpu_usage_nanos(usage.cpu_usage_nanos);
         sample.set_memory_current_bytes(usage.memory_current_bytes);
+
+        Ok(())
+    }
+
+    /// Starts one command and grants only the streams and terminal belonging to it.
+    async fn exec_stream(
+        self: Rc<Self>,
+        params: session::ExecStreamParams,
+        mut results: session::ExecStreamResults,
+    ) -> capnp::Result<()> {
+        let params = params.get()?.get_request()?;
+        let id = uuid::Uuid::from_slice(params.get_id()?).map_err(error)?;
+        let terminal = params
+            .has_terminal()
+            .then(|| codec::terminal_size(params.get_terminal()?).map_err(error))
+            .transpose()?;
+        let options = StreamExecRequest {
+            command: codec::command(params.get_command()?).map_err(error)?,
+            stdin: params.get_stdin(),
+            stdout: params.get_stdout(),
+            stderr: params.get_stderr(),
+            terminal,
+        };
+        let process = self
+            .supervisor
+            .exec_stream(id, options, &self.disconnected)
+            .map_err(error)?;
+        results
+            .get()
+            .set_process(capnp_rpc::new_client::<exec_stream::Client, _>(process));
+
+        Ok(())
+    }
+}
+
+impl exec_stream::Server for ExecSession {
+    /// Pulls one output chunk only when requested, preserving pipe backpressure.
+    async fn read(
+        self: Rc<Self>,
+        _params: exec_stream::ReadParams,
+        mut results: exec_stream::ReadResults,
+    ) -> capnp::Result<()> {
+        let frame = self.as_ref().read().await.map_err(error)?;
+        let mut out = results.get().init_frame();
+        if let Some(frame) = frame {
+            codec::put_exec_chunk(out.init_chunk(), &frame);
+        } else {
+            out.set_end(());
+        }
+
+        Ok(())
+    }
+
+    /// Forwards input to the command while the separate output request can still make progress.
+    async fn write(
+        self: Rc<Self>,
+        params: exec_stream::WriteParams,
+        _results: exec_stream::WriteResults,
+    ) -> capnp::Result<()> {
+        self.as_ref()
+            .write(params.get()?.get_bytes()?)
+            .await
+            .map_err(error)
+    }
+
+    /// Lets commands finish consuming input before their final output is read.
+    async fn close_input(
+        self: Rc<Self>,
+        _params: exec_stream::CloseInputParams,
+        _results: exec_stream::CloseInputResults,
+    ) -> capnp::Result<()> {
+        self.as_ref().close_input().await.map_err(error)
+    }
+
+    /// Updates the terminal owned by the exec capability.
+    async fn resize(
+        self: Rc<Self>,
+        params: exec_stream::ResizeParams,
+        _results: exec_stream::ResizeResults,
+    ) -> capnp::Result<()> {
+        let size = codec::terminal_size(params.get()?.get_size()?).map_err(error)?;
+
+        self.as_ref().resize(size).map_err(error)
+    }
+
+    /// Reports the retained command result after its descendants are gone.
+    async fn wait(
+        self: Rc<Self>,
+        _params: exec_stream::WaitParams,
+        mut results: exec_stream::WaitResults,
+    ) -> capnp::Result<()> {
+        let code = self.as_ref().wait().await.map_err(error)?;
+        results.get().set_exit_code(code);
 
         Ok(())
     }

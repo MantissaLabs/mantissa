@@ -1,8 +1,8 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
-use std::os::fd::OwnedFd;
-use std::process::Stdio;
+use std::process::{Command, Stdio};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
@@ -10,7 +10,7 @@ use tokio::{
     io::AsyncReadExt,
     net::unix::pipe::Receiver,
     signal::unix::{SignalKind, signal},
-    sync::{Mutex, Notify, Semaphore, watch},
+    sync::{Mutex, Notify, OwnedSemaphorePermit, Semaphore, watch},
     time::Instant,
 };
 use tokio_util::sync::CancellationToken;
@@ -18,9 +18,10 @@ use tokio_util::task::AbortOnDropHandle;
 use uuid::Uuid;
 
 use crate::cgroup::ExecGroup;
+use crate::interactive::{ExecSession, ProcessIo, output_pipe};
 use crate::linux;
 use crate::logs::{CHUNK, Logs};
-use crate::model::{Configuration, ExecResult, LogBatch, Output, Phase, Status};
+use crate::model::{Configuration, ExecResult, LogBatch, Output, Phase, Status, StreamExecRequest};
 
 const MAX_EXECS: usize = 16;
 const RECENT_EXECS: usize = 128;
@@ -38,7 +39,7 @@ struct Core {
     guest: bool,
     sandbox_ready: bool,
     children_changed: Notify,
-    exec_slots: Semaphore,
+    exec_slots: Arc<Semaphore>,
 }
 
 struct State {
@@ -59,8 +60,6 @@ struct Child {
 struct Process {
     pid: i32,
     exited: watch::Receiver<Option<i32>>,
-    stdout: Receiver,
-    stderr: Receiver,
     group: Option<ExecGroup>,
 }
 
@@ -113,7 +112,7 @@ impl Supervisor {
             guest,
             sandbox_ready,
             children_changed: Notify::new(),
-            exec_slots: Semaphore::new(MAX_EXECS),
+            exec_slots: Arc::new(Semaphore::new(MAX_EXECS)),
         });
 
         let weak = Rc::downgrade(&core);
@@ -198,7 +197,9 @@ impl Supervisor {
             .configuration
             .clone()
             .context("missing guest configuration")?;
-        let process = self.0.spawn(&configuration.command, &configuration, true)?;
+        let (process, stdout, stderr) =
+            self.0
+                .spawn_captured(&configuration.command, &configuration, true)?;
 
         let pid = process.pid as u32;
         self.0.state.borrow_mut().status = Status {
@@ -207,10 +208,7 @@ impl Supervisor {
             exit_code: 0,
         };
 
-        for (mut pipe, output) in [
-            (process.stdout, Output::Stdout),
-            (process.stderr, Output::Stderr),
-        ] {
+        for (mut pipe, output) in [(stdout, Output::Stdout), (stderr, Output::Stderr)] {
             let logs = self.0.logs.clone();
             tokio::task::spawn_local(async move {
                 let mut bytes = vec![0; CHUNK];
@@ -316,87 +314,89 @@ impl Supervisor {
             !timeout.is_zero() && timeout <= Duration::from_secs(300),
             "exec timeout must be between 1ms and five minutes"
         );
-        ensure!(!id.is_nil(), "invalid guest exec request ID");
-
         let cancelled = disconnected.child_token();
         let _cancel_on_drop = cancelled.clone().drop_guard();
         let deadline = Instant::now() + timeout;
         let supervisor = self.clone();
         tokio::task::spawn_local(async move {
-            let _permit = supervisor
-                .0
-                .exec_slots
-                .try_acquire()
-                .context("too many guest exec requests")?;
-            let process = {
-                let mut state = supervisor.0.state.borrow_mut();
-                ensure!(
-                    state.status.phase == Phase::Running,
-                    "workload is not running"
-                );
-                ensure!(
-                    !cancelled.is_cancelled(),
-                    "guest exec was cancelled before start"
-                );
-                ensure!(
-                    Instant::now() < deadline,
-                    "guest exec deadline elapsed before start"
-                );
-                ensure!(
-                    !state.exec_requests.contains(&id),
-                    "guest exec request already accepted"
-                );
-                if state.exec_requests.len() == RECENT_EXECS {
-                    state.exec_requests.pop_front();
-                }
-                state.exec_requests.push_back(id);
+            ensure!(
+                !cancelled.is_cancelled(),
+                "guest exec was cancelled before start"
+            );
+            ensure!(
+                Instant::now() < deadline,
+                "guest exec deadline elapsed before start"
+            );
 
-                let configuration = state
-                    .configuration
-                    .clone()
-                    .context("missing workload configuration")?;
-                drop(state);
-                supervisor.0.spawn(&command, &configuration, false)?
-            };
-            let Process {
-                pid,
-                mut exited,
-                stdout,
-                stderr,
-                group,
-            } = process;
+            let (_permit, configuration) = supervisor.0.accept_exec(id)?;
+            let (process, stdout, stderr) =
+                supervisor
+                    .0
+                    .spawn_captured(&command, &configuration, false)?;
             let stdout = Capture::start(stdout);
             let stderr = Capture::start(stderr);
 
-            let completed = tokio::select! {
-                result = wait_exit(&mut exited) => Some(result?),
-                _ = tokio::time::sleep_until(deadline) => None,
-                _ = cancelled.cancelled() => None,
-            };
-            let exit_code = match completed {
-                Some(code) => code,
-                None => {
-                    supervisor.0.kill_exec(pid, group.as_ref())?;
-                    wait_exit(&mut exited).await?
+            let interrupt = async {
+                tokio::select! {
+                    _ = tokio::time::sleep_until(deadline) => {}
+                    _ = cancelled.cancelled() => {}
                 }
             };
-
-            if let Some(group) = &group {
-                group.kill()?;
-                group.wait_empty().await?;
-            }
-
+            let (exit_code, interrupted) = supervisor.0.finish_exec(process, interrupt).await?;
             let (stdout, stderr) = futures::join!(stdout.finish(deadline), stderr.finish(deadline));
 
             Ok(ExecResult {
                 exit_code,
-                timed_out: completed.is_none() || stdout.timed_out || stderr.timed_out,
+                timed_out: interrupted || stdout.timed_out || stderr.timed_out,
                 truncated: stdout.truncated || stderr.truncated,
                 stdout: stdout.bytes,
                 stderr: stderr.bytes,
             })
         })
         .await?
+    }
+
+    /// Starts a streamed command with the same policy, child reaper, and cgroup as captured exec.
+    pub(crate) fn exec_stream(
+        &self,
+        id: Uuid,
+        options: StreamExecRequest,
+        disconnected: &CancellationToken,
+    ) -> Result<ExecSession> {
+        linux::validate_command(&options.command)?;
+        ensure!(
+            !disconnected.is_cancelled(),
+            "guest exec was cancelled before start"
+        );
+
+        let (permit, configuration) = self.0.accept_exec(id)?;
+        let mut command = linux::command(&options.command, &configuration, self.0.guest)?;
+        let io = ProcessIo::prepare(&mut command, &options, self.0.guest)?;
+        let process = self
+            .0
+            .spawn(command, &configuration, false, options.terminal.is_some())?;
+
+        let cancelled = disconnected.child_token();
+        let session_cancel = cancelled.clone().drop_guard();
+        let (exit, exited) = watch::channel(None);
+        let supervisor = self.clone();
+        // Capacity stays reserved until both cleanup and the stream's descriptor ownership end.
+        let permit = Rc::new(permit);
+        let process_permit = permit.clone();
+
+        tokio::task::spawn_local(async move {
+            let _permit = process_permit;
+            let result = supervisor
+                .0
+                .finish_exec(process, cancelled.cancelled())
+                .await;
+            let result = result
+                .map(|(code, _)| code)
+                .map_err(|error| format!("{error:#}"));
+            let _ = exit.send(Some(result));
+        });
+
+        Ok(ExecSession::new(io, exited, session_cancel, permit))
     }
 
     /// Reports real application counters even when exec children share its memory budget.
@@ -411,19 +411,65 @@ impl Supervisor {
 }
 
 impl Core {
-    /// Registers the child before another LocalSet task can collect its exit status.
-    fn spawn(
+    /// Holds shared capacity and records the request ID before any command can run.
+    fn accept_exec(&self, id: Uuid) -> Result<(OwnedSemaphorePermit, Configuration)> {
+        ensure!(!id.is_nil(), "invalid guest exec request ID");
+        let permit = self
+            .exec_slots
+            .clone()
+            .try_acquire_owned()
+            .context("too many guest exec requests")?;
+
+        let mut state = self.state.borrow_mut();
+        ensure!(
+            state.status.phase == Phase::Running,
+            "workload is not running"
+        );
+        ensure!(
+            !state.exec_requests.contains(&id),
+            "guest exec request already accepted"
+        );
+
+        if state.exec_requests.len() == RECENT_EXECS {
+            state.exec_requests.pop_front();
+        }
+        state.exec_requests.push_back(id);
+        let configuration = state
+            .configuration
+            .clone()
+            .context("missing workload configuration")?;
+
+        Ok((permit, configuration))
+    }
+
+    /// Gives the workload and captured exec their usual separate output pipes.
+    fn spawn_captured(
         &self,
         command: &[String],
         configuration: &Configuration,
         workload: bool,
-    ) -> Result<Process> {
+    ) -> Result<(Process, Receiver, Receiver)> {
         let mut child = linux::command(command, configuration, self.guest)?;
+        let (stdout_writer, stdout) = output_pipe()?;
+        let (stderr_writer, stderr) = output_pipe()?;
         child
             .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stdout(stdout_writer)
+            .stderr(stderr_writer);
 
+        let process = self.spawn(child, configuration, workload, false)?;
+
+        Ok((process, stdout, stderr))
+    }
+
+    /// Registers the child before another LocalSet task can collect its exit status.
+    fn spawn(
+        &self,
+        mut child: Command,
+        configuration: &Configuration,
+        workload: bool,
+        terminal: bool,
+    ) -> Result<Process> {
         if self.guest && workload {
             crate::cgroup::prepare_main(&mut child)?;
         }
@@ -443,49 +489,45 @@ impl Core {
             None
         };
 
-        linux::prepare_child(&mut child, configuration, self.guest)?;
-
-        let mut child = child.spawn().context("spawn guest command")?;
-        let pid = child.id() as i32;
-
-        let pipes = (|| -> Result<_> {
-            let stdout: OwnedFd = child.stdout.take().context("missing guest stdout")?.into();
-            let stderr: OwnedFd = child.stderr.take().context("missing guest stderr")?.into();
-            Ok((
-                Receiver::from_owned_fd(stdout)?,
-                Receiver::from_owned_fd(stderr)?,
-            ))
-        })();
-
-        let (stdout, stderr) = match pipes {
-            Ok(pipes) => pipes,
-            Err(error) => {
-                if let Some(group) = &group {
-                    let _ = group.kill();
-                } else {
-                    signal_group(pid, libc::SIGKILL);
-                }
-                let _ = child.wait();
-                return Err(error.context("register guest output pipes"));
-            }
-        };
+        linux::prepare_child(&mut child, configuration, self.guest, terminal)?;
+        let pid = child.spawn().context("spawn guest command")?.id() as i32;
 
         let (exited, receiver) = watch::channel(None);
-
         let mut state = self.state.borrow_mut();
         state.children.insert(pid, Child { exited, workload });
         state.reaped_all = false;
-        drop(state);
-        // Dropping Child leaves registered exits for Core::reap to consume.
-        drop(child);
 
         Ok(Process {
             pid,
             exited: receiver,
-            stdout,
-            stderr,
             group,
         })
+    }
+
+    /// Reaps the exec and empties its cgroup after exit, cancellation, or a deadline.
+    async fn finish_exec(
+        &self,
+        mut process: Process,
+        interrupt: impl std::future::Future<Output = ()>,
+    ) -> Result<(i32, bool)> {
+        let completed = tokio::select! {
+            result = wait_exit(&mut process.exited) => Some(result?),
+            _ = interrupt => None,
+        };
+        let code = match completed {
+            Some(code) => code,
+            None => {
+                self.kill_exec(process.pid, process.group.as_ref())?;
+                wait_exit(&mut process.exited).await?
+            }
+        };
+
+        if let Some(group) = &process.group {
+            group.kill()?;
+            group.wait_empty().await?;
+        }
+
+        Ok((code, completed.is_none()))
     }
 
     /// Uses cgroup ownership in the guest. Host tests only signal a process

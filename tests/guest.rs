@@ -1,10 +1,11 @@
 #![cfg(target_os = "linux")]
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use mantissa_guest::{
     client::Client,
-    model::{Configuration, Network, Phase, Route},
+    model::{Configuration, Identity, Network, Phase, Route, StreamExecRequest},
 };
+use std::path::Path;
 use std::time::Duration;
 
 #[path = "common/guest.rs"]
@@ -217,6 +218,12 @@ async fn guest_boots_with_explicit_artifacts() -> Result<()> {
                 );
             }
 
+            check_streamed_exec_disconnect(&client, &vm.socket, &identity).await?;
+            ensure!(
+                client.inspect().await? == running,
+                "exec disconnect changed the workload"
+            );
+
             let groups = client
                 .exec(
                     &["/payload".into(), "check-isolation".into()],
@@ -259,4 +266,52 @@ async fn guest_boots_with_explicit_artifacts() -> Result<()> {
             Ok(())
         })
         .await
+}
+
+/// Drops a live command's dedicated socket and checks that its detached child is stopped.
+async fn check_streamed_exec_disconnect(
+    control: &Client,
+    socket: &Path,
+    identity: &Identity,
+) -> Result<()> {
+    let client = Client::connect(socket, identity, Duration::from_secs(2)).await?;
+    let options = StreamExecRequest {
+        command: vec!["/payload".into(), "detached-wait".into()],
+        stdin: false,
+        stdout: true,
+        stderr: false,
+        terminal: None,
+    };
+    let stream = client.exec_stream(uuid::Uuid::new_v4(), &options).await?;
+    let pid = tokio::time::timeout(Duration::from_secs(2), async {
+        let mut output = Vec::new();
+        while !output.ends_with(b"\n") {
+            let chunk = stream
+                .read()
+                .await?
+                .context("exec exited before reporting a child PID")?;
+            output.extend(chunk.bytes);
+        }
+
+        Ok::<_, anyhow::Error>(std::str::from_utf8(&output)?.trim().parse::<u32>()?)
+    })
+    .await??;
+
+    drop(client);
+
+    let command = ["/payload".into(), "check-dead".into(), pid.to_string()];
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let probe = control.exec(&command, Duration::from_secs(1)).await?;
+            if probe.exit_code == 0 {
+                return Ok::<_, anyhow::Error>(());
+            }
+
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .context("streamed exec left a detached child after disconnect")??;
+
+    Ok(())
 }

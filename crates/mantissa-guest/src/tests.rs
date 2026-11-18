@@ -686,3 +686,121 @@ fn disk_identities_use_serial_and_uuid_together() {
 
     assert!(crate::linux::validate(&configuration).is_err());
 }
+
+/// Preserves pipe selection, permits one command per ID, and reports exit after stdin EOF.
+#[tokio::test]
+async fn streamed_exec_preserves_pipes_and_reports_exit_after_eof() -> anyhow::Result<()> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let supervisor = Supervisor::for_test()?;
+            let identity = Identity::for_build(crate::BUILD, "streamed-pipes".into());
+            let control = connect(supervisor.clone(), identity.clone(), &identity).await?;
+            control.configure(&configuration("exec sleep 60")).await?;
+            let running = control.start().await?;
+            let client = connect(supervisor, identity.clone(), &identity).await?;
+            let options = crate::model::StreamExecRequest {
+                command: vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    "cat\nprintf hidden >&2\nexit 7".into(),
+                ],
+                stdin: true,
+                stdout: true,
+                stderr: false,
+                terminal: None,
+            };
+
+            let id = uuid::Uuid::new_v4();
+            let stream = client.exec_stream(id, &options).await?;
+            assert!(client.exec_stream(id, &options).await.is_err());
+
+            tokio::time::timeout(Duration::from_secs(2), async {
+                let input = b"bytes sent on stdin\n";
+                stream.write(input).await?;
+                stream.close_input().await?;
+
+                let mut output = Vec::new();
+                while let Some(chunk) = stream.read().await? {
+                    assert_eq!(chunk.output, crate::model::ExecOutput::Stdout);
+                    output.extend(chunk.bytes);
+                }
+
+                assert_eq!(output, input);
+                assert_eq!(stream.wait().await?, 7);
+
+                Ok::<_, anyhow::Error>(())
+            })
+            .await??;
+
+            assert_eq!(control.inspect().await?, running);
+
+            control.stop(Duration::ZERO).await?;
+            Ok(())
+        })
+        .await
+}
+
+/// Resizes a live terminal and sends canonical EOF without closing its output.
+#[tokio::test]
+async fn streamed_exec_resizes_terminal_and_preserves_output_on_eof() -> anyhow::Result<()> {
+    use crate::model::{ExecOutput, StreamExecRequest, TerminalSize};
+
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let supervisor = Supervisor::for_test()?;
+            let identity = Identity::for_build(crate::BUILD, "streamed-terminal".into());
+            let client = connect(supervisor, identity.clone(), &identity).await?;
+            client.configure(&configuration("exec sleep 60")).await?;
+            client.start().await?;
+
+            let options = StreamExecRequest {
+                command: vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    "stty -echo\nprintf 'ready\\n'\nread -r line\nstty size >&2\ncat".into(),
+                ],
+                stdin: true,
+                stdout: true,
+                stderr: true,
+                terminal: Some(TerminalSize {
+                    width: 91,
+                    height: 31,
+                }),
+            };
+            let stream = client.exec_stream(uuid::Uuid::new_v4(), &options).await?;
+
+            tokio::time::timeout(Duration::from_secs(2), async {
+                let mut output = Vec::new();
+                while !output.ends_with(b"ready\r\n") {
+                    let chunk = stream.read().await?.expect("terminal closed before ready");
+                    assert_eq!(chunk.output, ExecOutput::Terminal);
+                    output.extend(chunk.bytes);
+                }
+
+                stream
+                    .resize(TerminalSize {
+                        width: 123,
+                        height: 43,
+                    })
+                    .await?;
+                stream.write(b"read the size\n").await?;
+                stream.close_input().await?;
+
+                let mut output = Vec::new();
+                while let Some(chunk) = stream.read().await? {
+                    assert_eq!(chunk.output, ExecOutput::Terminal);
+                    output.extend(chunk.bytes);
+                }
+
+                assert_eq!(output, b"43 123\r\n");
+                assert_eq!(stream.wait().await?, 0);
+
+                Ok::<_, anyhow::Error>(())
+            })
+            .await??;
+
+            client.stop(Duration::ZERO).await?;
+            Ok(())
+        })
+        .await
+}

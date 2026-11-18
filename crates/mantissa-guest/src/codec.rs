@@ -1,12 +1,61 @@
 use anyhow::{Result, ensure};
 use mantissa_protocol::guest as wire;
 
-use crate::model::{ExecResult, Identity, LogBatch, LogEntry, Output, Phase, Status};
+use crate::model::{
+    EXEC_STREAM_CHUNK_BYTES, ExecChunk, ExecOutput, ExecResult, Identity, LogBatch, LogEntry,
+    Output, Phase, Status, TerminalSize,
+};
 
 mod configuration;
 mod policy;
 
 pub(crate) use configuration::{configuration, put_configuration};
+
+/// Decodes terminal dimensions before starting or resizing the command.
+pub(crate) fn terminal_size(reader: wire::terminal_size::Reader<'_>) -> Result<TerminalSize> {
+    let size = TerminalSize {
+        width: reader.get_width(),
+        height: reader.get_height(),
+    };
+    size.validate()?;
+
+    Ok(size)
+}
+
+/// Carries nonzero terminal dimensions to the guest's pseudoterminal.
+pub(crate) fn put_terminal_size(mut out: wire::terminal_size::Builder<'_>, size: TerminalSize) {
+    out.set_width(size.width);
+    out.set_height(size.height);
+}
+
+/// Rejects oversized stream replies before copying output into a host buffer.
+pub(crate) fn exec_chunk(value: wire::exec_chunk::Reader<'_>) -> Result<ExecChunk> {
+    let bytes = value.get_bytes()?;
+    ensure!(
+        bytes.len() <= EXEC_STREAM_CHUNK_BYTES,
+        "guest exec output exceeds the chunk limit"
+    );
+    let output = match value.get_output()? {
+        wire::ExecOutput::Stdout => ExecOutput::Stdout,
+        wire::ExecOutput::Stderr => ExecOutput::Stderr,
+        wire::ExecOutput::Terminal => ExecOutput::Terminal,
+    };
+
+    Ok(ExecChunk {
+        output,
+        bytes: bytes.to_vec(),
+    })
+}
+
+/// Preserves separate pipes and marks terminal data as one combined stream.
+pub(crate) fn put_exec_chunk(mut out: wire::exec_chunk::Builder<'_>, frame: &ExecChunk) {
+    out.set_output(match frame.output {
+        ExecOutput::Stdout => wire::ExecOutput::Stdout,
+        ExecOutput::Stderr => wire::ExecOutput::Stderr,
+        ExecOutput::Terminal => wire::ExecOutput::Terminal,
+    });
+    out.set_bytes(&frame.bytes);
+}
 
 /// Encodes the identity that must match before the guest grants workload control.
 pub(crate) fn put_identity(mut out: wire::identity::Builder<'_>, value: &Identity) {

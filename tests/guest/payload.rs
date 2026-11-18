@@ -1,6 +1,6 @@
 use std::env;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, TcpListener, TcpStream};
 use std::os::unix::process::CommandExt;
 use std::process::Command;
@@ -71,7 +71,7 @@ fn main() {
                 allocations.push(std::hint::black_box(bytes));
             }
         }
-        Some("sandbox-main" | "sandbox-exec") => {
+        Some("sandbox-main" | "sandbox-exec" | "sandbox-terminal-exec") => {
             assert!(fs::write("/forbidden", b"denied").is_err());
             fs::write("/tmp/permitted", b"permitted").unwrap();
 
@@ -91,6 +91,17 @@ fn main() {
             );
 
             if mode.as_deref() == Some("sandbox-exec") {
+                return;
+            }
+            if mode.as_deref() == Some("sandbox-terminal-exec") {
+                assert!(io::stdin().is_terminal(), "exec has no terminal on stdin");
+                assert!(io::stdout().is_terminal(), "exec has no terminal on stdout");
+                let mut input = String::new();
+                io::stdin()
+                    .read_to_string(&mut input)
+                    .expect("receive stdin and EOF");
+                println!("received {} bytes", input.len());
+
                 return;
             }
 

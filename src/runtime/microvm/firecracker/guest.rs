@@ -12,11 +12,14 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::runtime::types::{RuntimeError, RuntimeResult};
 
+use super::interactive::{ExecIo, run_exec_stream};
+
 const MAX_PENDING_REQUESTS: usize = 64;
 const MAX_PENDING_IO: usize = 32;
-// The guest accepts 16 connections. Exec uses dedicated sockets and must leave
-// room for control even when all requests target a single guest.
+// The guest accepts 16 connections. Dedicated exec sockets leave room for
+// shared control even when all requests target one guest.
 const MAX_PENDING_EXECS: usize = 8;
+const MAX_EXEC_STREAMS: usize = 4;
 const INSPECT_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Clone)]
@@ -38,6 +41,7 @@ pub(super) enum Operation {
         command: Vec<String>,
         deadline: tokio::time::Instant,
     },
+    ExecStream(ExecIo),
     Logs {
         cursor: u64,
     },
@@ -50,6 +54,7 @@ pub(super) enum Reply {
     Configured,
     SandboxReady(bool),
     Exec(ExecResult),
+    ExecStream(Option<i32>),
     Logs(LogBatch),
     Usage(Usage),
 }
@@ -70,6 +75,7 @@ pub(super) struct Guests {
     admission: Arc<tokio::sync::Semaphore>,
     io_admission: Arc<tokio::sync::Semaphore>,
     exec_admission: Arc<tokio::sync::Semaphore>,
+    stream_admission: Arc<tokio::sync::Semaphore>,
 }
 
 impl Guests {
@@ -119,6 +125,7 @@ impl Guests {
             admission: Arc::new(tokio::sync::Semaphore::new(MAX_PENDING_REQUESTS)),
             io_admission: Arc::new(tokio::sync::Semaphore::new(MAX_PENDING_IO)),
             exec_admission: Arc::new(tokio::sync::Semaphore::new(MAX_PENDING_EXECS)),
+            stream_admission: Arc::new(tokio::sync::Semaphore::new(MAX_EXEC_STREAMS)),
         })
     }
 
@@ -130,6 +137,8 @@ impl Guests {
     ) -> RuntimeResult<Reply> {
         let admission = match operation {
             Operation::Exec { .. } => Some(&self.exec_admission),
+            // Open terminal sessions must leave capacity for probes and pre-stop commands.
+            Operation::ExecStream(_) => Some(&self.stream_admission),
             Operation::Logs { .. } | Operation::Usage => Some(&self.io_admission),
             _ => None,
         };
@@ -168,13 +177,24 @@ async fn run(mut request: Request, clients: Rc<RefCell<BTreeMap<String, Connecti
         return;
     }
 
-    if let Operation::Exec { command, deadline } = request.operation {
-        let result = tokio::select! {
-            result = run_exec(&request.endpoint, &command, deadline) => result,
-            _ = request.response.closed() => return,
-        };
-        let _ = request.response.send(result);
-        return;
+    match request.operation {
+        Operation::Exec { command, deadline } => {
+            let result = tokio::select! {
+                result = run_exec(&request.endpoint, &command, deadline) => result,
+                _ = request.response.closed() => return,
+            };
+            let _ = request.response.send(result);
+            return;
+        }
+        Operation::ExecStream(io) => {
+            let result = tokio::select! {
+                result = run_exec_stream(&request.endpoint, io) => result,
+                _ = request.response.closed() => return,
+            };
+            let _ = request.response.send(result);
+            return;
+        }
+        operation => request.operation = operation,
     }
 
     let key = request.endpoint.identity.launch.clone();
@@ -316,7 +336,7 @@ async fn call(client: &Client, operation: Operation) -> RuntimeResult<Reply> {
                 .map(Reply::Logs)
         }
         Operation::Usage => client.usage().await.map(Reply::Usage),
-        Operation::Disconnect | Operation::Exec { .. } => {
+        Operation::Disconnect | Operation::Exec { .. } | Operation::ExecStream(_) => {
             return Err(failure("invalid shared guest RPC operation"));
         }
     }

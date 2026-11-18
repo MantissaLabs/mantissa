@@ -483,7 +483,11 @@ async fn firecracker_runtime_enforces_the_same_policy_for_start_and_exec() -> Re
         let mut request = fixture.request("sandboxed-application").await?;
         request.isolation_mode = IsolationMode::Sandboxed;
         request.isolation_profile = Some("firecracker-nono".into());
-        request.required_features = vec!["sandbox-policy".into(), "exec".into()];
+        request.required_features = vec![
+            "sandbox-policy".into(),
+            "exec".into(),
+            "interactive_exec".into(),
+        ];
         request.command = Some(vec!["sandbox-main".into()]);
         request.sandbox_policy = Some(RuntimeSandboxPolicy {
             network: RuntimeSandboxNetworkMode::Blocked,
@@ -505,6 +509,7 @@ async fn firecracker_runtime_enforces_the_same_policy_for_start_and_exec() -> Re
             .await?;
 
         assert_eq!(result.exit_code, Some(0));
+        check_sandboxed_terminal_exec(&runtimes, &runtime).await?;
         assert_eq!(
             runtimes.inspect_instance(&runtime).await?.state.running,
             Some(true)
@@ -516,6 +521,57 @@ async fn firecracker_runtime_enforces_the_same_policy_for_start_and_exec() -> Re
     let cleanup = fixture.cleanup(&backend).await;
 
     result.and(cleanup)
+}
+
+/// Exercises the backend's task channels and confirms that the terminal inherits the sandbox.
+async fn check_sandboxed_terminal_exec(
+    runtimes: &RuntimeSet,
+    runtime: &RuntimeInstanceRef,
+) -> Result<()> {
+    let options = RuntimeExecOptions {
+        command: vec!["/payload".into(), "sandbox-terminal-exec".into()],
+        stdin: true,
+        tty: true,
+        tty_width: Some(100),
+        tty_height: Some(35),
+        ..Default::default()
+    };
+    let (input, input_rx) = tokio::sync::mpsc::channel(1);
+    let (output, mut output_rx) = tokio::sync::mpsc::channel::<RuntimeLogFrame>(1);
+    let payload = b"hello guest\n";
+    input.send(payload.to_vec()).await?;
+    drop(input);
+
+    let read = async {
+        let mut bytes = Vec::new();
+        while let Some(frame) = output_rx.recv().await {
+            ensure!(
+                frame.stream == RuntimeLogStream::Console,
+                "PTY output must stay combined"
+            );
+            bytes.extend(frame.message);
+        }
+
+        Ok::<_, anyhow::Error>(bytes)
+    };
+    let exec = runtimes.exec_instance_stream(runtime, &options, output, input_rx);
+    let (result, output) =
+        tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(exec, read) })
+            .await
+            .context("sandboxed terminal exec did not complete")?;
+
+    let output = String::from_utf8(output?)?;
+    let expected = format!("received {} bytes\r\n", payload.len());
+    ensure!(
+        result?.exit_code == Some(0),
+        "sandboxed terminal exec failed: {output:?}"
+    );
+    ensure!(
+        output.ends_with(&expected),
+        "guest did not consume stdin before EOF: {output:?}"
+    );
+
+    Ok(())
 }
 
 /// Reopening the backend before and during a retry keeps the private disk and fences the old boot.

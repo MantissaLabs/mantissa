@@ -7,7 +7,7 @@ const MAX_EXEC_TIMEOUT: Duration = Duration::from_secs(300);
 
 impl FirecrackerRuntimeBackend {
     /// Resolves one live boot before releasing the instance lock for application RPCs.
-    async fn io_endpoint(&self, runtime_id: &str) -> RuntimeResult<(Endpoint, PathBuf)> {
+    pub(super) async fn io_endpoint(&self, runtime_id: &str) -> RuntimeResult<(Endpoint, PathBuf)> {
         let instance = self.instance(runtime_id)?;
         let instance = instance.lock().await;
 

@@ -330,7 +330,13 @@ fn validate_request(request: &RuntimeCreateRequest) -> Result<()> {
     ensure!(
         request.required_features.iter().all(|feature| matches!(
             feature.as_str(),
-            NETWORK_ATTACHMENTS | SECRET_FILES | VOLUME_MOUNTS | SANDBOX_POLICY | "exec" | "logs"
+            NETWORK_ATTACHMENTS
+                | SECRET_FILES
+                | VOLUME_MOUNTS
+                | SANDBOX_POLICY
+                | "exec"
+                | "interactive_exec"
+                | "logs"
         )) && !request.tty
             && !request.open_stdin
             && request.ports.is_empty()

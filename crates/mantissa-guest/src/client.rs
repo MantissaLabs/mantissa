@@ -3,12 +3,15 @@ use std::time::Duration;
 
 use anyhow::{Result, ensure};
 use capnp_rpc::rpc_twoparty_capnp::Side;
-use mantissa_protocol::guest::{guest, session};
+use mantissa_protocol::guest::{exec_frame, exec_stream, guest, session};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::connection::Connection;
-use crate::model::{Configuration, ExecResult, Identity, LogBatch, Status, Usage};
+use crate::model::{
+    Configuration, EXEC_STREAM_CHUNK_BYTES, ExecChunk, ExecResult, Identity, LogBatch, Status,
+    StreamExecRequest, TerminalSize, Usage,
+};
 use crate::{codec, transport};
 
 /// One validated guest session, driven on the host's Tokio LocalSet.
@@ -18,6 +21,9 @@ pub struct Client {
     sandbox_ready: bool,
     _driver: AbortOnDropHandle<()>,
 }
+
+/// Streams one exec through its verified guest connection on the host's LocalSet.
+pub struct ExecStream(exec_stream::Client);
 
 impl Client {
     /// Lets connection owners discard terminated RPC clients without treating an
@@ -161,6 +167,33 @@ impl Client {
         codec::exec(response.get()?.get_result()?)
     }
 
+    /// Issues one start request. The owner retains this connection until exec finishes or cancels.
+    pub async fn exec_stream(
+        &self,
+        id: uuid::Uuid,
+        options: &StreamExecRequest,
+    ) -> Result<ExecStream> {
+        crate::linux::validate_command(&options.command)?;
+        let mut request = self.session.exec_stream_request();
+        let mut input = request.get().init_request();
+        input.set_id(id.as_bytes());
+        input.set_stdin(options.stdin);
+        input.set_stdout(options.stdout);
+        input.set_stderr(options.stderr);
+        if let Some(size) = options.terminal {
+            size.validate()?;
+            codec::put_terminal_size(input.reborrow().init_terminal(), size);
+        }
+        codec::put_command(
+            input.init_command(options.command.len() as u32),
+            &options.command,
+        );
+
+        let response = request.send().promise.await?;
+
+        Ok(ExecStream(response.get()?.get_process()?))
+    }
+
     /// Reads application counters from the verified guest using a bounded request.
     pub async fn usage(&self) -> Result<Usage> {
         let response = tokio::time::timeout(
@@ -175,6 +208,54 @@ impl Client {
             cpu_usage_nanos: sample.get_cpu_usage_nanos(),
             memory_current_bytes: sample.get_memory_current_bytes(),
         })
+    }
+}
+
+impl ExecStream {
+    /// Pulls a single chunk so the caller controls how much output is in transit.
+    pub async fn read(&self) -> Result<Option<ExecChunk>> {
+        let response = self.0.read_request().send().promise.await?;
+        match response.get()?.get_frame()?.which()? {
+            exec_frame::End(()) => Ok(None),
+            exec_frame::Chunk(chunk) => Ok(Some(codec::exec_chunk(chunk?)?)),
+        }
+    }
+
+    /// Waits for the guest to accept a bounded chunk before sending more input.
+    pub async fn write(&self, bytes: &[u8]) -> Result<()> {
+        ensure!(
+            bytes.len() <= EXEC_STREAM_CHUNK_BYTES,
+            "exec input exceeds the chunk limit"
+        );
+        let mut request = self.0.write_request();
+        request.get().set_bytes(bytes);
+        request.send().promise.await?;
+
+        Ok(())
+    }
+
+    /// Delivers stdin EOF without discarding output that the process may still write.
+    pub async fn close_input(&self) -> Result<()> {
+        self.0.close_input_request().send().promise.await?;
+
+        Ok(())
+    }
+
+    /// Changes dimensions while an output or input request is in progress.
+    pub async fn resize(&self, size: TerminalSize) -> Result<()> {
+        size.validate()?;
+        let mut request = self.0.resize_request();
+        codec::put_terminal_size(request.get().init_size(), size);
+        request.send().promise.await?;
+
+        Ok(())
+    }
+
+    /// Returns the confirmed exit code after the guest reaps the command and its descendants.
+    pub async fn wait(&self) -> Result<i32> {
+        let response = self.0.wait_request().send().promise.await?;
+
+        Ok(response.get()?.get_exit_code())
     }
 }
 

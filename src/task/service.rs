@@ -22,6 +22,7 @@ use mantissa_protocol::task::{
 };
 use std::rc::Rc;
 use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc};
+use tokio_util::sync::{CancellationToken, DropGuard};
 use tokio_util::task::AbortOnDropHandle;
 use tracing::warn;
 use uuid::Uuid;
@@ -547,19 +548,22 @@ impl LocalTaskExecCompletion {
 /// Session capability that forwards client stdin chunks into one running task exec bridge and
 /// exposes the final exit status when the exec process completes.
 struct LocalTaskExecSession {
+    _cancel_on_release: DropGuard,
     input_tx: AsyncMutex<Option<mpsc::Sender<Vec<u8>>>>,
     completion: Rc<LocalTaskExecCompletion>,
 }
 
 impl LocalTaskExecSession {
-    /// Builds one local exec session around the provided stdin channel and completion state.
+    /// Keeps the exec bridge alive while the caller holds the session capability.
     fn new(
         input_tx: Option<mpsc::Sender<Vec<u8>>>,
         completion: Rc<LocalTaskExecCompletion>,
+        cancel_on_release: DropGuard,
     ) -> Self {
         Self {
             input_tx: AsyncMutex::new(input_tx),
             completion,
+            _cancel_on_release: cancel_on_release,
         }
     }
 }
@@ -573,6 +577,9 @@ impl task_exec_session::Server for LocalTaskExecSession {
         let sender = self.input_tx.lock().await.clone().ok_or_else(|| {
             Error::failed("stdin is not attached for this exec session".to_string())
         })?;
+        // A blocked stdin write must release the capability when its owner disconnects.
+        drop(self);
+
         sender
             .send(bytes.as_slice().to_vec())
             .await
@@ -594,7 +601,11 @@ impl task_exec_session::Server for LocalTaskExecSession {
         _params: task_exec_session::WaitResultParams,
         mut results: task_exec_session::WaitResultResults,
     ) -> Result<(), Error> {
-        match self.completion.wait().await {
+        // A pending wait follows completion without keeping the exec capability alive.
+        let completion = Rc::clone(&self.completion);
+        drop(self);
+
+        match completion.wait().await {
             Ok(result) => {
                 let mut out = results.get();
                 out.set_has_exit_code(result.exit_code.is_some());
@@ -990,9 +1001,11 @@ impl task::Server for TaskService {
             }
         };
         let completion = Rc::new(LocalTaskExecCompletion::new());
+        let released = CancellationToken::new();
         let session = capnp_rpc::new_client(LocalTaskExecSession::new(
-            session_tx.clone(),
+            session_tx,
             Rc::clone(&completion),
+            released.clone().drop_guard(),
         ));
         results.get().set_session(session);
 
@@ -1000,37 +1013,53 @@ impl task::Server for TaskService {
         let options_for_task = options.clone();
         tokio::task::spawn_local(async move {
             tokio::task::yield_now().await;
-            let producer = tokio::task::spawn_local(async move {
+            if released.is_cancelled() {
+                completion
+                    .finish(Err("task exec session was released".into()))
+                    .await;
+                return;
+            }
+
+            let producer = AbortOnDropHandle::new(tokio::task::spawn_local(async move {
                 manager
                     .exec_local_workload(id, &options_for_task, output_tx, input_rx)
                     .await
-            });
-            while let Some(frame) = output_rx.recv().await {
-                if let Err(err) = push_log_frame(&sink, frame).await {
-                    producer.abort();
-                    completion
-                        .finish(Err(format!("task exec bridge failed: {err}")))
-                        .await;
-                    warn!(target: "task", task = %id, "task exec bridge failed: {err}");
-                    return;
+            }));
+            let bridge = async {
+                while let Some(frame) = output_rx.recv().await {
+                    if let Err(err) = push_log_frame(&sink, frame).await {
+                        producer.abort();
+                        completion
+                            .finish(Err(format!("task exec bridge failed: {err}")))
+                            .await;
+                        warn!(target: "task", task = %id, "task exec bridge failed: {err}");
+                        return;
+                    }
                 }
-            }
 
-            let completion_result = match producer.await {
-                Ok(Ok(result)) => Ok(result),
-                Ok(Err(err)) => {
-                    warn!(target: "task", task = %id, "task exec bridge failed: {err}");
-                    Err(err.to_string())
-                }
-                Err(err) => {
-                    warn!(target: "task", task = %id, "task exec worker failed: {err}");
-                    Err(format!("task exec worker failed: {err}"))
+                let completion_result = match producer.await {
+                    Ok(Ok(result)) => Ok(result),
+                    Ok(Err(err)) => {
+                        warn!(target: "task", task = %id, "task exec bridge failed: {err}");
+                        Err(err.to_string())
+                    }
+                    Err(err) => {
+                        warn!(target: "task", task = %id, "task exec worker failed: {err}");
+                        Err(format!("task exec worker failed: {err}"))
+                    }
+                };
+                completion.finish(completion_result).await;
+
+                if let Err(err) = sink.end_request().send().promise.await {
+                    warn!(target: "task", task = %id, "task exec sink close failed: {err}");
                 }
             };
-            completion.finish(completion_result).await;
 
-            if let Err(err) = sink.end_request().send().promise.await {
-                warn!(target: "task", task = %id, "task exec sink close failed: {err}");
+            tokio::select! {
+                _ = released.cancelled() => {
+                    completion.finish(Err("task exec session was released".into())).await;
+                }
+                _ = bridge => {}
             }
         });
 
