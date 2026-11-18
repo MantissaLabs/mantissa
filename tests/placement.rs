@@ -1519,6 +1519,9 @@ fn empty_workload_execution(image: &str) -> ResolvedExecutionSpec {
 fn demo_backend_task_template(name: &str, replicas: u16) -> TaskTemplateSpecValue {
     TaskTemplateSpecValue {
         name: name.to_string(),
+        execution_platform: Default::default(),
+        isolation_mode: Default::default(),
+        isolation_profile: None,
         execution: ExecutionSpec {
             command: vec![
                 "-listen".to_string(),

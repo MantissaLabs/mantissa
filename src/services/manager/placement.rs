@@ -8,7 +8,7 @@ pub(super) struct SlotTargetContext<'a> {
     pub(super) service_epoch: u64,
     pub(super) task_templates: &'a [TaskTemplateSpecValue],
     pub(super) eligible_nodes: &'a [Uuid],
-    pub(super) placement_nodes: &'a [PlacementNode],
+    pub(super) placement_nodes: &'a [ServicePlacementNode],
     pub(super) preference_inventory: &'a PlacementPreferenceInventory,
     pub(super) network_registry: &'a NetworkRegistry,
     pub(super) volume_registry: &'a VolumeRegistry,
@@ -201,6 +201,9 @@ fn apply_bridge_dependency_targets(
                     ));
                 }
 
+                let features = template
+                    .execution
+                    .required_runtime_features(template.gpu_count);
                 for replica in 1..=template.replicas {
                     let dependency_replica = ((replica - 1) % dependency.replicas) + 1;
                     let dependency_key =
@@ -220,9 +223,10 @@ fn apply_bridge_dependency_targets(
                         target_node,
                         context.eligible_nodes,
                         context.placement_nodes,
+                        &features,
                     ) {
                         return Err(anyhow!(
-                            "service '{}' template '{}' depends on bridge-local template '{}' but placement constraints exclude dependency node {}",
+                            "service '{}' template '{}' depends on bridge-local template '{}' but placement constraints or runtime requirements exclude dependency node {}",
                             context.service_name,
                             template.name,
                             dependency.name,
@@ -293,23 +297,24 @@ fn templates_share_bridge_network(
     Ok(false)
 }
 
-/// Return whether a bridge co-location target also satisfies the template's placement policy.
+/// Checks that a bridge dependency node can also host the downstream template.
 fn template_can_run_on_node(
     template: &TaskTemplateSpecValue,
     node_id: Uuid,
     eligible_nodes: &[Uuid],
-    placement_nodes: &[PlacementNode],
+    placement_nodes: &[ServicePlacementNode],
+    features: &[String],
 ) -> bool {
     if !eligible_nodes.contains(&node_id) {
         return false;
     }
-    if template.placement().is_unconstrained() || placement_nodes.is_empty() {
+    if placement_nodes.is_empty() {
         return true;
     }
     placement_nodes
         .iter()
-        .find(|node| node.node_id == node_id)
-        .is_some_and(|node| template.placement().matches(node))
+        .find(|node| node.placement.node_id == node_id)
+        .is_some_and(|node| node.can_host(template, features))
 }
 
 /// Builds the active service-replica inventory used by soft affinity and anti-affinity hints.

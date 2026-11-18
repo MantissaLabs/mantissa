@@ -571,6 +571,9 @@ mod tests {
             service_name: "svc".to_string(),
             task_templates: vec![TaskTemplateRow {
                 name: "web".to_string(),
+                execution_platform: "oci".into(),
+                isolation_mode: "standard".into(),
+                isolation_profile: None,
                 image: "nginx:alpine".to_string(),
                 command: Vec::new(),
                 replicas: 3,
@@ -714,6 +717,9 @@ mod tests {
         );
         row.task_templates.push(TaskTemplateRow {
             name: "worker".to_string(),
+            execution_platform: "oci".into(),
+            isolation_mode: "standard".into(),
+            isolation_profile: None,
             image: "busybox:latest".to_string(),
             command: Vec::new(),
             replicas: 1,

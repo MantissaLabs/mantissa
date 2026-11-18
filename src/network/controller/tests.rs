@@ -127,6 +127,9 @@ fn service_with_ingress_pool(network_id: Uuid, pool: &str) -> ServiceSpecValue {
         "ingress-demo",
         vec![TaskTemplateSpecValue {
             name: "api".to_string(),
+            execution_platform: Default::default(),
+            isolation_mode: Default::default(),
+            isolation_profile: None,
             execution: ExecutionSpec {
                 resolved_execution: None,
                 sandbox_policy: None,

@@ -62,7 +62,7 @@ mod sharding;
 mod slot_reconcile;
 mod state;
 use crate::services::ownership::{
-    SlotKey, compute_slot_targets_with_placement, select_generation_owner,
+    ServicePlacementNode, SlotKey, compute_slot_targets_with_placement, select_generation_owner,
 };
 use autoscale::{AutoscaleLocalSampleStore, AutoscaleSignalStore};
 pub(crate) use autoscale::{
@@ -1051,31 +1051,33 @@ impl ServiceController {
         )
     }
 
-    /// Builds placement metadata for the provided candidate nodes from converged peer state.
-    fn placement_nodes_for(&self, node_ids: &[Uuid]) -> Vec<PlacementNode> {
+    /// Reads labels, architectures, and runtime contracts used to target service replicas.
+    fn placement_nodes_for(&self, node_ids: &[Uuid]) -> Vec<ServicePlacementNode> {
         node_ids
             .iter()
             .copied()
             .map(|node_id| {
-                PlacementNode::new(
-                    node_id,
-                    self.cluster_registry
-                        .peer_hostname(node_id)
-                        .unwrap_or_default(),
-                    self.cluster_registry
-                        .peer_address(node_id)
-                        .unwrap_or_default(),
-                    self.cluster_registry
-                        .peer_platform_os(node_id)
-                        .unwrap_or_default(),
-                    self.cluster_registry
-                        .peer_platform_arch(node_id)
-                        .unwrap_or_default(),
-                    self.cluster_registry
-                        .peer_labels(node_id)
-                        .map(|labels| labels.labels)
-                        .unwrap_or_default(),
-                )
+                let Some(peer) = self.cluster_registry.peer_latest_value(node_id) else {
+                    return ServicePlacementNode {
+                        placement: PlacementNode {
+                            node_id,
+                            ..Default::default()
+                        },
+                        runtime_support: Default::default(),
+                    };
+                };
+
+                ServicePlacementNode {
+                    placement: PlacementNode::new(
+                        node_id,
+                        peer.hostname,
+                        peer.address,
+                        peer.platform_os,
+                        peer.platform_arch,
+                        peer.labels.labels,
+                    ),
+                    runtime_support: peer.runtime_support,
+                }
             })
             .collect()
     }

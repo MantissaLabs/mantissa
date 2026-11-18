@@ -201,6 +201,9 @@ async fn seed_rest_ingress_endpoint_fixture(harness: &RestTestHarness) -> (Uuid,
 fn rest_ingress_endpoint_service(network_id: Uuid) -> ServiceSpecValue {
     let template = TaskTemplateSpecValue {
         name: REST_INGRESS_TEMPLATE_NAME.to_string(),
+        execution_platform: Default::default(),
+        isolation_mode: Default::default(),
+        isolation_profile: None,
         execution: ExecutionSpec {
             resolved_execution: None,
             sandbox_policy: None,

@@ -870,6 +870,9 @@ async fn upsert_catalog_service_with_public_port(
         service_name,
         vec![TaskTemplateSpecValue {
             name: "backend".to_string(),
+            execution_platform: Default::default(),
+            isolation_mode: Default::default(),
+            isolation_profile: None,
             execution: ExecutionSpec {
                 resolved_execution: None,
                 sandbox_policy: None,

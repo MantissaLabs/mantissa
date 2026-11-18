@@ -1,3 +1,4 @@
+use crate::runtime::support::RuntimeSupportProfile;
 use crate::scheduler::placement::{
     PlacementNode, PlacementPreferenceCounts, PlacementPreferenceInventory, PlacementStrategy,
     ServicePlacementPreference, compare_placement_preference_counts,
@@ -14,6 +15,29 @@ pub(super) struct SlotKey {
     service_id: Uuid,
     template: String,
     replica: u16,
+}
+
+/// Associates placement labels and architecture with the runtime contracts on the same node.
+pub(super) struct ServicePlacementNode {
+    pub(super) placement: PlacementNode,
+    pub(super) runtime_support: RuntimeSupportProfile,
+}
+
+impl ServicePlacementNode {
+    /// Requires one runtime to provide all features and run the accepted image for this node.
+    pub(super) fn can_host(&self, template: &TaskTemplateSpecValue, features: &[String]) -> bool {
+        template.placement().matches(&self.placement)
+            && self.runtime_support.supports_requirements(
+                template.execution_platform,
+                template.isolation_mode,
+                template.isolation_profile.as_deref(),
+                features,
+            )
+            && template
+                .resolved_execution
+                .as_ref()
+                .is_none_or(|execution| execution.platform(&self.placement.platform_arch).is_ok())
+    }
 }
 
 impl SlotKey {
@@ -138,7 +162,7 @@ pub(super) fn compute_slot_targets_with_placement(
     service_name: &str,
     task_templates: &[TaskTemplateSpecValue],
     eligible_nodes: &[Uuid],
-    placement_nodes: &[PlacementNode],
+    placement_nodes: &[ServicePlacementNode],
     existing_preferences: &PlacementPreferenceInventory,
 ) -> anyhow::Result<HashMap<SlotKey, Uuid>> {
     let mut targets = HashMap::new();
@@ -165,23 +189,37 @@ pub(super) fn compute_slot_targets_with_placement(
     let mut slots: Vec<(&TaskTemplateSpecValue, u16)> = Vec::new();
     let mut template_candidates: HashMap<String, Vec<Uuid>> = HashMap::new();
     for template in task_templates {
-        let candidates = if template.placement().is_unconstrained() || placement_nodes.is_empty() {
+        let features = template
+            .execution
+            .required_runtime_features(template.gpu_count);
+        let candidates = if placement_nodes.is_empty() {
             eligible_nodes.to_vec()
         } else {
             placement_nodes
                 .iter()
                 .filter(|node| {
-                    eligible_node_ids.contains(&node.node_id) && template.placement().matches(node)
+                    eligible_node_ids.contains(&node.placement.node_id)
+                        && node.can_host(template, &features)
                 })
-                .map(|node| node.node_id)
+                .map(|node| node.placement.node_id)
                 .collect()
         };
-        if candidates.is_empty() {
+
+        // Leave a template without a target when its runtime is unavailable so admission
+        // can retry and placement can still make progress for the other templates.
+        if candidates.is_empty()
+            && template.replicas > 0
+            && !placement_nodes.iter().any(|node| {
+                eligible_node_ids.contains(&node.placement.node_id)
+                    && template.placement().matches(&node.placement)
+            })
+        {
             return Err(anyhow!(
                 "task template '{}' placement constraints exclude every eligible node",
                 template.name
             ));
         }
+
         template_candidates.insert(template.name.clone(), candidates);
         for replica in 1..=template.replicas {
             slots.push((template, replica));
@@ -736,15 +774,17 @@ fn deployment_coordinator_score(
 #[cfg(test)]
 mod tests {
     use super::{
-        SlotKey, SlotTargetCandidate, compute_slot_targets_with_placement,
+        ServicePlacementNode, SlotKey, SlotTargetCandidate, compute_slot_targets_with_placement,
         rendezvous_prefers_candidate, select_autoscale_owner,
     };
+    use crate::runtime::support::{RuntimeSupportContract, RuntimeSupportProfile};
     use crate::scheduler::placement::{
         PlacementConstraint, PlacementConstraintSelector, PlacementNode, PlacementPolicy,
         PlacementPreferenceInventory, PlacementStrategy, ServicePlacementPreference,
     };
     use crate::services::types::TaskTemplateSpecValue;
     use crate::topology::peers::PeerLabel;
+    use crate::workload::model::{ExecutionPlatform, IsolationMode};
     use crate::workload::types::ExecutionSpec;
     use uuid::Uuid;
 
@@ -790,6 +830,89 @@ mod tests {
         assert_eq!(
             targets.get(&SlotKey::new(service_id, "backend", 1)),
             Some(&west)
+        );
+    }
+
+    /// A node must advertise the complete contract and support the template's admitted image.
+    #[test]
+    fn slot_targets_match_runtime_and_image_architecture() {
+        let service_id = Uuid::new_v4();
+        let container_node = Uuid::new_v4();
+        let matching_vm_node = Uuid::new_v4();
+        let wrong_arch_vm_node = Uuid::new_v4();
+        let vm_without_exec = Uuid::new_v4();
+
+        let mut vm = template_with_constraints("vm", 2, Vec::new());
+        vm.execution_platform = ExecutionPlatform::MicroVm;
+        vm.execution.pre_stop_command = Some(vec!["/shutdown".into()]);
+        let (mut image, _, _) = crate::workload::execution::test_execution_metadata();
+        image.sandbox_policy = None;
+        image.preparation_format = 1;
+        image.boot_bundle_digest = Some(format!("sha256:{}", "ef".repeat(32)));
+        image.image_platforms[0].boot_manifest_digest = Some(format!("sha256:{}", "de".repeat(32)));
+        vm.execution.resolved_execution = Some(image);
+        let container = template_with_constraints("container", 1, Vec::new());
+
+        let vm_contract =
+            RuntimeSupportContract::new(ExecutionPlatform::MicroVm, IsolationMode::Standard, None);
+        let vm_support =
+            RuntimeSupportProfile::from_contracts([vm_contract.clone().with_features(["exec"])]);
+        let mut arm_vm = placement_node(matching_vm_node, "east");
+        arm_vm.placement.platform_arch = "aarch64".into();
+        arm_vm.runtime_support = vm_support.clone();
+
+        let mut amd_vm = placement_node(wrong_arch_vm_node, "west");
+        amd_vm.runtime_support = vm_support;
+
+        let mut limited_vm = placement_node(vm_without_exec, "east");
+        limited_vm.placement.platform_arch = "aarch64".into();
+        limited_vm.runtime_support = RuntimeSupportProfile::from_contracts([vm_contract]);
+
+        let mut nodes = [
+            placement_node(container_node, "east"),
+            arm_vm,
+            amd_vm,
+            limited_vm,
+        ];
+        let eligible_nodes = nodes.each_ref().map(|node| node.placement.node_id);
+        let templates = [container, vm];
+
+        let targets = compute_slot_targets_with_placement(
+            service_id,
+            "mixed-service",
+            &templates,
+            &eligible_nodes,
+            &nodes,
+            &PlacementPreferenceInventory::default(),
+        )
+        .expect("target both supported templates");
+
+        assert_eq!(
+            targets.get(&SlotKey::new(service_id, "container", 1)),
+            Some(&container_node),
+        );
+        for replica in 1..=2 {
+            assert_eq!(
+                targets.get(&SlotKey::new(service_id, "vm", replica)),
+                Some(&matching_vm_node),
+            );
+        }
+
+        nodes[1].runtime_support = RuntimeSupportProfile::from_contracts([]);
+        let targets = compute_slot_targets_with_placement(
+            service_id,
+            "mixed-service",
+            &templates,
+            &eligible_nodes,
+            &nodes,
+            &PlacementPreferenceInventory::default(),
+        )
+        .expect("retain eligible container targets after Firecracker support is withdrawn");
+
+        assert_eq!(targets.len(), 1);
+        assert_eq!(
+            targets.get(&SlotKey::new(service_id, "container", 1)),
+            Some(&container_node),
         );
     }
 
@@ -954,6 +1077,9 @@ mod tests {
     ) -> TaskTemplateSpecValue {
         TaskTemplateSpecValue {
             name: name.to_string(),
+            execution_platform: Default::default(),
+            isolation_mode: Default::default(),
+            isolation_profile: None,
             execution: ExecutionSpec {
                 resolved_execution: None,
                 sandbox_policy: None,
@@ -990,17 +1116,20 @@ mod tests {
     }
 
     /// Builds one scheduler-visible node record carrying a topology zone label for tests.
-    fn placement_node(node_id: Uuid, zone: &str) -> PlacementNode {
-        PlacementNode::new(
-            node_id,
-            format!("worker-{zone}"),
-            "10.0.0.1:7000",
-            "linux",
-            "amd64",
-            vec![PeerLabel {
-                key: "topology.zone".to_string(),
-                value: zone.to_string(),
-            }],
-        )
+    fn placement_node(node_id: Uuid, zone: &str) -> ServicePlacementNode {
+        ServicePlacementNode {
+            placement: PlacementNode::new(
+                node_id,
+                format!("worker-{zone}"),
+                "10.0.0.1:7000",
+                "linux",
+                "amd64",
+                vec![PeerLabel {
+                    key: "topology.zone".to_string(),
+                    value: zone.to_string(),
+                }],
+            ),
+            runtime_support: RuntimeSupportProfile::default(),
+        }
     }
 }

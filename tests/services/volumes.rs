@@ -23,6 +23,9 @@ local_test!(services_volume_unavailable_enters_and_recovers, {
     let manifest_name = "volume-unavailable-service";
     let tasks = vec![TaskTemplateSpecValue {
         name: "db".into(),
+        execution_platform: Default::default(),
+        isolation_mode: Default::default(),
+        isolation_profile: None,
         execution: ExecutionSpec {
             command: vec![
                 "sh".into(),
@@ -159,6 +162,9 @@ local_test!(
         let manifest_name = "rwo-rollout-service";
         let mut tasks = vec![TaskTemplateSpecValue {
             name: "database".into(),
+            execution_platform: Default::default(),
+            isolation_mode: Default::default(),
+            isolation_profile: None,
             execution: ExecutionSpec {
                 command: vec![
                     "sh".into(),

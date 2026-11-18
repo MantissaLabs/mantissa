@@ -122,6 +122,9 @@ fn make_public_template(
 ) -> TaskTemplateSpecValue {
     TaskTemplateSpecValue {
         name: name.to_string(),
+        execution_platform: Default::default(),
+        isolation_mode: Default::default(),
+        isolation_profile: None,
         execution: ExecutionSpec {
             resolved_execution: None,
             sandbox_policy: None,
@@ -595,6 +598,9 @@ fn replica_request_preserves_termination_grace_period() {
     let desired_id = Uuid::new_v4();
     let template = TaskTemplateSpecValue {
         name: "api".into(),
+        execution_platform: Default::default(),
+        isolation_mode: Default::default(),
+        isolation_profile: None,
         execution: ExecutionSpec {
             termination_grace_period_secs: Some(42),
             pre_stop_command: Some(vec!["/bin/sh".into(), "-c".into(), "sleep 1".into()]),
@@ -626,6 +632,9 @@ fn replica_handoff_request_records_source_slot() {
     let desired_id = Uuid::new_v4();
     let template = TaskTemplateSpecValue {
         name: "api".into(),
+        execution_platform: Default::default(),
+        isolation_mode: Default::default(),
+        isolation_profile: None,
         execution: empty_service_execution("ghcr.io/demo/api:latest"),
         depends_on: Vec::new(),
         replicas: 3,
@@ -673,6 +682,9 @@ fn replica_slots_follow_template_order() {
         vec![
             TaskTemplateSpecValue {
                 name: "api".into(),
+                execution_platform: Default::default(),
+                isolation_mode: Default::default(),
+                isolation_profile: None,
                 execution: empty_service_execution("ghcr.io/demo/api:latest"),
                 depends_on: Vec::new(),
                 replicas: 2,
@@ -685,6 +697,9 @@ fn replica_slots_follow_template_order() {
             },
             TaskTemplateSpecValue {
                 name: "web".into(),
+                execution_platform: Default::default(),
+                isolation_mode: Default::default(),
+                isolation_profile: None,
                 execution: empty_service_execution("ghcr.io/demo/web:latest"),
                 depends_on: Vec::new(),
                 replicas: 1,
@@ -870,6 +885,9 @@ fn slot_targets_are_deterministic() {
     let task_templates = vec![
         TaskTemplateSpecValue {
             name: "backend".into(),
+            execution_platform: Default::default(),
+            isolation_mode: Default::default(),
+            isolation_profile: None,
             execution: empty_service_execution("ghcr.io/demo/backend:latest"),
             depends_on: Vec::new(),
             replicas: 2,
@@ -882,6 +900,9 @@ fn slot_targets_are_deterministic() {
         },
         TaskTemplateSpecValue {
             name: "curl".into(),
+            execution_platform: Default::default(),
+            isolation_mode: Default::default(),
+            isolation_profile: None,
             execution: empty_service_execution("curlimages/curl:latest"),
             depends_on: Vec::new(),
             replicas: 1,
@@ -912,6 +933,9 @@ fn slot_targets_balance_total_replicas() {
     let task_templates = vec![
         TaskTemplateSpecValue {
             name: "backend".into(),
+            execution_platform: Default::default(),
+            isolation_mode: Default::default(),
+            isolation_profile: None,
             execution: empty_service_execution("ghcr.io/demo/backend:latest"),
             depends_on: Vec::new(),
             replicas: 2,
@@ -924,6 +948,9 @@ fn slot_targets_balance_total_replicas() {
         },
         TaskTemplateSpecValue {
             name: "curl".into(),
+            execution_platform: Default::default(),
+            isolation_mode: Default::default(),
+            isolation_profile: None,
             execution: empty_service_execution("curlimages/curl:latest"),
             depends_on: Vec::new(),
             replicas: 1,
@@ -971,6 +998,9 @@ async fn bridge_dependencies_colocate_replica_targets() {
     let task_templates = vec![
         TaskTemplateSpecValue {
             name: "backend".into(),
+            execution_platform: Default::default(),
+            isolation_mode: Default::default(),
+            isolation_profile: None,
             execution: backend_execution,
             depends_on: Vec::new(),
             replicas: 2,
@@ -983,6 +1013,9 @@ async fn bridge_dependencies_colocate_replica_targets() {
         },
         TaskTemplateSpecValue {
             name: "worker".into(),
+            execution_platform: Default::default(),
+            isolation_mode: Default::default(),
+            isolation_profile: None,
             execution: worker_execution,
             depends_on: vec!["backend".to_string()],
             replicas: 2,
@@ -1049,6 +1082,9 @@ async fn bridge_dependency_rejects_conflicting_local_volume_target() {
     let task_templates = vec![
         TaskTemplateSpecValue {
             name: "backend".into(),
+            execution_platform: Default::default(),
+            isolation_mode: Default::default(),
+            isolation_profile: None,
             execution: backend_execution,
             depends_on: Vec::new(),
             replicas: 1,
@@ -1061,6 +1097,9 @@ async fn bridge_dependency_rejects_conflicting_local_volume_target() {
         },
         TaskTemplateSpecValue {
             name: "worker".into(),
+            execution_platform: Default::default(),
+            isolation_mode: Default::default(),
+            isolation_profile: None,
             execution: worker_execution,
             depends_on: vec!["backend".to_string()],
             replicas: 1,
@@ -1141,6 +1180,9 @@ fn should_stop_again_when_progressing_stopping_to_stopped() {
     let manifest_id = Uuid::new_v4();
     let tasks = vec![TaskTemplateSpecValue {
         name: "api".into(),
+        execution_platform: Default::default(),
+        isolation_mode: Default::default(),
+        isolation_profile: None,
         execution: empty_service_execution("ghcr.io/demo/api:latest"),
         depends_on: Vec::new(),
         replicas: 1,
@@ -1182,6 +1224,9 @@ fn build_service_spec_with_status(
 ) -> ServiceSpecValue {
     let task_templates = vec![TaskTemplateSpecValue {
         name: "api".into(),
+        execution_platform: Default::default(),
+        isolation_mode: Default::default(),
+        isolation_profile: None,
         execution: empty_service_execution("ghcr.io/demo/api:latest"),
         depends_on: Vec::new(),
         replicas: 1,
@@ -1645,6 +1690,9 @@ fn deploying_assignment_incomplete_detected() {
     let manifest_id = Uuid::new_v4();
     let tasks = vec![TaskTemplateSpecValue {
         name: "api".into(),
+        execution_platform: Default::default(),
+        isolation_mode: Default::default(),
+        isolation_profile: None,
         execution: empty_service_execution("ghcr.io/demo/api:latest"),
         depends_on: Vec::new(),
         replicas: 3,
@@ -1688,6 +1736,9 @@ fn compact_progress_builds_single_template_running_status() {
     let manifest_id = Uuid::new_v4();
     let tasks = vec![TaskTemplateSpecValue {
         name: "api".into(),
+        execution_platform: Default::default(),
+        isolation_mode: Default::default(),
+        isolation_profile: None,
         execution: empty_service_execution("ghcr.io/demo/api:latest"),
         depends_on: Vec::new(),
         replicas: 3,
@@ -1734,6 +1785,9 @@ fn compact_progress_defers_partial_status_to_exact_rows() {
     let manifest_id = Uuid::new_v4();
     let tasks = vec![TaskTemplateSpecValue {
         name: "api".into(),
+        execution_platform: Default::default(),
+        isolation_mode: Default::default(),
+        isolation_profile: None,
         execution: empty_service_execution("ghcr.io/demo/api:latest"),
         depends_on: Vec::new(),
         replicas: 3,
@@ -1777,6 +1831,9 @@ fn deploying_generation_requires_execution_for_redeploy_context() {
     let manifest_id = Uuid::new_v4();
     let tasks = vec![TaskTemplateSpecValue {
         name: "api".into(),
+        execution_platform: Default::default(),
+        isolation_mode: Default::default(),
+        isolation_profile: None,
         execution: empty_service_execution("ghcr.io/demo/api:latest"),
         depends_on: Vec::new(),
         replicas: 1,

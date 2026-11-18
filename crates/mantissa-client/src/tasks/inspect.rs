@@ -6,6 +6,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use capnp::capability::Response;
 use mantissa_protocol::task::{task, task_inspect_result, task_spec};
+use mantissa_protocol::workload::execution_metadata;
 use mantissa_sandbox_policy::RuntimeSandboxPolicy;
 use serde::Serialize;
 
@@ -26,7 +27,11 @@ pub struct TaskExecutionMetadata {
 impl TaskExecutionMetadata {
     /// Shows the selected manifests and the policy the workload manager uses for launch.
     pub fn from_spec(spec: task_spec::Reader<'_>) -> capnp::Result<Option<Self>> {
-        let metadata = spec.get_execution_metadata()?;
+        Self::from_reader(spec.get_execution_metadata()?)
+    }
+
+    /// Reads the accepted artifacts and policy from a workload or its controller template.
+    pub fn from_reader(metadata: execution_metadata::Reader<'_>) -> capnp::Result<Option<Self>> {
         if !metadata.has_assignment() && !metadata.has_resolved() && !metadata.has_sandbox_policy()
         {
             return Ok(None);

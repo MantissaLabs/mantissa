@@ -2201,6 +2201,9 @@ fn empty_resolved_execution(image: &str) -> ResolvedExecutionSpec {
 fn networked_service_template(name: &str, network_id: Uuid) -> TaskTemplateSpecValue {
     TaskTemplateSpecValue {
         name: name.to_string(),
+        execution_platform: Default::default(),
+        isolation_mode: Default::default(),
+        isolation_profile: None,
         execution: ExecutionSpec {
             resolved_execution: None,
             sandbox_policy: None,

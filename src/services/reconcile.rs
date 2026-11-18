@@ -118,11 +118,17 @@ pub fn parse_template_and_replica(service_name: &str, task_name: &str) -> Option
     Some((suffix.to_string(), 1))
 }
 
+/// Detects launch settings that require replacing existing replicas during a rollout.
 fn template_attributes_changed(
     current: &TaskTemplateSpecValue,
     desired: &TaskTemplateSpecValue,
 ) -> bool {
-    current.image != desired.image
+    current.execution_platform != desired.execution_platform
+        || current.isolation_mode != desired.isolation_mode
+        || current.isolation_profile != desired.isolation_profile
+        || current.resolved_execution != desired.resolved_execution
+        || current.sandbox_policy != desired.sandbox_policy
+        || current.image != desired.image
         || current.command != desired.command
         || current.cpu_millis != desired.cpu_millis
         || current.memory_bytes != desired.memory_bytes
@@ -147,12 +153,16 @@ fn template_attributes_changed(
 mod tests {
     use super::*;
     use crate::services::types::TaskTemplateNetworkRequirement;
+    use crate::workload::model::ExecutionPlatform;
     use crate::workload::types::{ExecutionSpec, WorkloadPortBinding, WorkloadPortProtocol};
 
     /// Builds one minimal task template for service reconciliation tests.
     fn template(name: &str) -> TaskTemplateSpecValue {
         TaskTemplateSpecValue {
             name: name.to_string(),
+            execution_platform: Default::default(),
+            isolation_mode: Default::default(),
+            isolation_profile: None,
             execution: ExecutionSpec {
                 resolved_execution: None,
                 sandbox_policy: None,
@@ -217,6 +227,34 @@ mod tests {
         assert_eq!(
             plan.replace[0].previous.as_ref().map(|prior| prior.task_id),
             Some(previous_task)
+        );
+    }
+
+    /// A replica can only move to a different execution platform through a replacement.
+    #[test]
+    fn runtime_change_replaces_service_replica() {
+        let current = template("api");
+        let mut desired = current.clone();
+        desired.execution_platform = ExecutionPlatform::MicroVm;
+
+        let previous_task = Uuid::new_v4();
+        let assignment = ServiceReplicaAssignment {
+            task_id: previous_task,
+            template: "api".into(),
+            replica: 1,
+        };
+        let plan = compute_change_plan(&[current], &[desired], vec![assignment]);
+
+        assert!(plan.retain.is_empty());
+        assert_eq!(plan.replace.len(), 1);
+        let replacement = &plan.replace[0];
+        assert_eq!(
+            replacement.previous.as_ref().map(|prior| prior.task_id),
+            Some(previous_task),
+        );
+        assert_eq!(
+            replacement.template.execution_platform,
+            ExecutionPlatform::MicroVm
         );
     }
 }

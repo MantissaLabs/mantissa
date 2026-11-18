@@ -7,6 +7,9 @@ use super::manifest::{
 };
 use crate::config::ClientConfig;
 use crate::connection;
+use crate::runtime_contract::{
+    normalize_execution_platform, normalize_isolation_mode, normalize_isolation_profile,
+};
 use crate::volumes;
 use crate::workload_submit::{
     DeclaredVolumeDriverKind, DeclaredVolumeLabel, DeclaredVolumeSpec, ResolvedDeclaredVolume,
@@ -284,6 +287,21 @@ fn write_task_template(
 ) -> Result<()> {
     builder.set_name(&template.name);
     builder.set_image(&template.image);
+    builder.set_execution_platform(normalize_execution_platform(&template.execution_platform)?);
+    builder.set_isolation_mode(normalize_isolation_mode(&template.isolation_mode)?);
+    if let Some(profile) = normalize_isolation_profile(template.isolation_profile.as_deref()) {
+        builder.set_isolation_profile(profile);
+    }
+    if let Some(policy) = &template.sandbox_policy {
+        mantissa_sandbox_policy::wire::write_policy(
+            policy,
+            builder
+                .reborrow()
+                .init_execution_metadata()
+                .init_sandbox_policy(),
+        );
+    }
+
     builder.set_replicas(template.replicas);
     builder.set_cpu_millis(template.resources.cpu_millis);
     builder.set_memory_bytes(template.resources.memory_bytes());

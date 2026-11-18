@@ -2339,7 +2339,8 @@ impl Registry {
         }
     }
 
-    fn peer_latest_value(&self, peer_id: Uuid) -> Option<PeerValue> {
+    /// Reads one active peer snapshot from the current view for placement decisions.
+    pub(crate) fn peer_latest_value(&self, peer_id: Uuid) -> Option<PeerValue> {
         if self.node_is_out_of_view(peer_id) {
             return None;
         }

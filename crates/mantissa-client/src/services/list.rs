@@ -330,6 +330,9 @@ fn read_service_task_progress(
 pub struct TaskTemplateRow {
     pub name: String,
     pub image: String,
+    pub execution_platform: String,
+    pub isolation_mode: String,
+    pub isolation_profile: Option<String>,
     pub command: Vec<String>,
     pub replicas: u16,
     pub autoscale: Option<TaskTemplateAutoscalePolicyRow>,
@@ -496,6 +499,11 @@ impl TaskTemplateRow {
         Ok(Self {
             name: reader.get_name()?.to_str()?.to_string(),
             image: reader.get_image()?.to_str()?.to_string(),
+            execution_platform: reader.get_execution_platform()?.to_str()?.to_owned(),
+            isolation_mode: reader.get_isolation_mode()?.to_str()?.to_owned(),
+            isolation_profile: crate::runtime_contract::normalize_isolation_profile(Some(
+                reader.get_isolation_profile()?.to_str()?,
+            )),
             command,
             replicas: reader.get_replicas(),
             autoscale,

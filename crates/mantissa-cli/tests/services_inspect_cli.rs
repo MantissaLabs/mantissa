@@ -312,6 +312,8 @@ async fn services_inspect_reports_configuration_and_progress() {
                 "automatic rollback enabled",
                 "generation 6",
                 "Image example.invalid/api:v2",
+                "Execution platform oci",
+                "Isolation standard",
                 "Command sh",
                 "Arguments -c",
                 "echo 'two words'",

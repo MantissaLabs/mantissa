@@ -37,6 +37,13 @@ with safe defaults.
 )
 ```
 
+Each task template can choose its execution platform independently. Templates
+default to `oci` with `standard` isolation. Set `execution_platform: "microvm"`
+to run the template on a node with Firecracker and an approved boot bundle. A
+template choosing `isolation_mode: "sandboxed"` must also declare
+`sandbox_policy`. Changing the platform or sandbox policy replaces the
+template's replicas through the normal rollout.
+
 ## Defaults
 
 If `update` is omitted, Mantissa uses:

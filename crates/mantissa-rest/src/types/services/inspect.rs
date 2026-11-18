@@ -201,6 +201,10 @@ pub enum ServiceRescheduleReason {
 pub struct ServiceTaskTemplate {
     pub name: String,
     pub image: String,
+    pub execution_platform: String,
+    pub isolation_mode: String,
+    pub isolation_profile: Option<String>,
+    pub execution_metadata: Option<mantissa_client::tasks::TaskExecutionMetadata>,
     pub command: Vec<String>,
     pub depends_on: Vec<String>,
     pub replicas: u16,
@@ -284,6 +288,12 @@ impl ServiceTaskTemplate {
         Ok(Self {
             name: summary.name,
             image: summary.image,
+            execution_platform: summary.execution_platform,
+            isolation_mode: summary.isolation_mode,
+            isolation_profile: summary.isolation_profile,
+            execution_metadata: mantissa_client::tasks::TaskExecutionMetadata::from_reader(
+                template.get_execution_metadata()?,
+            )?,
             command: summary.command,
             depends_on: text_list(template.get_depends_on()?)?,
             replicas: summary.replicas,

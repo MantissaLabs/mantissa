@@ -59,6 +59,9 @@ local_test!(services_gossip_propagates_across_peers, {
             SERVICE_NAME,
             vec![TaskTemplateSpecValue {
                 name: "web".into(),
+                execution_platform: Default::default(),
+                isolation_mode: Default::default(),
+                isolation_profile: None,
                 execution: ExecutionSpec {
                     command: vec!["--serve".into()],
                     env: vec![TaskEnvironmentVariable {
@@ -163,6 +166,9 @@ local_test!(services_submit_deployment_waits_for_task_ack, {
 
     let tasks = vec![TaskTemplateSpecValue {
         name: "web".into(),
+        execution_platform: Default::default(),
+        isolation_mode: Default::default(),
+        isolation_profile: None,
         execution: ExecutionSpec {
             command: vec!["--serve".into()],
             env: vec![TaskEnvironmentVariable {
@@ -441,6 +447,9 @@ local_test!(services_deployment_exhausts_retries_and_fails, {
             "capacity-starved",
             vec![TaskTemplateSpecValue {
                 name: "heavy".into(),
+                execution_platform: Default::default(),
+                isolation_mode: Default::default(),
+                isolation_profile: None,
                 execution: ExecutionSpec {
                     command: vec!["--serve".into()],
                     cpu_millis: 500_000,
@@ -520,6 +529,9 @@ local_test!(services_deployment_exhausts_retries_and_fails, {
             "capacity-starved",
             vec![TaskTemplateSpecValue {
                 name: "heavy".into(),
+                execution_platform: Default::default(),
+                isolation_mode: Default::default(),
+                isolation_profile: None,
                 execution: ExecutionSpec {
                     command: vec!["--serve".into()],
                     cpu_millis: 200,
@@ -599,6 +611,9 @@ local_test!(services_deploying_generation_resumes_after_restart, {
             vec![
                 TaskTemplateSpecValue {
                     name: "backend".into(),
+                    execution_platform: Default::default(),
+                    isolation_mode: Default::default(),
+                    isolation_profile: None,
                     execution: ExecutionSpec {
                         command: vec!["serve".into()],
                         cpu_millis: 100,
@@ -616,6 +631,9 @@ local_test!(services_deploying_generation_resumes_after_restart, {
                 },
                 TaskTemplateSpecValue {
                     name: "frontend".into(),
+                    execution_platform: Default::default(),
+                    isolation_mode: Default::default(),
+                    isolation_profile: None,
                     execution: ExecutionSpec {
                         command: vec!["serve".into()],
                         cpu_millis: 100,
@@ -772,6 +790,9 @@ local_test!(
                 &service_name,
                 vec![TaskTemplateSpecValue {
                     name: "api".into(),
+                    execution_platform: Default::default(),
+                    isolation_mode: Default::default(),
+                    isolation_profile: None,
                     execution: ExecutionSpec {
                         command: vec!["serve".into()],
                         cpu_millis: 100,
@@ -893,6 +914,9 @@ local_test!(services_deployment_runtime_exit_signal_reaches_failed, {
             "missing-runtime",
             vec![TaskTemplateSpecValue {
                 name: "api".into(),
+                execution_platform: Default::default(),
+                isolation_mode: Default::default(),
+                isolation_profile: None,
                 execution: ExecutionSpec {
                     command: vec![
                         "sh".into(),

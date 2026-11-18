@@ -217,6 +217,9 @@ impl From<ServiceRow> for ServiceSummary {
 pub struct TaskTemplate {
     pub name: String,
     pub image: String,
+    pub execution_platform: String,
+    pub isolation_mode: String,
+    pub isolation_profile: Option<String>,
     pub command: Vec<String>,
     pub replicas: u16,
     pub autoscale: Option<TaskTemplateAutoscalePolicy>,
@@ -234,6 +237,9 @@ impl From<TaskTemplateRow> for TaskTemplate {
         Self {
             name: value.name,
             image: value.image,
+            execution_platform: value.execution_platform,
+            isolation_mode: value.isolation_mode,
+            isolation_profile: value.isolation_profile,
             command: value.command,
             replicas: value.replicas,
             autoscale: value.autoscale.map(TaskTemplateAutoscalePolicy::from),

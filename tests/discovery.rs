@@ -341,6 +341,9 @@ async fn upsert_service_with_readiness(
         service_name,
         vec![TaskTemplateSpecValue {
             name: "backend".to_string(),
+            execution_platform: Default::default(),
+            isolation_mode: Default::default(),
+            isolation_profile: None,
             execution: ExecutionSpec {
                 resolved_execution: None,
                 sandbox_policy: None,
@@ -391,6 +394,9 @@ async fn upsert_public_service(
         service_name,
         vec![TaskTemplateSpecValue {
             name: "backend".to_string(),
+            execution_platform: Default::default(),
+            isolation_mode: Default::default(),
+            isolation_profile: None,
             execution: ExecutionSpec {
                 resolved_execution: None,
                 sandbox_policy: None,

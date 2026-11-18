@@ -5274,10 +5274,10 @@ pub(super) fn runtime_requirements(spec: &WorkloadSpec) -> RuntimeSupportContrac
         spec.isolation_mode,
         spec.isolation_profile.as_deref(),
     )
-    .with_features(super::planner::required_runtime_features(
-        spec.pre_stop_command.as_ref(),
+    .with_features(crate::workload::types::required_runtime_features(
+        spec.pre_stop_command.as_deref(),
         spec.liveness.as_ref(),
-        super::planner::ExecutionFeatures {
+        crate::workload::types::ExecutionFeatures {
             tty: spec.tty,
             mounts: !spec.volumes.is_empty(),
             networks: !spec.networks.is_empty(),

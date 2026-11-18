@@ -374,6 +374,10 @@ fn stress_manifest(name: &str, replicas: u16) -> ServiceManifest {
         deployment: Default::default(),
         task_templates: vec![TaskTemplateSpec {
             name: "stress-backend".to_string(),
+            execution_platform: "oci".into(),
+            isolation_mode: "standard".into(),
+            isolation_profile: None,
+            sandbox_policy: None,
             image: "hashicorp/http-echo:1.0.0".to_string(),
             command: vec![
                 "-listen".to_string(),

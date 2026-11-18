@@ -228,6 +228,9 @@ mod tests {
     ) -> ServiceSpecValue {
         let task_templates = vec![TaskTemplateSpecValue {
             name: "api".into(),
+            execution_platform: Default::default(),
+            isolation_mode: Default::default(),
+            isolation_profile: None,
             execution: ExecutionSpec {
                 resolved_execution: None,
                 sandbox_policy: None,

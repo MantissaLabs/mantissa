@@ -10,6 +10,9 @@ local_test!(services_redeploy_scales_replicas, {
 
     let mut tasks = vec![TaskTemplateSpecValue {
         name: "echo".into(),
+        execution_platform: Default::default(),
+        isolation_mode: Default::default(),
+        isolation_profile: None,
         execution: ExecutionSpec {
             command: vec![
                 "sh".into(),
@@ -139,6 +142,9 @@ local_test!(services_redeploy_updates_resources, {
 
     let mut tasks = vec![TaskTemplateSpecValue {
         name: "echo".into(),
+        execution_platform: Default::default(),
+        isolation_mode: Default::default(),
+        isolation_profile: None,
         execution: ExecutionSpec {
             command: vec![
                 "sh".into(),
@@ -279,6 +285,9 @@ local_test!(services_redeploy_rejects_unchanged_running_spec, {
 
     let tasks = vec![TaskTemplateSpecValue {
         name: "echo".into(),
+        execution_platform: Default::default(),
+        isolation_mode: Default::default(),
+        isolation_profile: None,
         execution: ExecutionSpec {
             command: vec![
                 "sh".into(),
@@ -404,6 +413,9 @@ local_test!(services_redeploy_rolls_back_on_failed_replacement, {
 
     let tasks = vec![TaskTemplateSpecValue {
         name: "echo".into(),
+        execution_platform: Default::default(),
+        isolation_mode: Default::default(),
+        isolation_profile: None,
         execution: ExecutionSpec {
             command: vec![
                 "sh".into(),
@@ -502,6 +514,9 @@ local_test!(services_redeploy_enforces_max_failures_budget, {
 
     let tasks = vec![TaskTemplateSpecValue {
         name: "echo".into(),
+        execution_platform: Default::default(),
+        isolation_mode: Default::default(),
+        isolation_profile: None,
         execution: ExecutionSpec {
             command: vec![
                 "sh".into(),
@@ -631,6 +646,9 @@ local_test!(
 
         let mut tasks = vec![TaskTemplateSpecValue {
             name: "echo".into(),
+            execution_platform: Default::default(),
+            isolation_mode: Default::default(),
+            isolation_profile: None,
             execution: ExecutionSpec {
                 command: vec![
                     "sh".into(),
@@ -770,6 +788,9 @@ local_test!(services_redeploy_parallelism_two_allows_batched_surge, {
 
     let mut tasks = vec![TaskTemplateSpecValue {
         name: "echo".into(),
+        execution_platform: Default::default(),
+        isolation_mode: Default::default(),
+        isolation_profile: None,
         execution: ExecutionSpec {
             command: vec![
                 "sh".into(),
@@ -875,6 +896,9 @@ local_test!(services_redeploy_auto_rollback_disabled_marks_failed, {
 
     let tasks = vec![TaskTemplateSpecValue {
         name: "echo".into(),
+        execution_platform: Default::default(),
+        isolation_mode: Default::default(),
+        isolation_profile: None,
         execution: ExecutionSpec {
             command: vec![
                 "sh".into(),
@@ -971,6 +995,9 @@ local_test!(services_redeploy_rollback_failure_marks_failed, {
 
     let tasks = vec![TaskTemplateSpecValue {
         name: "echo".into(),
+        execution_platform: Default::default(),
+        isolation_mode: Default::default(),
+        isolation_profile: None,
         execution: ExecutionSpec {
             command: vec![
                 "sh".into(),

@@ -124,6 +124,9 @@ mod tests {
     fn template(name: &str, depends_on: &[&str]) -> TaskTemplateSpecValue {
         TaskTemplateSpecValue {
             name: name.to_string(),
+            execution_platform: Default::default(),
+            isolation_mode: Default::default(),
+            isolation_profile: None,
             execution: ExecutionSpec {
                 resolved_execution: None,
                 sandbox_policy: None,

@@ -63,6 +63,9 @@ fn privileged_nodeport_task_template(
 ) -> TaskTemplateSpecValue {
     TaskTemplateSpecValue {
         name: template_name.to_string(),
+        execution_platform: Default::default(),
+        isolation_mode: Default::default(),
+        isolation_profile: None,
         execution: ExecutionSpec {
             resolved_execution: None,
             sandbox_policy: None,
@@ -119,6 +122,9 @@ fn privileged_nodeport_frontend_task_template(
 ) -> TaskTemplateSpecValue {
     TaskTemplateSpecValue {
         name: "frontend".to_string(),
+        execution_platform: Default::default(),
+        isolation_mode: Default::default(),
+        isolation_profile: None,
         execution: ExecutionSpec {
             resolved_execution: None,
             sandbox_policy: None,
@@ -166,6 +172,9 @@ fn privileged_nodeport_udp_task_template(
 ) -> TaskTemplateSpecValue {
     TaskTemplateSpecValue {
         name: template_name.to_string(),
+        execution_platform: Default::default(),
+        isolation_mode: Default::default(),
+        isolation_profile: None,
         execution: ExecutionSpec {
             resolved_execution: None,
             sandbox_policy: None,

@@ -1,6 +1,7 @@
 use super::rollout::rollout_phase_label;
 use crate::inspect::{
-    InspectOutput, argument, duration, render_mounts_and_environment, secret_reference,
+    InspectOutput, argument, duration, render_execution_metadata, render_mounts_and_environment,
+    secret_reference,
 };
 use crate::resources::{format_bytes, format_cpu};
 use crate::{host_ports::render_host_ports, output};
@@ -299,6 +300,20 @@ fn render_template(
 ) -> Result<()> {
     out.section(format!("TEMPLATE {}", summary.name))?;
     out.field("Image", &summary.image)?;
+    if out.details
+        || summary.execution_platform != "oci"
+        || summary.isolation_mode != "standard"
+        || summary.isolation_profile.is_some()
+    {
+        out.field("Execution platform", &summary.execution_platform)?;
+        out.field("Isolation", &summary.isolation_mode)?;
+        if let Some(profile) = &summary.isolation_profile {
+            out.field("Isolation profile", profile)?;
+        }
+
+        render_execution_metadata(out, template.get_execution_metadata()?)?;
+    }
+
     if template.has_registry_auth() {
         out.field(
             "Registry auth",

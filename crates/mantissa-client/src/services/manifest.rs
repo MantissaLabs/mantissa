@@ -1,10 +1,14 @@
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, ensure};
+use mantissa_sandbox_policy::RuntimeSandboxPolicy;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use uuid::Uuid;
 
+use crate::runtime_contract::{
+    DEFAULT_EXECUTION_PLATFORM, normalize_execution_platform, normalize_isolation_mode,
+};
 use crate::workload_submit::{
     DeploymentPolicySpec, ManifestNetworkSpec, RequestedNetworkSpec, resolve_requested_networks,
     validate_declared_networks, validate_deployment_policy, validate_manifest_ports,
@@ -338,6 +342,18 @@ pub struct PlacementSpec {
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct TaskTemplateSpec {
     pub name: String,
+    /// Platform used to launch each replica.
+    #[serde(default = "default_execution_platform")]
+    pub execution_platform: String,
+    /// Isolation mode used by the application and later exec commands.
+    #[serde(default = "default_isolation_mode")]
+    pub isolation_mode: String,
+    /// Selects a profile within the platform and isolation mode.
+    #[serde(default)]
+    pub isolation_profile: Option<String>,
+    /// Filesystem and network grants for replicas using sandboxed isolation.
+    #[serde(default)]
+    pub sandbox_policy: Option<RuntimeSandboxPolicy>,
     pub image: String,
     #[serde(default)]
     pub command: Vec<String>,
@@ -586,6 +602,22 @@ impl ServiceManifest {
 
             validate_template_placement(template)?;
             validate_manifest_ports(&template.ports, &format!("template '{}'", template.name))?;
+
+            let platform = normalize_execution_platform(&template.execution_platform)
+                .with_context(|| format!("template '{}'", template.name))?;
+            let isolation = normalize_isolation_mode(&template.isolation_mode)
+                .with_context(|| format!("template '{}'", template.name))?;
+            ensure!(
+                (isolation == "sandboxed") == template.sandbox_policy.is_some(),
+                "template '{}' must specify a sandbox policy exactly when using sandboxed isolation",
+                template.name
+            );
+            ensure!(
+                platform != "microvm"
+                    || (template.resources.gpu_count == 0 && template.ports.is_empty()),
+                "template '{}' requests GPUs or direct host ports with microVM execution",
+                template.name
+            );
 
             if let Some(readiness) = template.readiness.as_ref()
                 && readiness.port == 0
@@ -1179,6 +1211,16 @@ pub fn load_manifest_from_path(path: &Path) -> Result<ServiceManifest> {
 
     manifest.validate()?;
     Ok(manifest)
+}
+
+/// Keeps containers as the default for service manifests that omit a platform.
+fn default_execution_platform() -> String {
+    DEFAULT_EXECUTION_PLATFORM.to_owned()
+}
+
+/// Leaves sandboxing opt-in for a template with no isolation mode.
+fn default_isolation_mode() -> String {
+    "standard".to_owned()
 }
 
 fn default_replicas() -> u16 {
@@ -2136,6 +2178,10 @@ mod tests {
             networks: Vec::new(),
             task_templates: vec![TaskTemplateSpec {
                 name: "api".into(),
+                execution_platform: "oci".into(),
+                isolation_mode: "standard".into(),
+                isolation_profile: None,
+                sandbox_policy: None,
                 image: "ghcr.io/demo/api:latest".into(),
                 command: Vec::new(),
                 depends_on: Vec::new(),
@@ -2179,6 +2225,10 @@ mod tests {
             networks: Vec::new(),
             task_templates: vec![TaskTemplateSpec {
                 name: "api".into(),
+                execution_platform: "oci".into(),
+                isolation_mode: "standard".into(),
+                isolation_profile: None,
+                sandbox_policy: None,
                 image: "ghcr.io/demo/api:latest".into(),
                 command: Vec::new(),
                 depends_on: Vec::new(),
@@ -2231,6 +2281,10 @@ mod tests {
             networks: Vec::new(),
             task_templates: vec![TaskTemplateSpec {
                 name: "api".into(),
+                execution_platform: "oci".into(),
+                isolation_mode: "standard".into(),
+                isolation_profile: None,
+                sandbox_policy: None,
                 image: "ghcr.io/demo/api:latest".into(),
                 command: Vec::new(),
                 depends_on: Vec::new(),
@@ -2285,6 +2339,10 @@ mod tests {
             networks: Vec::new(),
             task_templates: vec![TaskTemplateSpec {
                 name: "api".into(),
+                execution_platform: "oci".into(),
+                isolation_mode: "standard".into(),
+                isolation_profile: None,
+                sandbox_policy: None,
                 image: "ghcr.io/demo/api:latest".into(),
                 command: Vec::new(),
                 depends_on: Vec::new(),
@@ -2334,6 +2392,10 @@ mod tests {
             networks: Vec::new(),
             task_templates: vec![TaskTemplateSpec {
                 name: "api".into(),
+                execution_platform: "oci".into(),
+                isolation_mode: "standard".into(),
+                isolation_profile: None,
+                sandbox_policy: None,
                 image: "ghcr.io/demo/api:latest".into(),
                 command: Vec::new(),
                 depends_on: Vec::new(),
@@ -2393,6 +2455,10 @@ mod tests {
             networks: Vec::new(),
             task_templates: vec![TaskTemplateSpec {
                 name: "api".into(),
+                execution_platform: "oci".into(),
+                isolation_mode: "standard".into(),
+                isolation_profile: None,
+                sandbox_policy: None,
                 image: "ghcr.io/demo/api:latest".into(),
                 command: Vec::new(),
                 depends_on: Vec::new(),
@@ -2507,6 +2573,10 @@ mod tests {
             task_templates: vec![
                 TaskTemplateSpec {
                     name: "backend".into(),
+                    execution_platform: "oci".into(),
+                    isolation_mode: "standard".into(),
+                    isolation_profile: None,
+                    sandbox_policy: None,
                     image: "ghcr.io/demo/backend:latest".into(),
                     command: Vec::new(),
                     depends_on: vec!["frontend".into()],
@@ -2531,6 +2601,10 @@ mod tests {
                 },
                 TaskTemplateSpec {
                     name: "frontend".into(),
+                    execution_platform: "oci".into(),
+                    isolation_mode: "standard".into(),
+                    isolation_profile: None,
+                    sandbox_policy: None,
                     image: "ghcr.io/demo/frontend:latest".into(),
                     command: Vec::new(),
                     depends_on: vec!["backend".into()],

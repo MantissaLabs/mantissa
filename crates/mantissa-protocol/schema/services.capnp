@@ -123,6 +123,15 @@ struct TaskTemplate {
   image @1 :Text;
   # Container image reference (e.g. ghcr.io/org/app:tag)
 
+  executionPlatform @28 :Text = "oci";
+  # Runtime platform requested by every replica of this template.
+
+  isolationMode @29 :Text = "standard";
+  # Isolation mode applied to the application and later exec commands.
+
+  isolationProfile @30 :Text;
+  # Optional profile within the requested platform and isolation mode.
+
   command @2 :List(Text);
   # Container command/args, each entry a UTF-8 string
 

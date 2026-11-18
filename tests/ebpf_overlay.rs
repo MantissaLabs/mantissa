@@ -273,6 +273,9 @@ fn service_host(template_name: &str, service_name: &str, network_name: &str) -> 
 fn privileged_http_service_task_template(network_id: Uuid, replicas: u16) -> TaskTemplateSpecValue {
     TaskTemplateSpecValue {
         name: "backend".to_string(),
+        execution_platform: Default::default(),
+        isolation_mode: Default::default(),
+        isolation_profile: None,
         execution: ExecutionSpec {
             resolved_execution: None,
             sandbox_policy: None,
@@ -318,6 +321,9 @@ fn privileged_http_hostname_task_template(
 ) -> TaskTemplateSpecValue {
     TaskTemplateSpecValue {
         name: "backend".to_string(),
+        execution_platform: Default::default(),
+        isolation_mode: Default::default(),
+        isolation_profile: None,
         execution: ExecutionSpec {
             resolved_execution: None,
             sandbox_policy: None,
@@ -360,6 +366,9 @@ fn privileged_http_hostname_task_template(
 fn privileged_udp_service_task_template(network_id: Uuid) -> TaskTemplateSpecValue {
     TaskTemplateSpecValue {
         name: "backend".to_string(),
+        execution_platform: Default::default(),
+        isolation_mode: Default::default(),
+        isolation_profile: None,
         execution: ExecutionSpec {
             resolved_execution: None,
             sandbox_policy: None,
@@ -400,6 +409,9 @@ fn privileged_udp_service_task_template(network_id: Uuid) -> TaskTemplateSpecVal
 fn privileged_frontend_task_template(network_id: Uuid) -> TaskTemplateSpecValue {
     TaskTemplateSpecValue {
         name: "frontend".to_string(),
+        execution_platform: Default::default(),
+        isolation_mode: Default::default(),
+        isolation_profile: None,
         execution: ExecutionSpec {
             resolved_execution: None,
             sandbox_policy: None,

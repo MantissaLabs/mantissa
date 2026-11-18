@@ -1201,8 +1201,21 @@ fn read_autoscale_signal(
     })
 }
 
-/// Restores one service template with the immutable image choices used by its replicas.
+/// Restores the template's execution choices for submissions, replication, and rollbacks.
 fn read_task_template(reader: task_template::Reader<'_>) -> Result<TaskTemplateSpecValue, Error> {
+    let execution_platform = reader
+        .get_execution_platform()?
+        .to_str()?
+        .parse()
+        .map_err(|_| Error::failed("invalid service template execution platform".into()))?;
+    let isolation_mode = reader
+        .get_isolation_mode()?
+        .to_str()?
+        .parse()
+        .map_err(|_| Error::failed("invalid service template isolation mode".into()))?;
+    let isolation_profile = reader.get_isolation_profile()?.to_str()?.trim();
+    let isolation_profile = (!isolation_profile.is_empty()).then(|| isolation_profile.to_owned());
+
     let execution_metadata =
         crate::workload::execution::codec::read_metadata(reader.get_execution_metadata()?)?;
 
@@ -1351,6 +1364,9 @@ fn read_task_template(reader: task_template::Reader<'_>) -> Result<TaskTemplateS
 
     Ok(TaskTemplateSpecValue {
         name,
+        execution_platform,
+        isolation_mode,
+        isolation_profile,
         execution: ExecutionSpec {
             resolved_execution: execution_metadata.resolved_execution,
             sandbox_policy: execution_metadata.sandbox_policy,
@@ -1609,12 +1625,17 @@ pub(crate) fn write_autoscale_signal(
     builder.set_observed_at_unix_ms(signal.observed_at_unix_ms);
 }
 
+/// Saves the same template runtime settings for replicas on every node and in prior revisions.
 fn write_task_template(
     mut builder: task_template::Builder<'_>,
     template: &TaskTemplateSpecValue,
 ) -> Result<(), Error> {
     builder.set_name(&template.name);
     builder.set_image(&template.image);
+    builder.set_execution_platform(template.execution_platform.as_str());
+    builder.set_isolation_mode(template.isolation_mode.as_str());
+    builder.set_isolation_profile(template.isolation_profile.as_deref().unwrap_or_default());
+
     crate::workload::execution::codec::write_metadata(
         template.resolved_execution.as_ref(),
         template.sandbox_policy.as_ref(),
@@ -1807,6 +1828,9 @@ mod tests {
             "demo-service",
             vec![TaskTemplateSpecValue {
                 name: "web".to_string(),
+                execution_platform: Default::default(),
+                isolation_mode: Default::default(),
+                isolation_profile: None,
                 execution: ExecutionSpec {
                     resolved_execution: None,
                     sandbox_policy: None,
@@ -1857,6 +1881,9 @@ mod tests {
         let network_id = Uuid::new_v4();
         let template = TaskTemplateSpecValue {
             name: "backend".to_string(),
+            execution_platform: Default::default(),
+            isolation_mode: Default::default(),
+            isolation_profile: None,
             execution: ExecutionSpec {
                 resolved_execution: None,
                 sandbox_policy: None,
@@ -1951,6 +1978,9 @@ mod tests {
 
         let template = TaskTemplateSpecValue {
             name: "frontend".to_string(),
+            execution_platform: Default::default(),
+            isolation_mode: Default::default(),
+            isolation_profile: None,
             execution: ExecutionSpec {
                 resolved_execution: None,
                 sandbox_policy: None,
@@ -2045,6 +2075,9 @@ mod tests {
             "demo-service",
             vec![TaskTemplateSpecValue {
                 name: "backend".to_string(),
+                execution_platform: Default::default(),
+                isolation_mode: Default::default(),
+                isolation_profile: None,
                 execution: ExecutionSpec {
                     resolved_execution: None,
                     sandbox_policy: None,
@@ -2167,12 +2200,14 @@ mod tests {
         );
     }
 
-    /// Service spec values should round-trip through the Cap'n Proto store-value codec.
+    /// A saved revision retains the contract, image, and policy needed to replace a replica.
     #[test]
     fn store_value_codec_roundtrips_service_spec() {
         let mut spec = sample_service_spec();
         let (resolved, policy, _) = crate::workload::execution::test_execution_metadata();
         for template in &mut spec.task_templates {
+            template.isolation_mode = crate::workload::model::IsolationMode::Sandboxed;
+            template.isolation_profile = Some("oci-default".into());
             template.execution.resolved_execution = Some(resolved.clone());
             template.execution.sandbox_policy = Some(policy.clone());
         }

@@ -224,6 +224,9 @@ pub(crate) fn empty_service_execution(
 pub(crate) fn demo_backend_task_template(name: &str, replicas: u16) -> TaskTemplateSpecValue {
     TaskTemplateSpecValue {
         name: name.to_string(),
+        execution_platform: Default::default(),
+        isolation_mode: Default::default(),
+        isolation_profile: None,
         execution: ExecutionSpec {
             command: vec![
                 "-listen".to_string(),
@@ -2240,9 +2243,12 @@ pub(crate) fn manifest_to_task_templates(manifest: &ServiceManifest) -> Vec<Task
 
             TaskTemplateSpecValue {
                 name: task.name.clone(),
+                execution_platform: task.execution_platform.parse().expect("valid platform"),
+                isolation_mode: task.isolation_mode.parse().expect("valid isolation mode"),
+                isolation_profile: task.isolation_profile.clone(),
                 execution: ExecutionSpec {
                     resolved_execution: None,
-                    sandbox_policy: None,
+                    sandbox_policy: task.sandbox_policy.clone(),
                     image: task.image.clone(),
                     command: task.command.clone(),
                     tty: false,

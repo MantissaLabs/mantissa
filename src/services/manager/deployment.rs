@@ -213,6 +213,11 @@ impl ServiceController {
                 service_name
             )
         })?;
+
+        for template in &task_templates {
+            template.validate_runtime()?;
+        }
+
         self.network_prerequisites
             .ensure_required_networks("service deployment", &required_networks)
             .await?;
@@ -220,10 +225,7 @@ impl ServiceController {
 
         for template in &mut task_templates {
             self.workload_manager
-                .resolve_execution(
-                    &mut template.execution,
-                    crate::workload::model::ExecutionPlatform::Oci,
-                )
+                .resolve_execution(&mut template.execution, template.execution_platform)
                 .await?;
         }
 

@@ -1380,51 +1380,6 @@ fn gpu_runtime_preflight(snapshot: &SchedulerSnapshot) -> (bool, Option<String>)
     }
 }
 
-/// Optional execution inputs which require explicit support from the same backend.
-#[derive(Default)]
-pub(super) struct ExecutionFeatures {
-    pub tty: bool,
-    pub mounts: bool,
-    pub networks: bool,
-    pub secret_files: bool,
-    pub policy: bool,
-    pub ports: bool,
-    pub gpu: bool,
-}
-
-/// Derives the runtime feature flags required to execute one workload intent safely.
-pub(super) fn required_runtime_features(
-    pre_stop_command: Option<&Vec<String>>,
-    liveness: Option<&WorkloadLivenessProbe>,
-    requested: ExecutionFeatures,
-) -> Vec<String> {
-    let mut features = [
-        (requested.tty, "tty"),
-        (requested.mounts, "mounts"),
-        (requested.networks, "network-attachments"),
-        (requested.secret_files, "secret-files"),
-        (requested.policy, "sandbox-policy"),
-        (requested.ports, "host-ports"),
-        (requested.gpu, "gpu"),
-    ]
-    .into_iter()
-    .filter(|(required, _)| *required)
-    .map(|(_, name)| name.to_string())
-    .collect::<Vec<_>>();
-    if pre_stop_command.is_some() {
-        features.push("exec".to_string());
-    }
-    if matches!(
-        liveness.map(|probe| probe.kind),
-        Some(crate::workload::types::WorkloadLivenessProbeKind::Exec)
-    ) {
-        features.push("exec".to_string());
-    }
-    features.sort_unstable();
-    features.dedup();
-    features
-}
-
 impl WorkloadManager {
     /// Normalizes user requests into deterministic scheduling intents, applying IDs and defaults.
     pub(super) fn build_start_intents(
@@ -1510,6 +1465,8 @@ impl WorkloadManager {
                 .map(str::to_string)
             });
 
+            let required_runtime_features = execution.required_runtime_features(resolved_gpu_count);
+
             intents.push(StartIntent {
                 resolved_execution: execution.resolved_execution.clone(),
                 sandbox_policy: execution.sandbox_policy.clone(),
@@ -1527,23 +1484,7 @@ impl WorkloadManager {
                 execution_platform,
                 isolation_mode,
                 isolation_profile,
-                required_runtime_features: required_runtime_features(
-                    execution.pre_stop_command.as_ref(),
-                    execution.liveness.as_ref(),
-                    ExecutionFeatures {
-                        tty: execution.tty,
-                        mounts: !execution.volumes.is_empty(),
-                        networks: !execution.networks.is_empty(),
-                        secret_files: !execution.secret_files.is_empty(),
-                        policy: execution.sandbox_policy.is_some()
-                            || execution
-                                .resolved_execution
-                                .as_ref()
-                                .is_some_and(|resolved| resolved.sandbox_policy.is_some()),
-                        ports: !execution.ports.is_empty(),
-                        gpu: resolved_gpu_count > 0,
-                    },
-                ),
+                required_runtime_features,
                 preassigned_slots: slot_ids,
                 restart_policy: execution.restart_policy,
                 termination_grace_period_secs: execution.termination_grace_period_secs,
@@ -2953,6 +2894,9 @@ mod tests {
             "demo",
             vec![TaskTemplateSpecValue {
                 name: "api".to_string(),
+                execution_platform: Default::default(),
+                isolation_mode: Default::default(),
+                isolation_profile: None,
                 execution: ExecutionSpec {
                     resolved_execution: None,
                     sandbox_policy: None,

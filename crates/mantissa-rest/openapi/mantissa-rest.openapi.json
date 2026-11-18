@@ -4393,8 +4393,30 @@
             },
             "type": "array"
           },
+          "execution_metadata": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/TaskExecutionMetadata"
+              }
+            ]
+          },
+          "execution_platform": {
+            "type": "string"
+          },
           "image": {
             "type": "string"
+          },
+          "isolation_mode": {
+            "type": "string"
+          },
+          "isolation_profile": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "liveness": {
             "oneOf": [
@@ -4524,6 +4546,8 @@
         "required": [
           "name",
           "image",
+          "execution_platform",
+          "isolation_mode",
           "command",
           "depends_on",
           "replicas",
@@ -5375,8 +5399,20 @@
             },
             "type": "array"
           },
+          "execution_platform": {
+            "type": "string"
+          },
           "image": {
             "type": "string"
+          },
+          "isolation_mode": {
+            "type": "string"
+          },
+          "isolation_profile": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "liveness_port": {
             "format": "int32",
@@ -5429,6 +5465,8 @@
         "required": [
           "name",
           "image",
+          "execution_platform",
+          "isolation_mode",
           "command",
           "replicas",
           "networks",
@@ -5587,8 +5625,23 @@
             },
             "type": "array"
           },
+          "execution_platform": {
+            "description": "Platform used to launch each replica.",
+            "type": "string"
+          },
           "image": {
             "type": "string"
+          },
+          "isolation_mode": {
+            "description": "Isolation mode used by the application and later exec commands.",
+            "type": "string"
+          },
+          "isolation_profile": {
+            "description": "Selects a profile within the platform and isolation mode.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "liveness": {
             "oneOf": [
@@ -5673,6 +5726,17 @@
               },
               {
                 "$ref": "#/components/schemas/TaskTemplateRestartPolicy"
+              }
+            ]
+          },
+          "sandbox_policy": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/RuntimeSandboxPolicy",
+                "description": "Filesystem and network grants for replicas using sandboxed isolation."
               }
             ]
           },

@@ -225,6 +225,9 @@ mod tests {
     ) -> TaskTemplateRow {
         TaskTemplateRow {
             name: name.to_string(),
+            execution_platform: "oci".into(),
+            isolation_mode: "standard".into(),
+            isolation_profile: None,
             image: "busybox:1.36".to_string(),
             command: Vec::new(),
             replicas,

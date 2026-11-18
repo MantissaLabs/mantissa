@@ -649,6 +649,15 @@ impl ServiceReadinessProbe {
 pub struct TaskTemplateSpecValue {
     /// Template-local name used to identify one replica set within the service.
     pub name: String,
+    /// Execution platform requested by every replica of this template.
+    #[serde(default)]
+    pub execution_platform: ExecutionPlatform,
+    /// Isolation contract applied to the template's application and exec commands.
+    #[serde(default)]
+    pub isolation_mode: IsolationMode,
+    /// Optional profile within the requested platform and isolation mode.
+    #[serde(default)]
+    pub isolation_profile: Option<String>,
     /// Shared execution/runtime template reused by every replica of this task template.
     pub execution: ExecutionSpec<TaskTemplateNetworkRequirement>,
     /// Template names within the same service that must be ready before this template starts.
@@ -742,6 +751,39 @@ impl TaskTemplateNetworkRequirement {
 }
 
 impl TaskTemplateSpecValue {
+    /// Rejects runtime settings that could never launch a replica before admitting a revision.
+    pub(super) fn validate_runtime(&self) -> anyhow::Result<()> {
+        let name = &self.name;
+        if self.isolation_mode == IsolationMode::Sandboxed {
+            anyhow::ensure!(
+                self.sandbox_policy.is_some(),
+                "task template '{name}' requires a sandbox policy for sandboxed isolation"
+            );
+        } else {
+            anyhow::ensure!(
+                self.sandbox_policy.is_none(),
+                "task template '{name}' requires sandboxed isolation to use a sandbox policy"
+            );
+        }
+
+        if self.execution_platform == ExecutionPlatform::MicroVm {
+            anyhow::ensure!(
+                self.gpu_count == 0 && self.ports.is_empty(),
+                "task template '{name}' requests GPUs or direct host ports with microVM execution"
+            );
+
+            let network_blocked = self.sandbox_policy.as_ref().is_some_and(|policy| {
+                policy.network == crate::runtime::types::RuntimeSandboxNetworkMode::Blocked
+            });
+            anyhow::ensure!(
+                !network_blocked || self.networks.is_empty(),
+                "task template '{name}' cannot attach networks while its sandbox blocks networking"
+            );
+        }
+
+        Ok(())
+    }
+
     /// Returns the distributed readiness probe, if the template declares one.
     pub fn readiness(&self) -> Option<&ServiceReadinessProbe> {
         self.readiness.as_ref()
@@ -792,9 +834,9 @@ impl TaskTemplateSpecValue {
         WorkloadStartRequest {
             name: format_replica_name(service_name, &self.name, replica, desired_id),
             execution: self.resolved_execution(),
-            execution_platform: ExecutionPlatform::Oci,
-            isolation_mode: IsolationMode::Standard,
-            isolation_profile: None,
+            execution_platform: self.execution_platform,
+            isolation_mode: self.isolation_mode,
+            isolation_profile: self.isolation_profile.clone(),
             gpu_device_ids: Vec::new(),
             id: Some(desired_id),
             slot_ids: Vec::new(),
@@ -1052,6 +1094,9 @@ mod tests {
             "demo-service",
             vec![TaskTemplateSpecValue {
                 name: "web".into(),
+                execution_platform: Default::default(),
+                isolation_mode: Default::default(),
+                isolation_profile: None,
                 execution: ExecutionSpec {
                     resolved_execution: None,
                     sandbox_policy: None,

@@ -116,6 +116,27 @@ pub struct ExecutionSpec<N> {
 }
 
 impl<N> ExecutionSpec<N> {
+    /// Keeps controller placement and workload admission on the same runtime feature checks.
+    pub(crate) fn required_runtime_features(&self, gpu_count: u32) -> Vec<String> {
+        required_runtime_features(
+            self.pre_stop_command.as_deref(),
+            self.liveness.as_ref(),
+            ExecutionFeatures {
+                tty: self.tty,
+                mounts: !self.volumes.is_empty(),
+                networks: !self.networks.is_empty(),
+                secret_files: !self.secret_files.is_empty(),
+                policy: self.sandbox_policy.is_some()
+                    || self
+                        .resolved_execution
+                        .as_ref()
+                        .is_some_and(|resolved| resolved.sandbox_policy.is_some()),
+                ports: !self.ports.is_empty(),
+                gpu: gpu_count > 0,
+            },
+        )
+    }
+
     /// Rebuilds this execution spec while remapping the network entry type.
     pub fn map_networks<M, F>(&self, mut mapper: F) -> ExecutionSpec<M>
     where
@@ -143,6 +164,51 @@ impl<N> ExecutionSpec<N> {
             placement: self.placement.clone(),
         }
     }
+}
+
+/// Optional execution inputs which require explicit support from the same backend.
+#[derive(Default)]
+pub(crate) struct ExecutionFeatures {
+    pub tty: bool,
+    pub mounts: bool,
+    pub networks: bool,
+    pub secret_files: bool,
+    pub policy: bool,
+    pub ports: bool,
+    pub gpu: bool,
+}
+
+/// Derives the runtime feature flags required to execute one workload intent safely.
+pub(crate) fn required_runtime_features(
+    pre_stop_command: Option<&[String]>,
+    liveness: Option<&WorkloadLivenessProbe>,
+    requested: ExecutionFeatures,
+) -> Vec<String> {
+    let mut features = [
+        (requested.tty, "tty"),
+        (requested.mounts, "mounts"),
+        (requested.networks, "network-attachments"),
+        (requested.secret_files, "secret-files"),
+        (requested.policy, "sandbox-policy"),
+        (requested.ports, "host-ports"),
+        (requested.gpu, "gpu"),
+    ]
+    .into_iter()
+    .filter(|(required, _)| *required)
+    .map(|(_, name)| name.to_string())
+    .collect::<Vec<_>>();
+
+    if pre_stop_command.is_some()
+        || matches!(
+            liveness.map(|probe| probe.kind),
+            Some(WorkloadLivenessProbeKind::Exec)
+        )
+    {
+        features.push("exec".to_string());
+    }
+
+    features.sort_unstable();
+    features
 }
 
 /// Execution spec variant used after network references have already been

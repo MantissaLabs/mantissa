@@ -495,6 +495,8 @@ local_test!(rest_services_list_and_inspect_deployed_service, {
     assert_eq!(value["service_name"], "rest-service-read");
 
     assert_eq!(value["task_templates"][0]["name"], "web");
+    assert_eq!(value["task_templates"][0]["execution_platform"], "oci");
+    assert_eq!(value["task_templates"][0]["isolation_mode"], "standard");
     assert_eq!(
         value["task_templates"][0]["resources"],
         json!({
@@ -670,6 +672,18 @@ local_test!(rest_services_reject_invalid_manifest, {
         .await;
 
     assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(value["code"], "bad_request");
+
+    let mut manifest = service_manifest("missing-sandbox-policy", 250);
+    let template = &mut manifest["manifest"]["tasks"][0];
+    template["execution_platform"] = json!("microvm");
+    template["isolation_mode"] = json!("sandboxed");
+
+    let (status, value) = harness
+        .json_request(Method::POST, "/v1/services", true, Some(manifest))
+        .await;
+
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
     assert_eq!(value["code"], "bad_request");
 
     for selector in ["missing-service", "00000000-0000-0000-0000-000000000099"] {
