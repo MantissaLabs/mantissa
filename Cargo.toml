@@ -79,7 +79,7 @@ mantissa-raft = { path = "crates/mantissa-raft" }
 mantissa-volume = { path = "crates/mantissa-volume" }
 mantissa-guest = { path = "crates/mantissa-guest", features = ["artifact"] }
 mantissa-guest-build = { path = "crates/mantissa-guest-build", optional = true }
-mantissa-sandbox-policy = { path = "crates/mantissa-sandbox-policy" }
+mantissa-sandbox-policy = { path = "crates/mantissa-sandbox-policy", features = ["wire"] }
 
 # Error handling, async runtime, and shared state
 anyhow = "1"

@@ -1,10 +1,8 @@
 use mantissa_protocol::workload as wire;
+use mantissa_sandbox_policy::wire::{read_policy, write_policy};
 
 use crate::runtime::resources::RuntimeReservation;
-use crate::runtime::types::{
-    RuntimeSandboxAccessMode, RuntimeSandboxNetworkMode, RuntimeSandboxPathKind,
-    RuntimeSandboxPathRule, RuntimeSandboxPolicy, RuntimeSupportContract,
-};
+use crate::runtime::types::{RuntimeSandboxPolicy, RuntimeSupportContract};
 
 use super::{ExecutionAssignment, ResolvedExecution, SelectedExecutionPlatform};
 
@@ -14,57 +12,6 @@ pub(crate) struct ExecutionMetadata {
     pub resolved_execution: Option<ResolvedExecution>,
     pub sandbox_policy: Option<RuntimeSandboxPolicy>,
     pub execution_assignment: Option<ExecutionAssignment>,
-}
-
-/// Writes typed policy grants without passing helper-specific environment encodings through RPC.
-fn write_policy(policy: &RuntimeSandboxPolicy, mut builder: wire::sandbox_policy::Builder<'_>) {
-    if let Some(directory) = &policy.working_directory {
-        builder.set_directory(directory.as_os_str().as_encoded_bytes());
-    }
-    builder.set_has_directory(policy.working_directory.is_some());
-    builder.set_block_network(policy.network == RuntimeSandboxNetworkMode::Blocked);
-    let mut paths = builder.init_paths(policy.filesystem.len() as u32);
-    for (index, rule) in policy.filesystem.iter().enumerate() {
-        let mut target = paths.reborrow().get(index as u32);
-        target.set_path(rule.path.as_os_str().as_encoded_bytes());
-        target.set_file(rule.kind == RuntimeSandboxPathKind::File);
-        target.set_access(match rule.access {
-            RuntimeSandboxAccessMode::Read => wire::SandboxAccess::Read,
-            RuntimeSandboxAccessMode::Write => wire::SandboxAccess::Write,
-            RuntimeSandboxAccessMode::ReadWrite => wire::SandboxAccess::ReadWrite,
-        });
-    }
-}
-
-/// Restores a policy with file grants kept distinct from directory grants.
-fn read_policy(reader: wire::sandbox_policy::Reader<'_>) -> capnp::Result<RuntimeSandboxPolicy> {
-    let directory = read_path(reader.get_directory()?)?;
-    let mut filesystem = Vec::new();
-    for rule in reader.get_paths()? {
-        filesystem.push(RuntimeSandboxPathRule {
-            path: read_path(rule.get_path()?)?,
-            kind: if rule.get_file() {
-                RuntimeSandboxPathKind::File
-            } else {
-                RuntimeSandboxPathKind::Directory
-            },
-            access: match rule.get_access()? {
-                wire::SandboxAccess::Read => RuntimeSandboxAccessMode::Read,
-                wire::SandboxAccess::Write => RuntimeSandboxAccessMode::Write,
-                wire::SandboxAccess::ReadWrite => RuntimeSandboxAccessMode::ReadWrite,
-            },
-        });
-    }
-
-    Ok(RuntimeSandboxPolicy {
-        working_directory: reader.get_has_directory().then_some(directory),
-        filesystem,
-        network: if reader.get_block_network() {
-            RuntimeSandboxNetworkMode::Blocked
-        } else {
-            RuntimeSandboxNetworkMode::AllowAll
-        },
-    })
 }
 
 /// Persists controller artifact choices and optional assignment state through one shared codec.
@@ -263,21 +210,6 @@ pub(crate) fn read_resources(
     Ok(resources)
 }
 
-/// Restores Linux path bytes without changing policy grants through lossy Unicode conversion.
-pub(crate) fn read_path(bytes: &[u8]) -> capnp::Result<std::path::PathBuf> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStringExt;
-        Ok(std::ffi::OsString::from_vec(bytes.to_vec()).into())
-    }
-    #[cfg(not(unix))]
-    {
-        std::str::from_utf8(bytes)
-            .map(std::path::PathBuf::from)
-            .map_err(|error| capnp::Error::failed(error.to_string()))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -325,6 +257,10 @@ mod tests {
     #[test]
     fn policy_preserves_non_unicode_paths_and_optional_directory() {
         use std::os::unix::ffi::OsStringExt;
+
+        use crate::runtime::types::{
+            RuntimeSandboxAccessMode, RuntimeSandboxNetworkMode, RuntimeSandboxPathRule,
+        };
 
         let policy = RuntimeSandboxPolicy {
             working_directory: Some(std::path::PathBuf::new()),

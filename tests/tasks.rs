@@ -103,6 +103,10 @@ async fn start_task_via_cli_path(client_config: &ClientConfig, name: &str) {
             name,
             registry_auth: None,
             image: "alpine:3.20",
+            execution_platform: None,
+            isolation_mode: None,
+            isolation_profile: None,
+            sandbox_policy: None,
             command: &command,
             cpu_millis: 250,
             memory_bytes: 128 * 1_024 * 1_024,
@@ -153,6 +157,10 @@ local_test!(task_start_rejects_missing_resource_request, {
             name: "missing-resource-task",
             registry_auth: None,
             image: "alpine:3.20",
+            execution_platform: None,
+            isolation_mode: None,
+            isolation_profile: None,
+            sandbox_policy: None,
             command: &command,
             cpu_millis: 0,
             memory_bytes: 0,
@@ -311,6 +319,10 @@ local_test!(task_client_sends_registry_auth_secret_reference, {
     let options = TaskStartOptions {
         name: "private-image-task",
         image: "registry.example/team/api:1",
+        execution_platform: None,
+        isolation_mode: None,
+        isolation_profile: None,
+        sandbox_policy: None,
         registry_auth: Some(mantissa_client::jobs::manifest::SecretReference {
             name: "application-registry".to_string(),
             version: None,
@@ -339,4 +351,66 @@ local_test!(task_client_sends_registry_auth_secret_reference, {
         .expect("persist registry authentication reference");
     assert_eq!(reference.name, "application-registry");
     assert!(reference.version_id.is_none());
+});
+
+local_test!(
+    task_start_many_rejects_an_invalid_execution_platform_before_launch,
+    {
+        let node = TestNode::new().await;
+        let mut request = node.node.clients.cluster.task.start_many_request();
+        let mut tasks = request.get().init_requests(2);
+
+        for (index, name) in ["valid-task", "invalid-task"].into_iter().enumerate() {
+            let mut task = tasks.reborrow().get(index as u32);
+            task.set_name(name);
+            task.set_image("alpine:3.20");
+            task.set_cpu_millis(250);
+            task.set_memory_bytes(128 * 1024 * 1024);
+        }
+        tasks.get(1).set_execution_platform("micro-vm");
+
+        let error = request
+            .send()
+            .promise
+            .await
+            .err()
+            .expect("reject unknown platform");
+        assert!(error.to_string().contains("invalid execution platform"));
+        assert!(
+            list_task_ids(&node)
+                .await
+                .expect("list tasks after rejection")
+                .is_empty()
+        );
+    }
+);
+
+local_test!(task_start_rejects_a_non_utf8_isolation_profile, {
+    let node = TestNode::new().await;
+    let mut request = node.node.clients.cluster.task.start_request();
+    let mut task = request.get().init_request();
+    task.set_name("malformed-profile-task");
+    task.set_image("alpine:3.20");
+    task.set_cpu_millis(250);
+    task.set_memory_bytes(128 * 1024 * 1024);
+    let malformed_profile = capnp::text::Reader(b"\xff");
+    task.set_isolation_profile(malformed_profile);
+
+    let error = request
+        .send()
+        .promise
+        .await
+        .err()
+        .expect("reject malformed profile");
+    assert!(
+        error
+            .to_string()
+            .contains("isolation profile must be UTF-8")
+    );
+    assert!(
+        list_task_ids(&node)
+            .await
+            .expect("list tasks after rejection")
+            .is_empty()
+    );
 });

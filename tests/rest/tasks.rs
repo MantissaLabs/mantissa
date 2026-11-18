@@ -412,6 +412,39 @@ local_test!(rest_tasks_start_returns_requested_resources, {
     assert_eq!(value["memory_mib"], 128);
 });
 
+local_test!(rest_tasks_start_and_inspect_sandboxed_task, {
+    let harness = RestTestHarness::new_with_runtime_backend(new_in_memory_runtime_backend()).await;
+    let mut body = task_start("sandboxed-task");
+    let policy = json!({
+        "working_directory": "/workspace",
+        "filesystem": [{
+            "path": "/workspace",
+            "kind": "directory",
+            "access": "read_write"
+        }],
+        "network": "blocked"
+    });
+    body["execution_platform"] = json!("oci");
+    body["isolation_mode"] = json!("sandboxed");
+    body["isolation_profile"] = json!("oci-default");
+    body["sandbox_policy"] = policy.clone();
+
+    let (status, started) = harness
+        .json_request(Method::POST, "/v1/tasks", true, Some(body))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    let id = started["id"].as_str().expect("sandboxed task ID");
+    let (status, task) = harness
+        .json_request(Method::GET, &format!("/v1/tasks/{id}"), true, None)
+        .await;
+
+    assert_eq!(status, StatusCode::OK, "{task}");
+    assert_eq!(task["execution_platform"], "oci");
+    assert_eq!(task["isolation_mode"], "sandboxed");
+    assert_eq!(task["isolation_profile"], "oci-default");
+    assert_eq!(task["execution_metadata"]["sandbox_policy"], policy);
+});
+
 local_test!(rest_tasks_list_and_get_started_task, {
     let harness = RestTestHarness::new().await;
     let (task_id, _value) = start_task(&harness, "rest-task-read").await;
@@ -559,7 +592,14 @@ local_test!(rest_tasks_inspect_rejects_ambiguous_and_empty_selectors, {
 });
 
 local_test!(rest_tasks_inspect_preserves_runtime_configuration, {
+    use mantissa::runtime::resources::RuntimeOverhead;
+    use mantissa::runtime::types::{
+        RuntimeSandboxNetworkMode, RuntimeSandboxPolicy, RuntimeSupportContract,
+    };
     use mantissa::volumes::types::FilesystemOwnership;
+    use mantissa::workload::execution::{
+        ExecutionAssignment, ImagePlatformManifest, ResolvedExecution, SelectedExecutionPlatform,
+    };
     use mantissa::workload::model::{
         WorkloadEnvironmentVariable, WorkloadSecretFile, WorkloadSecretReference,
         WorkloadVolumeMount,
@@ -586,6 +626,54 @@ local_test!(rest_tasks_inspect_preserves_runtime_configuration, {
     task.execution_platform = ExecutionPlatform::MicroVm;
     task.isolation_mode = IsolationMode::Sandboxed;
     task.isolation_profile = Some("sandbox".into());
+    let architecture = "aarch64";
+    let image_digest = format!("sha256:{}", "a".repeat(64));
+    let image_manifest = format!("sha256:{}", "b".repeat(64));
+    let boot_bundle = format!("sha256:{}", "c".repeat(64));
+    let boot_manifest = format!("sha256:{}", "d".repeat(64));
+    let mut contract = RuntimeSupportContract::new(
+        task.execution_platform,
+        task.isolation_mode,
+        task.isolation_profile.as_deref(),
+    );
+    contract.backend_kind = "firecracker".into();
+    contract.overhead = RuntimeOverhead {
+        generation: 1,
+        guest_memory_bytes: 64 * 1024 * 1024,
+        host_memory_bytes: 128 * 1024 * 1024,
+        cpu_millis: 50,
+        max_vcpus: 2,
+    };
+    let resources = contract
+        .overhead
+        .reserve(task.cpu_millis, task.memory_bytes, true)
+        .expect("reserve microVM resources");
+    task.execution_assignment = Some(ExecutionAssignment {
+        platform: Some(SelectedExecutionPlatform {
+            architecture: architecture.into(),
+            image_manifest_digest: image_manifest.clone(),
+            boot_manifest_digest: Some(boot_manifest.clone()),
+        }),
+        contract,
+        resources,
+    });
+    task.resolved_execution = Some(ResolvedExecution {
+        source_reference: task.image.clone(),
+        image_digest: image_digest.clone(),
+        boot_bundle_digest: Some(boot_bundle.clone()),
+        preparation_format: 1,
+        sandbox_policy: Some(RuntimeSandboxPolicy {
+            network: RuntimeSandboxNetworkMode::Blocked,
+            ..Default::default()
+        }),
+        image_platforms: vec![ImagePlatformManifest {
+            architecture: architecture.into(),
+            manifest_digest: image_manifest.clone(),
+            boot_manifest_digest: Some(boot_manifest.clone()),
+        }],
+    });
+    task.sandbox_policy = Some(RuntimeSandboxPolicy::default());
+
     task.gpu_count = 1;
     task.gpu_device_ids = vec!["GPU-test".into()];
     task.termination_grace_period_secs = Some(45);
@@ -666,6 +754,23 @@ local_test!(rest_tasks_inspect_preserves_runtime_configuration, {
     assert_eq!(value["execution_platform"], "microvm");
     assert_eq!(value["isolation_mode"], "sandboxed");
     assert_eq!(value["isolation_profile"], "sandbox");
+    assert_eq!(
+        value["execution_metadata"],
+        json!({
+            "backend_kind": "firecracker",
+            "architecture": architecture,
+            "image_digest": image_digest,
+            "image_manifest_digest": image_manifest,
+            "boot_bundle_digest": boot_bundle,
+            "boot_manifest_digest": boot_manifest,
+            "preparation_format": 1,
+            "sandbox_policy": {
+                "working_directory": null,
+                "filesystem": [],
+                "network": "blocked"
+            }
+        })
+    );
     assert_eq!(value["gpu_count"], 1);
     assert_eq!(value["gpu_device_ids"], json!(["GPU-test"]));
     assert_eq!(value["termination_grace_period_secs"], 45);

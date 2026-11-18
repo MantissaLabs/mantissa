@@ -2388,6 +2388,10 @@ async fn start_task(
     let options = tasks::TaskStartOptions {
         name: &request.name,
         image: &request.image,
+        execution_platform: request.execution_platform.as_deref(),
+        isolation_mode: request.isolation_mode.as_deref(),
+        isolation_profile: request.isolation_profile.as_deref(),
+        sandbox_policy: request.sandbox_policy.as_ref(),
         registry_auth: request.registry_auth,
         command: &request.command,
         cpu_millis: request.cpu_millis,

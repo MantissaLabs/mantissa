@@ -24,6 +24,22 @@ capnp::generated_code!(pub mod volumes_capnp);
 capnp::generated_code!(pub mod raft_capnp);
 capnp::generated_code!(pub mod rest_capnp);
 
+/// Restores path bytes without altering Linux filenames in ownership and policy records.
+pub fn read_path(bytes: &[u8]) -> capnp::Result<std::path::PathBuf> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+
+        Ok(std::ffi::OsString::from_vec(bytes.to_vec()).into())
+    }
+    #[cfg(not(unix))]
+    {
+        std::str::from_utf8(bytes)
+            .map(std::path::PathBuf::from)
+            .map_err(|error| capnp::Error::failed(error.to_string()))
+    }
+}
+
 // Flatten inner interface modules (e.g., mantissa_protocol::gossip::Client),
 // while preserving existing paths (e.g., mantissa_protocol::gossip::gossip::Client).
 pub mod gossip {

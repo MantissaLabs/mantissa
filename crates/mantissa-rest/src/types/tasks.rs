@@ -1,7 +1,7 @@
 use crate::types::common::{
     self, HostPort, TaskSecretFile, TaskVolumeMount, text_list, uuid_to_string,
 };
-use mantissa_client::tasks::TaskRow;
+use mantissa_client::tasks::{RuntimeSandboxPolicy, TaskExecutionMetadata, TaskRow};
 use mantissa_client::{
     host_ports::decode_host_ports, services::manifest as config,
     tasks::inspect::state_and_exit_code,
@@ -63,6 +63,7 @@ pub struct TaskDetail {
     pub execution_platform: String,
     pub isolation_mode: String,
     pub isolation_profile: Option<String>,
+    pub execution_metadata: Option<TaskExecutionMetadata>,
     pub tty: bool,
     pub node_id: String,
     pub node_name: String,
@@ -146,6 +147,7 @@ impl TaskDetail {
             execution_platform: spec.get_execution_platform()?.to_str()?.to_string(),
             isolation_mode: spec.get_isolation_mode()?.to_str()?.to_string(),
             isolation_profile: optional_text(spec.get_isolation_profile()?)?,
+            execution_metadata: TaskExecutionMetadata::from_spec(spec)?,
             tty: spec.get_tty(),
             node_id: uuid_to_string(spec.get_node_id()?)?,
             node_name: spec.get_node_name()?.to_str()?.to_string(),
@@ -206,6 +208,10 @@ fn optional_uuid(bytes: &[u8]) -> capnp::Result<Option<String>> {
 pub struct TaskStartRequest {
     pub name: String,
     pub image: String,
+    pub execution_platform: Option<String>,
+    pub isolation_mode: Option<String>,
+    pub isolation_profile: Option<String>,
+    pub sandbox_policy: Option<RuntimeSandboxPolicy>,
     #[serde(default)]
     pub registry_auth: Option<mantissa_client::jobs::manifest::SecretReference>,
     #[serde(default)]

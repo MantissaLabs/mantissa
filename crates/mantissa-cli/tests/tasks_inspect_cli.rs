@@ -1,4 +1,5 @@
 use capnp::Error;
+use mantissa_client::tasks::{RuntimeSandboxNetworkMode, RuntimeSandboxPolicy};
 use mantissa_protocol::{server::cluster_session, task, workload};
 use std::{path::Path, process::Output, rc::Rc, time::Duration};
 use tokio::{process::Command, task::LocalSet, time::timeout};
@@ -11,7 +12,7 @@ const VOLUME_ID: Uuid = Uuid::from_u128(3);
 struct InspectionServer;
 
 impl task::task::Server for InspectionServer {
-    /// Supplies inspection directly; list and runtime operations are deliberately unavailable.
+    /// Supplies saved task metadata without requiring any runtime operations.
     async fn inspect(
         self: Rc<Self>,
         params: task::task::InspectParams,
@@ -26,6 +27,27 @@ impl task::task::Server for InspectionServer {
             _ => write_task(result.init_spec(), selector == "finished"),
         }
 
+        Ok(())
+    }
+
+    /// Rejects the start unless the CLI forwards each selector and the parsed policy.
+    async fn start(
+        self: Rc<Self>,
+        params: task::task::StartParams,
+        mut results: task::task::StartResults,
+    ) -> Result<(), Error> {
+        let request = params.get()?.get_request()?;
+        if request.get_execution_platform()?.to_str()? != "microvm"
+            || request.get_isolation_mode()?.to_str()? != "sandboxed"
+            || request.get_isolation_profile()?.to_str()? != "firecracker-nono"
+            || !request.get_sandbox_policy()?.get_block_network()
+        {
+            return Err(Error::failed(
+                "CLI submitted unexpected execution options".into(),
+            ));
+        }
+
+        write_task(results.get().init_spec(), true);
         Ok(())
     }
 }
@@ -68,6 +90,23 @@ fn write_task(mut spec: task::task_spec::Builder<'_>, finished: bool) {
         spec.set_last_terminal_observed_launch(3);
         return;
     }
+
+    spec.set_execution_platform("microvm");
+    spec.set_isolation_mode("sandboxed");
+    spec.set_isolation_profile("firecracker-nono");
+    let mut execution = spec.reborrow().init_execution_metadata();
+    let mut resolved = execution.reborrow().init_resolved();
+    resolved.set_preparation_format(1);
+    resolved
+        .reborrow()
+        .init_sandbox_policy()
+        .set_block_network(true);
+    let mut assignment = execution.init_assignment();
+    assignment
+        .reborrow()
+        .init_contract()
+        .set_backend_kind("firecracker");
+    assignment.init_platform().set_architecture("aarch64");
 
     spec.set_state("volume_unavailable");
     spec.set_phase_reason("volume data is waiting for its local replica");
@@ -136,6 +175,56 @@ async fn start_socket(state_dir: &Path) {
     .expect("start task socket");
 }
 
+/// Exercises the actual CLI flags and the policy file without needing a boot bundle.
+#[tokio::test]
+async fn tasks_start_forwards_execution_options_and_policy() {
+    LocalSet::new()
+        .run_until(async {
+            let dir = tempfile::tempdir().expect("create isolated state directory");
+            start_socket(dir.path()).await;
+
+            let policy = RuntimeSandboxPolicy {
+                network: RuntimeSandboxNetworkMode::Blocked,
+                ..Default::default()
+            };
+            let path = dir.path().join("policy.ron");
+            std::fs::write(&path, policy.encode_env_value().expect("encode policy"))
+                .expect("write CLI policy fixture");
+
+            let mut command = Command::new(env!("CARGO_BIN_EXE_mantissa"));
+            command
+                .args([
+                    "tasks",
+                    "start",
+                    "api",
+                    "--image",
+                    "alpine:3.20",
+                    "--execution-platform",
+                    "microvm",
+                    "--isolation-mode",
+                    "sandboxed",
+                    "--isolation-profile",
+                    "firecracker-nono",
+                    "--sandbox-policy",
+                ])
+                .arg(path);
+            let output = timeout(
+                Duration::from_secs(15),
+                command
+                    .env("MANTISSA_STATE_DIR", dir.path())
+                    .env("RUST_LOG", "off")
+                    .kill_on_drop(true)
+                    .output(),
+            )
+            .await
+            .expect("task start should finish")
+            .expect("run CLI");
+
+            assert!(output.status.success(), "{output:?}");
+        })
+        .await;
+}
+
 /// Compact output retains failures and configured settings while expanded output exposes exact counters.
 #[tokio::test]
 async fn tasks_inspect_shows_diagnostics_and_references() {
@@ -151,6 +240,11 @@ async fn tasks_inspect_shows_diagnostics_and_references() {
             assert!(text.starts_with("TASK api\n"));
             assert!(text.contains("volume data is waiting for its local replica"));
             assert!(text.contains("waiting for replica transfer"));
+            assert!(text.contains("firecracker"));
+            assert!(text.contains("aarch64"));
+            assert!(text.contains("Preparation format"));
+            assert!(text.contains("Sandbox network"));
+            assert!(text.contains("blocked"));
             assert!(text.contains(&format!("worker-a ({NODE_ID})")));
             assert!(text.contains("500m"));
             assert!(text.contains("64 MiB"));

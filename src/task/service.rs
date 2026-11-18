@@ -1145,8 +1145,26 @@ fn read_optional_text(reader: capnp::text::Reader<'_>) -> Option<String> {
 fn read_task_start_request(
     reader: task_start_request::Reader<'_>,
 ) -> Result<WorkloadStartRequest, Error> {
-    let execution_metadata =
-        crate::workload::execution::codec::read_metadata(reader.get_execution_metadata()?)?;
+    let platform = reader.get_execution_platform()?.to_str()?;
+    let execution_platform = platform.parse().map_err(|()| {
+        Error::failed(format!(
+            "invalid execution platform '{platform}', expected 'oci' or 'microvm'"
+        ))
+    })?;
+    let mode = reader.get_isolation_mode()?.to_str()?;
+    let isolation_mode = mode.parse().map_err(|()| {
+        Error::failed(format!(
+            "invalid isolation mode '{mode}', expected 'standard' or 'sandboxed'"
+        ))
+    })?;
+    let profile = reader
+        .get_isolation_profile()?
+        .to_str()
+        .map_err(|_| Error::failed("isolation profile must be UTF-8".into()))?
+        .trim();
+    let isolation_profile = (!profile.is_empty()).then(|| profile.to_owned());
+
+    let sandbox_policy = read_task_sandbox_policy(reader, isolation_mode)?;
 
     let name = reader.get_name()?.to_str()?.to_string();
     let image = reader.get_image()?.to_str()?.to_string();
@@ -1233,8 +1251,8 @@ fn read_task_start_request(
     Ok(WorkloadStartRequest {
         name,
         execution: ResolvedExecutionSpec {
-            resolved_execution: execution_metadata.resolved_execution,
-            sandbox_policy: execution_metadata.sandbox_policy,
+            resolved_execution: None,
+            sandbox_policy,
             image,
             command,
             tty: false,
@@ -1253,9 +1271,9 @@ fn read_task_start_request(
             ports: Vec::new(),
             placement: Default::default(),
         },
-        execution_platform: read_execution_platform(reader.get_execution_platform()?.to_str()?),
-        isolation_mode: read_isolation_mode(reader.get_isolation_mode()?.to_str()?),
-        isolation_profile: read_optional_text(reader.get_isolation_profile()?),
+        execution_platform,
+        isolation_mode,
+        isolation_profile,
         gpu_device_ids,
         id,
         slot_ids,
@@ -1264,6 +1282,41 @@ fn read_task_start_request(
         service_placement_preferences: Vec::new(),
         target_node: None,
     })
+}
+
+/// Checks that public task policies match the requested isolation before images are resolved.
+fn read_task_sandbox_policy(
+    reader: task_start_request::Reader<'_>,
+    isolation: IsolationMode,
+) -> Result<Option<crate::runtime::types::RuntimeSandboxPolicy>, Error> {
+    if !reader.has_sandbox_policy() {
+        return if isolation == IsolationMode::Sandboxed {
+            Err(Error::failed(
+                "sandboxed isolation requires a sandbox policy".into(),
+            ))
+        } else {
+            Ok(None)
+        };
+    }
+
+    if isolation != IsolationMode::Sandboxed {
+        return Err(Error::failed(
+            "a sandbox policy requires sandboxed isolation".into(),
+        ));
+    }
+
+    let policy = mantissa_sandbox_policy::wire::read_policy(reader.get_sandbox_policy()?)?;
+    let mut paths = policy
+        .working_directory
+        .iter()
+        .chain(policy.filesystem.iter().map(|rule| &rule.path));
+    if paths.any(|path| path.to_str().is_none()) {
+        return Err(Error::failed(
+            "task sandbox policy paths must be UTF-8".into(),
+        ));
+    }
+
+    Ok(Some(policy))
 }
 
 fn list_filter_from_request(request: &task_list_request::Reader) -> Result<TaskStateFilter, Error> {

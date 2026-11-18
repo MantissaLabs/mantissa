@@ -692,6 +692,22 @@ pub struct TasksStartArgs {
     #[arg(short = 'i', long = "image", value_name = "IMAGE")]
     pub image: String,
 
+    /// Execution platform, defaults to oci
+    #[arg(long, value_parser = ["oci", "microvm"])]
+    pub execution_platform: Option<String>,
+
+    /// Isolation mode, defaults to standard
+    #[arg(long, value_parser = ["standard", "sandboxed"])]
+    pub isolation_mode: Option<String>,
+
+    /// Named isolation profile advertised by the hosting node
+    #[arg(long)]
+    pub isolation_profile: Option<String>,
+
+    /// File containing the RON sandbox policy required for sandboxed isolation
+    #[arg(long, value_name = "FILE")]
+    pub sandbox_policy: Option<std::path::PathBuf>,
+
     /// Secret containing inline registry credentials for image pulls
     #[arg(long = "registry-auth", value_name = "SECRET")]
     pub registry_auth: Option<String>,

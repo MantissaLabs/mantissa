@@ -1,4 +1,4 @@
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use clap::Parser;
 use mantissa::secrets::master_key::envelope::SecretPassphrase;
 use mantissa_client::config::ClientConfig;
@@ -336,12 +336,25 @@ pub async fn run_cli_with_args(args: MantissaCli) -> Result<()> {
                     .await?;
             }
             TasksCommand::Start(args) => {
+                let sandbox_policy = if let Some(path) = &args.sandbox_policy {
+                    let policy = tokio::fs::read_to_string(path)
+                        .await
+                        .with_context(|| format!("read sandbox policy from {}", path.display()))?;
+                    Some(mantissa_client::tasks::RuntimeSandboxPolicy::decode_env_value(&policy)?)
+                } else {
+                    None
+                };
+
                 local
                     .run_until(crate::tasks::start(
                         &cfg,
                         &crate::tasks::TaskStartOptions {
                             name: &args.name,
                             image: &args.image,
+                            execution_platform: args.execution_platform.as_deref(),
+                            isolation_mode: args.isolation_mode.as_deref(),
+                            isolation_profile: args.isolation_profile.as_deref(),
+                            sandbox_policy: sandbox_policy.as_ref(),
                             registry_auth: args.registry_auth.map(|name| SecretReference {
                                 name,
                                 version: None,

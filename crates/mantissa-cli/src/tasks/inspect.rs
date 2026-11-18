@@ -5,6 +5,10 @@ use crate::{
     resources::{format_bytes, format_cpu},
 };
 use anyhow::Result;
+use mantissa_client::tasks::{
+    RuntimeSandboxAccessMode, RuntimeSandboxNetworkMode, RuntimeSandboxPathKind,
+    TaskExecutionMetadata,
+};
 use mantissa_client::{
     config::ClientConfig, host_ports::decode_host_ports, tasks::inspect::state_and_exit_code,
 };
@@ -179,6 +183,8 @@ fn render_runtime(out: &mut InspectOutput, spec: task_spec::Reader<'_>) -> Resul
     if !profile.is_empty() || out.details {
         out.field("Profile", if profile.is_empty() { "none" } else { profile })?;
     }
+    render_execution_metadata(out, spec)?;
+
     if spec.get_tty() || out.details {
         out.field("TTY", spec.get_tty())?;
     }
@@ -266,6 +272,68 @@ fn render_runtime(out: &mut InspectOutput, spec: task_spec::Reader<'_>) -> Resul
         )?;
     } else if out.details {
         out.field("Liveness", "none")?;
+    }
+
+    Ok(())
+}
+
+/// Renders saved digests and effective sandbox permissions alongside the requested selectors.
+fn render_execution_metadata(out: &mut InspectOutput, spec: task_spec::Reader<'_>) -> Result<()> {
+    let Some(execution) = TaskExecutionMetadata::from_spec(spec)? else {
+        return Ok(());
+    };
+
+    for (label, value) in [
+        ("Backend", execution.backend_kind.as_deref()),
+        ("Architecture", execution.architecture.as_deref()),
+        ("Image digest", execution.image_digest.as_deref()),
+        ("Image manifest", execution.image_manifest_digest.as_deref()),
+        ("Boot bundle", execution.boot_bundle_digest.as_deref()),
+        ("Boot manifest", execution.boot_manifest_digest.as_deref()),
+    ] {
+        if let Some(value) = value {
+            out.field(label, value)?;
+        }
+    }
+
+    if let Some(format) = execution.preparation_format {
+        out.field("Preparation format", format)?;
+    }
+
+    if let Some(policy) = execution.sandbox_policy {
+        let network = match policy.network {
+            RuntimeSandboxNetworkMode::AllowAll => "allowed",
+            RuntimeSandboxNetworkMode::Blocked => "blocked",
+        };
+        out.field("Sandbox network", network)?;
+
+        if let Some(path) = policy.working_directory {
+            out.field(
+                "Sandbox working directory",
+                argument(&path.to_string_lossy()),
+            )?;
+        }
+
+        let grants = policy
+            .filesystem
+            .iter()
+            .map(|rule| {
+                let kind = match rule.kind {
+                    RuntimeSandboxPathKind::Directory => "directory",
+                    RuntimeSandboxPathKind::File => "file",
+                };
+                let access = match rule.access {
+                    RuntimeSandboxAccessMode::Read => "read",
+                    RuntimeSandboxAccessMode::Write => "write",
+                    RuntimeSandboxAccessMode::ReadWrite => "read and write",
+                };
+
+                let path = argument(&rule.path.to_string_lossy());
+
+                format!("{kind} {path} ({access})")
+            })
+            .collect::<Vec<_>>();
+        out.list("Sandbox grants", &grants)?;
     }
 
     Ok(())

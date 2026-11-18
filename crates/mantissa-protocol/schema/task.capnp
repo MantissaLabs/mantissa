@@ -358,10 +358,10 @@ struct TaskStartRequest {
   liveness @16 :Workload.LivenessProbe;
   # Optional local liveness probe executed by the hosting runtime.
 
-  executionPlatform @17 :Text;
+  executionPlatform @17 :Text = "oci";
   # Execution platform requested for this task.
 
-  isolationMode @18 :Text;
+  isolationMode @18 :Text = "standard";
   # Isolation contract requested for this task.
 
   isolationProfile @19 :Text;
@@ -371,8 +371,8 @@ struct TaskStartRequest {
   # Name and optional version of the secret used to authenticate image pulls.
   # When unset, use node credentials or anonymous access.
 
-  executionMetadata @21 :Workload.ExecutionMetadata;
-  # Immutable execution choices and assignment metadata retained across retries.
+  sandboxPolicy @21 :Workload.SandboxPolicy;
+  # Filesystem grants and network permissions requested for sandboxed isolation.
 }
 
 struct TaskStopRequest {

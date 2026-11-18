@@ -3169,6 +3169,71 @@
         ],
         "type": "string"
       },
+      "RuntimeSandboxAccessMode": {
+        "description": "Filesystem access granted by a policy before the workload starts.",
+        "enum": [
+          "read",
+          "write",
+          "read_write"
+        ],
+        "type": "string"
+      },
+      "RuntimeSandboxNetworkMode": {
+        "description": "Selects whether the helper must block workload network access.",
+        "enum": [
+          "allow_all",
+          "blocked"
+        ],
+        "type": "string"
+      },
+      "RuntimeSandboxPathKind": {
+        "description": "Distinguishes directory traversal grants from access to one file.",
+        "enum": [
+          "directory",
+          "file"
+        ],
+        "type": "string"
+      },
+      "RuntimeSandboxPathRule": {
+        "description": "Filesystem grant resolved by the helper inside the workload's filesystem.",
+        "properties": {
+          "access": {
+            "$ref": "#/components/schemas/RuntimeSandboxAccessMode"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/RuntimeSandboxPathKind"
+          },
+          "path": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "access"
+        ],
+        "type": "object"
+      },
+      "RuntimeSandboxPolicy": {
+        "description": "Restrictions passed unchanged from the runtime to the enforcement helper.",
+        "properties": {
+          "filesystem": {
+            "items": {
+              "$ref": "#/components/schemas/RuntimeSandboxPathRule"
+            },
+            "type": "array"
+          },
+          "network": {
+            "$ref": "#/components/schemas/RuntimeSandboxNetworkMode"
+          },
+          "working_directory": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "SchedulerGpuDetail": {
         "description": "REST-facing scheduler GPU detail.",
         "properties": {
@@ -4629,6 +4694,16 @@
             },
             "type": "array"
           },
+          "execution_metadata": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/TaskExecutionMetadata"
+              }
+            ]
+          },
           "execution_platform": {
             "type": "string"
           },
@@ -4840,6 +4915,66 @@
           "phase_version",
           "launch_attempt"
         ],
+        "type": "object"
+      },
+      "TaskExecutionMetadata": {
+        "description": "Saved artifacts, node assignment, and workload-local sandbox permissions for task inspection.",
+        "properties": {
+          "architecture": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "backend_kind": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "boot_bundle_digest": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "boot_manifest_digest": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "image_digest": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "image_manifest_digest": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "preparation_format": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "sandbox_policy": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/RuntimeSandboxPolicy"
+              }
+            ]
+          }
+        },
         "type": "object"
       },
       "TaskInteractiveClientMessage": {
@@ -5087,6 +5222,12 @@
             "minimum": 1,
             "type": "integer"
           },
+          "execution_platform": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "gpu_count": {
             "format": "int32",
             "minimum": 0,
@@ -5094,6 +5235,18 @@
           },
           "image": {
             "type": "string"
+          },
+          "isolation_mode": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "isolation_profile": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "memory_bytes": {
             "format": "int64",
@@ -5110,6 +5263,16 @@
               },
               {
                 "$ref": "#/components/schemas/SecretReference"
+              }
+            ]
+          },
+          "sandbox_policy": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/RuntimeSandboxPolicy"
               }
             ]
           },

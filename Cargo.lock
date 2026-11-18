@@ -3456,6 +3456,7 @@ dependencies = [
  "futures",
  "mantissa-net",
  "mantissa-protocol",
+ "mantissa-sandbox-policy",
  "ron",
  "serde",
  "tokio",
@@ -3627,9 +3628,12 @@ dependencies = [
 name = "mantissa-sandbox-policy"
 version = "0.6.0"
 dependencies = [
+ "capnp",
+ "mantissa-protocol",
  "ron",
  "serde",
  "thiserror 2.0.18",
+ "utoipa",
 ]
 
 [[package]]

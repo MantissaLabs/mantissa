@@ -1,6 +1,6 @@
 use std::io;
 
-use mantissa_protocol::runtime_capnp as wire;
+use mantissa_protocol::{read_path, runtime_capnp as wire};
 use uuid::Uuid;
 
 use crate::runtime::records::{
@@ -9,7 +9,7 @@ use crate::runtime::records::{
 use crate::runtime::resources::RuntimeOverhead;
 use crate::runtime::types::RuntimeInstanceRef;
 use crate::store::tx::into_io;
-use crate::workload::execution::codec::{read_path, read_resources, write_resources};
+use crate::workload::execution::codec::{read_resources, write_resources};
 
 /// Encodes local ownership with the same typed resource records used during admission.
 pub(super) fn encode(record: &RuntimeInstanceRecord) -> Vec<u8> {

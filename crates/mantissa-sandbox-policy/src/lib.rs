@@ -6,6 +6,9 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+#[cfg(feature = "wire")]
+pub mod wire;
+
 /// Executable that applies the policy before replacing itself with the workload.
 pub const MANTISSA_SANDBOX_HELPER_BINARY_NAME: &str = "mantissa-sandbox-init";
 
@@ -23,6 +26,7 @@ pub const MANTISSA_SANDBOX_CHECK_ARGUMENT: &str = "--check";
 
 /// Filesystem access granted by a policy before the workload starts.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum RuntimeSandboxAccessMode {
     Read,
@@ -34,6 +38,7 @@ pub enum RuntimeSandboxAccessMode {
 #[derive(
     Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash,
 )]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum RuntimeSandboxPathKind {
     #[default]
@@ -43,7 +48,9 @@ pub enum RuntimeSandboxPathKind {
 
 /// Filesystem grant resolved by the helper inside the workload's filesystem.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct RuntimeSandboxPathRule {
+    #[cfg_attr(feature = "openapi", schema(value_type = String))]
     pub path: PathBuf,
     #[serde(default)]
     pub kind: RuntimeSandboxPathKind,
@@ -74,6 +81,7 @@ impl RuntimeSandboxPathRule {
 #[derive(
     Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash,
 )]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum RuntimeSandboxNetworkMode {
     #[default]
@@ -83,8 +91,10 @@ pub enum RuntimeSandboxNetworkMode {
 
 /// Restrictions passed unchanged from the runtime to the enforcement helper.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct RuntimeSandboxPolicy {
     #[serde(default)]
+    #[cfg_attr(feature = "openapi", schema(value_type = Option<String>))]
     pub working_directory: Option<PathBuf>,
     #[serde(default)]
     pub filesystem: Vec<RuntimeSandboxPathRule>,
