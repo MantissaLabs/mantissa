@@ -1,0 +1,62 @@
+(
+    name: "firecracker-demo",
+    networks: [
+        (
+            name: "firecracker-demo-network",
+            driver: vxlan,
+            realization: on_demand,
+        ),
+    ],
+    tasks: [
+        (
+            name: "web",
+            execution_platform: "microvm",
+            image: "lima-mantissa-1.internal:5000/applications/busybox:1.37.0",
+            registry_auth: Some((name: "firecracker-demo-registry")),
+            command: [
+                "sh",
+                "-ec",
+                r#"
+                    mkdir -p /www
+                    cat /proc/sys/kernel/random/boot_id > /www/index.html
+                    exec httpd -f -p 8000 -h /www
+                "#,
+            ],
+            replicas: 2,
+            resources: (
+                cpu_millis: 200,
+                memory_mb: 64,
+            ),
+            networks: ["firecracker-demo-network"],
+            readiness: Some((
+                kind: http,
+                port: 8000,
+                path: Some("/"),
+            )),
+        ),
+        (
+            name: "client",
+            execution_platform: "oci",
+            image: "lima-mantissa-1.internal:5000/applications/busybox:1.37.0",
+            registry_auth: Some((name: "firecracker-demo-registry")),
+            depends_on: ["web"],
+            command: [
+                "sh",
+                "-c",
+                r#"
+                    url=http://web.firecracker-demo.firecracker-demo-network.svc.mantissa:8000/
+                    while true
+                    do
+                        wget -T 5 -qO- "$url" || echo 'HTTP request failed' >&2
+                        sleep 2
+                    done
+                "#,
+            ],
+            resources: (
+                cpu_millis: 100,
+                memory_mb: 32,
+            ),
+            networks: ["firecracker-demo-network"],
+        ),
+    ],
+)

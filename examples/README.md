@@ -135,6 +135,36 @@ The response should be the backend container hostname. The frontend task logs
 should also show repeated successful curls against
 `backend.ingress-discovery-demo.ingress-demo-network.svc.mantissa:8000`.
 
+## Run a Firecracker service in Lima
+
+Use a development node with Firecracker and Docker enabled and a signed
+development boot bundle configured. For a debug build, set
+`runtimes.microvm.preparation_cpu_millis` to `1000`,
+`preparation_memory_bytes` to `268435456`, and `startup_timeout_secs` to `90`
+in the node configuration to allow time for cold disk preparation.
+
+Log in to local Zot as `application-publisher` and mirror BusyBox for the
+node's architecture.
+
+```sh
+registry=lima-mantissa-1.internal:5000
+docker pull busybox:1.37.0
+docker tag busybox:1.37.0 "$registry/applications/busybox:1.37.0"
+docker push "$registry/applications/busybox:1.37.0"
+```
+
+Create the secret from a Docker auth JSON file containing the
+`application-puller` login for Zot.
+
+```sh
+mantissa secrets create firecracker-demo-registry < application-auth.json
+mantissa services run examples/firecracker_service.ron
+mantissa services logs firecracker-demo --template client --tail 10
+```
+
+Mantissa prepares the guest disks at launch. The Docker client logs the
+boot IDs it receives from the two Firecracker replicas over the VXLAN network.
+
 ## Submit a simple finite job
 
 ```sh
