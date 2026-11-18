@@ -248,7 +248,7 @@ impl WorkloadManager {
             tty: request.tty,
             // Keep stdin open so later `tasks attach` sessions can forward input into shells and
             // other interactive entrypoints after the runtime instance has already been started.
-            open_stdin: request.execution_platform == ExecutionPlatform::Oci,
+            open_stdin: true,
             env_vars,
             secret_files: secrets.files,
             ports: request

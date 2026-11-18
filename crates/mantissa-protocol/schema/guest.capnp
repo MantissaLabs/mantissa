@@ -34,9 +34,13 @@ interface Session {
   usage @6 () -> (sample :Usage);
   # Read counters for the application cgroup without including guest init or allocated RAM.
 
-  execStream @7 (request :StreamExecRequest) -> (process :ExecStream);
+  execStream @7 (request :StreamExecRequest) -> (process :ExecStream, input :ProcessInput);
   # Start one command under the workload policy and grant access to its standard streams.
-  # Releasing the capability or closing its connection cancels the command.
+  # Releasing the process capability or closing its connection cancels the command.
+
+  attach @8 (stdin :Bool) -> (input :ProcessInput, cursor :UInt64, tty :Bool);
+  # Attach to the running workload and return the cursor for following its new output.
+  # A caller requesting stdin owns the workload's only writer until it disconnects.
 }
 
 struct ExecRequest {
@@ -83,17 +87,20 @@ interface ExecStream {
   read @0 () -> (frame :ExecFrame);
   # Wait for a bounded output chunk or for both output streams to close.
 
-  write @1 (bytes :Data) -> ();
-  # Write at most 16 KiB to the command's input.
+  wait @1 () -> (exitCode :Int32);
+  # Return the retained exit status after reaping the child and stopping its descendants.
+}
 
-  closeInput @2 () -> ();
+# Input and terminal controls for one workload or exec attachment.
+interface ProcessInput {
+  write @0 (bytes :Data) -> ();
+  # Write at most 16 KiB to the attached process's input.
+
+  closeInput @1 () -> ();
   # Close the input pipe or deliver EOF through the terminal's canonical mode.
 
-  resize @3 (size :TerminalSize) -> ();
+  resize @2 (size :TerminalSize) -> ();
   # Apply new dimensions to the pseudoterminal.
-
-  wait @4 () -> (exitCode :Int32);
-  # Return the retained exit status after reaping the child and stopping its descendants.
 }
 
 struct ExecFrame {
@@ -355,6 +362,12 @@ struct Configuration {
 
   sandboxPolicy @14 :SandboxPolicy;
   # Present only when additional application sandbox enforcement was requested.
+
+  openStdin @15 :Bool;
+  # Keep the main process's input available across attachments until explicit EOF.
+
+  tty @16 :Bool;
+  # Give the main process a controlling terminal with combined output in stdout logs.
 }
 
 # Workload lifecycle retained independently of the host control connection.

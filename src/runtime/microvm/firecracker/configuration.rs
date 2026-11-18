@@ -207,6 +207,7 @@ impl FirecrackerRuntimeBackend {
             attempt: launch.attempt,
             disk_attempt: launch.attempt,
             awaiting_start: true,
+            tty: request.tty,
             guest_build: boot.configuration.programs.build.clone(),
             image_digest: image.manifest_digest.clone(),
             host_boot_id: self.inner.host_boot_id,
@@ -337,9 +338,9 @@ fn validate_request(request: &RuntimeCreateRequest) -> Result<()> {
                 | "exec"
                 | "interactive_exec"
                 | "logs"
-        )) && !request.tty
-            && !request.open_stdin
-            && request.ports.is_empty()
+                | "attach"
+                | "tty"
+        )) && request.ports.is_empty()
             && request.attachments.is_empty()
             && request.gpu_device_ids.as_ref().is_none_or(Vec::is_empty),
         "Firecracker launch requests an unimplemented feature"
@@ -563,5 +564,7 @@ fn guest_configuration(
         routes: Vec::new(),
         secrets,
         sandbox: request.sandbox_policy.clone(),
+        open_stdin: request.open_stdin,
+        tty: request.tty,
     })
 }

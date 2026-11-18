@@ -30,6 +30,8 @@ pub(crate) fn put_configuration(
     out.set_directory(&value.directory);
     out.set_uid(value.uid);
     out.set_gid(value.gid);
+    out.set_open_stdin(value.open_stdin);
+    out.set_tty(value.tty);
 
     let mut networks = out.reborrow().init_networks(value.networks.len() as u32);
 
@@ -163,6 +165,8 @@ pub(crate) fn configuration(value: wire::configuration::Reader<'_>) -> Result<Co
         directory: value.get_directory()?.to_str()?.into(),
         uid: value.get_uid(),
         gid: value.get_gid(),
+        open_stdin: value.get_open_stdin(),
+        tty: value.get_tty(),
         networks: networks
             .iter()
             .map(|entry| {

@@ -131,6 +131,8 @@ pub struct Configuration {
     pub limits: Limits,
     pub secrets: Vec<SecretFile>,
     pub sandbox: Option<mantissa_sandbox_policy::RuntimeSandboxPolicy>,
+    pub open_stdin: bool,
+    pub tty: bool,
 }
 
 impl std::fmt::Debug for Configuration {
@@ -225,6 +227,16 @@ pub const EXEC_STREAM_CHUNK_BYTES: usize = 16 * 1024;
 pub struct TerminalSize {
     pub width: u16,
     pub height: u16,
+}
+
+impl Default for TerminalSize {
+    /// Gives a guest terminal a usable size before a client supplies dimensions.
+    fn default() -> Self {
+        Self {
+            width: 80,
+            height: 24,
+        }
+    }
 }
 
 impl TerminalSize {

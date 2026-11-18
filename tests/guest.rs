@@ -116,6 +116,8 @@ async fn guest_boots_with_explicit_artifacts() -> Result<()> {
                 },
                 secrets: vec![],
                 sandbox: None,
+                open_stdin: false,
+                tty: false,
             };
 
             let mut rejected = configuration.clone();

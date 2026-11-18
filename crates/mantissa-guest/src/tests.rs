@@ -34,6 +34,8 @@ fn configuration(script: &str) -> Configuration {
         },
         secrets: vec![],
         sandbox: None,
+        open_stdin: false,
+        tty: false,
     }
 }
 
@@ -716,8 +718,8 @@ async fn streamed_exec_preserves_pipes_and_reports_exit_after_eof() -> anyhow::R
 
             tokio::time::timeout(Duration::from_secs(2), async {
                 let input = b"bytes sent on stdin\n";
-                stream.write(input).await?;
-                stream.close_input().await?;
+                stream.input.write(input).await?;
+                stream.input.close_input().await?;
 
                 let mut output = Vec::new();
                 while let Some(chunk) = stream.read().await? {
@@ -778,13 +780,14 @@ async fn streamed_exec_resizes_terminal_and_preserves_output_on_eof() -> anyhow:
                 }
 
                 stream
+                    .input
                     .resize(TerminalSize {
                         width: 123,
                         height: 43,
                     })
                     .await?;
-                stream.write(b"read the size\n").await?;
-                stream.close_input().await?;
+                stream.input.write(b"read the size\n").await?;
+                stream.input.close_input().await?;
 
                 let mut output = Vec::new();
                 while let Some(chunk) = stream.read().await? {
@@ -793,6 +796,148 @@ async fn streamed_exec_resizes_terminal_and_preserves_output_on_eof() -> anyhow:
                 }
 
                 assert_eq!(output, b"43 123\r\n");
+                assert_eq!(stream.wait().await?, 0);
+
+                Ok::<_, anyhow::Error>(())
+            })
+            .await??;
+
+            client.stop(Duration::ZERO).await?;
+            Ok(())
+        })
+        .await
+}
+
+/// Keeps the same main process and stdin across attachments until a caller sends EOF.
+#[tokio::test]
+async fn main_process_attach_preserves_stdin_across_disconnect() -> anyhow::Result<()> {
+    use anyhow::Context;
+
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let supervisor = Supervisor::for_test()?;
+            let identity = Identity::for_build(crate::BUILD, "attach-pipes".into());
+            let control = connect(supervisor.clone(), identity.clone(), &identity).await?;
+            let mut configuration = configuration("printf 'before attach\\n'\nexec cat");
+            configuration.open_stdin = true;
+
+            control.configure(&configuration).await?;
+            let running = control.start().await?;
+            let first = connect(supervisor, identity.clone(), &identity).await?;
+
+            tokio::time::timeout(Duration::from_secs(3), async {
+                let initial = control.logs(0, true).await?;
+                let attachment = first.attach(true).await?;
+                assert_eq!(attachment.cursor, initial.next_cursor);
+                assert!(!attachment.tty);
+                assert!(
+                    control.attach(true).await.is_err(),
+                    "accepted a second stdin writer"
+                );
+
+                let observer = control.attach(false).await?;
+                assert!(
+                    observer
+                        .input
+                        .write(b"observer cannot write\n")
+                        .await
+                        .is_err()
+                );
+
+                attachment.input.write(b"first attachment\n").await?;
+                let mut output = Vec::new();
+                let mut cursor = attachment.cursor;
+                while !output.ends_with(b"first attachment\n") {
+                    let batch = control.logs(cursor, true).await?;
+                    cursor = batch.next_cursor;
+                    output.extend(batch.entries.into_iter().flat_map(|entry| entry.bytes));
+                }
+
+                drop(first);
+                let second = loop {
+                    if let Ok(attachment) = control.attach(true).await {
+                        break attachment;
+                    }
+
+                    tokio::task::yield_now().await;
+                };
+                assert_eq!(control.inspect().await?, running);
+                assert_eq!(second.cursor, cursor);
+
+                second.input.write(b"second attachment\n").await?;
+                second.input.close_input().await?;
+                let mut output = Vec::new();
+                let mut cursor = second.cursor;
+                loop {
+                    let batch = control.logs(cursor, true).await?;
+                    cursor = batch.next_cursor;
+                    output.extend(batch.entries.into_iter().flat_map(|entry| entry.bytes));
+                    if batch.finished {
+                        break;
+                    }
+                }
+
+                assert_eq!(output, b"second attachment\n");
+                assert!(
+                    control.attach(true).await.is_err(),
+                    "reopened stdin after EOF"
+                );
+
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .context("attach did not preserve the workload's stdin and output")??;
+
+            control.stop(Duration::ZERO).await?;
+            Ok(())
+        })
+        .await
+}
+
+/// Bounds retained descriptors when a caller keeps exec input capabilities after their commands exit.
+#[tokio::test]
+async fn exec_input_capabilities_hold_guest_capacity_until_released() -> anyhow::Result<()> {
+    use crate::model::StreamExecRequest;
+    use crate::supervisor::MAX_EXECS;
+
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let supervisor = Supervisor::for_test()?;
+            let identity = Identity::for_build(crate::BUILD, "retained-exec-input".into());
+            let client = connect(supervisor, identity.clone(), &identity).await?;
+            client.configure(&configuration("exec sleep 60")).await?;
+            client.start().await?;
+
+            let options = StreamExecRequest {
+                command: vec!["/bin/true".into()],
+                stdin: true,
+                stdout: false,
+                stderr: false,
+                terminal: None,
+            };
+            let mut inputs = Vec::new();
+            tokio::time::timeout(Duration::from_secs(3), async {
+                for _ in 0..MAX_EXECS {
+                    let stream = client.exec_stream(uuid::Uuid::new_v4(), &options).await?;
+                    assert_eq!(stream.wait().await?, 0);
+
+                    inputs.push(stream.input);
+                }
+
+                let next = client.exec_stream(uuid::Uuid::new_v4(), &options).await;
+                assert!(
+                    next.is_err(),
+                    "retained input should still count against guest capacity"
+                );
+
+                drop(inputs.pop());
+                let stream = loop {
+                    if let Ok(stream) = client.exec_stream(uuid::Uuid::new_v4(), &options).await {
+                        break stream;
+                    }
+
+                    tokio::task::yield_now().await;
+                };
                 assert_eq!(stream.wait().await?, 0);
 
                 Ok::<_, anyhow::Error>(())

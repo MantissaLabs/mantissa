@@ -21,6 +21,11 @@ struct Buffer {
 }
 
 impl Logs {
+    /// Marks where new output starts when a client attaches to a running workload.
+    pub(crate) fn end_cursor(&self) -> u64 {
+        self.0.borrow().next
+    }
+
     /// Retains workload output while evicting old chunks when either buffer limit is reached.
     pub(crate) fn append(&self, output: Output, bytes: &[u8]) {
         let timestamp_nanos = std::time::SystemTime::now()
@@ -56,6 +61,12 @@ impl Logs {
     /// Records one drained pipe so log followers finish only after both pipes close.
     pub(crate) fn close(&self) {
         self.0.borrow_mut().closed += 1;
+        self.1.notify_waiters();
+    }
+
+    /// Signals EOF for a terminal or for a workload stopped before creating its streams.
+    pub(crate) fn finish(&self) {
+        self.0.borrow_mut().closed = 2;
         self.1.notify_waiters();
     }
 

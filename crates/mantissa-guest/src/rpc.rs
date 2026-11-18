@@ -3,12 +3,12 @@ use std::time::Duration;
 
 use anyhow::Result;
 use capnp_rpc::rpc_twoparty_capnp::Side;
-use mantissa_protocol::guest::{exec_stream, guest, session};
+use mantissa_protocol::guest::{exec_stream, guest, process_input, session};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::sync::CancellationToken;
 
 use crate::connection::Connection;
-use crate::interactive::ExecSession;
+use crate::interactive::{ExecSession, ProcessInput};
 use crate::model::StreamExecRequest;
 use crate::{Supervisor, codec, model::Identity};
 
@@ -211,13 +211,33 @@ impl session::Server for Session {
             stderr: params.get_stderr(),
             terminal,
         };
-        let process = self
+        let (process, input) = self
             .supervisor
             .exec_stream(id, options, &self.disconnected)
             .map_err(error)?;
-        results
-            .get()
-            .set_process(capnp_rpc::new_client::<exec_stream::Client, _>(process));
+        let mut out = results.get();
+        out.set_process(capnp_rpc::new_client::<exec_stream::Client, _>(process));
+        out.set_input(capnp_rpc::new_client::<process_input::Client, _>(input));
+
+        Ok(())
+    }
+
+    /// Returns a writer for the main process when requested, plus the live output cursor.
+    async fn attach(
+        self: Rc<Self>,
+        params: session::AttachParams,
+        mut results: session::AttachResults,
+    ) -> capnp::Result<()> {
+        let stdin = params.get()?.get_stdin();
+        let (input, cursor, tty) = self
+            .supervisor
+            .attach(stdin, self.disconnected.clone())
+            .map_err(error)?;
+
+        let mut out = results.get();
+        out.set_input(capnp_rpc::new_client::<process_input::Client, _>(input));
+        out.set_cursor(cursor);
+        out.set_tty(tty);
 
         Ok(())
     }
@@ -241,38 +261,6 @@ impl exec_stream::Server for ExecSession {
         Ok(())
     }
 
-    /// Forwards input to the command while the separate output request can still make progress.
-    async fn write(
-        self: Rc<Self>,
-        params: exec_stream::WriteParams,
-        _results: exec_stream::WriteResults,
-    ) -> capnp::Result<()> {
-        self.as_ref()
-            .write(params.get()?.get_bytes()?)
-            .await
-            .map_err(error)
-    }
-
-    /// Lets commands finish consuming input before their final output is read.
-    async fn close_input(
-        self: Rc<Self>,
-        _params: exec_stream::CloseInputParams,
-        _results: exec_stream::CloseInputResults,
-    ) -> capnp::Result<()> {
-        self.as_ref().close_input().await.map_err(error)
-    }
-
-    /// Updates the terminal owned by the exec capability.
-    async fn resize(
-        self: Rc<Self>,
-        params: exec_stream::ResizeParams,
-        _results: exec_stream::ResizeResults,
-    ) -> capnp::Result<()> {
-        let size = codec::terminal_size(params.get()?.get_size()?).map_err(error)?;
-
-        self.as_ref().resize(size).map_err(error)
-    }
-
     /// Reports the retained command result after its descendants are gone.
     async fn wait(
         self: Rc<Self>,
@@ -283,5 +271,39 @@ impl exec_stream::Server for ExecSession {
         results.get().set_exit_code(code);
 
         Ok(())
+    }
+}
+
+impl process_input::Server for ProcessInput {
+    /// Forwards input to the command while the separate reader can still make progress.
+    async fn write(
+        self: Rc<Self>,
+        params: process_input::WriteParams,
+        _results: process_input::WriteResults,
+    ) -> capnp::Result<()> {
+        self.as_ref()
+            .write(params.get()?.get_bytes()?)
+            .await
+            .map_err(error)
+    }
+
+    /// Lets commands finish consuming input before their final output is read.
+    async fn close_input(
+        self: Rc<Self>,
+        _params: process_input::CloseInputParams,
+        _results: process_input::CloseInputResults,
+    ) -> capnp::Result<()> {
+        self.as_ref().close_input().await.map_err(error)
+    }
+
+    /// Updates the terminal owned by the attached process.
+    async fn resize(
+        self: Rc<Self>,
+        params: process_input::ResizeParams,
+        _results: process_input::ResizeResults,
+    ) -> capnp::Result<()> {
+        let size = codec::terminal_size(params.get()?.get_size()?).map_err(error)?;
+
+        self.as_ref().resize(size).map_err(error)
     }
 }

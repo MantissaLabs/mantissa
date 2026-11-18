@@ -12,14 +12,14 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::runtime::types::{RuntimeError, RuntimeResult};
 
-use super::interactive::{ExecIo, run_exec_stream};
+use super::interactive::InteractiveIo;
 
 const MAX_PENDING_REQUESTS: usize = 64;
 const MAX_PENDING_IO: usize = 32;
 // The guest accepts 16 connections. Dedicated exec sockets leave room for
 // shared control even when all requests target one guest.
 const MAX_PENDING_EXECS: usize = 8;
-const MAX_EXEC_STREAMS: usize = 4;
+const MAX_INTERACTIVE_STREAMS: usize = 4;
 const INSPECT_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Clone)]
@@ -41,7 +41,7 @@ pub(super) enum Operation {
         command: Vec<String>,
         deadline: tokio::time::Instant,
     },
-    ExecStream(ExecIo),
+    Stream(InteractiveIo),
     Logs {
         cursor: u64,
     },
@@ -55,6 +55,7 @@ pub(super) enum Reply {
     SandboxReady(bool),
     Exec(ExecResult),
     ExecStream(Option<i32>),
+    Attached,
     Logs(LogBatch),
     Usage(Usage),
 }
@@ -125,7 +126,7 @@ impl Guests {
             admission: Arc::new(tokio::sync::Semaphore::new(MAX_PENDING_REQUESTS)),
             io_admission: Arc::new(tokio::sync::Semaphore::new(MAX_PENDING_IO)),
             exec_admission: Arc::new(tokio::sync::Semaphore::new(MAX_PENDING_EXECS)),
-            stream_admission: Arc::new(tokio::sync::Semaphore::new(MAX_EXEC_STREAMS)),
+            stream_admission: Arc::new(tokio::sync::Semaphore::new(MAX_INTERACTIVE_STREAMS)),
         })
     }
 
@@ -138,7 +139,7 @@ impl Guests {
         let admission = match operation {
             Operation::Exec { .. } => Some(&self.exec_admission),
             // Open terminal sessions must leave capacity for probes and pre-stop commands.
-            Operation::ExecStream(_) => Some(&self.stream_admission),
+            Operation::Stream(_) => Some(&self.stream_admission),
             Operation::Logs { .. } | Operation::Usage => Some(&self.io_admission),
             _ => None,
         };
@@ -186,10 +187,11 @@ async fn run(mut request: Request, clients: Rc<RefCell<BTreeMap<String, Connecti
             let _ = request.response.send(result);
             return;
         }
-        Operation::ExecStream(io) => {
+        Operation::Stream(io) => {
             let result = tokio::select! {
-                result = run_exec_stream(&request.endpoint, io) => result,
+                biased;
                 _ = request.response.closed() => return,
+                result = io.run(&request.endpoint) => result,
             };
             let _ = request.response.send(result);
             return;
@@ -336,7 +338,7 @@ async fn call(client: &Client, operation: Operation) -> RuntimeResult<Reply> {
                 .map(Reply::Logs)
         }
         Operation::Usage => client.usage().await.map(Reply::Usage),
-        Operation::Disconnect | Operation::Exec { .. } | Operation::ExecStream(_) => {
+        Operation::Disconnect | Operation::Exec { .. } | Operation::Stream(_) => {
             return Err(failure("invalid shared guest RPC operation"));
         }
     }

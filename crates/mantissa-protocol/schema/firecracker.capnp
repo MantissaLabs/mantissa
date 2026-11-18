@@ -72,6 +72,9 @@ struct FirecrackerState {
 
   awaitingStart @22 :Bool;
   # The host has yet to send an application start request for this boot.
+
+  tty @23 :Bool;
+  # Whether the main process uses a controlling terminal, including after daemon recovery.
 }
 
 struct FirecrackerVolume {

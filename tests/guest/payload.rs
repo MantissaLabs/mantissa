@@ -1,6 +1,6 @@
 use std::env;
 use std::fs;
-use std::io::{self, IsTerminal, Read, Write};
+use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, TcpListener, TcpStream};
 use std::os::unix::process::CommandExt;
 use std::process::Command;
@@ -43,6 +43,10 @@ fn main() {
             assert_eq!(marker, b"first boot");
             assert_eq!(greeting, "second boot");
             println!("{greeting}");
+            return;
+        }
+        Some("main-terminal") => {
+            run_main_terminal();
             return;
         }
         Some("check-launch-secrets") => {
@@ -208,6 +212,26 @@ fn main() {
     loop {
         std::thread::park();
     }
+}
+
+/// Makes the original workload acknowledge input and exit when its terminal receives EOF.
+fn run_main_terminal() {
+    assert!(
+        io::stdin().is_terminal(),
+        "workload stdin is not a terminal"
+    );
+    assert!(
+        io::stdout().is_terminal(),
+        "workload stdout is not a terminal"
+    );
+    println!("main process ready");
+
+    for line in io::stdin().lock().lines() {
+        let line = line.expect("read attached workload input");
+        eprintln!("main received: {line}");
+    }
+
+    println!("main received EOF");
 }
 
 /// Commits both data and its directory entry before the test terminates the VM.

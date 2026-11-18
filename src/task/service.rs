@@ -469,19 +469,24 @@ async fn push_log_frame(sink: &task_log_sink::Client, frame: RuntimeLogFrame) ->
 
 /// Session capability that forwards client stdin chunks into one running task attach bridge.
 struct LocalTaskAttachSession {
-    input_tx: AsyncMutex<Option<mpsc::Sender<Vec<u8>>>>,
+    _cancel_on_release: DropGuard,
+    input_tx: AttachInput,
 }
 
+type AttachInput = Rc<AsyncMutex<Option<mpsc::Sender<Vec<u8>>>>>;
+
 impl LocalTaskAttachSession {
-    /// Builds one local attach session around the provided stdin channel.
-    fn new(input_tx: Option<mpsc::Sender<Vec<u8>>>) -> Self {
+    /// Keeps the attach relay active while the client holds its capability.
+    fn new(input_tx: AttachInput, cancel_on_release: DropGuard) -> Self {
         Self {
-            input_tx: AsyncMutex::new(input_tx),
+            _cancel_on_release: cancel_on_release,
+            input_tx,
         }
     }
 }
 
 impl task_attach_session::Server for LocalTaskAttachSession {
+    /// Sends input without retaining the attachment during channel backpressure.
     async fn push_input(
         self: Rc<Self>,
         params: task_attach_session::PushInputParams,
@@ -493,6 +498,8 @@ impl task_attach_session::Server for LocalTaskAttachSession {
             .await
             .clone()
             .ok_or_else(|| Error::failed("stdin is not attached for this task".to_string()))?;
+        drop(self);
+
         sender
             .send(bytes.as_slice().to_vec())
             .await
@@ -500,6 +507,7 @@ impl task_attach_session::Server for LocalTaskAttachSession {
         Ok(())
     }
 
+    /// Signals explicit EOF by dropping the shared sender while the attachment stays active.
     async fn close_input(
         self: Rc<Self>,
         _params: task_attach_session::CloseInputParams,
@@ -868,6 +876,7 @@ impl task::Server for TaskService {
         Ok(())
     }
 
+    /// Relays attach to the task owner and distinguishes stdin EOF from session release.
     async fn attach(
         self: Rc<Self>,
         params: task::AttachParams,
@@ -914,40 +923,45 @@ impl task::Server for TaskService {
                 (None, rx)
             }
         };
-        let session = capnp_rpc::new_client(LocalTaskAttachSession::new(session_tx.clone()));
+        let input = Rc::new(AsyncMutex::new(session_tx));
+        let released = CancellationToken::new();
+        let session = capnp_rpc::new_client(LocalTaskAttachSession::new(
+            input.clone(),
+            released.clone().drop_guard(),
+        ));
         results.get().set_session(session);
 
         let manager = self.manager.clone();
-        let options_for_task = options.clone();
         tokio::task::spawn_local(async move {
-            // Let the attach RPC response carrying the session capability flush first so the
-            // caller is ready to receive the initial prompt/output frames immediately.
+            // Keep the sender alive until cancellation drops the runtime request. Only the
+            // client's closeInput RPC may close stdin while that request is active.
+            let _input = input;
             tokio::task::yield_now().await;
-            let producer = tokio::task::spawn_local(async move {
-                manager
-                    .attach_local_workload(id, &options_for_task, output_tx, input_rx)
-                    .await
-            });
-            while let Some(frame) = output_rx.recv().await {
-                if let Err(err) = push_log_frame(&sink, frame).await {
-                    producer.abort();
-                    warn!(target: "task", task = %id, "task attach bridge failed: {err}");
-                    return;
-                }
-            }
 
-            match producer.await {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) => {
-                    warn!(target: "task", task = %id, "task attach bridge failed: {err}");
-                }
-                Err(err) => {
-                    warn!(target: "task", task = %id, "task attach worker failed: {err}");
-                }
-            }
+            let stream = async {
+                let attach = manager.attach_local_workload(id, &options, output_tx, input_rx);
+                let drain = async {
+                    while let Some(frame) = output_rx.recv().await {
+                        push_log_frame(&sink, frame).await?;
+                    }
 
-            if let Err(err) = sink.end_request().send().promise.await {
-                warn!(target: "task", task = %id, "task attach sink close failed: {err}");
+                    Ok::<_, anyhow::Error>(())
+                };
+                tokio::try_join!(attach, drain)?;
+
+                Ok::<_, anyhow::Error>(())
+            };
+            let result = tokio::select! {
+                biased;
+                _ = released.cancelled() => return,
+                result = stream => result,
+            };
+
+            if let Err(error) = result {
+                warn!(target: "task", task = %id, "task attach bridge failed: {error}");
+            }
+            if let Err(error) = sink.end_request().send().promise.await {
+                warn!(target: "task", task = %id, "task attach sink close failed: {error}");
             }
         });
 

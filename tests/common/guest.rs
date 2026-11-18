@@ -84,6 +84,8 @@ pub(crate) fn configuration(vm: &Vm) -> Configuration {
         },
         secrets: vec![],
         sandbox: None,
+        open_stdin: false,
+        tty: false,
     }
 }
 

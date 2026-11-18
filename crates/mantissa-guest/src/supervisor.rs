@@ -18,12 +18,15 @@ use tokio_util::task::AbortOnDropHandle;
 use uuid::Uuid;
 
 use crate::cgroup::ExecGroup;
-use crate::interactive::{ExecSession, ProcessIo, output_pipe};
+use crate::interactive::{
+    ExecSession, IoOptions, Output as ProcessOutput, ProcessInput, ProcessIo, WorkloadIo,
+    output_pipe,
+};
 use crate::linux;
 use crate::logs::{CHUNK, Logs};
 use crate::model::{Configuration, ExecResult, LogBatch, Output, Phase, Status, StreamExecRequest};
 
-const MAX_EXECS: usize = 16;
+pub(crate) const MAX_EXECS: usize = 16;
 const RECENT_EXECS: usize = 128;
 const EXEC_OUTPUT: usize = 1024 * 1024;
 
@@ -44,6 +47,7 @@ struct Core {
 
 struct State {
     configuration: Option<Configuration>,
+    workload_io: Option<WorkloadIo>,
     status: Status,
     children: HashMap<i32, Child>,
     // PID 1 must also wait for adopted descendants before flushing the workload disk.
@@ -97,6 +101,7 @@ impl Supervisor {
         let core = Rc::new(Core {
             state: RefCell::new(State {
                 configuration: None,
+                workload_io: None,
                 status: Status {
                     phase: Phase::AwaitingConfiguration,
                     pid: 0,
@@ -197,31 +202,28 @@ impl Supervisor {
             .configuration
             .clone()
             .context("missing guest configuration")?;
-        let (process, stdout, stderr) =
-            self.0
-                .spawn_captured(&configuration.command, &configuration, true)?;
-
-        let pid = process.pid as u32;
-        self.0.state.borrow_mut().status = Status {
-            phase: Phase::Running,
-            pid,
-            exit_code: 0,
+        let mut command = linux::command(&configuration.command, &configuration, self.0.guest)?;
+        let stdio = IoOptions {
+            stdin: configuration.open_stdin,
+            stdout: true,
+            stderr: true,
+            terminal: configuration.tty.then(Default::default),
         };
+        let io = ProcessIo::prepare(&mut command, stdio, self.0.guest)?;
+        let process = self
+            .0
+            .spawn(command, &configuration, true, configuration.tty)?;
 
-        for (mut pipe, output) in [(stdout, Output::Stdout), (stderr, Output::Stderr)] {
-            let logs = self.0.logs.clone();
-            tokio::task::spawn_local(async move {
-                let mut bytes = vec![0; CHUNK];
-
-                while let Ok(count) = pipe.read(&mut bytes).await {
-                    if count == 0 {
-                        break;
-                    }
-                    logs.append(output, &bytes[..count]);
-                }
-                logs.close();
-            });
+        {
+            let mut state = self.0.state.borrow_mut();
+            state.workload_io = Some(WorkloadIo::new(io.input, io.terminal));
+            state.status = Status {
+                phase: Phase::Running,
+                pid: process.pid as u32,
+                exit_code: 0,
+            };
         }
+        record_workload_output(io.output, self.0.logs.clone());
 
         Ok(self.inspect())
     }
@@ -275,9 +277,7 @@ impl Supervisor {
             } else if status.phase != Phase::Exited {
                 supervisor.0.state.borrow_mut().status.phase = Phase::Exited;
 
-                // No workload pipes were created, so both log streams finish immediately.
-                supervisor.0.logs.close();
-                supervisor.0.logs.close();
+                supervisor.0.logs.finish();
             }
 
             supervisor.0.wait_for_children().await;
@@ -293,6 +293,31 @@ impl Supervisor {
     /// Reads retained output across host reconnects without repeating earlier chunks.
     pub async fn logs(&self, cursor: u64, follow: bool) -> Result<LogBatch> {
         self.0.logs.read(cursor, follow).await
+    }
+
+    /// Grants access to the running workload and captures its output position on this boot.
+    pub(crate) fn attach(
+        &self,
+        stdin: bool,
+        disconnected: CancellationToken,
+    ) -> Result<(ProcessInput, u64, bool)> {
+        let state = self.0.state.borrow();
+        ensure!(
+            state.status.phase == Phase::Running,
+            "workload is not running"
+        );
+
+        let io = state
+            .workload_io
+            .as_ref()
+            .context("workload has no process streams")?;
+        let configuration = state
+            .configuration
+            .as_ref()
+            .context("missing workload configuration")?;
+        let input = io.attach(stdin, disconnected)?;
+
+        Ok((input, self.0.logs.end_cursor(), configuration.tty))
     }
 
     /// Runs a local exec through the same child ownership and deadline as the guest RPC.
@@ -330,9 +355,7 @@ impl Supervisor {
 
             let (_permit, configuration) = supervisor.0.accept_exec(id)?;
             let (process, stdout, stderr) =
-                supervisor
-                    .0
-                    .spawn_captured(&command, &configuration, false)?;
+                supervisor.0.spawn_captured(&command, &configuration)?;
             let stdout = Capture::start(stdout);
             let stderr = Capture::start(stderr);
 
@@ -362,7 +385,7 @@ impl Supervisor {
         id: Uuid,
         options: StreamExecRequest,
         disconnected: &CancellationToken,
-    ) -> Result<ExecSession> {
+    ) -> Result<(ExecSession, ProcessInput)> {
         linux::validate_command(&options.command)?;
         ensure!(
             !disconnected.is_cancelled(),
@@ -371,7 +394,13 @@ impl Supervisor {
 
         let (permit, configuration) = self.0.accept_exec(id)?;
         let mut command = linux::command(&options.command, &configuration, self.0.guest)?;
-        let io = ProcessIo::prepare(&mut command, &options, self.0.guest)?;
+        let stdio = IoOptions {
+            stdin: options.stdin,
+            stdout: options.stdout,
+            stderr: options.stderr,
+            terminal: options.terminal,
+        };
+        let io = ProcessIo::prepare(&mut command, stdio, self.0.guest)?;
         let process = self
             .0
             .spawn(command, &configuration, false, options.terminal.is_some())?;
@@ -383,6 +412,7 @@ impl Supervisor {
         // Capacity stays reserved until both cleanup and the stream's descriptor ownership end.
         let permit = Rc::new(permit);
         let process_permit = permit.clone();
+        let input = ProcessInput::exec(io.input, io.terminal, cancelled.clone(), permit.clone());
 
         tokio::task::spawn_local(async move {
             let _permit = process_permit;
@@ -396,7 +426,9 @@ impl Supervisor {
             let _ = exit.send(Some(result));
         });
 
-        Ok(ExecSession::new(io, exited, session_cancel, permit))
+        let session = ExecSession::new(io.output, exited, session_cancel, permit);
+
+        Ok((session, input))
     }
 
     /// Reports real application counters even when exec children share its memory budget.
@@ -442,12 +474,11 @@ impl Core {
         Ok((permit, configuration))
     }
 
-    /// Gives the workload and captured exec their usual separate output pipes.
+    /// Gives captured exec separate output pipes while returning EOF on stdin.
     fn spawn_captured(
         &self,
         command: &[String],
         configuration: &Configuration,
-        workload: bool,
     ) -> Result<(Process, Receiver, Receiver)> {
         let mut child = linux::command(command, configuration, self.guest)?;
         let (stdout_writer, stdout) = output_pipe()?;
@@ -457,7 +488,7 @@ impl Core {
             .stdout(stdout_writer)
             .stderr(stderr_writer);
 
-        let process = self.spawn(child, configuration, workload, false)?;
+        let process = self.spawn(child, configuration, false, false)?;
 
         Ok((process, stdout, stderr))
     }
@@ -579,11 +610,14 @@ impl Core {
             let child = self.state.borrow_mut().children.remove(&pid);
             if let Some(child) = child {
                 if child.workload {
-                    self.state.borrow_mut().status = Status {
+                    let mut state = self.state.borrow_mut();
+                    state.workload_io = None;
+                    state.status = Status {
                         phase: Phase::Exited,
                         pid: pid as u32,
                         exit_code,
                     };
+                    drop(state);
                     self.signal_workload(libc::SIGKILL);
                 }
                 let _ = child.exited.send(Some(exit_code));
@@ -641,6 +675,43 @@ impl Drop for Core {
             unsafe {
                 libc::waitpid(*pid, std::ptr::null_mut(), 0);
             }
+        }
+    }
+}
+
+/// Drains the main process even when all attachments and log readers are stalled.
+fn record_workload_output(output: ProcessOutput, logs: Logs) {
+    match output {
+        ProcessOutput::Pipes { stdout, stderr } => {
+            for (pipe, stream) in [(stdout, Output::Stdout), (stderr, Output::Stderr)] {
+                let Some(mut pipe) = pipe else {
+                    logs.close();
+                    continue;
+                };
+                let logs = logs.clone();
+                tokio::task::spawn_local(async move {
+                    let mut bytes = vec![0; CHUNK];
+                    while let Ok(count) = pipe.read(&mut bytes).await {
+                        if count == 0 {
+                            break;
+                        }
+
+                        logs.append(stream, &bytes[..count]);
+                    }
+
+                    logs.close();
+                });
+            }
+        }
+        ProcessOutput::Terminal(terminal) => {
+            tokio::task::spawn_local(async move {
+                // Terminal output is already combined by the kernel and retained as stdout.
+                while let Ok(Some(bytes)) = terminal.read().await {
+                    logs.append(Output::Stdout, &bytes);
+                }
+
+                logs.finish();
+            });
         }
     }
 }

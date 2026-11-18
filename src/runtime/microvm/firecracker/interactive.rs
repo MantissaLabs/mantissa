@@ -1,4 +1,4 @@
-use mantissa_guest::client::{Client, ExecStream};
+use mantissa_guest::client::{Client, ExecStream, InputStream};
 use mantissa_guest::model::{EXEC_STREAM_CHUNK_BYTES, ExecOutput, StreamExecRequest, TerminalSize};
 use tokio::sync::mpsc;
 
@@ -10,6 +10,21 @@ pub(super) struct ExecIo {
     pub options: RuntimeExecOptions,
     pub output: mpsc::Sender<RuntimeLogFrame>,
     pub input: mpsc::Receiver<Vec<u8>>,
+}
+
+pub(super) enum InteractiveIo {
+    Exec(ExecIo),
+    Attach(super::attach::AttachIo),
+}
+
+impl InteractiveIo {
+    /// Uses one dedicated connection per stream so disconnect cannot interrupt guest control.
+    pub(super) async fn run(self, endpoint: &Endpoint) -> RuntimeResult<Reply> {
+        match self {
+            Self::Exec(io) => run_exec_stream(endpoint, io).await,
+            Self::Attach(io) => super::attach::run_attach(endpoint, io).await,
+        }
+    }
 }
 
 impl FirecrackerRuntimeBackend {
@@ -30,7 +45,7 @@ impl FirecrackerRuntimeBackend {
         let reply = self
             .inner
             .guests
-            .request(endpoint, Operation::ExecStream(io))
+            .request(endpoint, Operation::Stream(InteractiveIo::Exec(io)))
             .await?;
         let Reply::ExecStream(exit_code) = reply else {
             return Err(failure("unexpected streamed guest exec reply"));
@@ -43,18 +58,25 @@ impl FirecrackerRuntimeBackend {
 }
 
 /// Keeps the connection dedicated so aborting the bridge cancels exactly one exec.
-pub(super) async fn run_exec_stream(endpoint: &Endpoint, io: ExecIo) -> RuntimeResult<Reply> {
+async fn run_exec_stream(endpoint: &Endpoint, io: ExecIo) -> RuntimeResult<Reply> {
     let ExecIo {
         options,
         output,
         input,
     } = io;
-    let terminal = options.tty.then(|| TerminalSize {
-        width: options.tty_width.filter(|width| *width > 0).unwrap_or(80),
-        height: options
-            .tty_height
-            .filter(|height| *height > 0)
-            .unwrap_or(24),
+    let terminal = options.tty.then(|| {
+        let default = TerminalSize::default();
+
+        TerminalSize {
+            width: options
+                .tty_width
+                .filter(|width| *width > 0)
+                .unwrap_or(default.width),
+            height: options
+                .tty_height
+                .filter(|height| *height > 0)
+                .unwrap_or(default.height),
+        }
     });
     let request = StreamExecRequest {
         command: options.command,
@@ -94,8 +116,8 @@ async fn bridge(
     tokio::pin!(drain);
     tokio::select! {
         result = &mut drain => result,
-        result = forward_input(&stream, input) => {
-            result?;
+        result = forward_input(&stream.input, input) => {
+            result.map_err(uncertain_exec)?;
             drain.await
         }
     }
@@ -130,23 +152,17 @@ async fn drain_output(
 }
 
 /// Applies backpressure until the guest accepts each chunk, then delivers stdin EOF.
-async fn forward_input(
-    stream: &ExecStream,
+pub(super) async fn forward_input(
+    stream: &InputStream,
     mut input: mpsc::Receiver<Vec<u8>>,
-) -> RuntimeResult<()> {
+) -> Result<()> {
     while let Some(bytes) = input.recv().await {
         for chunk in bytes.chunks(EXEC_STREAM_CHUNK_BYTES) {
-            tokio::time::timeout(INPUT_TIMEOUT, stream.write(chunk))
-                .await
-                .map_err(uncertain_exec)?
-                .map_err(uncertain_exec)?;
+            tokio::time::timeout(INPUT_TIMEOUT, stream.write(chunk)).await??;
         }
     }
 
-    tokio::time::timeout(INPUT_TIMEOUT, stream.close_input())
-        .await
-        .map_err(uncertain_exec)?
-        .map_err(uncertain_exec)
+    tokio::time::timeout(INPUT_TIMEOUT, stream.close_input()).await?
 }
 
 /// Retains transport failures as indeterminate outcomes instead of replaying the command.

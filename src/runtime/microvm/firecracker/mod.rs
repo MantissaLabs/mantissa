@@ -23,6 +23,7 @@ use crate::store::local::runtime::RuntimeInstanceStore;
 use crate::workload::model::{ExecutionPlatform, IsolationMode};
 
 mod api;
+mod attach;
 mod configuration;
 mod guest;
 mod host;
@@ -391,7 +392,9 @@ impl FirecrackerRuntimeBackend {
                 error: (!state.error.is_empty()).then(|| state.error.clone()),
             },
             created: state.created,
-            config: RuntimeConfigInfo { tty: Some(false) },
+            config: RuntimeConfigInfo {
+                tty: Some(state.tty),
+            },
             block_volume_ids: state
                 .volumes
                 .iter()
@@ -524,6 +527,17 @@ impl RuntimeBackend for FirecrackerRuntimeBackend {
             .await
     }
 
+    /// Attaches to this boot's existing workload process and its supervisor-owned streams.
+    async fn attach_instance(
+        &self,
+        runtime_id: &str,
+        options: &RuntimeAttachOptions,
+        output: tokio::sync::mpsc::Sender<RuntimeLogFrame>,
+        input: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    ) -> RuntimeResult<()> {
+        self.attach_guest(runtime_id, options, output, input).await
+    }
+
     /// Reads application stdout and stderr without using the Firecracker kernel console.
     async fn stream_instance_logs(
         &self,
@@ -545,6 +559,7 @@ impl RuntimeBackend for FirecrackerRuntimeBackend {
             exec: true,
             interactive_exec: true,
             logs: true,
+            attach: true,
             ..Default::default()
         }
     }
@@ -687,7 +702,8 @@ impl RuntimeBackend for FirecrackerRuntimeBackend {
 
         RuntimeSupportProfile::from_firecracker_contracts(
             self.inner.config.overhead,
-            std::iter::once(SECRET_FILES)
+            [SECRET_FILES, "tty"]
+                .into_iter()
                 .chain(
                     std::iter::once(NETWORK_ATTACHMENTS)
                         .filter(|_| crate::network::attachment::tap_available()),

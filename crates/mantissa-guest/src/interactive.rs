@@ -2,6 +2,7 @@ use std::io;
 use std::os::fd::OwnedFd;
 use std::process::{Command, Stdio};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
 use rustix::fs::{Mode, OFlags, open};
@@ -10,18 +11,23 @@ use rustix::termios::{LocalModes, SpecialCodeIndex, Winsize, tcgetattr, tcsetwin
 use tokio::io::unix::AsyncFd;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, Interest};
 use tokio::net::unix::pipe::{Receiver, Sender, pipe};
-use tokio::sync::{Mutex, OwnedSemaphorePermit, watch};
-use tokio_util::sync::DropGuard;
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, watch};
+use tokio_util::sync::{CancellationToken, DropGuard};
 
-use crate::model::{
-    EXEC_STREAM_CHUNK_BYTES, ExecChunk, ExecOutput, StreamExecRequest, TerminalSize,
-};
+use crate::model::{EXEC_STREAM_CHUNK_BYTES, ExecChunk, ExecOutput, TerminalSize};
 
 /// Keeps only supervisor-owned pipe ends or a pseudoterminal master after spawn.
 pub(crate) struct ProcessIo {
     pub(crate) input: Option<Input>,
     pub(crate) output: Output,
     pub(crate) terminal: Option<Rc<Terminal>>,
+}
+
+pub(crate) struct IoOptions {
+    pub(crate) stdin: bool,
+    pub(crate) stdout: bool,
+    pub(crate) stderr: bool,
+    pub(crate) terminal: Option<TerminalSize>,
 }
 
 pub(crate) enum Input {
@@ -45,9 +51,24 @@ pub(crate) struct ExecSession {
     exited: Mutex<ExecExit>,
     _cancel: DropGuard,
     _permit: Rc<OwnedSemaphorePermit>,
-    input: Mutex<Option<Input>>,
     output: Mutex<Output>,
+}
+
+type SharedInput = Rc<Mutex<Option<Input>>>;
+
+/// Owns the workload's input independently of clients that attach to it.
+pub(crate) struct WorkloadIo {
+    input: SharedInput,
     terminal: Option<Rc<Terminal>>,
+    writer: Arc<Semaphore>,
+}
+
+/// Controls one process's stdin or terminal until its guest connection closes.
+pub(crate) struct ProcessInput {
+    input: Option<SharedInput>,
+    terminal: Option<Rc<Terminal>>,
+    disconnected: CancellationToken,
+    _permit: Option<Rc<OwnedSemaphorePermit>>,
 }
 
 type ExecExit = watch::Receiver<Option<Result<i32, String>>>;
@@ -55,15 +76,13 @@ type ExecExit = watch::Receiver<Option<Result<i32, String>>>;
 impl ExecSession {
     /// Keeps input and output independent so a blocked read cannot prevent stdin or resize.
     pub(crate) fn new(
-        io: ProcessIo,
+        output: Output,
         exited: ExecExit,
         cancel: DropGuard,
         permit: Rc<OwnedSemaphorePermit>,
     ) -> Self {
         Self {
-            input: Mutex::new(io.input),
-            output: Mutex::new(io.output),
-            terminal: io.terminal,
+            output: Mutex::new(output),
             exited: Mutex::new(exited),
             _cancel: cancel,
             _permit: permit,
@@ -77,45 +96,6 @@ impl ExecSession {
             .context("exec already has a pending read")?
             .read()
             .await
-    }
-
-    /// Allows one bounded pending write so repeated calls cannot queue stdin in the guest.
-    pub(crate) async fn write(&self, bytes: &[u8]) -> Result<()> {
-        ensure!(
-            bytes.len() <= EXEC_STREAM_CHUNK_BYTES,
-            "exec input exceeds the chunk limit"
-        );
-        let mut input = self
-            .input
-            .try_lock()
-            .context("exec already has a pending write")?;
-
-        input
-            .as_mut()
-            .context("exec stdin is closed")?
-            .write(bytes)
-            .await
-    }
-
-    /// Removes the writable input once while leaving output available for draining.
-    pub(crate) async fn close_input(&self) -> Result<()> {
-        let mut input = self
-            .input
-            .try_lock()
-            .context("exec already has a pending write")?;
-        if let Some(input) = input.take() {
-            input.close().await?;
-        }
-
-        Ok(())
-    }
-
-    /// Applies window dimensions to this command's terminal only.
-    pub(crate) fn resize(&self, size: TerminalSize) -> Result<()> {
-        self.terminal
-            .as_ref()
-            .context("exec has no terminal")?
-            .resize(size)
     }
 
     /// Returns the result after the reaper and cgroup cleanup finish, even on a later call.
@@ -137,13 +117,124 @@ impl ExecSession {
     }
 }
 
+impl WorkloadIo {
+    /// Retains the main process's stdin for later attachments to the same boot.
+    pub(crate) fn new(input: Option<Input>, terminal: Option<Rc<Terminal>>) -> Self {
+        Self {
+            input: Rc::new(Mutex::new(input)),
+            terminal,
+            writer: Arc::new(Semaphore::new(1)),
+        }
+    }
+
+    /// Grants an exclusive writer while read-only connections leave stdin available.
+    pub(crate) fn attach(
+        &self,
+        stdin: bool,
+        disconnected: CancellationToken,
+    ) -> Result<ProcessInput> {
+        ensure!(!disconnected.is_cancelled(), "attachment disconnected");
+
+        let writer = if stdin {
+            let writer = self
+                .writer
+                .clone()
+                .try_acquire_owned()
+                .context("another attachment owns workload stdin")?;
+            let input = self.input.try_lock().context("workload stdin is busy")?;
+            ensure!(input.is_some(), "workload stdin is closed");
+
+            Some(writer)
+        } else {
+            None
+        };
+
+        Ok(ProcessInput {
+            input: stdin.then(|| self.input.clone()),
+            terminal: self.terminal.clone().filter(|_| stdin),
+            disconnected,
+            _permit: writer.map(Rc::new),
+        })
+    }
+}
+
+impl ProcessInput {
+    /// Keeps exec capacity reserved while the input capability owns its descriptors.
+    pub(crate) fn exec(
+        input: Option<Input>,
+        terminal: Option<Rc<Terminal>>,
+        disconnected: CancellationToken,
+        permit: Rc<OwnedSemaphorePermit>,
+    ) -> Self {
+        Self {
+            input: input.map(|input| Rc::new(Mutex::new(Some(input)))),
+            terminal,
+            disconnected,
+            _permit: Some(permit),
+        }
+    }
+
+    /// Bounds each write and releases a blocked write when the connection disappears.
+    pub(crate) async fn write(&self, bytes: &[u8]) -> Result<()> {
+        ensure!(
+            bytes.len() <= EXEC_STREAM_CHUNK_BYTES,
+            "process input exceeds the chunk limit"
+        );
+
+        let mut input = self
+            .input
+            .as_ref()
+            .context("stdin was not attached")?
+            .try_lock()
+            .context("stdin already has a pending write")?;
+        let input = input.as_mut().context("stdin is closed")?;
+
+        tokio::select! {
+            biased;
+            _ = self.disconnected.cancelled() => anyhow::bail!("process input disconnected"),
+            result = input.write(bytes) => result,
+        }
+    }
+
+    /// Delivers explicit EOF while retaining the terminal for output and resize.
+    pub(crate) async fn close_input(&self) -> Result<()> {
+        ensure!(
+            !self.disconnected.is_cancelled(),
+            "process input disconnected"
+        );
+
+        let mut input = self
+            .input
+            .as_ref()
+            .context("stdin was not attached")?
+            .try_lock()
+            .context("stdin already has a pending write")?;
+        if let Some(Input::Terminal(terminal)) = input.as_ref() {
+            // Keep the input available if the connection closes before EOF can be sent.
+            tokio::select! {
+                biased;
+                _ = self.disconnected.cancelled() => anyhow::bail!("process input disconnected"),
+                result = terminal.send_eof() => result?,
+            }
+        }
+
+        *input = None;
+
+        Ok(())
+    }
+
+    /// Applies new dimensions to the terminal that belongs to this process.
+    pub(crate) fn resize(&self, size: TerminalSize) -> Result<()> {
+        self.terminal
+            .as_ref()
+            .context("process has no terminal")?
+            .resize(size)
+    }
+}
+
 impl ProcessIo {
     /// Prepares descriptors before spawn so only the supervisor reaper waits for children.
-    pub(crate) fn prepare(
-        command: &mut Command,
-        options: &StreamExecRequest,
-        guest: bool,
-    ) -> Result<Self> {
+    pub(crate) fn prepare(command: &mut Command, options: IoOptions, guest: bool) -> Result<Self> {
         if let Some(size) = options.terminal {
             let terminal = Rc::new(Terminal::prepare(command, size, options.stdin, guest)?);
 
@@ -201,23 +292,6 @@ impl Input {
 
         Ok(())
     }
-
-    /// Delivers EOF while keeping a terminal's output and resize operations available.
-    pub(crate) async fn close(self) -> Result<()> {
-        if let Self::Terminal(terminal) = self {
-            let settings = tcgetattr(terminal.0.get_ref())?;
-            let eof = settings.special_codes[SpecialCodeIndex::VEOF];
-            ensure!(
-                settings.local_modes.contains(LocalModes::ICANON) && eof != 0,
-                "terminal stdin EOF requires canonical mode with an EOF character"
-            );
-
-            // The first EOF can finish an unterminated line. The next read then sees EOF.
-            terminal.write(&[eof, eof]).await?;
-        }
-
-        Ok(())
-    }
 }
 
 impl Output {
@@ -265,13 +339,13 @@ impl Terminal {
             OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC | OFlags::NONBLOCK,
             Mode::empty(),
         )
-        .context("open exec pseudoterminal master")?;
+        .context("open guest pseudoterminal master")?;
         unlockpt(&master)?;
         let slave = ioctl_tiocgptpeer(
             &master,
             OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC,
         )
-        .context("open exec pseudoterminal slave")?;
+        .context("open guest pseudoterminal slave")?;
 
         // SAFETY: The owned master keeps the same open descriptor until AsyncFd drops it.
         let terminal = Self(unsafe { AsyncFd::register(master) }.map_err(io::Error::from)?);
@@ -303,7 +377,7 @@ impl Terminal {
     }
 
     /// Treats the Linux master hangup as EOF after the last slave descriptor closes.
-    async fn read(&self) -> Result<Option<Vec<u8>>> {
+    pub(crate) async fn read(&self) -> Result<Option<Vec<u8>>> {
         let mut bytes = vec![0; EXEC_STREAM_CHUNK_BYTES];
         let result = self
             .0
@@ -323,6 +397,19 @@ impl Terminal {
         }
     }
 
+    /// Uses the terminal's configured EOF character without hanging up the process.
+    async fn send_eof(&self) -> Result<()> {
+        let settings = tcgetattr(self.0.get_ref())?;
+        let eof = settings.special_codes[SpecialCodeIndex::VEOF];
+        ensure!(
+            settings.local_modes.contains(LocalModes::ICANON) && eof != 0,
+            "terminal stdin EOF requires canonical mode with an EOF character"
+        );
+
+        // The first EOF can finish an unterminated line. The next read then sees EOF.
+        self.write(&[eof, eof]).await
+    }
+
     /// Writes to the terminal without blocking the supervisor's RPC executor.
     async fn write(&self, mut bytes: &[u8]) -> Result<()> {
         while !bytes.is_empty() {
@@ -332,7 +419,7 @@ impl Terminal {
                     rustix::io::write(fd, bytes).map_err(io::Error::from)
                 })
                 .await?;
-            ensure!(count != 0, "exec terminal stopped accepting input");
+            ensure!(count != 0, "terminal stopped accepting input");
             bytes = &bytes[count..];
         }
 

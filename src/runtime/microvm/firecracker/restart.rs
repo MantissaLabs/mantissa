@@ -60,6 +60,7 @@ impl FirecrackerRuntimeBackend {
 
         let mut state = instance.state.clone();
         state.attempt = launch.attempt;
+        state.tty = boot.configuration.tty;
         let tools = self.tools()?;
         ensure!(
             tools.bytes.saturating_add(64 * 1024) <= instance.record.reserved_storage_bytes,

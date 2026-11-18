@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use anyhow::{Result, ensure};
 use capnp_rpc::rpc_twoparty_capnp::Side;
-use mantissa_protocol::guest::{exec_frame, exec_stream, guest, session};
+use mantissa_protocol::guest::{exec_frame, exec_stream, guest, process_input, session};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::task::AbortOnDropHandle;
 
@@ -23,7 +23,20 @@ pub struct Client {
 }
 
 /// Streams one exec through its verified guest connection on the host's LocalSet.
-pub struct ExecStream(exec_stream::Client);
+pub struct ExecStream {
+    output: exec_stream::Client,
+    pub input: InputStream,
+}
+
+/// Input controls shared by exec sessions and attachments to the main process.
+pub struct InputStream(process_input::Client);
+
+/// Pins new output to the cursor observed when this workload attachment was granted.
+pub struct Attachment {
+    pub input: InputStream,
+    pub cursor: u64,
+    pub tty: bool,
+}
 
 impl Client {
     /// Lets connection owners discard terminated RPC clients without treating an
@@ -191,7 +204,26 @@ impl Client {
 
         let response = request.send().promise.await?;
 
-        Ok(ExecStream(response.get()?.get_process()?))
+        let response = response.get()?;
+
+        Ok(ExecStream {
+            output: response.get_process()?,
+            input: InputStream(response.get_input()?),
+        })
+    }
+
+    /// Attaches to the already running workload and optionally acquires its stdin writer.
+    pub async fn attach(&self, stdin: bool) -> Result<Attachment> {
+        let mut request = self.session.attach_request();
+        request.get().set_stdin(stdin);
+        let response = request.send().promise.await?;
+        let response = response.get()?;
+
+        Ok(Attachment {
+            input: InputStream(response.get_input()?),
+            cursor: response.get_cursor(),
+            tty: response.get_tty(),
+        })
     }
 
     /// Reads application counters from the verified guest using a bounded request.
@@ -214,18 +246,27 @@ impl Client {
 impl ExecStream {
     /// Pulls a single chunk so the caller controls how much output is in transit.
     pub async fn read(&self) -> Result<Option<ExecChunk>> {
-        let response = self.0.read_request().send().promise.await?;
+        let response = self.output.read_request().send().promise.await?;
         match response.get()?.get_frame()?.which()? {
             exec_frame::End(()) => Ok(None),
             exec_frame::Chunk(chunk) => Ok(Some(codec::exec_chunk(chunk?)?)),
         }
     }
 
+    /// Returns the confirmed exit code after the guest reaps the command and its descendants.
+    pub async fn wait(&self) -> Result<i32> {
+        let response = self.output.wait_request().send().promise.await?;
+
+        Ok(response.get()?.get_exit_code())
+    }
+}
+
+impl InputStream {
     /// Waits for the guest to accept a bounded chunk before sending more input.
     pub async fn write(&self, bytes: &[u8]) -> Result<()> {
         ensure!(
             bytes.len() <= EXEC_STREAM_CHUNK_BYTES,
-            "exec input exceeds the chunk limit"
+            "process input exceeds the chunk limit"
         );
         let mut request = self.0.write_request();
         request.get().set_bytes(bytes);
@@ -249,13 +290,6 @@ impl ExecStream {
         request.send().promise.await?;
 
         Ok(())
-    }
-
-    /// Returns the confirmed exit code after the guest reaps the command and its descendants.
-    pub async fn wait(&self) -> Result<i32> {
-        let response = self.0.wait_request().send().promise.await?;
-
-        Ok(response.get()?.get_exit_code())
     }
 }
 

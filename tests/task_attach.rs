@@ -29,6 +29,17 @@ struct StaticAttachRuntimeBackend {
     frames: Arc<AsyncMutex<HashMap<String, Vec<RuntimeLogFrame>>>>,
     calls: Arc<AsyncMutex<Vec<AttachCall>>>,
     inputs: Arc<AsyncMutex<HashMap<String, Vec<Vec<u8>>>>>,
+    started: Arc<Notify>,
+    finished: Arc<Notify>,
+}
+
+struct AttachmentFinished<'a>(&'a Notify);
+
+impl Drop for AttachmentFinished<'_> {
+    /// Lets the relay test observe when an attachment releases the runtime future.
+    fn drop(&mut self) {
+        self.0.notify_one();
+    }
 }
 
 #[async_trait]
@@ -149,10 +160,12 @@ impl RuntimeBackend for StaticAttachRuntimeBackend {
         output_tx: tokio::sync::mpsc::Sender<RuntimeLogFrame>,
         mut input_rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
     ) -> Result<(), RuntimeError> {
+        let _finished = AttachmentFinished(&self.finished);
         self.calls
             .lock()
             .await
             .push((container_id.to_string(), options.clone()));
+        self.started.notify_one();
 
         let frames = self
             .frames
@@ -440,5 +453,39 @@ local_test!(task_attach_relay_over_tcp_sessions, {
             ("console".to_string(), b"welcome\n".to_vec()),
             ("stderr".to_string(), b"attached\n".to_vec()),
         ]
+    );
+
+    owner_manager.started.notified().await;
+    owner_manager.finished.notified().await;
+
+    let mut request = requester.node.clients.cluster.task.attach_request();
+    {
+        let mut builder = request.get().init_request();
+        builder.set_selector(&selector);
+        let mut options = builder.reborrow().init_options();
+        options.set_stream(true);
+        options.set_stdin(true);
+        builder.set_sink(capnp_new_client(CollectingTaskAttachSink::default()));
+    }
+    let response = request.send().promise.await.expect("attach before detach");
+    let detached = response.get().unwrap().get_session().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), owner_manager.started.notified())
+        .await
+        .expect("second attachment should reach the runtime");
+
+    drop(detached);
+    drop(response);
+    tokio::time::timeout(Duration::from_secs(5), owner_manager.finished.notified())
+        .await
+        .expect("detaching should release the runtime attachment");
+
+    assert_eq!(
+        owner_manager
+            .inputs
+            .lock()
+            .await
+            .get(&format!("mantissa-{task_id}")),
+        Some(&vec![b"echo cluster attach\n".to_vec()]),
+        "detaching forwarded EOF to the runtime"
     );
 });

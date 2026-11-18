@@ -35,6 +35,7 @@ pub(super) struct State {
     pub attempt: u64,
     pub disk_attempt: u64,
     pub awaiting_start: bool,
+    pub tty: bool,
     pub guest_build: String,
     pub image_digest: String,
     pub host_boot_id: Uuid,
@@ -64,6 +65,7 @@ impl State {
         target.set_attempt(self.disk_attempt);
         target.set_retry_count(self.attempt.saturating_sub(self.disk_attempt));
         target.set_awaiting_start(self.awaiting_start);
+        target.set_tty(self.tty);
         target.set_guest_build(&self.guest_build);
         target.set_image_digest(&self.image_digest);
         target.set_host_boot_id(self.host_boot_id.as_bytes());
@@ -211,6 +213,7 @@ impl State {
             attempt,
             disk_attempt,
             awaiting_start: source.get_awaiting_start(),
+            tty: source.get_tty(),
             guest_build: source.get_guest_build()?.to_str()?.to_owned(),
             image_digest: source.get_image_digest()?.to_str()?.to_owned(),
             host_boot_id: Uuid::from_slice(source.get_host_boot_id()?)?,
@@ -264,6 +267,7 @@ mod tests {
             error: String::new(),
             attempt: 2,
             disk_attempt: 1,
+            tty: true,
             awaiting_start: false,
             guest_build: "verified-supervisor-build".into(),
             image_digest: "accepted-application-digest".into(),
