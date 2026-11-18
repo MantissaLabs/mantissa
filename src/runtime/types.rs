@@ -29,6 +29,9 @@ pub enum RuntimeError {
     #[error("Runtime operation timeout")]
     Timeout,
 
+    #[error("Workload startup deadline exceeded while {0}")]
+    StartupTimeout(&'static str),
+
     #[error("Previous runtime boot cleanup is pending: {0}")]
     CleanupPending(String),
 
@@ -56,6 +59,49 @@ impl RuntimeError {
 
 /// Result type shared by all runtime backend operations.
 pub type RuntimeResult<T> = Result<T, RuntimeError>;
+
+/// Monotonic budget shared by local launch steps that can start one workload attempt.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StartupDeadline(Option<tokio::time::Instant>);
+
+impl StartupDeadline {
+    /// Sets the end of a new launch budget before image or runtime work begins.
+    pub(crate) fn after(timeout: Duration) -> Self {
+        Self(Some(tokio::time::Instant::now() + timeout))
+    }
+
+    /// Enforces the backend limit even when a caller supplies a longer or unlimited budget.
+    pub(crate) fn limit(self, timeout: Duration) -> Self {
+        let latest = tokio::time::Instant::now() + timeout;
+
+        Self(Some(self.0.map_or(latest, |at| at.min(latest))))
+    }
+
+    /// Prevents a completed blocking operation from handing work to the next stage after expiry.
+    pub(crate) fn check(self, stage: &'static str) -> RuntimeResult<()> {
+        if self.0.is_some_and(|at| tokio::time::Instant::now() >= at) {
+            return Err(RuntimeError::StartupTimeout(stage));
+        }
+
+        Ok(())
+    }
+
+    /// Bounds a wait that may be dropped safely while preserving its normal error type.
+    pub(crate) async fn run<T>(
+        self,
+        stage: &'static str,
+        operation: impl Future<Output = T>,
+    ) -> RuntimeResult<T> {
+        self.check(stage)?;
+
+        match self.0 {
+            Some(at) => tokio::time::timeout_at(at, operation)
+                .await
+                .map_err(|_| RuntimeError::StartupTimeout(stage)),
+            None => Ok(operation.await),
+        }
+    }
+}
 
 /// Stable handle used to address one runtime instance.
 pub type RuntimeHandle = String;
@@ -216,6 +262,7 @@ pub struct RuntimeCreateRequest {
     pub image: super::records::RuntimeImage,
     pub boot: Option<std::sync::Arc<crate::images::PreparedBoot>>,
     pub launch: Option<super::records::RuntimeLaunchIdentity>,
+    pub startup_deadline: StartupDeadline,
     pub execution_platform: ExecutionPlatform,
     pub isolation_mode: IsolationMode,
     pub isolation_profile: Option<String>,
@@ -504,6 +551,11 @@ impl RuntimeEvents {
 /// Interface for backend-specific runtime management operations.
 #[async_trait]
 pub trait RuntimeBackend {
+    /// Returns a local startup budget for backends that bound the complete launch attempt.
+    fn startup_timeout(&self) -> Option<Duration> {
+        None
+    }
+
     /// Retains scheduler capacity for durable instances until their cleanup completes,
     /// including instances whose workload record was deleted or marked failed.
     fn owned_slots(&self) -> RuntimeResult<std::collections::BTreeMap<u64, uuid::Uuid>> {
@@ -661,5 +713,41 @@ pub trait RuntimeBackend {
     /// Streams runtime lifecycle events into the provided queue until the stream ends.
     async fn watch_runtime_events(&self, _events: RuntimeEvents) -> RuntimeResult<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+
+    /// A later stage must not poll its operation after an earlier wait exhausts the budget.
+    #[tokio::test]
+    async fn startup_deadline_is_shared_across_launch_stages() {
+        let deadline = StartupDeadline::after(Duration::from_millis(10));
+
+        let preparation = deadline
+            .run(
+                "preparing the application disk",
+                std::future::pending::<()>(),
+            )
+            .await;
+
+        assert_eq!(
+            preparation,
+            Err(RuntimeError::StartupTimeout(
+                "preparing the application disk"
+            ))
+        );
+
+        let boot: RuntimeResult<()> = deadline
+            .run("booting the microVM", async {
+                panic!("expired startup must not begin booting the VM");
+            })
+            .await;
+
+        assert_eq!(
+            boot,
+            Err(RuntimeError::StartupTimeout("booting the microVM"))
+        );
     }
 }

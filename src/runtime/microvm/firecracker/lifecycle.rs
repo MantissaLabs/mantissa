@@ -25,7 +25,16 @@ impl FirecrackerRuntimeBackend {
             };
         }
 
-        match operation {
+        if instance.state.startup_failed
+            && matches!(
+                operation,
+                Mutation::Prepare | Mutation::Configure(_) | Mutation::Start
+            )
+        {
+            return Err(failure(&instance.state.error));
+        }
+
+        let result = match operation {
             Mutation::Prepare => self.prepare(instance).await,
             Mutation::Configure(networks) => self.configure(instance, &networks).await,
             Mutation::Start => self.start(instance).await,
@@ -37,11 +46,26 @@ impl FirecrackerRuntimeBackend {
                 Err(failure("microVM must stop before releasing its boot"))
             }
             Mutation::Remove(force) => self.remove(instance, force).await,
+        };
+
+        if let Err(error @ RuntimeError::StartupTimeout(_)) = &result {
+            instance.state.startup_failed = true;
+            instance.state.awaiting_start = false;
+            instance.state.error = error.to_string();
+            instance.configuration = None;
+            self.save(instance, instance.state.stage)?;
         }
+
+        result
     }
 
     /// Creates the bounded jail and VMM API before any guest workload can run.
     async fn prepare(&self, instance: &mut Instance) -> RuntimeResult<()> {
+        let deadline = instance.deadline;
+        if instance.state.stage != Stage::Running {
+            deadline.check("preparing the runtime instance")?;
+        }
+
         if matches!(
             instance.state.stage,
             Stage::Prepared | Stage::Configured | Stage::Starting | Stage::Running
@@ -69,41 +93,43 @@ impl FirecrackerRuntimeBackend {
         let tools = self.tools()?;
         self.save(instance, Stage::Preparing)?;
         self.prepare_volumes(instance).await?;
+        deadline.check("preparing runtime volumes")?;
 
         let paths = instance.paths.clone();
         let resources = instance.record.resources;
         let uid = instance.state.uid;
-        let timeout = Duration::from_secs(self.inner.config.startup_timeout_secs);
+        // The blocking jail operation owns its mounts until it returns. Cleanup must
+        // wait for it even if the deadline expires while a filesystem call is in progress.
         tokio::task::spawn_blocking(move || {
-            host::prepare(&paths, &tools, &image, &boot, resources, uid, timeout)
+            host::prepare(&paths, &tools, &image, &boot, resources, uid, deadline)
         })
         .await
         .map_err(failure)?
-        .map_err(failure)?;
+        .map_err(|error| error.downcast::<RuntimeError>().unwrap_or_else(failure))?;
 
         let api = api::Api::new(&instance.paths.root.join("api.sock"))?;
         let expected_version = mantissa_guest::artifact::release()
             .map_err(failure)?
             .firecracker;
-        let deadline = Duration::from_secs(self.inner.config.startup_timeout_secs);
-        tokio::time::timeout(deadline, async {
-            loop {
-                if let Ok(info) = api.inspect().await {
-                    if info.id != instance.paths.id
-                        || info.vmm_version != expected_version
-                        || info.state != "Not started"
-                    {
-                        return Err(failure("VMM API identity or initial state is incorrect"));
+        deadline
+            .run("waiting for the VMM API", async {
+                loop {
+                    if let Ok(info) = api.inspect().await {
+                        if info.id != instance.paths.id
+                            || info.vmm_version != expected_version
+                            || info.state != "Not started"
+                        {
+                            return Err(failure("VMM API identity or initial state is incorrect"));
+                        }
+
+                        return Ok(());
                     }
 
-                    return Ok(());
+                    tokio::time::sleep(Duration::from_millis(25)).await;
                 }
+            })
+            .await??;
 
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-        })
-        .await
-        .map_err(|_| RuntimeError::Timeout)??;
         let (identity, _process) = OwnedProcess::discover(
             self.inner.host_boot_id,
             uid,
@@ -124,6 +150,7 @@ impl FirecrackerRuntimeBackend {
             ));
         }
 
+        deadline.check("preparing the VMM")?;
         self.save(instance, Stage::Prepared)
     }
 
@@ -172,17 +199,33 @@ impl FirecrackerRuntimeBackend {
             ));
         }
 
+        let deadline = instance.deadline;
+        deadline.check("checking runtime attachments")?;
         self.owned_process(instance)
             .map_err(failure)?
             .ok_or_else(|| failure("VMM exited before configuration"))?;
-        self.check_launch_volumes(instance).await?;
-        *instance.tap_provisioning.lock().await = TapProvisioning::Repair;
+        deadline
+            .run(
+                "checking runtime volumes",
+                self.check_launch_volumes(instance),
+            )
+            .await??;
+        *deadline
+            .run(
+                "waiting for TAP provisioning",
+                instance.tap_provisioning.lock(),
+            )
+            .await? = TapProvisioning::Repair;
 
         for index in 0..instance.state.networks.len() {
             let network = &instance.state.networks[index].config;
             let target = instance.tap_target(network.network_id);
-            let link_index = crate::network::attachment::verify_owned_tap(network, &target)
-                .await
+            let link_index = deadline
+                .run(
+                    "checking runtime networks",
+                    crate::network::attachment::verify_owned_tap(network, &target),
+                )
+                .await?
                 .map_err(failure)?
                 .ok_or_else(|| failure("reserved microVM TAP is missing"))?;
             instance.state.networks[index].link_index = link_index;
@@ -193,6 +236,57 @@ impl FirecrackerRuntimeBackend {
             .configuration
             .take()
             .ok_or_else(|| failure("plaintext launch configuration is no longer available"))?;
+        let endpoint = self.endpoint(instance);
+        deadline
+            .run(
+                "booting the microVM",
+                self.boot_guest(instance, networks, &configuration, &endpoint),
+            )
+            .await??;
+        self.save(instance, Stage::Configuring)?;
+
+        let operation = async {
+            let Reply::SandboxReady(sandbox_ready) = self
+                .inner
+                .guests
+                .request(endpoint.clone(), Operation::CheckSandbox)
+                .await?
+            else {
+                return Err(failure("unexpected guest sandbox reply"));
+            };
+            self.inner
+                .sandbox_unavailable
+                .store(!sandbox_ready, Ordering::Release);
+            if configuration.sandbox.is_some() && !sandbox_ready {
+                return Err(failure(
+                    "guest kernel could not enforce the requested sandbox policy",
+                ));
+            }
+
+            match self
+                .inner
+                .guests
+                .request(endpoint, Operation::Configure(Box::new(configuration)))
+                .await?
+            {
+                Reply::Configured => {
+                    deadline.check("configuring the guest")?;
+                    self.save(instance, Stage::Configured)
+                }
+                _ => Err(failure("unexpected guest configuration reply")),
+            }
+        };
+        deadline.run("configuring the guest", operation).await?
+    }
+
+    /// Configures the VMM and waits for its verified supervisor under the caller's deadline.
+    async fn boot_guest(
+        &self,
+        instance: &Instance,
+        networks: &[RuntimeNetworkConfig],
+        configuration: &Configuration,
+        endpoint: &Endpoint,
+    ) -> RuntimeResult<()> {
         let api = api::Api::new(&instance.paths.root.join("api.sock"))?;
         let resources = instance.record.resources;
         let arguments = mantissa_guest::boot_arguments(&instance.paths.id).map_err(failure)?;
@@ -270,54 +364,24 @@ impl FirecrackerRuntimeBackend {
         )
         .await?;
 
-        let endpoint = self.endpoint(instance);
-        let ready = tokio::time::timeout(endpoint.timeout, async {
-            loop {
-                match self
-                    .inner
-                    .guests
-                    .request(endpoint.clone(), Operation::Inspect)
-                    .await
-                {
-                    Ok(Reply::Status(status)) => return Ok(status),
-                    Ok(_) => return Err(failure("unexpected guest readiness reply")),
-                    Err(_) => tokio::time::sleep(Duration::from_millis(25)).await,
-                }
+        let ready = loop {
+            match self
+                .inner
+                .guests
+                .request(endpoint.clone(), Operation::Inspect)
+                .await
+            {
+                Ok(Reply::Status(status)) => break status,
+                Ok(_) => return Err(failure("unexpected guest readiness reply")),
+                Err(_) => tokio::time::sleep(Duration::from_millis(25)).await,
             }
-        })
-        .await
-        .map_err(|_| RuntimeError::Timeout)??;
+        };
 
         if ready.phase != Phase::AwaitingConfiguration {
             return Err(failure("new guest has already accepted a configuration"));
         }
 
-        let Reply::SandboxReady(sandbox_ready) = self
-            .inner
-            .guests
-            .request(endpoint.clone(), Operation::CheckSandbox)
-            .await?
-        else {
-            return Err(failure("unexpected guest sandbox reply"));
-        };
-        self.inner
-            .sandbox_unavailable
-            .store(!sandbox_ready, Ordering::Release);
-        if configuration.sandbox.is_some() && !sandbox_ready {
-            return Err(failure(
-                "guest kernel could not enforce the requested sandbox policy",
-            ));
-        }
-
-        match self
-            .inner
-            .guests
-            .request(endpoint, Operation::Configure(Box::new(configuration)))
-            .await?
-        {
-            Reply::Configured => self.save(instance, Stage::Configured),
-            _ => Err(failure("unexpected guest configuration reply")),
-        }
+        Ok(())
     }
 
     /// Inspects first so an uncertain previous start can never execute the application twice.
@@ -331,30 +395,44 @@ impl FirecrackerRuntimeBackend {
             ));
         }
 
-        self.owned_process(instance)
-            .map_err(failure)?
-            .ok_or_else(|| failure("VMM exited before application start"))?;
-        self.check_launch_networks(instance).await?;
-        self.check_launch_volumes(instance).await?;
+        let deadline = if instance.state.stage == Stage::Running {
+            StartupDeadline::default()
+        } else {
+            instance.deadline
+        };
+        let operation = async {
+            self.owned_process(instance)
+                .map_err(failure)?
+                .ok_or_else(|| failure("VMM exited before application start"))?;
+            self.check_launch_networks(instance).await?;
+            self.check_launch_volumes(instance).await?;
 
-        let observed = self.guest_status(instance, Operation::Inspect).await?;
+            let observed = self.guest_status(instance, Operation::Inspect).await?;
+            let started = if observed.phase == Phase::Configured {
+                deadline.check("starting the guest application")?;
+                instance.state.awaiting_start = false;
+                self.save(instance, Stage::Starting)?;
+                self.guest_status(instance, Operation::Start).await?
+            } else {
+                observed
+            };
 
-        if observed.phase != Phase::Configured {
-            return self.observe(instance, observed);
-        }
-
-        instance.state.awaiting_start = false;
-        self.save(instance, Stage::Starting)?;
-        let started = self.guest_status(instance, Operation::Start).await?;
-        self.observe(instance, started)
+            deadline.check("starting the guest application")?;
+            self.observe(instance, started)
+        };
+        deadline
+            .run("starting the guest application", operation)
+            .await?
     }
 
     /// Distinguishes actual application exit from VM failure during reconciliation.
     pub(super) async fn refresh(&self, instance: &mut Instance) -> RuntimeResult<()> {
-        if matches!(
-            instance.state.stage,
-            Stage::Created | Stage::Stopped | Stage::Removing | Stage::Conflict
-        ) {
+        if instance.state.startup_failed
+            || matches!(
+                instance.state.stage,
+                Stage::Created | Stage::Stopped | Stage::Removing | Stage::Conflict
+            )
+        {
             return Ok(());
         }
 
@@ -468,7 +546,7 @@ impl FirecrackerRuntimeBackend {
                         instance.state.exit_code = Some(status.exit_code);
                         self.save(instance, Stage::Stopping)?;
                     }
-                    _ if instance.state.exit_code.is_none() => {
+                    _ if instance.state.exit_code.is_none() && !instance.state.startup_failed => {
                         instance.state.error =
                             "guest did not confirm application shutdown before VMM termination"
                                 .into();
@@ -651,6 +729,7 @@ impl FirecrackerRuntimeBackend {
                 image: None,
                 boot: None,
                 configuration: None,
+                deadline: StartupDeadline::after(Duration::ZERO),
                 volume_requests: Vec::new(),
                 tap_provisioning: Arc::new(Mutex::new(TapProvisioning::Repair)),
                 removed: false,
@@ -724,6 +803,14 @@ impl FirecrackerRuntimeBackend {
 
     /// Adopts only a matching live guest, without replaying plaintext or starting it again.
     async fn recover(&self, instance: &mut Instance) -> Result<()> {
+        if instance.state.startup_failed {
+            return self
+                .remove(instance, true)
+                .await
+                .map_err(super::restart::cleanup_pending)
+                .map_err(Into::into);
+        }
+
         self.discover_interrupted_spawn(instance).await?;
         let process = self.owned_process(instance)?;
 
@@ -752,7 +839,7 @@ impl FirecrackerRuntimeBackend {
             .map(Arc::new);
 
         match instance.state.stage {
-            Stage::Configured | Stage::Starting | Stage::Running if process.is_some() => {
+            Stage::Starting | Stage::Running if process.is_some() => {
                 let boot = self
                     .inner
                     .images
@@ -773,9 +860,15 @@ impl FirecrackerRuntimeBackend {
                 if let Err(error) = self.refresh(instance).await {
                     instance.state.error = error.to_string().chars().take(1024).collect();
                     self.save(instance, instance.state.stage)?;
+                } else if instance.state.stage == Stage::Configured {
+                    self.replace_boot(instance, instance.state.clone()).await?;
                 }
             }
-            Stage::Preparing | Stage::Prepared | Stage::Booting | Stage::Configured => {
+            Stage::Preparing
+            | Stage::Prepared
+            | Stage::Booting
+            | Stage::Configuring
+            | Stage::Configured => {
                 // Only the application start operation can cross Configured.
                 // A new boot can safely accept fresh configuration for this attempt.
                 self.replace_boot(instance, instance.state.clone()).await?;

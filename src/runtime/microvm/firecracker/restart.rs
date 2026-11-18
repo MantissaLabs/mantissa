@@ -6,6 +6,7 @@ pub(super) struct BootConfiguration {
     pub configuration: Configuration,
     pub boot: Arc<PreparedBoot>,
     pub egress: Option<MicrovmEgressConfig>,
+    pub deadline: StartupDeadline,
 }
 
 impl FirecrackerRuntimeBackend {
@@ -16,6 +17,13 @@ impl FirecrackerRuntimeBackend {
         request: RuntimeCreateRequest,
         mut boot: BootConfiguration,
     ) -> Result<String> {
+        if instance.state.startup_failed {
+            // The manager resolves the owned handle on conflict so it can finish rollback.
+            return Err(
+                RuntimeError::backend(Some(409), "expired microVM startup owns this name").into(),
+            );
+        }
+
         let launch = request
             .launch
             .as_ref()
@@ -99,6 +107,7 @@ impl FirecrackerRuntimeBackend {
 
         instance.boot = Some(boot.boot);
         instance.configuration = Some(boot.configuration);
+        instance.deadline = boot.deadline;
         instance.volume_requests = request.block_volumes;
 
         Ok(instance.record.runtime.handle.clone())
@@ -140,6 +149,7 @@ impl FirecrackerRuntimeBackend {
     ) -> RuntimeResult<()> {
         state.stage = Stage::Created;
         state.awaiting_start = true;
+        state.startup_failed = false;
         state.host_boot_id = self.inner.host_boot_id;
         state.guest_pid = 0;
         state.exit_code = None;

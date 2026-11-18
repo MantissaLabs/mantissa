@@ -686,10 +686,21 @@ impl TaskService {
             .map_err(|err| Error::failed(err.to_string()))?;
         Ok(project_task_spec(&spec))
     }
+
+    /// Shows the local boot stage when the runtime owns a task whose launch is still in progress.
+    async fn project_task_inspection(&self, spec: &WorkloadSpec) -> TaskSpec {
+        let mut task = project_task_spec(spec);
+
+        if let Some(reason) = self.manager.local_startup_reason(spec).await {
+            task.phase_reason = Some(reason);
+        }
+
+        task
+    }
 }
 
 impl task::Server for TaskService {
-    /// Returns one replicated task snapshot without requiring its runtime owner to be reachable.
+    /// Returns the replicated task snapshot with startup detail for a local microVM.
     async fn inspect(
         self: Rc<Self>,
         params: task::InspectParams,
@@ -709,7 +720,10 @@ impl task::Server for TaskService {
                 .map_err(|error| Error::failed(error.to_string()))?;
 
             if let Some(spec) = spec {
-                write_spec(result.init_spec(), &project_task_spec(&spec));
+                write_spec(
+                    result.init_spec(),
+                    &self.project_task_inspection(&spec).await,
+                );
             } else {
                 result.set_not_found(());
             }
@@ -733,7 +747,10 @@ impl task::Server for TaskService {
         });
 
         match (matches.next(), matches.next()) {
-            (Some(spec), None) => write_spec(result.init_spec(), &project_task_spec(spec)),
+            (Some(spec), None) => write_spec(
+                result.init_spec(),
+                &self.project_task_inspection(spec).await,
+            ),
             (None, _) => result.set_not_found(()),
             (Some(_), Some(_)) => result.set_ambiguous(()),
         }

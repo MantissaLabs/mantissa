@@ -14,6 +14,10 @@ impl FirecrackerRuntimeBackend {
             self.inner.ready.load(Ordering::Acquire),
             "Firecracker image delivery or KVM is unavailable"
         );
+        let deadline = request
+            .startup_deadline
+            .limit(Duration::from_secs(self.inner.config.startup_timeout_secs));
+        deadline.check("preparing the runtime instance")?;
         validate_request(&request)?;
         ensure!(
             request.sandbox_policy.is_none()
@@ -56,7 +60,12 @@ impl FirecrackerRuntimeBackend {
         let RuntimeImage::Prepared(image) = &request.image else {
             anyhow::bail!("microVM requires a prepared application disk");
         };
-        let base = self.inner.images.application_base(image).await?;
+        let base = deadline
+            .run(
+                "preparing the runtime instance",
+                self.inner.images.application_base(image),
+            )
+            .await??;
         let owner = crate::images::ImageOwner {
             workload_id: launch.workload_id,
             task_epoch: launch.task_epoch,
@@ -67,14 +76,15 @@ impl FirecrackerRuntimeBackend {
             .boot
             .as_ref()
             .context("verified microVM boot files are missing")?;
-        let boot = self
-            .inner
-            .images
-            .prepare_boot(
-                &requested_boot.index_digest,
-                &requested_boot.manifest_digest,
+        let boot = deadline
+            .run(
+                "preparing runtime boot files",
+                self.inner.images.prepare_boot(
+                    &requested_boot.index_digest,
+                    &requested_boot.manifest_digest,
+                ),
             )
-            .await?;
+            .await??;
         ensure!(
             boot.configuration.programs.architecture == base.architecture
                 && base.architecture == std::env::consts::ARCH,
@@ -91,13 +101,17 @@ impl FirecrackerRuntimeBackend {
 
         configuration.validate()?;
 
-        let creation = self.inner.creation.lock().await;
+        let creation = deadline
+            .run("waiting for runtime creation", self.inner.creation.lock())
+            .await?;
         let existing = self.inner.catalog.read().names.get(&request.name).cloned();
         if let Some(existing) = existing {
             drop(creation);
 
             let instance = self.instance(&existing)?;
-            let mut instance = instance.lock().await;
+            let mut instance = deadline
+                .run("waiting for the previous boot", instance.lock())
+                .await?;
 
             ensure!(
                 !instance.removed
@@ -113,6 +127,7 @@ impl FirecrackerRuntimeBackend {
                     configuration,
                     boot,
                     egress,
+                    deadline,
                 },
             ))
             .await;
@@ -167,15 +182,23 @@ impl FirecrackerRuntimeBackend {
             .bytes
             .checked_add(64 * 1024)
             .context("jail storage charge overflow")?;
-        let storage = self
-            .inner
-            .images
-            .reserve_runtime_storage(bytes, false)
-            .await?;
+        let storage = deadline
+            .run(
+                "reserving runtime storage",
+                self.inner.images.reserve_runtime_storage(bytes, false),
+            )
+            .await??;
         let created = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_secs() as i64;
-        let image = Arc::new(self.inner.images.private_application(owner, &base).await?);
+        let image = Arc::new(
+            deadline
+                .run(
+                    "preparing the private application disk",
+                    self.inner.images.private_application(owner, &base),
+                )
+                .await??,
+        );
         let lease_id = image
             .lease_id
             .context("private application lease is missing")?;
@@ -188,6 +211,11 @@ impl FirecrackerRuntimeBackend {
                 self.inner.images.release_application(lease_id).await?;
                 return Err(error).context("read private application disk identity");
             }
+        }
+
+        if let Err(error) = deadline.check("preparing the private application disk") {
+            self.inner.images.release_application(lease_id).await?;
+            return Err(error.into());
         }
 
         let state = State {
@@ -207,6 +235,7 @@ impl FirecrackerRuntimeBackend {
             attempt: launch.attempt,
             disk_attempt: launch.attempt,
             awaiting_start: true,
+            startup_failed: false,
             tty: request.tty,
             guest_build: boot.configuration.programs.build.clone(),
             image_digest: image.manifest_digest.clone(),
@@ -249,6 +278,7 @@ impl FirecrackerRuntimeBackend {
             image: Some(image),
             boot: Some(boot),
             configuration: Some(configuration),
+            deadline,
             volume_requests: request.block_volumes,
             tap_provisioning: Arc::new(Mutex::new(TapProvisioning::Create)),
             removed: false,

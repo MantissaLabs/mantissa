@@ -21,6 +21,7 @@ mod admission;
 mod attach;
 mod networking;
 mod secrets;
+mod startup;
 
 struct Fixture {
     _directory: tempfile::TempDir,

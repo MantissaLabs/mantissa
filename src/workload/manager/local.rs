@@ -7,8 +7,8 @@ use tracing::warn;
 
 use crate::gpu::gpu_runtime_status;
 use crate::workload::model::{
-    WorkloadAdmissionGroupRecord, WorkloadAdmissionState, WorkloadEvent, WorkloadPhase,
-    WorkloadSpec,
+    ExecutionPlatform, WorkloadAdmissionGroupRecord, WorkloadAdmissionState, WorkloadEvent,
+    WorkloadPhase, WorkloadSpec,
 };
 
 use super::ReconcileTaskGuard;
@@ -347,13 +347,17 @@ impl WorkloadManager {
             let spec = self.load_spec(plan.id).await?;
             let requirements = super::state::runtime_requirements(&spec);
             let prepared_image = self.pull_image_for_task(&spec).await?;
-            self.update_task_phase(plan.id, WorkloadPhase::Creating, None, None)
+            let reason = (spec.execution_platform == ExecutionPlatform::MicroVm)
+                .then(|| "preparing the microVM".into());
+            let spec = self
+                .update_task_phase(plan.id, WorkloadPhase::Creating, reason, None)
                 .await?;
 
             let instance_id = self
                 .launch_task_instance(&InstanceLaunchRequest {
                     selected_runtime: Some(&prepared_image.selected),
                     boot: prepared_image.boot.as_ref(),
+                    deadline: prepared_image.deadline,
                     task_epoch: spec.task_epoch,
                     launch_attempt: spec.launch_attempt,
                     slot_ids: &spec.slot_ids,

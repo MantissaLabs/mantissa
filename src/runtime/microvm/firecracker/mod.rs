@@ -93,6 +93,7 @@ struct Instance {
     image: Option<Arc<PreparedImage>>,
     boot: Option<Arc<PreparedBoot>>,
     configuration: Option<Configuration>,
+    deadline: StartupDeadline,
     volume_requests: Vec<RuntimeBlockVolume>,
     tap_provisioning: Arc<Mutex<TapProvisioning>>,
     removed: bool,
@@ -353,11 +354,46 @@ impl FirecrackerRuntimeBackend {
         self.save(instance, stage)
     }
 
+    /// Reads only startup states from disk so live or stopping guests still require inspection.
+    fn inspect_startup(&self, runtime_id: &str) -> RuntimeResult<Option<RuntimeInfo>> {
+        let id = {
+            let catalog = self.inner.catalog.read();
+            let handle = if catalog.instances.contains_key(runtime_id) {
+                runtime_id
+            } else {
+                let Some(handle) = catalog.names.get(runtime_id) else {
+                    return Ok(None);
+                };
+
+                handle.as_str()
+            };
+            Uuid::parse_str(handle).map_err(failure)?
+        };
+        let Some(record) = self.inner.store.get(id).map_err(failure)? else {
+            return Ok(None);
+        };
+        let state = State::decode(&record.backend_state).map_err(failure)?;
+        let startup = matches!(
+            state.stage,
+            Stage::Created
+                | Stage::Preparing
+                | Stage::Prepared
+                | Stage::Booting
+                | Stage::Configuring
+                | Stage::Configured
+                | Stage::Starting
+        );
+
+        Ok((startup || state.startup_failed).then(|| Self::info(&record, &state)))
+    }
+
     /// Builds runtime inventory from durable host ownership and the latest guest observation.
-    fn info(&self, instance: &Instance) -> RuntimeInfo {
-        let state = &instance.state;
-        let running = state.stage == Stage::Running && state.exit_code.is_none();
-        let status = if state.stage == Stage::Conflict {
+    fn info(record: &RuntimeInstanceRecord, state: &State) -> RuntimeInfo {
+        let running =
+            state.stage == Stage::Running && state.exit_code.is_none() && !state.startup_failed;
+        let status = if state.startup_failed {
+            "failed"
+        } else if state.stage == Stage::Conflict {
             "error"
         } else if state.exit_code.is_some() {
             "exited"
@@ -367,6 +403,7 @@ impl FirecrackerRuntimeBackend {
                 Stage::Preparing => "preparing",
                 Stage::Prepared => "prepared",
                 Stage::Booting => "booting",
+                Stage::Configuring => "configuring",
                 Stage::Configured => "configured",
                 Stage::Starting => "starting",
                 Stage::Running => "running",
@@ -379,7 +416,7 @@ impl FirecrackerRuntimeBackend {
         };
 
         RuntimeInfo {
-            id: instance.record.runtime.handle.clone(),
+            id: record.runtime.handle.clone(),
             name: state.name.clone(),
             image: state.image_digest.clone(),
             labels: state.labels.clone(),
@@ -388,7 +425,11 @@ impl FirecrackerRuntimeBackend {
                 raw_status: Some(status.into()),
                 running: Some(running),
                 pid: None,
-                exit_code: state.exit_code,
+                exit_code: if state.startup_failed {
+                    None
+                } else {
+                    state.exit_code
+                },
                 error: (!state.error.is_empty()).then(|| state.error.clone()),
             },
             created: state.created,
@@ -407,6 +448,11 @@ impl FirecrackerRuntimeBackend {
 
 #[async_trait]
 impl RuntimeBackend for FirecrackerRuntimeBackend {
+    /// Supplies the total local startup budget, including preparation of the VM's files.
+    fn startup_timeout(&self) -> Option<Duration> {
+        Some(Duration::from_secs(self.inner.config.startup_timeout_secs))
+    }
+
     /// Includes incomplete cleanup so failed or deleted workloads cannot free capacity under a VMM.
     fn owned_slots(&self) -> RuntimeResult<BTreeMap<u64, Uuid>> {
         Ok(self.inner.catalog.read().slots.clone())
@@ -609,7 +655,7 @@ impl RuntimeBackend for FirecrackerRuntimeBackend {
             .map(|instance| async move {
                 let mut instance = instance.lock().await;
                 let observation = self.refresh(&mut instance).await;
-                let mut info = self.info(&instance);
+                let mut info = Self::info(&instance.record, &instance.state);
 
                 let target = if let Err(error) = observation {
                     info.status = "unknown".into();
@@ -635,13 +681,22 @@ impl RuntimeBackend for FirecrackerRuntimeBackend {
         Ok(result)
     }
 
-    /// Refreshes guest state only after verifying the host process still belongs to this boot.
+    /// Reports durable startup progress while the launch operation owns the instance lock.
     async fn inspect_instance(&self, runtime_id: &str) -> RuntimeResult<RuntimeInfo> {
         let instance = self.instance(runtime_id)?;
-        let mut instance = instance.lock().await;
+        let mut instance = match instance.try_lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                if let Some(info) = self.inspect_startup(runtime_id)? {
+                    return Ok(info);
+                }
+
+                instance.lock().await
+            }
+        };
         self.refresh(&mut instance).await?;
 
-        Ok(self.info(&instance))
+        Ok(Self::info(&instance.record, &instance.state))
     }
 
     /// Keeps registry authorization and preparation in the image service rather than the VMM.

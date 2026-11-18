@@ -18,7 +18,9 @@ use crate::network::types::{
     compute_network_attachment_id,
 };
 use crate::network::wireguard;
-use crate::runtime::types::{RuntimeAttachmentTarget, RuntimeInstanceRef, RuntimeNetworkConfig};
+use crate::runtime::types::{
+    RuntimeAttachmentTarget, RuntimeInstanceRef, RuntimeNetworkConfig, StartupDeadline,
+};
 use crate::timing::jittered_interval;
 use crate::workload::model::{
     WorkloadEvent, WorkloadPhase, WorkloadServiceMetadata, WorkloadStatus, WorkloadStoreValue,
@@ -1027,7 +1029,7 @@ impl WorkloadManager {
         let networks = self
             .plan_runtime_networks(task_id, &instance_id.handle, network_ids, service_meta)
             .await?;
-        self.apply_runtime_networks(task_id, instance_id, &networks)
+        self.apply_runtime_networks(task_id, instance_id, &networks, StartupDeadline::default())
             .await
     }
 
@@ -1038,74 +1040,88 @@ impl WorkloadManager {
         task_id: Uuid,
         instance_id: &RuntimeInstanceRef,
         networks: &[RuntimeNetworkConfig],
+        deadline: StartupDeadline,
     ) -> Result<()> {
-        let mut attachments: HashMap<_, _> = self
-            .networking
-            .network_registry
-            .list_attachments_for_task(task_id)?
-            .into_iter()
-            .map(|value| (value.id, value))
-            .collect();
-        let mut configured = Vec::with_capacity(networks.len());
-
-        for network in networks {
-            let mut attachment = attachments.remove(&network.attachment_id).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "network reservation {} disappeared before provisioning",
-                    network.attachment_id
-                )
-            })?;
-            let provisioned = self
+        let provisioning = async {
+            let mut attachments: HashMap<_, _> = self
                 .networking
-                .attachment_provisioner
-                .attachment_exists(attachment.id)
-                .await?;
-            let needs_configuration = !provisioned
-                || attachment.instance_id != instance_id.handle
-                || attachment.state != NetworkAttachmentState::Ready;
-            attachment.instance_id = instance_id.handle.clone();
+                .network_registry
+                .list_attachments_for_task(task_id)?
+                .into_iter()
+                .map(|value| (value.id, value))
+                .collect();
+            let mut configured = Vec::with_capacity(networks.len());
 
-            if needs_configuration {
-                attachment.set_state(NetworkAttachmentState::Configuring, None);
-                self.networking
-                    .network_registry
-                    .upsert_attachment(attachment.clone())
+            for network in networks {
+                let mut attachment =
+                    attachments.remove(&network.attachment_id).ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "network reservation {} disappeared before provisioning",
+                            network.attachment_id
+                        )
+                    })?;
+                let provisioned = self
+                    .networking
+                    .attachment_provisioner
+                    .attachment_exists(attachment.id)
                     .await?;
-                let mut target = self
-                    .runtime_attachment_target_for_instance(
-                        task_id,
-                        instance_id,
-                        network.network_id,
-                    )
-                    .await?
-                    .ok_or_else(|| {
+                let needs_configuration = !provisioned
+                    || attachment.instance_id != instance_id.handle
+                    || attachment.state != NetworkAttachmentState::Ready;
+                attachment.instance_id = instance_id.handle.clone();
+
+                if needs_configuration {
+                    attachment.set_state(NetworkAttachmentState::Configuring, None);
+                    self.networking
+                        .network_registry
+                        .upsert_attachment(attachment.clone())
+                        .await?;
+
+                    let target = self
+                        .runtime_attachment_target_for_instance(
+                            task_id,
+                            instance_id,
+                            network.network_id,
+                        )
+                        .await?;
+                    let mut target = target.ok_or_else(|| {
                         anyhow::anyhow!(
                             "runtime instance {} has no prepared attachment target for network {}",
                             instance_id.handle,
                             network.network_id
                         )
                     })?;
-                if let Err(error) = self
-                    .ensure_runtime_attachment_with_retry(
-                        task_id,
-                        instance_id,
-                        network,
-                        &mut target,
-                    )
-                    .await
-                {
-                    attachment.set_state(NetworkAttachmentState::Error, Some(error.to_string()));
-                    self.networking
-                        .network_registry
-                        .upsert_attachment(attachment)
-                        .await?;
-                    return Err(error.context("provision runtime network attachment"));
+
+                    if let Err(error) = self
+                        .ensure_runtime_attachment_with_retry(
+                            task_id,
+                            instance_id,
+                            network,
+                            &mut target,
+                        )
+                        .await
+                    {
+                        attachment
+                            .set_state(NetworkAttachmentState::Error, Some(error.to_string()));
+                        self.networking
+                            .network_registry
+                            .upsert_attachment(attachment)
+                            .await?;
+                        return Err(error.context("provision runtime network attachment"));
+                    }
                 }
+
+                configured.push((attachment, needs_configuration));
             }
 
-            configured.push((attachment, needs_configuration));
-        }
+            anyhow::Ok(configured)
+        };
+        let configured = deadline
+            .run("preparing runtime network attachments", provisioning)
+            .await??;
 
+        // Firecracker bounds guest boot internally. Keep this await alive so its worker
+        // can save startup failures before rollback removes the VM and its host links.
         if let Err(error) = self
             .runtime
             .runtime_set

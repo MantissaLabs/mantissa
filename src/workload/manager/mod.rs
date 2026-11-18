@@ -2497,6 +2497,34 @@ impl WorkloadManager {
         self.try_load_spec(id).await
     }
 
+    /// Adds local startup detail to task inspection while leaving replicated lifecycle state authoritative.
+    pub(crate) async fn local_startup_reason(&self, spec: &WorkloadSpec) -> Option<String> {
+        if spec.node_id != self.local_node_id
+            || spec.execution_platform != ExecutionPlatform::MicroVm
+            || spec.state != WorkloadPhase::Creating
+        {
+            return None;
+        }
+
+        let runtime = self.named_runtime_ref_for_spec(spec).ok()?;
+        let info = self
+            .runtime
+            .runtime_set
+            .inspect_instance(&runtime)
+            .await
+            .ok()?;
+        let reason = match info.state.raw_status.as_deref()? {
+            "created" | "preparing" | "prepared" => "preparing the microVM",
+            "booting" => "booting the microVM",
+            "configuring" => "configuring the guest",
+            "configured" | "starting" => "starting the guest application",
+            "failed" | "dead" => return info.state.error,
+            _ => return None,
+        };
+
+        Some(reason.into())
+    }
+
     /// Returns the stable local node identifier used by ownership-sensitive workload workflows.
     pub fn local_node_id(&self) -> Uuid {
         self.local_node_id

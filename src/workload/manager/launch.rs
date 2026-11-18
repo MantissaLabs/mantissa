@@ -6,6 +6,7 @@ use uuid::Uuid;
 use crate::runtime::types::{
     ResourceLimits, RuntimeCreateRequest, RuntimeError, RuntimeInstanceRef, RuntimeNetworkConfig,
     RuntimePortBinding, RuntimePortProtocol, RuntimeSandboxPolicy, RuntimeSupportContract,
+    StartupDeadline,
 };
 use crate::workload::model::{
     ExecutionPlatform, IsolationMode, WorkloadEnvironmentVariable as TaskEnvironmentVariable,
@@ -21,6 +22,7 @@ use super::{
 /// Shared launch inputs used by single-task and batch local startup paths.
 pub(super) struct InstanceLaunchRequest<'a> {
     pub boot: Option<&'a std::sync::Arc<crate::images::PreparedBoot>>,
+    pub deadline: StartupDeadline,
     pub task_epoch: u64,
     pub launch_attempt: u64,
     pub slot_ids: &'a [u64],
@@ -94,14 +96,18 @@ impl WorkloadManager {
         };
 
         let result = async {
-            let networks = self
-                .plan_runtime_networks(
-                    request.task_id,
-                    request.instance_name,
-                    request.networks,
-                    request.owner.and_then(WorkloadOwner::as_service_replica),
+            let networks = request
+                .deadline
+                .run(
+                    "reserving runtime networks",
+                    self.plan_runtime_networks(
+                        request.task_id,
+                        request.instance_name,
+                        request.networks,
+                        request.owner.and_then(WorkloadOwner::as_service_replica),
+                    ),
                 )
-                .await?;
+                .await??;
             self.launch_prepared_task_instance(request, networks, &selected)
                 .await
         }
@@ -147,16 +153,26 @@ impl WorkloadManager {
             "launching runtime instance with networks"
         );
 
-        let dns_servers = self.resolve_dns_servers(request.networks).await?;
+        let dns_servers = request
+            .deadline
+            .run(
+                "preparing runtime DNS",
+                self.resolve_dns_servers(request.networks),
+            )
+            .await??;
         let dns_servers = if dns_servers.is_empty() {
             None
         } else {
             Some(dns_servers)
         };
 
-        let secrets = self
-            .resolve_runtime_secrets(request.env, request.secret_files)
-            .await?;
+        let secrets = request
+            .deadline
+            .run(
+                "preparing runtime secrets",
+                self.resolve_runtime_secrets(request.env, request.secret_files),
+            )
+            .await??;
         let mut env_vars = (!secrets.env.is_empty()).then_some(secrets.env);
         let (attachments, block_volumes) = match request.execution_platform {
             ExecutionPlatform::MicroVm => (
@@ -225,6 +241,7 @@ impl WorkloadManager {
         };
         let create_request = RuntimeCreateRequest {
             boot: request.boot.cloned(),
+            startup_deadline: request.deadline,
             launch: Some(crate::runtime::records::RuntimeLaunchIdentity {
                 workload_id: request.task_id,
                 task_epoch: request.task_epoch,
@@ -266,6 +283,7 @@ impl WorkloadManager {
             gpu_device_ids,
             networks: networks.clone(),
         };
+        request.deadline.check("preparing the runtime instance")?;
         let retry_create_request = create_request.clone();
         let instance_id = match selected_runtime.create_instance(create_request).await {
             Ok(id) => id,
@@ -305,21 +323,32 @@ impl WorkloadManager {
 
         let startup = async {
             if request.execution_platform == ExecutionPlatform::MicroVm {
-                self.validate_microvm_slot_ownership(request).await?;
+                request
+                    .deadline
+                    .run(
+                        "checking scheduler reservations",
+                        self.validate_microvm_slot_ownership(request),
+                    )
+                    .await??;
             }
 
-            match self
-                .runtime
-                .runtime_set
-                .prepare_instance(&instance_id)
-                .await
-            {
+            // Firecracker's worker retains its resources if a disk or volume call is still
+            // finishing when the launch stops waiting. Rollback uses its own budget below.
+            let prepared = request
+                .deadline
+                .run(
+                    "preparing the runtime instance",
+                    self.runtime.runtime_set.prepare_instance(&instance_id),
+                )
+                .await?;
+
+            match prepared {
                 Ok(()) => {}
                 Err(error) if instance_already_running(&error) => {}
                 Err(error) => return Err(wrap_start_error(request.task_name, error)),
             }
 
-            self.apply_runtime_networks(request.task_id, &instance_id, &networks)
+            self.apply_runtime_networks(request.task_id, &instance_id, &networks, request.deadline)
                 .await?;
             self.runtime
                 .runtime_set
@@ -330,8 +359,24 @@ impl WorkloadManager {
         .await;
 
         if let Err(error) = startup {
-            self.rollback_instance_launch(&instance_id, "runtime startup stage failed")
-                .await;
+            if request.execution_platform == ExecutionPlatform::MicroVm {
+                self.remove_instance_bounded(
+                    &instance_id,
+                    true,
+                    true,
+                    std::time::Duration::from_secs(10),
+                )
+                .await
+                .map_err(|cleanup| {
+                    RuntimeError::CleanupPending(format!(
+                        "{error:#}. Runtime removal failed: {cleanup}"
+                    ))
+                })?;
+            } else {
+                self.rollback_instance_launch(&instance_id, "runtime startup stage failed")
+                    .await;
+            }
+
             return Err(error);
         }
 

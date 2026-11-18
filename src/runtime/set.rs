@@ -10,7 +10,7 @@ use crate::runtime::types::{
     RuntimeCreateRequest, RuntimeError, RuntimeEvents, RuntimeExecOptions, RuntimeExecResult,
     RuntimeInfo, RuntimeInstanceRef, RuntimeListScope, RuntimeLogFrame, RuntimeLogsOptions,
     RuntimeNetworkConfig, RuntimeResult, RuntimeSupportContract, RuntimeSupportProfile,
-    RuntimeUsageSample,
+    RuntimeUsageSample, StartupDeadline,
 };
 use crate::workload::model::{ExecutionPlatform, IsolationMode};
 
@@ -937,6 +937,13 @@ impl RuntimeSelection {
     /// Identifies the selected backend for local launch recovery records.
     pub fn backend_kind(&self) -> &str {
         &self.kind
+    }
+
+    /// Starts the selected backend's budget before preparing its immutable launch files.
+    pub(crate) fn startup_deadline(&self) -> RuntimeResult<StartupDeadline> {
+        let timeout = self.entry()?.backend()?.startup_timeout();
+
+        Ok(timeout.map_or_else(StartupDeadline::default, StartupDeadline::after))
     }
 
     /// Rechecks this backend's current support without selecting a replacement.

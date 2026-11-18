@@ -22,6 +22,7 @@ impl FirecrackerRuntimeBackend {
             .ok_or_else(|| failure("guest volume configuration is unavailable"))?;
 
         for (index, request) in instance.volume_requests.iter().enumerate() {
+            instance.deadline.check("preparing runtime volumes")?;
             let device = storage
                 .attach_guest_volume(
                     request.key,

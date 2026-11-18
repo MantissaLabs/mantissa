@@ -939,6 +939,7 @@ pub struct MicrovmRuntimeConfig {
     pub uid_start: u32,
     pub max_instances: u32,
     pub max_parallel_starts: usize,
+    /// Bounds one local launch from image preparation through guest application start.
     pub startup_timeout_secs: u64,
     pub stop_timeout_secs: u64,
     pub egress: Option<MicrovmEgressConfig>,

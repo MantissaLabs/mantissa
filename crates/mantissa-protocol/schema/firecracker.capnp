@@ -75,6 +75,9 @@ struct FirecrackerState {
 
   tty @23 :Bool;
   # Whether the main process uses a controlling terminal, including after daemon recovery.
+
+  startupFailed @24 :Bool;
+  # Startup exceeded its deadline. Recovery must remove this boot before it can run.
 }
 
 struct FirecrackerVolume {
@@ -142,4 +145,6 @@ enum FirecrackerStage {
   stopped @8;
   removing @9;
   conflict @10;
+  configuring @11;
+  # The verified supervisor is ready and is applying workload configuration.
 }

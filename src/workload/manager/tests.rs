@@ -1404,6 +1404,7 @@ async fn local_agent_launch_preserves_typed_sandbox_policy() {
 
     manager
         .launch_task_instance(&super::launch::InstanceLaunchRequest {
+            deadline: Default::default(),
             selected_runtime: None,
             boot: None,
             task_epoch: 1,

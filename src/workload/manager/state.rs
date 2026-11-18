@@ -17,6 +17,7 @@ use crate::network::types::{NetworkAttachmentState, NetworkAttachmentValue};
 use crate::runtime::set::RuntimeDiscoveredInstance;
 use crate::runtime::types::{
     RuntimeError, RuntimeInfo, RuntimeInstanceRef, RuntimeListScope, RuntimeSupportContract,
+    StartupDeadline,
 };
 use crate::scheduler::{
     GpuReservationRequest, LeaseReservation, SchedulerError, SlotId, SlotReservationRequest,
@@ -46,6 +47,7 @@ pub(super) struct PreparedLaunchImage {
     pub selected: crate::runtime::set::RuntimeSelection,
     pub image: crate::runtime::records::RuntimeImage,
     pub boot: Option<std::sync::Arc<crate::images::PreparedBoot>>,
+    pub deadline: StartupDeadline,
 }
 
 /// Snapshot of instances currently known by the local runtime.
@@ -1346,6 +1348,7 @@ impl WorkloadManager {
         let task_id = spec.id;
         let requirements = runtime_requirements(spec);
         let selected = self.runtime.runtime_set.select(&requirements)?;
+        let deadline = selected.startup_deadline()?;
         let resolved = spec.resolved_execution.as_ref();
         anyhow::ensure!(
             !self.runtime.images.requires_resolution() || resolved.is_some(),
@@ -1360,67 +1363,41 @@ impl WorkloadManager {
                 .as_ref()
                 .and_then(|assignment| assignment.platform.as_ref())
                 .ok_or_else(|| anyhow!("microVM application has no selected platform"))?;
-            let boot = self
-                .runtime
-                .images
-                .prepare_boot(
-                    resolved
-                        .boot_bundle_digest
-                        .as_deref()
-                        .ok_or_else(|| anyhow!("microVM boot index is unresolved"))?,
-                    platform
-                        .boot_manifest_digest
-                        .as_deref()
-                        .ok_or_else(|| anyhow!("microVM boot manifest is unresolved"))?,
+            self.update_task_phase(
+                task_id,
+                WorkloadPhase::Pulling,
+                Some("pulling microVM boot files".into()),
+                None,
+            )
+            .await?;
+            let boot = deadline
+                .run(
+                    "pulling microVM boot files",
+                    self.runtime.images.prepare_boot(
+                        resolved
+                            .boot_bundle_digest
+                            .as_deref()
+                            .ok_or_else(|| anyhow!("microVM boot index is unresolved"))?,
+                        platform
+                            .boot_manifest_digest
+                            .as_deref()
+                            .ok_or_else(|| anyhow!("microVM boot manifest is unresolved"))?,
+                    ),
                 )
-                .await?;
+                .await??;
 
-            let base = match self.runtime.images.cached_application(resolved).await? {
-                Some(image) => image,
-                None => {
-                    let credentials = self
-                        .resolve_registry_auth(
-                            spec.registry_auth.as_ref(),
-                            &resolved.source_reference,
-                        )
-                        .await?;
-
-                    let (stages, mut progress) =
-                        tokio::sync::watch::channel(crate::images::PreparationPhase::Downloading);
-                    let preparation = self.runtime.images.prepare_application(
-                        resolved,
-                        credentials,
-                        Some(stages),
-                    );
-                    tokio::pin!(preparation);
-                    let mut reporting = true;
-
-                    loop {
-                        tokio::select! {
-                            result = &mut preparation => break result?,
-                            changed = progress.changed(), if reporting => {
-                                reporting = changed.is_ok();
-                                if reporting {
-                                    let stage = *progress.borrow_and_update();
-                                    let _ = self
-                                        .update_task_phase(
-                                            task_id,
-                                            WorkloadPhase::Pulling,
-                                            Some(stage.description().into()),
-                                            None
-                                        )
-                                        .await;
-                                }
-                            }
-                        }
-                    }
-                }
-            };
+            let base = deadline
+                .run(
+                    "pulling and preparing the application image",
+                    self.prepare_microvm_application(spec, resolved),
+                )
+                .await??;
 
             return Ok(PreparedLaunchImage {
                 selected,
                 image: RuntimeImage::Prepared(base.into()),
                 boot: Some(boot),
+                deadline,
             });
         }
 
@@ -1439,6 +1416,7 @@ impl WorkloadManager {
                 selected,
                 image: RuntimeImage::Oci(image),
                 boot: None,
+                deadline,
             });
         }
         if resolved.is_some() {
@@ -1486,6 +1464,7 @@ impl WorkloadManager {
                         selected,
                         image: RuntimeImage::Oci(image),
                         boot: None,
+                        deadline,
                     });
                 }
                 Ok(Err(err)) => {
@@ -1516,6 +1495,47 @@ impl WorkloadManager {
         Err(last_error
             .unwrap_or_else(|| anyhow!("image pull failed without detailed error"))
             .context(format!("runtime image pull failed for image {image}")))
+    }
+
+    /// Reports image worker progress while sharing the caller's application preparation wait.
+    async fn prepare_microvm_application(
+        &self,
+        spec: &WorkloadSpec,
+        resolved: &crate::workload::execution::ResolvedExecution,
+    ) -> anyhow::Result<crate::runtime::records::PreparedImage> {
+        if let Some(image) = self.runtime.images.cached_application(resolved).await? {
+            return Ok(image);
+        }
+
+        let credentials = self
+            .resolve_registry_auth(spec.registry_auth.as_ref(), &resolved.source_reference)
+            .await?;
+        let (stages, mut progress) =
+            tokio::sync::watch::channel(crate::images::PreparationPhase::Downloading);
+        let preparation =
+            self.runtime
+                .images
+                .prepare_application(resolved, credentials, Some(stages));
+        tokio::pin!(preparation);
+        let mut reporting = true;
+
+        loop {
+            tokio::select! {
+                result = &mut preparation => return Ok(result?),
+                changed = progress.changed(), if reporting => {
+                    reporting = changed.is_ok();
+                    if reporting {
+                        let stage = *progress.borrow_and_update();
+                        let _ = self.update_task_phase(
+                            spec.id,
+                            WorkloadPhase::Pulling,
+                            Some(stage.description().into()),
+                            None,
+                        ).await;
+                    }
+                }
+            }
+        }
     }
 
     /// Returns the shared outbound queue used by workload lifecycle updates.
@@ -2178,7 +2198,7 @@ impl WorkloadManager {
     }
 
     /// Removes one runtime instance with a bounded wall-clock timeout so stale stops can retry.
-    async fn remove_instance_bounded(
+    pub(super) async fn remove_instance_bounded(
         &self,
         instance_identifier: &RuntimeInstanceRef,
         force: bool,
@@ -2592,7 +2612,10 @@ impl WorkloadManager {
         spec.phase_version = spec.phase_version.saturating_add(1);
         spec.state = WorkloadPhase::Failed;
         spec.last_terminal_observed_launch = Some(spec.launch_attempt);
-        spec.phase_reason = None;
+        spec.phase_reason = error
+            .downcast_ref::<RuntimeError>()
+            .filter(|error| matches!(error, RuntimeError::StartupTimeout(_)))
+            .map(ToString::to_string);
         spec.phase_progress = None;
         spec.updated_at = Utc::now().to_rfc3339();
 
@@ -3127,15 +3150,17 @@ impl WorkloadManager {
         // the persisted assignment while the image was downloading.
         working = self.ensure_task_lease_commit(&working).await?;
         self.ensure_task_slot_reservations(&working).await?;
+        let creating = (working.execution_platform == ExecutionPlatform::MicroVm)
+            .then(|| "preparing the microVM".to_owned());
         if !matches!(working.state, WorkloadPhase::Creating)
-            || working.phase_reason.is_some()
+            || working.phase_reason != creating
             || working.phase_progress.is_some()
         {
             if !matches!(working.state, WorkloadPhase::Creating) {
                 working.phase_version = working.phase_version.saturating_add(1);
             }
             working.state = WorkloadPhase::Creating;
-            working.phase_reason = None;
+            working.phase_reason = creating;
             working.phase_progress = None;
             working.updated_at = Utc::now().to_rfc3339();
             self.persist_spec(&working).await?;
@@ -3156,6 +3181,7 @@ impl WorkloadManager {
             .launch_task_instance(&InstanceLaunchRequest {
                 selected_runtime: Some(&prepared_image.selected),
                 boot: prepared_image.boot.as_ref(),
+                deadline: prepared_image.deadline,
                 task_epoch: working.task_epoch,
                 launch_attempt: working.launch_attempt,
                 slot_ids: &working.slot_ids,
@@ -5082,7 +5108,9 @@ impl RuntimeTerminal {
         }
 
         let terminal = status.is_some_and(|status| {
-            status.eq_ignore_ascii_case("exited") || status.eq_ignore_ascii_case("dead")
+            status.eq_ignore_ascii_case("exited")
+                || status.eq_ignore_ascii_case("dead")
+                || status.eq_ignore_ascii_case("failed")
         });
         terminal.then(|| {
             Self::Failed(

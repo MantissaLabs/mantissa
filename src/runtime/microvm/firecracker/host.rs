@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, ensure};
 use nix::mount::{MsFlags, mount, umount};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use uuid::Uuid;
 
 use crate::config::MicrovmRuntimeConfig;
@@ -177,8 +177,9 @@ pub(super) fn prepare(
     boot: &PreparedBoot,
     resources: RuntimeReservation,
     uid: u32,
-    timeout: Duration,
+    deadline: super::StartupDeadline,
 ) -> Result<()> {
+    deadline.check("preparing the VMM jail")?;
     private_directory(&paths.instance)?;
     private_directory(&paths.jail.join("exec"))?;
     private_directory(&paths.root)?;
@@ -266,17 +267,17 @@ pub(super) fn prepare(
         });
     }
 
+    deadline.check("preparing the VMM jail")?;
     let mut child = command.spawn().context("start Firecracker jailer")?;
-    let deadline = Instant::now() + timeout;
     let status = loop {
         if let Some(status) = child.try_wait().context("wait for Firecracker jailer")? {
             break status;
         }
 
-        if Instant::now() >= deadline {
+        if let Err(error) = deadline.check("starting the Firecracker jailer") {
             let _ = child.kill();
             let _ = child.wait();
-            anyhow::bail!("Firecracker jailer exceeded its startup deadline");
+            return Err(error.into());
         }
 
         std::thread::sleep(Duration::from_millis(10));
