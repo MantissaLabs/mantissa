@@ -23,25 +23,25 @@ use zeroize::Zeroizing;
 
 const SIGNATURE_MEDIA_TYPE: &str = "application/vnd.dev.sigstore.bundle.v0.3+json";
 
-/// Private development settings keep registry credentials and signing keys outside
-/// artifacts.
+/// Selects the registry, optional login, and keys used to sign and verify boot bundles.
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
     pub registry: String,
     pub certificate_authority: PathBuf,
-    pub username: String,
-    pub password: String,
+    pub username: Option<String>,
+    pub password: Option<String>,
     pub verification_key: PathBuf,
     pub signing_key: Option<PathBuf>,
 }
 
 impl Settings {
-    /// Reads protected provisioning output without requiring registry credentials in
-    /// shell arguments.
+    /// Loads protected registry settings and resolves trust paths relative to the file.
     pub fn load(path: &Path) -> Result<Self> {
         let bytes = private_file(path)?;
         let mut settings: Self = serde_json::from_slice(&bytes)?;
+        settings.basic_credentials()?;
+
         let parent = path.parent().unwrap_or(Path::new("."));
 
         for value in [
@@ -59,23 +59,32 @@ impl Settings {
             *key = parent.join(&*key);
         }
 
-        ensure!(
-            !settings.username.is_empty() && !settings.password.is_empty(),
-            "missing development registry credentials"
-        );
-
         Ok(settings)
     }
 
-    /// Restricts credentials to their configured registry and uses its explicit
-    /// development CA.
+    /// Rejects incomplete logins so a missing credential cannot trigger anonymous access.
+    fn basic_credentials(&self) -> Result<Option<(&str, &str)>> {
+        match (self.username.as_deref(), self.password.as_deref()) {
+            (None, None) => Ok(None),
+            (Some(username), Some(password)) if !username.is_empty() && !password.is_empty() => {
+                Ok(Some((username, password)))
+            }
+            _ => anyhow::bail!("registry login requires a non-empty username and password"),
+        }
+    }
+
+    /// Limits the CA and login to the configured registry during publication and fetch.
     fn connection(&self, reference: &str) -> Result<(Client, Reference, RegistryAuth)> {
         let reference: Reference = reference.parse().context("development boot reference")?;
         ensure!(
             reference.registry() == self.registry,
-            "registry credentials do not match the boot reference"
+            "configured registry does not match the boot reference"
         );
 
+        let auth = match self.basic_credentials()? {
+            Some((username, password)) => RegistryAuth::Basic(username.into(), password.into()),
+            None => RegistryAuth::Anonymous,
+        };
         let certificate = fs::read(&self.certificate_authority)?;
         let client = Client::new(ClientConfig {
             extra_root_certificates: vec![Certificate {
@@ -84,8 +93,6 @@ impl Settings {
             }],
             ..Default::default()
         });
-        let auth = RegistryAuth::Basic(self.username.clone(), self.password.clone());
-
         Ok((client, reference, auth))
     }
 
@@ -443,7 +450,7 @@ fn private_file(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
         metadata.is_file()
             && metadata.permissions().mode() & 0o077 == 0
             && metadata.len() <= 64 * 1024,
-        "development credentials require a protected regular file"
+        "registry settings and signing keys require a protected regular file"
     );
 
     Ok(Zeroizing::new(fs::read(path)?))
@@ -453,6 +460,43 @@ fn private_file(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// Settings without a login support Lima, while private registries require both fields.
+    #[test]
+    fn registry_login_is_optional_but_must_be_complete() {
+        let mut settings: Settings = serde_json::from_value(serde_json::json!({
+            "registry": "registry.invalid:5000",
+            "certificate_authority": "ca.crt",
+            "verification_key": "boot-signing-key.pub",
+        }))
+        .unwrap();
+
+        assert_eq!(settings.basic_credentials().unwrap(), None);
+
+        settings.username = Some("publisher".into());
+        assert!(
+            settings.basic_credentials().is_err(),
+            "a username without a password must fail"
+        );
+
+        settings.password = Some(String::new());
+        assert!(
+            settings.basic_credentials().is_err(),
+            "an empty password must fail"
+        );
+
+        settings.password = Some("test-password".into());
+        assert_eq!(
+            settings.basic_credentials().unwrap(),
+            Some(("publisher", "test-password"))
+        );
+
+        settings.username = None;
+        assert!(
+            settings.basic_credentials().is_err(),
+            "a password without a username must fail"
+        );
+    }
 
     /// Development verification must depend on the configured key and exact bytes,
     /// without online proof.
@@ -465,8 +509,8 @@ mod tests {
         let mut settings = Settings {
             registry: "registry.invalid:5000".into(),
             certificate_authority: directory.path().join("unused.crt"),
-            username: "publisher".into(),
-            password: "private".into(),
+            username: None,
+            password: None,
             verification_key: public,
             signing_key: None,
         };
@@ -508,13 +552,13 @@ mod tests {
         assert!(settings.verify(bytes, signature.as_bytes()).is_err());
     }
 
-    /// Credentials must never be accepted from a file exposed to other development users.
+    /// Rejects development signing material exposed to other users on the machine.
     #[test]
-    fn development_credentials_require_private_file_permissions() {
+    fn development_signing_requires_private_file_permissions() {
         use std::os::unix::fs::PermissionsExt;
 
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("credentials");
+        let path = directory.path().join("boot-signing-key.der");
         fs::write(&path, b"private").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
 

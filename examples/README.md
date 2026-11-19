@@ -137,27 +137,105 @@ should also show repeated successful curls against
 
 ## Run a Firecracker service in Lima
 
-Use a development node with Firecracker and Docker enabled and a signed
-development boot bundle configured. For a debug build, set
-`runtimes.microvm.preparation_cpu_millis` to `1000`,
-`preparation_memory_bytes` to `268435456`, and `startup_timeout_secs` to `90`
-in the node configuration to allow time for cold disk preparation.
+The example pulls BusyBox and a signed guest boot bundle from Zot at
+`lima-mantissa-1.internal:5000`. The registry accepts anonymous pulls and pushes
+on the Lima VM network over HTTPS.
 
-Log in to local Zot as `application-publisher` and mirror BusyBox for the
-node's architecture.
+Run setup from the Mantissa checkout on the Lima host to install Zot and its CA.
+For an existing cluster, start all VMs first and reuse the original registry
+state so setup can update each one with the same CA and signer.
 
 ```sh
-registry=lima-mantissa-1.internal:5000
-docker pull busybox:1.37.0
-docker tag busybox:1.37.0 "$registry/applications/busybox:1.37.0"
-docker push "$registry/applications/busybox:1.37.0"
+./setup-dev-cluster.sh -n 3 -r "$PWD"
 ```
 
-Create the secret from a Docker auth JSON file containing the
-`application-puller` login for Zot.
+### Publish the signed boot bundle once
+
+Run these commands on `mantissa-1` from the checkout if you need a development
+boot bundle. The build packages the kernel and guest programs. The publish
+command signs the bundle with the development key and prints the full
+`@sha256:...` reference to use on all nodes.
 
 ```sh
-mantissa secrets create firecracker-demo-registry < application-auth.json
+settings="$HOME/.config/mantissa/dev-registry"
+artifacts="target/guest/$(uname -m)"
+./scripts/build-guest.sh build "$artifacts"
+./scripts/build-guest.sh publish "$artifacts/oci" \
+  "lima-mantissa-1.internal:5000/boot/development:$(uname -m)" \
+  "$settings/boot-registry.json"
+```
+
+### Configure Mantissa on each node
+
+On each node that will submit or run microVM workloads, configure the same
+bundle in `/etc/mantissa/config.ron`. Replace `BOOT_BUNDLE_REFERENCE` with the
+full reference printed by `publish` and use your Lima user's absolute home
+directory for the public key. Remove any old `boot_credentials` entry when
+updating a node. The preparation settings below allow time for a debug build
+to prepare disks on first launch.
+
+```ron
+(
+    runtimes: (
+        microvm: (
+            enabled: true,
+            boot_bundle: Some("BOOT_BUNDLE_REFERENCE"),
+            boot_signatures: (
+                required: true,
+                public_keys: [
+                    "/home/USER.guest/.config/mantissa/dev-registry/boot-signing-key.pub",
+                ],
+            ),
+            preparation_cpu_millis: 1000,
+            preparation_memory_bytes: 268435456,
+            startup_timeout_secs: 90,
+            overhead: (
+                generation: 1,
+                guest_memory_bytes: 67108864,
+                host_memory_bytes: 134217728,
+                cpu_millis: 50,
+                max_vcpus: 2,
+            ),
+        ),
+    ),
+    images: (
+        registries: {
+            "lima-mantissa-1.internal:5000": (
+                certificate_authorities: [
+                    "/usr/local/share/ca-certificates/mantissa-dev-registry.crt",
+                ],
+            ),
+        },
+    ),
+)
+```
+
+Validate the file before starting Mantissa.
+
+```sh
+sudo mantissa --config /etc/mantissa/config.ron config validate
+```
+
+Start Mantissa with this config. For an existing cluster, restart the daemons
+one at a time with their original state directories and master key passphrases
+to keep their cluster identities. `services run` uses the submitting daemon's
+boot bundle before it schedules the service.
+
+### Publish BusyBox once
+
+On `mantissa-1`, copy BusyBox to Zot if the tag is missing for your VM
+architecture.
+
+```sh
+image=lima-mantissa-1.internal:5000/applications/busybox:1.37.0
+docker pull busybox:1.37.0
+docker tag busybox:1.37.0 "$image"
+docker push "$image"
+```
+
+### Deploy the service
+
+```sh
 mantissa services run examples/firecracker_service.ron
 mantissa services logs firecracker-demo --template client --tail 10
 ```

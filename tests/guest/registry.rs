@@ -8,8 +8,7 @@ use mantissa_guest_build::registry::{Settings, fetch, publish};
 use super::fixture::configuration;
 use super::fixture::{boot_with_bundle, ready};
 
-/// Uses the real private registry to verify signatures, repository permissions, and
-/// booted bytes.
+/// Publishes and boots a signed bundle through the Lima registry without login credentials.
 #[tokio::test(flavor = "current_thread")]
 async fn guest_boots_bundle_fetched_from_local_registry() -> Result<()> {
     if std::env::var_os("MANTISSA_RUN_GUEST_TESTS").is_none() {
@@ -30,57 +29,18 @@ async fn exercise_registry() -> Result<()> {
         std::env::var_os("MANTISSA_DEV_REGISTRY_SETTINGS")
             .context("local Firecracker tests require development registry settings")?,
     );
-    let publisher = Settings::load(&settings.join("boot-publisher.json"))?;
-    let puller = Settings::load(&settings.join("boot-puller.json"))?;
-    let mut application_publisher = Settings::load(&settings.join("application-publisher.json"))?;
+    let settings = Settings::load(&settings.join("boot-registry.json"))?;
     let artifacts = PathBuf::from(
         std::env::var_os("MANTISSA_GUEST_ARTIFACTS")
             .context("missing explicit guest build directory")?,
     );
     let name = uuid::Uuid::new_v4().simple().to_string();
 
-    // Supply a valid signing key to both unauthorized accounts so registry permissions,
-    // rather than missing local signing material, must reject their uploads.
-    application_publisher.signing_key = publisher.signing_key.clone();
-    let mut read_only_publisher = puller.clone();
-    read_only_publisher.signing_key = publisher.signing_key.clone();
-
-    let destination = format!("{}/boot/test-{name}:native", publisher.registry);
+    let destination = format!("{}/boot/test-{name}:native", settings.registry);
     let directory = tempfile::tempdir()?;
+    let reference = publish(&artifacts.join("oci"), &destination, &settings).await?;
 
-    ensure!(
-        publish(&artifacts.join("oci"), &destination, &application_publisher)
-            .await
-            .is_err(),
-        "application credentials published a boot bundle"
-    );
-    let reference = publish(&artifacts.join("oci"), &destination, &publisher).await?;
-    ensure!(
-        publish(&artifacts.join("oci"), &destination, &read_only_publisher)
-            .await
-            .is_err(),
-        "pull credentials published a boot bundle"
-    );
-
-    let mut invalid_credentials = puller.clone();
-    invalid_credentials.password.push_str("invalid");
-
-    ensure!(
-        fetch(
-            &reference,
-            &directory.path().join("unauthorized"),
-            &invalid_credentials
-        )
-        .await
-        .is_err(),
-        "invalid credentials downloaded a boot bundle"
-    );
-    ensure!(
-        !directory.path().join("unauthorized").exists(),
-        "rejected download published local files"
-    );
-
-    let mut untrusted_signer = puller.clone();
+    let mut untrusted_signer = settings.clone();
     untrusted_signer.verification_key =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/images/sigstore/key.pub");
     ensure!(
@@ -98,8 +58,8 @@ async fn exercise_registry() -> Result<()> {
         "untrusted download published local files"
     );
 
-    let mirror = format!("{}/boot/mirror-{name}:native", publisher.registry);
-    let mirrored = publish(&artifacts.join("oci"), &mirror, &publisher).await?;
+    let mirror = format!("{}/boot/mirror-{name}:native", settings.registry);
+    let mirrored = publish(&artifacts.join("oci"), &mirror, &settings).await?;
     let source_reference: oci_client::Reference = reference.parse()?;
     let mirror_reference: oci_client::Reference = mirrored.parse()?;
     let source_digest = source_reference
@@ -115,7 +75,7 @@ async fn exercise_registry() -> Result<()> {
     );
 
     let downloaded = directory.path().join("downloaded");
-    fetch(&mirrored, &downloaded, &puller).await?;
+    fetch(&mirrored, &downloaded, &settings).await?;
     mantissa_guest_build::bundle::verify(&downloaded)?;
 
     let (mut vm, identity) = boot_with_bundle(None, None, &[], &downloaded)?;

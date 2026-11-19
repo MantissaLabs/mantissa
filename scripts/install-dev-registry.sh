@@ -2,16 +2,42 @@
 set -euo pipefail
 set +x
 
-REGISTRY_HOST="lima-mantissa-1.internal:5000"
+REGISTRY_NAME="lima-mantissa-1.internal"
+REGISTRY_HOST="$REGISTRY_NAME:5000"
 REGISTRY_VERSION="v2.1.23"
 
-# Creates reusable TLS, signing keys, and accounts before contacting any Lima VM.
+# Keeps the saved signer while converting its curve parameters to the named
+# format required by the boot bundle signer and verifier.
+normalize_boot_signing_key() (
+  local state="$1"
+  local temporary
+  local name
+
+  umask 077
+  temporary="$(mktemp -d "$state/.signer.XXXXXXXX")"
+  trap 'rm -rf -- "$temporary"' EXIT
+
+  openssl ec -inform DER -in "$state/boot-signing-key.der" \
+    -param_enc named_curve -out "$temporary/signing.pem" 2>/dev/null
+  openssl pkcs8 -topk8 -nocrypt -in "$temporary/signing.pem" -outform DER \
+    -out "$temporary/boot-signing-key.der"
+  openssl pkey -in "$temporary/signing.pem" -pubout -out "$temporary/boot-signing-key.pub"
+
+  for name in boot-signing-key.der boot-signing-key.pub
+  do
+    if ! cmp -s "$temporary/$name" "$state/$name"
+    then
+      mv "$temporary/$name" "$state/$name"
+    fi
+  done
+)
+
+# Creates reusable TLS and signing keys before contacting any Lima VM.
 # This provisioning script uses the host's OpenSSL without building Rust on the host.
 prepare_state() (
   local state="$1"
   local parent
   local temporary
-  local role
   local checkout
 
   umask 077
@@ -39,6 +65,7 @@ prepare_state() (
       exit 1
     }
 
+    normalize_boot_signing_key "$state"
     exit 0
   fi
 
@@ -72,57 +99,37 @@ CONFIG
     -extfile "$temporary/openssl.cnf" -extensions server_ext \
     -out "$temporary/server.crt" 2>/dev/null
 
-  openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 \
+  openssl ecparam -name prime256v1 -param_enc named_curve -genkey -noout \
     -out "$temporary/signing.pem" 2>/dev/null
   openssl pkcs8 -topk8 -nocrypt -in "$temporary/signing.pem" -outform DER \
     -out "$temporary/boot-signing-key.der"
   openssl pkey -in "$temporary/signing.pem" -pubout -out "$temporary/boot-signing-key.pub"
-
-  for role in boot-publisher boot-puller application-publisher application-puller
-  do
-    openssl rand -hex 32 > "$temporary/$role.password"
-    openssl rand -hex 8 > "$temporary/$role.salt"
-  done
 
   rm -f "$temporary/signing.pem" "$temporary/server.csr" "$temporary/openssl.cnf"
   touch "$temporary/ready"
   mv "$temporary" "$state"
 )
 
-# Installs client trust and protected accounts without changing Mantissa daemon configuration.
+# Installs trust for Docker and for the tools that publish or fetch signed guest bundles.
 install_client() {
   local source="$1"
   local destination="$HOME/.config/mantissa/dev-registry"
-  local role
-  local password
-  local signing_key
 
   install -d -m 0700 "$destination"
   install -m 0600 "$source/ca.crt" "$destination/ca.crt"
   install -m 0600 "$source/boot-signing-key.der" "$destination/boot-signing-key.der"
   install -m 0600 "$source/boot-signing-key.pub" "$destination/boot-signing-key.pub"
 
-  for role in boot-publisher boot-puller application-publisher application-puller
-  do
-    password="$(cat "$source/$role.password")"
-    signing_key=null
-    if [[ "$role" == boot-publisher ]]
-    then
-      signing_key='"boot-signing-key.der"'
-    fi
-
-    cat > "$destination/$role.json" <<CONFIG
+  cat > "$destination/boot-registry.json" <<CONFIG
 {
   "registry": "$REGISTRY_HOST",
   "certificate_authority": "ca.crt",
-  "username": "$role",
-  "password": "$password",
   "verification_key": "boot-signing-key.pub",
-  "signing_key": $signing_key
+  "signing_key": "boot-signing-key.der"
 }
 CONFIG
-    chmod 0600 "$destination/$role.json"
-  done
+  chmod 0600 "$destination/boot-registry.json"
+  rm -f -- "$destination"/{application-publisher,application-puller,boot-publisher,boot-puller}.json
 
   sudo install -d -m 0755 "/etc/docker/certs.d/$REGISTRY_HOST"
   sudo install -m 0644 "$source/ca.crt" "/etc/docker/certs.d/$REGISTRY_HOST/ca.crt"
@@ -137,11 +144,22 @@ install_server() {
   local source="$1"
   local architecture
   local checksum
-  local role
-  local salt
-  local hash
+  local address
   local changed=0
   local name
+
+  # Lima resolves this hostname to the user-v2 address even when vzNAT is enabled.
+  # Require it to belong to this VM before replacing the running registry config.
+  if ! address="$(getent ahostsv4 "$REGISTRY_NAME" | awk 'NR == 1 { print $1 }')" ||
+    ! ip -o -4 address show scope global | awk -v address="$address" '
+      { split($4, cidr, "/") }
+      cidr[1] == address { found = 1 }
+      END { exit !found }
+    '
+  then
+    echo "Zot requires a local Lima user-v2 address for $REGISTRY_NAME." >&2
+    return 1
+  fi
 
   case "$(uname -m)" in
     aarch64)
@@ -176,16 +194,8 @@ install_server() {
 
   sudo install -d -m 0750 -o mantissa-registry -g mantissa-registry /var/lib/mantissa-dev-registry
   sudo install -d -m 0750 -o root -g mantissa-registry /etc/mantissa/dev-registry
-  : > "$source/htpasswd"
 
-  for role in boot-publisher boot-puller application-publisher application-puller
-  do
-    salt="$(cat "$source/$role.salt")"
-    hash="$(openssl passwd -6 -salt "$salt" -stdin < "$source/$role.password")"
-    printf '%s:%s\n' "$role" "$hash" >> "$source/htpasswd"
-  done
-
-  cat > "$source/config.json" <<'CONFIG'
+  cat > "$source/config.json" <<CONFIG
 {
   "distSpecVersion": "1.1.1",
   "storage": {
@@ -193,37 +203,18 @@ install_server() {
     "gc": true
   },
   "http": {
-    "address": "0.0.0.0",
+    "address": "$address",
     "port": "5000",
     "tls": {
       "cert": "/etc/mantissa/dev-registry/server.crt",
       "key": "/etc/mantissa/dev-registry/server.key"
-    },
-    "auth": {
-      "htpasswd": { "path": "/etc/mantissa/dev-registry/htpasswd" }
-    },
-    "accessControl": {
-      "repositories": {
-        "boot/**": {
-          "policies": [
-            { "users": ["boot-publisher"], "actions": ["read", "create", "update"] },
-            { "users": ["boot-puller"], "actions": ["read"] }
-          ]
-        },
-        "applications/**": {
-          "policies": [
-            { "users": ["application-publisher"], "actions": ["read", "create", "update"] },
-            { "users": ["application-puller"], "actions": ["read"] }
-          ]
-        }
-      }
     }
   },
   "log": { "level": "warn" }
 }
 CONFIG
 
-  for name in config.json htpasswd server.crt server.key
+  for name in config.json server.crt server.key
   do
     if ! sudo cmp -s "$source/$name" "/etc/mantissa/dev-registry/$name"
     then
@@ -236,7 +227,8 @@ CONFIG
   cat > "$source/mantissa-dev-registry.service" <<'SERVICE'
 [Unit]
 Description=Mantissa development OCI registry
-After=network.target
+Wants=network-online.target
+After=network-online.target
 
 [Service]
 User=mantissa-registry
@@ -270,6 +262,7 @@ SERVICE
   else
     sudo systemctl start mantissa-dev-registry.service
   fi
+  sudo rm -f /etc/mantissa/dev-registry/htpasswd
 }
 
 # Receives only the selected host-local state through a private temporary transfer directory.

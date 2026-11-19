@@ -1,7 +1,6 @@
 use std::path::PathBuf;
 
 use anyhow::Context;
-use base64::{Engine, engine::general_purpose::STANDARD};
 use mantissa_guest_build::registry::Settings;
 use mantissa_store::database::Database;
 use serde_json::json;
@@ -38,16 +37,14 @@ struct Fixture {
 }
 
 impl Fixture {
-    /// Uses the provisioned private registry and explicitly built guest bundle, never a download at build time.
+    /// Uses a signed bundle from the provisioned Lima registry to exercise runtime downloads.
     async fn new() -> Result<Self> {
-        use std::os::unix::fs::OpenOptionsExt;
-
         let directory = tempfile::tempdir_in("/var/tmp")?;
         let settings_directory = PathBuf::from(
             std::env::var_os("MANTISSA_DEV_REGISTRY_SETTINGS")
                 .context("missing local registry settings")?,
         );
-        let settings = Settings::load(&settings_directory.join("boot-puller.json"))?;
+        let settings = Settings::load(&settings_directory.join("boot-registry.json"))?;
         let artifacts = PathBuf::from(
             std::env::var_os("MANTISSA_GUEST_ARTIFACTS")
                 .context("missing explicitly built guest artifacts")?,
@@ -55,22 +52,6 @@ impl Fixture {
         let reference = std::fs::read_to_string(artifacts.join("development-reference"))?
             .trim()
             .to_owned();
-        let credentials = directory.path().join("boot-credentials.json");
-        let login = STANDARD.encode(format!("{}:{}", settings.username, settings.password));
-        let document = json!({
-            "auths": {
-                settings.registry.clone(): {
-                    "auth": login,
-                },
-            },
-        });
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&credentials)?;
-        serde_json::to_writer(file, &document)?;
-
         let payload = directory.path().join("payload");
         let status = std::process::Command::new("rustc")
             .args([
@@ -106,7 +87,6 @@ impl Fixture {
             state_root: directory.path().join("runtime"),
             cache_root: directory.path().join("cache"),
             boot_bundle: Some(reference),
-            boot_credentials: Some(credentials),
             boot_signatures: SignaturePolicy {
                 required: true,
                 public_keys: vec![settings.verification_key],

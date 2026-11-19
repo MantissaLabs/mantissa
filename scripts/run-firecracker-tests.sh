@@ -43,7 +43,7 @@ export CARGO_INCREMENTAL=0
 export CARGO_PROFILE_DEV_DEBUG=0
 export CARGO_PROFILE_TEST_DEBUG=0
 
-if [[ ! -r "$MANTISSA_DEV_REGISTRY_SETTINGS/boot-publisher.json" || ! -r "$MANTISSA_DEV_REGISTRY_SETTINGS/boot-puller.json" ]]
+if [[ ! -r "$MANTISSA_DEV_REGISTRY_SETTINGS/boot-registry.json" ]]
 then
   echo 'The local registry is not provisioned. Run setup-dev-cluster.sh from the Lima host first.' >&2
   exit 1
@@ -55,7 +55,7 @@ bash scripts/build-guest.sh build "$MANTISSA_GUEST_ARTIFACTS"
 cargo test --locked -p mantissa-guest -p mantissa-guest-build --features mantissa-guest-build/registry
 bash scripts/build-guest.sh publish "$MANTISSA_GUEST_ARTIFACTS/oci" \
   "lima-mantissa-1.internal:5000/boot/development:$(uname -m)" \
-  "$MANTISSA_DEV_REGISTRY_SETTINGS/boot-publisher.json" \
+  "$MANTISSA_DEV_REGISTRY_SETTINGS/boot-registry.json" \
   > "$MANTISSA_GUEST_ARTIFACTS/development-reference"
 cargo build --locked -p mantissa-cli --bin mantissa --features mantissa/testkit
 

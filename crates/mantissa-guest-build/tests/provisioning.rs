@@ -38,8 +38,7 @@ fn identities(directory: &Path) -> BTreeMap<PathBuf, String> {
         .collect()
 }
 
-/// Rerunning setup must retain existing certificates, account passwords, and the
-/// development signing key.
+/// Rerunning setup keeps the CA and signer trusted by already published bundles.
 #[test]
 fn registry_provisioning_keeps_private_state_and_refuses_incomplete_state() {
     let directory = tempfile::tempdir().unwrap();
@@ -57,6 +56,37 @@ fn registry_provisioning_keeps_private_state_and_refuses_incomplete_state() {
         0o700
     );
     assert!(prepare(&state).status.success());
+    assert_eq!(identities(&state), original);
+
+    // Reproduce the explicit curve parameters that some host OpenSSL versions
+    // put in the saved signer. Setup should keep the key and repair its encoding.
+    let signing_key = state.join("boot-signing-key.der");
+    let explicit_key = directory.path().join("explicit-signing.pem");
+    let output = Command::new("openssl")
+        .args(["ec", "-inform", "DER", "-in"])
+        .arg(&signing_key)
+        .args(["-param_enc", "explicit", "-out"])
+        .arg(&explicit_key)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "encode explicit P-256 parameters");
+
+    let output = Command::new("openssl")
+        .args(["pkcs8", "-topk8", "-nocrypt", "-in"])
+        .arg(&explicit_key)
+        .args(["-outform", "DER", "-out"])
+        .arg(&signing_key)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "save the explicit signing key");
+    assert_ne!(identities(&state), original);
+
+    let output = prepare(&state);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     assert_eq!(identities(&state), original);
 
     fs::remove_file(state.join("ready")).unwrap();
@@ -212,8 +242,10 @@ fn lima_provisioning_handles_stopped_registry_and_existing_instances() {
         "client"
     );
     let received = fs::read_to_string(files.with_file_name("received-files-mantissa-2")).unwrap();
-    assert!(received.lines().any(|name| name == "ca.crt"));
-    assert!(!received.contains("ca.key") && !received.contains("server.key"));
+    assert_eq!(
+        received.lines().collect::<Vec<_>>(),
+        ["ca.crt", "boot-signing-key.der", "boot-signing-key.pub"]
+    );
     let original = identities(&state);
 
     let existing = run(true);
@@ -232,6 +264,41 @@ fn lima_provisioning_handles_stopped_registry_and_existing_instances() {
         "server"
     );
     let received = fs::read_to_string(files.with_file_name("received-files-mantissa-1")).unwrap();
-    assert!(received.lines().any(|name| name == "server.key"));
-    assert!(!received.contains("ca.key"));
+    assert_eq!(
+        received.lines().collect::<Vec<_>>(),
+        [
+            "ca.crt",
+            "boot-signing-key.der",
+            "boot-signing-key.pub",
+            "server.crt",
+            "server.key",
+        ]
+    );
+
+    fs::remove_dir(lima.join("mantissa-1")).unwrap();
+    let created = run(true);
+
+    assert!(
+        created.status.success(),
+        "{}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    let registry_config =
+        fs::read_to_string(files.with_file_name("received-files-mantissa-1-config")).unwrap();
+    let worker_config =
+        fs::read_to_string(files.with_file_name("received-files-mantissa-2-config")).unwrap();
+    assert!(
+        registry_config.contains(concat!(
+            "portForwards:\n",
+            "  - guestPort: 5000\n",
+            "    guestIP: \"0.0.0.0\"\n",
+            "    guestIPMustBeZero: false\n",
+            "    ignore: true\n",
+        )),
+        "the registry VM must keep port 5000 inside Lima"
+    );
+    assert!(
+        !worker_config.contains("guestPort: 5000"),
+        "the registry port rule belongs on mantissa-1"
+    );
 }

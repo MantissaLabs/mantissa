@@ -224,7 +224,21 @@ EOF
 
   cat >> "${DEST}" <<EOF
   - lima: user-v2
+EOF
 
+  if [[ "${NAME}" == mantissa-1 ]]; then
+    cat >> "${DEST}" <<'REGISTRY_PORT'
+
+# Keep Zot reachable over user-v2 without forwarding its port to the host.
+portForwards:
+  - guestPort: 5000
+    guestIP: "0.0.0.0"
+    guestIPMustBeZero: false
+    ignore: true
+REGISTRY_PORT
+  fi
+
+  cat >> "${DEST}" <<EOF
 mountType: "${MOUNT_TYPE}"
 mounts:
   - location: "${REPO}"
@@ -544,7 +558,6 @@ provision_registry() {
   local name="$1"
   local mode=client
   local files=(ca.crt boot-signing-key.der boot-signing-key.pub)
-  local role
 
   if ! limactl shell "$name" true >/dev/null 2>&1
   then
@@ -552,23 +565,13 @@ provision_registry() {
     return 0
   fi
 
-  for role in boot-publisher boot-puller application-publisher application-puller
-  do
-    files+=("$role.password")
-  done
-
   if [[ "$name" == mantissa-1 ]]
   then
     mode=server
     files+=(server.crt server.key)
-
-    for role in boot-publisher boot-puller application-publisher application-puller
-    do
-      files+=("$role.salt")
-    done
   fi
 
-  tar -C "$REGISTRY_STATE" -cf - "${files[@]}" | \
+  COPYFILE_DISABLE=1 tar --format=ustar -C "$REGISTRY_STATE" -cf - "${files[@]}" | \
     limactl shell --workdir /mantissa "$name" bash /mantissa/scripts/install-dev-registry.sh "$mode"
 }
 
@@ -578,7 +581,7 @@ if host_supports_vz_stack && lima_supports_nested_virtualization_config && host_
   HOST_SUPPORTS_VZ_NESTED=1
 fi
 
-# Ensure the first N VM slots exist; create only missing instances.
+# Create any missing instances before applying registry setup to running VMs.
 for i in $(seq 1 "${COUNT}"); do
   NAME="mantissa-${i}"
   SSHPORT=$((SSH_BASE + i))

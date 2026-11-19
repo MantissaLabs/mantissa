@@ -12,7 +12,6 @@
             name: "web",
             execution_platform: "microvm",
             image: "lima-mantissa-1.internal:5000/applications/busybox:1.37.0",
-            registry_auth: Some((name: "firecracker-demo-registry")),
             command: [
                 "sh",
                 "-ec",
@@ -38,7 +37,6 @@
             name: "client",
             execution_platform: "oci",
             image: "lima-mantissa-1.internal:5000/applications/busybox:1.37.0",
-            registry_auth: Some((name: "firecracker-demo-registry")),
             depends_on: ["web"],
             command: [
                 "sh",
