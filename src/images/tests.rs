@@ -243,6 +243,14 @@ async fn image_service_keeps_accepted_offline_access_separate_from_new_authoriza
     let boot_artifact = Artifact::boot_metadata();
     let boot_registry = Registry::start(&boot_artifact).await;
     let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+    let key = sigstore_verify::crypto::KeyPair::generate_ecdsa_p256().unwrap();
+    let public_key = directory.path().join("boot.pub");
+    std::fs::write(&public_key, key.public_key_der().unwrap().to_pem()).unwrap();
+    boot_registry.publish_boot_signature(
+        &boot_artifact.manifest,
+        super::fixtures::sign_boot_index(&boot_artifact.manifest, &key),
+    );
+
     let runtime = MicrovmRuntimeConfig {
         cache_root: directory.path().join("cache"),
         state_root: directory.path().join("runtime"),
@@ -250,7 +258,11 @@ async fn image_service_keeps_accepted_offline_access_separate_from_new_authoriza
             "{}/application@{}",
             boot_registry.host, boot_artifact.digest
         )),
-        boot_signatures: super::config::SignaturePolicy::default(),
+        boot_signatures: super::config::SignaturePolicy {
+            required: true,
+            public_keys: vec![public_key],
+            ..Default::default()
+        },
         preparation_cpu_millis: 1000,
         preparation_memory_bytes: 256 << 20,
         ..Default::default()

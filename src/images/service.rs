@@ -17,6 +17,7 @@ use crate::workload::types::ExecutionSpec;
 use super::cache::DiskCache;
 use super::config::ImagesConfig;
 use super::registry::RegistrySession;
+use super::signatures::BootTrust;
 use super::{ImageError, ImageOwner, ImageResult};
 
 /// Shared image admission and preparation used by every controller on this node.
@@ -27,6 +28,7 @@ pub struct ImageService {
     transfers: Arc<Semaphore>,
     submissions: Arc<Semaphore>,
     cache: OnceCell<Arc<DiskCache>>,
+    boot_owners: Arc<super::boot::BootOwners>,
     boot_cache: OnceCell<Arc<super::boot::BootCache>>,
     #[cfg(any(test, feature = "testkit"))]
     test_images: bool,
@@ -46,6 +48,7 @@ impl ImageService {
             runtime,
             database,
             cache: OnceCell::new(),
+            boot_owners: Arc::default(),
             boot_cache: OnceCell::new(),
             #[cfg(any(test, feature = "testkit"))]
             test_images: false,
@@ -326,20 +329,37 @@ impl ImageService {
         source: &str,
         manifest_digest: &str,
     ) -> ImageResult<super::PreparedBoot> {
-        let reference = validate_boot_reference(source)
-            .map_err(|error| ImageError::Verification(error.to_string()))?;
-        let index_digest = reference.digest().ok_or_else(|| {
-            ImageError::Verification("boot bundle index digest is missing".into())
-        })?;
-        let cache = self.boot_cache().await?;
+        let index_digest = boot_index(source)?;
+        let trust = BootTrust::load(&self.runtime.boot_signatures).await?;
+        let cache = self.boot_cache(&trust).await?;
 
-        let files = if let Some(files) = cache.cached(index_digest, manifest_digest)? {
+        let files = if let Some(files) =
+            cache.cached(&index_digest, manifest_digest, &trust).await?
+        {
             files
         } else {
-            let session = self.boot_session(source).await?;
+            let download = async {
+                let mut attempts = 0;
+
+                loop {
+                    let result = async {
+                        let session = self.boot_session(source).await?;
+                        cache.prepare(session, manifest_digest, &trust).await
+                    }
+                    .await;
+
+                    match result {
+                        Err(error) if error.retryable() && attempts < 2 => {
+                            attempts += 1;
+                            tokio::time::sleep(Duration::from_millis(100 * (1 << attempts))).await;
+                        }
+                        result => return result,
+                    }
+                }
+            };
             tokio::time::timeout(
                 Duration::from_secs(self.configuration.deadline_secs),
-                cache.prepare(session, manifest_digest),
+                download,
             )
             .await
             .map_err(|_| ImageError::Transport("boot download deadline exceeded".into()))??
@@ -351,11 +371,43 @@ impl ImageService {
         })
     }
 
+    /// Rechecks trust before the jail boots files that were approved during preparation.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn verify_boot_approval(&self, boot: &super::PreparedBoot) -> ImageResult<()> {
+        let index = boot_index(&boot.reference)?;
+        let trust = BootTrust::load(&self.runtime.boot_signatures).await?;
+
+        boot.files.verify_trust(&index, &trust).await
+    }
+
     /// Restores boot and application storage charges before runtime recovery admits new work.
     pub(crate) async fn restore_runtime_images(&self) -> ImageResult<()> {
-        self.boot_cache().await?;
+        let trust = BootTrust::load(&self.runtime.boot_signatures).await?;
+        self.boot_cache(&trust).await?;
 
         Ok(())
+    }
+
+    /// Holds a recovered launch's cache directory until its jail no longer mounts the files.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn hold_boot(&self, source: &str) -> ImageResult<super::BootCachePin> {
+        self.boot_owners.hold(&boot_index(source)?)
+    }
+
+    /// Reclaims rejected entries after the backend has restored all jail ownership records.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn cleanup_rejected_boots(&self) -> ImageResult<()> {
+        if let Some(cache) = self.boot_cache.get() {
+            cache.cleanup_rejected().await?;
+        }
+
+        Ok(())
+    }
+
+    /// Reports the node's shared image charge for recovery assertions.
+    #[cfg(all(test, target_os = "linux", feature = "firecracker-tests"))]
+    pub(crate) async fn reserved_storage_bytes(&self) -> ImageResult<u64> {
+        Ok(self.disk_cache().await?.reserved_bytes())
     }
 
     /// Charges jail files to the same node budget as prepared disks and boot files.
@@ -374,13 +426,14 @@ impl ImageService {
     }
 
     /// Keeps signed boot content under the same physical budget as application preparation.
-    async fn boot_cache(&self) -> ImageResult<Arc<super::boot::BootCache>> {
+    async fn boot_cache(&self, trust: &BootTrust) -> ImageResult<Arc<super::boot::BootCache>> {
         self.boot_cache
             .get_or_try_init(|| async {
                 super::boot::BootCache::open(
                     self.runtime.cache_root.join("boot"),
                     self.disk_cache().await?,
-                    self.runtime.boot_signatures.clone(),
+                    self.boot_owners.clone(),
+                    trust,
                     self.configuration.max_waiters,
                 )
                 .await
@@ -457,4 +510,14 @@ impl ImageService {
             .await
             .map_err(|_| ImageError::Authorization("node registry credential lookup failed".into()))
     }
+}
+
+/// Reads the index identity only from an approved, normalized boot reference.
+fn boot_index(source: &str) -> ImageResult<String> {
+    let reference = validate_boot_reference(source)
+        .map_err(|error| ImageError::Verification(error.to_string()))?;
+    reference
+        .digest()
+        .map(str::to_owned)
+        .ok_or_else(|| ImageError::Verification("boot bundle index digest is missing".into()))
 }

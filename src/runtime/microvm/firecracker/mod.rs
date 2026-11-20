@@ -12,7 +12,7 @@ use tokio::sync::{Mutex, Semaphore};
 use uuid::Uuid;
 
 use crate::config::{MicrovmEgressConfig, MicrovmRuntimeConfig};
-use crate::images::{ImageService, PreparedBoot};
+use crate::images::{BootCachePin, ImageService, PreparedBoot};
 use crate::runtime::records::{
     PreparedImage, RuntimeBlockVolume, RuntimeImage, RuntimeInstanceRecord,
 };
@@ -92,6 +92,7 @@ struct Instance {
     paths: Paths,
     image: Option<Arc<PreparedImage>>,
     boot: Option<PreparedBoot>,
+    recovered_boot: Option<BootCachePin>,
     configuration: Option<Configuration>,
     deadline: StartupDeadline,
     guest_unreachable_since: Option<tokio::time::Instant>,
@@ -711,7 +712,7 @@ impl RuntimeBackend for FirecrackerRuntimeBackend {
         ))
     }
 
-    /// Rechecks KVM availability without scanning instances or changing their ownership.
+    /// Rechecks launch dependencies and reclaims rejected boot files after their jails are gone.
     async fn check_health(&self) -> RuntimeResult<()> {
         let retry_tools = self.inner.tools.read().is_err();
 
@@ -736,6 +737,11 @@ impl RuntimeBackend for FirecrackerRuntimeBackend {
             self.inner.ready.store(false, Ordering::Release);
             return Err(failure(error));
         }
+        self.inner
+            .images
+            .cleanup_rejected_boots()
+            .await
+            .map_err(failure)?;
 
         let health = tokio::task::spawn_blocking(|| {
             kvm_ioctls::Kvm::new()

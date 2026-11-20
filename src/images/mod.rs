@@ -15,6 +15,8 @@ mod signatures;
 mod transport;
 mod worker;
 
+#[cfg(target_os = "linux")]
+pub(crate) use boot::BootCachePin;
 pub use boot::PreparedBoot;
 pub(crate) use cache::PreparationPhase;
 pub use error::{ImageError, ImageResult};

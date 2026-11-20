@@ -503,6 +503,12 @@ impl DiskCache {
             .map_err(|error| ImageError::Capacity(error.to_string()))
     }
 
+    /// Measures the shared charge so recovery tests can check cache reclamation.
+    #[cfg(all(test, target_os = "linux", feature = "firecracker-tests"))]
+    pub(super) fn reserved_bytes(&self) -> u64 {
+        self.budget.reserved_bytes()
+    }
+
     /// Recovers only completed writable disks whose durable lease still belongs to a launch.
     pub(super) fn application_lease(&self, id: Uuid, owner: ImageOwner) -> Option<PreparedImage> {
         self.leases.lock().get(&id).and_then(|(record, image)| {

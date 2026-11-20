@@ -20,6 +20,7 @@ static PRIVILEGED_TEST: Mutex<()> = Mutex::const_new(());
 
 mod admission;
 mod attach;
+mod boot_cache;
 mod health;
 mod jobs;
 mod networking;
@@ -245,6 +246,17 @@ impl Fixture {
             reservation: Some(reservation),
             ..Default::default()
         })
+    }
+
+    /// Starts a real VM from the fixture's admitted application and boot bundle.
+    async fn start_vm(&self, backend: &FirecrackerRuntimeBackend, name: &str) -> Result<String> {
+        let request = self.request(name).await?;
+        let handle = backend.create_instance(request).await?;
+        backend.prepare_instance(&handle).await?;
+        backend.configure_instance_networks(&handle, &[]).await?;
+        backend.start_instance(&handle).await?;
+
+        Ok(handle)
     }
 
     /// Removes any VM the test owns, even when an assertion unwinds during adoption.
@@ -836,66 +848,50 @@ async fn start_and_wait_for_exit(
     Ok(())
 }
 
-/// A revoked boot signer blocks admission while keeping verified host-process cleanup available.
+/// A missing trust file blocks new boots while verified live VMs can still be stopped.
 #[tokio::test]
-async fn firecracker_runtime_can_clean_up_when_boot_verification_fails() -> Result<()> {
+async fn firecracker_runtime_recovers_live_guest_without_boot_trust() -> Result<()> {
     if !enabled() {
         return Ok(());
     }
 
     let _serial = PRIVILEGED_TEST.lock().await;
     let mut fixture = Fixture::new().await?;
-    let backend = fixture.backend().await?;
-    let handle = backend
-        .create_instance(fixture.request("revoked-boot-signer").await?)
-        .await?;
-    let started = async {
-        backend.prepare_instance(&handle).await?;
-        backend.configure_instance_networks(&handle, &[]).await?;
-        backend.start_instance(&handle).await?;
 
-        Ok::<_, anyhow::Error>(())
-    }
-    .await;
+    fixture
+        .with_cleanup(async |fixture, active| {
+            let backend = active.as_ref().context("worker backend")?;
+            let handle = fixture.start_vm(backend, "missing-boot-trust").await?;
+            let id = Uuid::parse_str(&handle)?;
+            let original = fixture.store.get(id)?.context("original VM")?;
 
-    if let Err(error) = started {
-        fixture.cleanup(&backend).await?;
-        return Err(error);
-    }
+            fixture.config.boot_signatures.public_keys =
+                vec![fixture._directory.path().join("missing.pub")];
+            fixture.reopen_backend(active).await?;
+            let backend = active.as_ref().context("recovered worker backend")?;
 
-    drop(backend);
-    fixture.config.boot_signatures.public_keys = vec![
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/images/sigstore/key.pub"),
-    ];
-    fixture.reopen_images();
-    let backend = fixture.backend().await?;
-    let result = async {
-        ensure!(
-            backend.advertised_support().contracts.is_empty(),
-            "untrusted boot files were advertised for admission"
-        );
-        ensure!(
-            backend.check_health().await.is_err(),
-            "revoked boot signer passed backend health"
-        );
-        let instance = backend.instance(&handle)?;
-        let instance = instance.lock().await;
-        ensure!(
-            instance.state.stage == Stage::Conflict && backend.owned_process(&instance)?.is_some(),
-            "boot verification failure lost the surviving VMM's ownership"
-        );
-        drop(instance);
+            ensure!(
+                backend.advertised_support().contracts.is_empty(),
+                "worker advertised new launches without a readable trust file"
+            );
+            ensure!(
+                backend.check_health().await.is_err(),
+                "missing trust file passed the worker health check"
+            );
 
-        backend.stop_instance(&handle, Some(Duration::ZERO)).await?;
-        backend.remove_instance(&handle, true, false).await?;
+            let recovered = fixture.store.get(id)?.context("recovered VM")?;
+            let info = backend.inspect_instance(&handle).await?;
+            ensure!(
+                recovered.process == original.process && info.state.running == Some(true),
+                "missing trust file hid the surviving VMM"
+            );
 
-        Ok(())
-    }
-    .await;
-    let cleanup = fixture.cleanup(&backend).await;
+            backend.stop_instance(&handle, Some(Duration::ZERO)).await?;
+            backend.remove_instance(&handle, false, false).await?;
 
-    result.and(cleanup)
+            Ok(())
+        })
+        .await
 }
 
 /// A missing PID record is recovered from its cgroup, while PID reuse leaves the conflicting process untouched.

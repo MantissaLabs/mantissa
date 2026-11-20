@@ -455,10 +455,68 @@ impl Registry {
         }
     }
 
+    /// Publishes a signature through the same OCI referrers endpoint used for boot approval.
+    pub fn publish_boot_signature(&self, index: &[u8], signature: Vec<u8>) {
+        const BUNDLE_MEDIA_TYPE: &str = "application/vnd.dev.sigstore.bundle.v0.3+json";
+        const EMPTY_CONFIG: &str = "application/vnd.oci.empty.v1+json";
+
+        let manifest = serde_json::to_vec(&json!({
+            "schemaVersion": 2,
+            "mediaType": MANIFEST,
+            "artifactType": BUNDLE_MEDIA_TYPE,
+            "subject": descriptor(INDEX, index),
+            "config": descriptor(EMPTY_CONFIG, b"{}"),
+            "layers": [descriptor(BUNDLE_MEDIA_TYPE, &signature)],
+        }))
+        .expect("encode boot signature manifest");
+        let referrers = serde_json::to_vec(&json!({
+            "schemaVersion": 2,
+            "mediaType": INDEX,
+            "manifests": [descriptor(MANIFEST, &manifest)],
+        }))
+        .expect("encode boot signature referrers");
+
+        let mut content = self.state.content.lock();
+        content.insert(
+            format!("/v2/application/blobs/{}", digest(b"{}")),
+            (EMPTY_CONFIG.into(), b"{}".to_vec()),
+        );
+        content.insert(
+            format!("/v2/application/manifests/{}", digest(&manifest)),
+            (MANIFEST.into(), manifest),
+        );
+        content.insert(
+            format!("/v2/application/blobs/{}", digest(&signature)),
+            (BUNDLE_MEDIA_TYPE.into(), signature),
+        );
+        content.insert(
+            format!("/v2/application/referrers/{}", digest(index)),
+            (INDEX.into(), referrers),
+        );
+    }
+
     /// Gives the image resolver an ordinary tagged OCI reference.
     pub fn image(&self) -> String {
         format!("{}/application:latest", self.host)
     }
+}
+
+/// Signs the exact boot index bytes with an isolated test key.
+pub fn sign_boot_index(index: &[u8], key: &sigstore_verify::crypto::KeyPair) -> Vec<u8> {
+    use sigstore_verify::bundle::{BundleV03, VerificationMaterialV03};
+    use sigstore_verify::types::bundle::{MessageSignature, SignatureContent};
+
+    let signature = key.sign(index).expect("sign boot fixture");
+    BundleV03::new(
+        VerificationMaterialV03::PublicKey {
+            hint: String::new(),
+        },
+        SignatureContent::MessageSignature(MessageSignature::new(signature)),
+    )
+    .into_bundle()
+    .to_json()
+    .expect("encode boot fixture signature")
+    .into_bytes()
 }
 
 impl Drop for Registry {

@@ -364,6 +364,16 @@ impl FirecrackerRuntimeBackend {
             api.put(&path, &settings).await?;
         }
 
+        let boot = instance
+            .boot
+            .as_ref()
+            .ok_or_else(|| failure("boot files are unavailable"))?;
+        self.inner
+            .images
+            .verify_boot_approval(boot)
+            .await
+            .map_err(failure)?;
+
         api.put(
             "/actions",
             &serde_json::json!({ "action_type": "InstanceStart" }),
@@ -764,12 +774,16 @@ impl FirecrackerRuntimeBackend {
                 .images
                 .reserve_runtime_storage(record.reserved_storage_bytes, true)
                 .await?;
+            let recovered_boot = (state.stage != Stage::Created)
+                .then(|| self.inner.images.hold_boot(&state.boot_reference))
+                .transpose()?;
             let instance = Instance {
                 record,
                 state,
                 paths,
                 image: None,
                 boot: None,
+                recovered_boot,
                 configuration: None,
                 deadline: StartupDeadline::after(Duration::ZERO),
                 guest_unreachable_since: None,
@@ -820,6 +834,7 @@ impl FirecrackerRuntimeBackend {
             .images
             .release_orphaned_applications(&owned_disks)
             .await?;
+        self.inner.images.cleanup_rejected_boots().await?;
 
         for instance in instances {
             let mut instance = instance.lock().await;
@@ -844,7 +859,7 @@ impl FirecrackerRuntimeBackend {
         Ok(())
     }
 
-    /// Adopts only a matching live guest, without replaying plaintext or starting it again.
+    /// Adopts matching live processes independently of whether their bundle can boot again.
     async fn recover(&self, instance: &mut Instance) -> Result<()> {
         if instance.state.startup_failed {
             return self
@@ -883,23 +898,29 @@ impl FirecrackerRuntimeBackend {
 
         match instance.state.stage {
             Stage::Starting | Stage::Running if process.is_some() => {
-                let boot = self
-                    .inner
-                    .images
-                    .prepare_boot(
-                        &instance.state.boot_reference,
-                        &instance.state.boot_manifest,
-                    )
-                    .await?;
-                ensure!(
-                    boot.files.configuration.programs.build == instance.state.guest_build,
-                    "recovered guest build does not match its boot artifact"
-                );
                 ensure!(
                     instance.image.is_some(),
                     "surviving VMM application disk lease is missing"
                 );
-                instance.boot = Some(boot);
+                let boot = self.inner.images.prepare_boot(
+                    &instance.state.boot_reference,
+                    &instance.state.boot_manifest,
+                );
+                match tokio::time::timeout(Duration::from_secs(5), boot).await {
+                    Ok(Ok(boot)) => {
+                        ensure!(
+                            boot.files.configuration.programs.build == instance.state.guest_build,
+                            "recovered guest build does not match its boot artifact"
+                        );
+                        instance.boot = Some(boot);
+                    }
+                    Ok(Err(error)) => {
+                        tracing::warn!(target: "task", handle = %instance.record.runtime.handle, %error, "boot bundle is unavailable for a surviving microVM");
+                    }
+                    Err(_) => {
+                        tracing::warn!(target: "task", handle = %instance.record.runtime.handle, "timed out checking the boot bundle for a surviving microVM");
+                    }
+                }
 
                 // A temporary connection error leaves the live VM recoverable by the next
                 // inspection. Host identity errors above remain isolated as conflicts.

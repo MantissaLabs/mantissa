@@ -4,7 +4,7 @@ use tokio::task::LocalSet;
 
 use super::*;
 use crate::images::ImageError;
-use crate::images::fixtures::{INDEX, MANIFEST, descriptor, digest};
+use crate::images::fixtures::digest;
 use crate::runtime::testing::new_in_memory_runtime_backend;
 use crate::server::headless::{HeadlessConfig, HeadlessNode};
 use crate::workload::types::ExecutionSpec;
@@ -326,31 +326,20 @@ async fn submit_on_oci_node(
 
 /// Serves the already signed artifact through a registry with independently controlled access.
 async fn signed_boot_registry(boot: &PreparedBoot) -> Result<(Registry, String)> {
-    const BUNDLE_MEDIA_TYPE: &str = "application/vnd.dev.sigstore.bundle.v0.3+json";
-    const EMPTY_CONFIG: &str = "application/vnd.oci.empty.v1+json";
-
     let index = std::fs::read(boot.files.directory.join("index.json"))?;
-    let index_digest = digest(&index);
     let signature = std::fs::read(boot.files.directory.join("signature.json"))?;
-    let signature_manifest = serde_json::to_vec(&json!({
-        "schemaVersion": 2,
-        "mediaType": MANIFEST,
-        "artifactType": BUNDLE_MEDIA_TYPE,
-        "subject": descriptor(INDEX, &index),
-        "config": descriptor(EMPTY_CONFIG, b"{}"),
-        "layers": [descriptor(BUNDLE_MEDIA_TYPE, &signature)],
-    }))?;
-    let referrers = serde_json::to_vec(&json!({
-        "schemaVersion": 2,
-        "mediaType": INDEX,
-        "manifests": [descriptor(MANIFEST, &signature_manifest)],
-    }))?;
 
-    let mut blobs = BTreeMap::from([
-        (digest(b"{}"), b"{}".to_vec()),
-        (digest(&signature), signature),
-        (digest(&signature_manifest), signature_manifest),
-    ]);
+    boot_registry(boot, index, signature).await
+}
+
+/// Serves a signed test index with the same platform manifests and files as the prepared guest.
+pub(super) async fn boot_registry(
+    boot: &PreparedBoot,
+    index: Vec<u8>,
+    signature: Vec<u8>,
+) -> Result<(Registry, String)> {
+    let mut blobs = BTreeMap::new();
+
     for name in [
         "manifest.json",
         "boot.json",
@@ -362,18 +351,14 @@ async fn signed_boot_registry(boot: &PreparedBoot) -> Result<(Registry, String)>
         blobs.insert(digest(&bytes), bytes);
     }
 
-    let registry = Registry::start(&Artifact {
+    let artifact = Artifact {
+        digest: digest(&index),
         manifest: index,
-        digest: index_digest.clone(),
         blobs,
-    })
-    .await;
-    registry.state.content.lock().insert(
-        format!("/v2/application/referrers/{index_digest}"),
-        (INDEX.into(), referrers),
-    );
-
-    let reference = format!("{}/application@{index_digest}", registry.host);
+    };
+    let registry = Registry::start(&artifact).await;
+    registry.publish_boot_signature(&artifact.manifest, signature);
+    let reference = format!("{}/application@{}", registry.host, artifact.digest);
 
     Ok((registry, reference))
 }

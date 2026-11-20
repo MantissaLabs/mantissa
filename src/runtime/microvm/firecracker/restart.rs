@@ -176,7 +176,7 @@ impl FirecrackerRuntimeBackend {
     }
 
     /// Releases only the stopped boot's resources so an authorized retry can keep its disk.
-    pub(super) async fn cleanup_boot(&self, instance: &Instance) -> RuntimeResult<()> {
+    pub(super) async fn cleanup_boot(&self, instance: &mut Instance) -> RuntimeResult<()> {
         if self.owned_process(instance).map_err(failure)?.is_some() {
             return Err(failure("VMM must stop before releasing its boot resources"));
         }
@@ -195,6 +195,9 @@ impl FirecrackerRuntimeBackend {
             .await
             .map_err(failure)?
             .map_err(failure)?;
+
+        instance.recovered_boot = None;
+        instance.boot = None;
 
         self.release_launch_volumes(instance).await
     }

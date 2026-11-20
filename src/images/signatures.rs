@@ -2,7 +2,16 @@ use super::config::SignaturePolicy;
 use super::registry::{Descriptor, RegistrySession, registry_error, verify_bytes};
 use super::{ImageError, ImageResult};
 
+mod boot;
+
+pub(super) use boot::BootTrust;
+
 const BUNDLE_MEDIA_TYPE: &str = "application/vnd.dev.sigstore.bundle.v0.3+json";
+
+enum Verifier<'a> {
+    Application(&'a SignaturePolicy),
+    Boot(&'a BootTrust),
+}
 
 /// Verifies signatures over the submitted index bytes, covering every selected platform digest.
 pub(super) async fn verify(
@@ -11,7 +20,11 @@ pub(super) async fn verify(
     manifest: &[u8],
     policy: &SignaturePolicy,
 ) -> ImageResult<()> {
-    verify_index(session, digest, manifest, policy, false)
+    if !policy.required {
+        return Ok(());
+    }
+
+    verify_index(session, digest, manifest, Verifier::Application(policy))
         .await
         .map(|_| ())
 }
@@ -22,9 +35,9 @@ pub(super) async fn verify_boot(
     session: &RegistrySession,
     digest: &str,
     manifest: &[u8],
-    policy: &SignaturePolicy,
+    trust: &BootTrust,
 ) -> ImageResult<Vec<u8>> {
-    verify_index(session, digest, manifest, policy, true).await
+    verify_index(session, digest, manifest, Verifier::Boot(trust)).await
 }
 
 /// Fetches bounded signature referrers and applies the trust policy for this artifact.
@@ -32,13 +45,8 @@ async fn verify_index(
     session: &RegistrySession,
     digest: &str,
     manifest: &[u8],
-    policy: &SignaturePolicy,
-    offline_boot_key: bool,
+    verifier: Verifier<'_>,
 ) -> ImageResult<Vec<u8>> {
-    if !policy.required {
-        return Ok(Vec::new());
-    }
-
     let reference = session.reference.clone_with_digest(digest.into());
     let referrers = session
         .client
@@ -104,10 +112,11 @@ async fn verify_index(
             .await
             .map_err(|_| ImageError::Cancelled)?;
 
-        let result = if offline_boot_key {
-            verify_boot_bundle(manifest, &bundle, policy, Some(permit)).await
-        } else {
-            verify_bundle(manifest, &bundle, policy, Some(permit)).await
+        let result = match verifier {
+            Verifier::Application(policy) => {
+                verify_bundle(manifest, &bundle, policy, Some(permit)).await
+            }
+            Verifier::Boot(trust) => trust.verify(manifest, &bundle, Some(permit)).await,
         };
 
         if result.is_ok() {
@@ -118,91 +127,6 @@ async fn verify_index(
     Err(ImageError::Verification(
         "image has no signature accepted by operator policy".into(),
     ))
-}
-
-/// Verifies the complete boot index with an operator key using Sigstore's typed bundle
-/// and cryptography APIs. No registry credential or signing key enters the artifact.
-pub(super) async fn verify_boot_bundle(
-    manifest: &[u8],
-    bundle: &[u8],
-    policy: &SignaturePolicy,
-    permit: Option<tokio::sync::OwnedSemaphorePermit>,
-) -> ImageResult<()> {
-    use sigstore_verify::types::DerPublicKey;
-
-    if policy.public_keys.is_empty() {
-        return verify_bundle(manifest, bundle, policy, permit).await;
-    }
-
-    let mut keys = Vec::new();
-
-    for path in &policy.public_keys {
-        let bytes = super::read_file(path, 64 * 1024)
-            .await
-            .map_err(|_| ImageError::Verification("read boot verification key".into()))?;
-        let pem = std::str::from_utf8(&bytes)
-            .map_err(|_| ImageError::Verification("boot verification key encoding".into()))?;
-        keys.push(
-            DerPublicKey::from_pem(pem)
-                .map_err(|_| ImageError::Verification("invalid boot verification key".into()))?,
-        );
-    }
-
-    let manifest = manifest.to_vec();
-    let bundle = bundle.to_vec();
-
-    tokio::task::spawn_blocking(move || {
-        use sigstore_verify::types::bundle::{SignatureContent, VerificationMaterialContent};
-        use sigstore_verify::types::{Bundle, MediaType};
-
-        let _permit = permit;
-        let bundle = std::str::from_utf8(&bundle)
-            .ok()
-            .and_then(|text| Bundle::from_json(text).ok())
-            .ok_or_else(|| ImageError::Verification("invalid boot signature bundle".into()))?;
-
-        if bundle.media_type != MediaType::Bundle0_3
-            || !matches!(
-                bundle.verification_material.content,
-                VerificationMaterialContent::PublicKey(_)
-            )
-        {
-            return Err(ImageError::Verification(
-                "boot key signature requires public-key verification material".into(),
-            ));
-        }
-
-        let SignatureContent::MessageSignature(signature) = &bundle.content else {
-            return Err(ImageError::Verification(
-                "unsupported boot signature content".into(),
-            ));
-        };
-
-        if signature.message_digest.is_some() {
-            return Err(ImageError::Verification(
-                "boot signature must cover complete index bytes".into(),
-            ));
-        }
-
-        for key in keys {
-            if sigstore_verify::crypto::verify_signature(
-                &key,
-                &manifest,
-                &signature.signature,
-                sigstore_verify::crypto::SigningScheme::EcdsaP256Sha256,
-            )
-            .is_ok()
-            {
-                return Ok(());
-            }
-        }
-
-        Err(ImageError::Verification(
-            "boot signature does not match an approved key".into(),
-        ))
-    })
-    .await
-    .map_err(|_| ImageError::Verification("boot signature verifier stopped".into()))?
 }
 
 #[cfg(test)]

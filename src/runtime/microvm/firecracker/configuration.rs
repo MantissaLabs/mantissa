@@ -277,6 +277,7 @@ impl FirecrackerRuntimeBackend {
             paths,
             image: Some(image),
             boot: Some(boot),
+            recovered_boot: None,
             configuration: Some(configuration),
             deadline,
             guest_unreachable_since: None,
@@ -285,6 +286,7 @@ impl FirecrackerRuntimeBackend {
             removed: false,
             _storage: storage,
         };
+
         let mut catalog = self.inner.catalog.write();
         catalog.free_uids.remove(&uid);
         catalog.free_cids.remove(&cid);
