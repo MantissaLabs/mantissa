@@ -21,6 +21,7 @@ static PRIVILEGED_TEST: Mutex<()> = Mutex::const_new(());
 mod admission;
 mod attach;
 mod health;
+mod jobs;
 mod networking;
 mod registry;
 mod secrets;

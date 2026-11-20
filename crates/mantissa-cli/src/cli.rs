@@ -844,6 +844,10 @@ pub struct JobsRunArgs {
     )]
     pub isolation_profile: Option<String>,
 
+    /// File containing the RON sandbox policy required for sandboxed isolation
+    #[arg(long, value_name = "FILE", conflicts_with = "manifest")]
+    pub sandbox_policy: Option<PathBuf>,
+
     /// Named volume mount in SOURCE:TARGET[:ro|rw] form (repeat flag to add multiple mounts)
     #[arg(
         long = "volume",

@@ -6,18 +6,18 @@ use crate::workload::capnp_codec::{
     encode_secret_files, encode_secret_ref, encode_task_liveness_probe, encode_task_restart_policy,
     encode_volume_mounts,
 };
+use crate::workload::execution::codec::{read_execution_platform, read_isolation_mode};
 use crate::workload::manager::{
     OwnedWorkloadStatus, ServiceShardAssignmentFailure, ServiceShardAssignmentFailureClass,
     ServiceShardAssignmentRequest, WorkloadManager, WorkloadStartRequest,
     classify_service_shard_assignment_failure,
 };
 use crate::workload::model::{
-    ExecutionPlatform, IsolationMode, ServiceGenerationProgressCounts,
-    ServiceGenerationProgressRecord, WorkloadAdmissionGroupPhase, WorkloadAdmissionGroupRecord,
-    WorkloadAdmissionState, WorkloadAgentRunMetadata, WorkloadEvent, WorkloadJobMetadata,
-    WorkloadOwner, WorkloadPhase, WorkloadRemoval, WorkloadServiceMetadata, WorkloadSpec,
-    WorkloadStateFilter, WorkloadStateKind, WorkloadStatus, WorkloadStoreValue, WorkloadValue,
-    merge_status_into_value, spec_to_status, spec_to_value, value_to_spec,
+    ServiceGenerationProgressCounts, ServiceGenerationProgressRecord, WorkloadAdmissionGroupPhase,
+    WorkloadAdmissionGroupRecord, WorkloadAdmissionState, WorkloadAgentRunMetadata, WorkloadEvent,
+    WorkloadJobMetadata, WorkloadOwner, WorkloadPhase, WorkloadRemoval, WorkloadServiceMetadata,
+    WorkloadSpec, WorkloadStateFilter, WorkloadStateKind, WorkloadStatus, WorkloadStoreValue,
+    WorkloadValue, merge_status_into_value, spec_to_status, spec_to_value, value_to_spec,
 };
 use crate::workload::types::ResolvedExecutionSpec;
 use capnp::Error;
@@ -553,8 +553,8 @@ pub fn read_status(reader: workload_status::Reader<'_>) -> Result<WorkloadStatus
             0 => None,
             value => Some(value),
         },
-        execution_platform: read_execution_platform(reader.get_execution_platform()?.to_str()?),
-        isolation_mode: read_isolation_mode(reader.get_isolation_mode()?.to_str()?),
+        execution_platform: read_execution_platform(reader.get_execution_platform()?)?,
+        isolation_mode: read_isolation_mode(reader.get_isolation_mode()?)?,
         isolation_profile: read_optional_text(reader.get_isolation_profile()?),
     })
 }
@@ -738,8 +738,8 @@ pub fn read_spec(reader: workload_spec::Reader<'_>) -> Result<WorkloadSpec, Erro
         id,
         name: reader.get_name()?.to_str()?.to_string(),
         image: reader.get_image()?.to_str()?.to_string(),
-        execution_platform: read_execution_platform(reader.get_execution_platform()?.to_str()?),
-        isolation_mode: read_isolation_mode(reader.get_isolation_mode()?.to_str()?),
+        execution_platform: read_execution_platform(reader.get_execution_platform()?)?,
+        isolation_mode: read_isolation_mode(reader.get_isolation_mode()?)?,
         isolation_profile: read_optional_text(reader.get_isolation_profile()?),
         state: state_from_str(reader.get_state()?.to_str()?),
         phase_reason: read_optional_text(reader.get_phase_reason()?),
@@ -1015,8 +1015,8 @@ fn read_start_request(
             ports: decode_port_bindings(reader.get_ports()?)?,
             placement: decode_placement_policy(reader.get_placement()?)?,
         },
-        execution_platform: read_execution_platform(reader.get_execution_platform()?.to_str()?),
-        isolation_mode: read_isolation_mode(reader.get_isolation_mode()?.to_str()?),
+        execution_platform: read_execution_platform(reader.get_execution_platform()?)?,
+        isolation_mode: read_isolation_mode(reader.get_isolation_mode()?)?,
         isolation_profile: read_optional_text(reader.get_isolation_profile()?),
         gpu_device_ids,
         id: read_optional_id_from_data(reader.get_id()?)?,
@@ -1420,16 +1420,6 @@ fn state_from_str(input: &str) -> WorkloadPhase {
     }
 }
 
-/// Parses one execution-platform identifier from the wire format.
-fn read_execution_platform(value: &str) -> ExecutionPlatform {
-    value.parse().unwrap_or(ExecutionPlatform::Oci)
-}
-
-/// Parses one isolation-mode identifier from the wire format.
-fn read_isolation_mode(value: &str) -> IsolationMode {
-    value.parse().unwrap_or(IsolationMode::Standard)
-}
-
 /// Parses one optional text field where empty text means unset.
 fn read_optional_text(reader: capnp::text::Reader<'_>) -> Option<String> {
     let value = reader.to_str().ok()?.trim().to_string();
@@ -1503,9 +1493,10 @@ mod tests {
     use crate::store::replicated::workloads::open_workload_store;
     use crate::volumes::types::FilesystemOwnership;
     use crate::workload::model::{
-        WorkloadEnvironmentVariable, WorkloadJobMetadata, WorkloadOwner, WorkloadSecretFile,
-        WorkloadSecretReference, WorkloadValueDraft, WorkloadVolumeMount, merge_status_into_value,
-        select_best_workload_value, spec_to_status, value_to_spec,
+        ExecutionPlatform, IsolationMode, WorkloadEnvironmentVariable, WorkloadJobMetadata,
+        WorkloadOwner, WorkloadSecretFile, WorkloadSecretReference, WorkloadValueDraft,
+        WorkloadVolumeMount, merge_status_into_value, select_best_workload_value, spec_to_status,
+        value_to_spec,
     };
     use crate::workload::types::{
         WorkloadLivenessProbe, WorkloadLivenessProbeKind, WorkloadPortBinding,
@@ -1729,6 +1720,34 @@ mod tests {
             .expect("decode status-only workload store value");
         assert_eq!(decoded, status_only);
         assert!(!decoded.definition_complete);
+    }
+
+    /// Rejects unknown selectors in durable workload records before reconciliation can use them.
+    #[test]
+    fn workload_store_rejects_unknown_execution_selectors() {
+        let value = sample_complete_workload_value();
+        let spec = value_to_spec(value.id, value);
+        let cases = [
+            ("unknown", "sandboxed", "invalid execution platform"),
+            ("microvm", "unknown", "invalid isolation mode"),
+            ("microvm", "", "invalid isolation mode"),
+        ];
+
+        for (platform, isolation, expected_error) in cases {
+            let mut message = capnp::message::Builder::new_default();
+            let mut event = message.init_root::<workload_event::Builder<'_>>();
+            event.set_event(workload_event::EventType::UpsertSpec);
+            let mut destination = event.init_spec();
+            write_spec(destination.reborrow(), &spec);
+            destination.set_execution_platform(platform);
+            destination.set_isolation_mode(isolation);
+            let bytes = capnp::serialize::write_message_to_words(&message);
+
+            let error = WorkloadValue::decode_store_value(&bytes)
+                .expect_err("invalid stored selector must fail");
+
+            assert!(error.to_string().contains(expected_error), "{error}");
+        }
     }
 
     /// Service replica slot and handoff provenance survive the workload store codec.

@@ -68,11 +68,11 @@ struct AgentSessionSpec {
   networks @12 :List(Data);
   # Overlay network UUIDs as 16-byte binary data.
 
-  executionPlatform @13 :Text;
-  # Execution platform requested for runs launched from this session.
+  executionPlatform @13 :Text = "oci";
+  # Execution platform requested for runs launched from this session. Defaults to oci.
 
-  isolationMode @14 :Text;
-  # Isolation contract requested for runs launched from this session.
+  isolationMode @14 :Text = "sandboxed";
+  # Isolation contract requested for runs launched from this session. Defaults to sandboxed.
 
   isolationProfile @15 :Text;
   # Optional named isolation profile. Empty means the node-default profile for that mode.
@@ -188,11 +188,11 @@ struct AgentRunSpec {
   networks @13 :List(Data);
   # Overlay network UUIDs as 16-byte binary data.
 
-  executionPlatform @14 :Text;
-  # Execution platform requested for this run.
+  executionPlatform @14 :Text = "oci";
+  # Execution platform requested for this run. Defaults to oci.
 
-  isolationMode @15 :Text;
-  # Isolation contract requested for this run.
+  isolationMode @15 :Text = "sandboxed";
+  # Isolation contract requested for this run. Defaults to sandboxed.
 
   isolationProfile @16 :Text;
   # Optional named isolation profile. Empty means the node-default profile for that mode.

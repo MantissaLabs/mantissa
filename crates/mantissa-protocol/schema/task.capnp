@@ -284,11 +284,11 @@ struct TaskSpec {
   leaseCoordinatorNodeId @30 :Data;
   # 16-byte UUID of the node that coordinated the prepared lease, empty when unset.
 
-  executionPlatform @31 :Text;
-  # Execution platform used to host this task.
+  executionPlatform @31 :Text = "oci";
+  # Execution platform used to host this task. Defaults to oci.
 
-  isolationMode @32 :Text;
-  # Isolation contract used to host this task.
+  isolationMode @32 :Text = "standard";
+  # Isolation contract used to host this task. Defaults to standard.
 
   isolationProfile @33 :Text;
   # Optional named isolation profile used when the task requests sandboxed execution.

@@ -3,6 +3,7 @@ use clap::Parser;
 use mantissa::secrets::master_key::envelope::SecretPassphrase;
 use mantissa_client::config::ClientConfig;
 use mantissa_client::jobs::manifest::SecretReference;
+use mantissa_client::tasks::RuntimeSandboxPolicy;
 use std::io::{IsTerminal, Read};
 use std::path::Path;
 use tokio::task::LocalSet;
@@ -336,14 +337,7 @@ pub async fn run_cli_with_args(args: MantissaCli) -> Result<()> {
                     .await?;
             }
             TasksCommand::Start(args) => {
-                let sandbox_policy = if let Some(path) = &args.sandbox_policy {
-                    let policy = tokio::fs::read_to_string(path)
-                        .await
-                        .with_context(|| format!("read sandbox policy from {}", path.display()))?;
-                    Some(mantissa_client::tasks::RuntimeSandboxPolicy::decode_env_value(&policy)?)
-                } else {
-                    None
-                };
+                let sandbox_policy = read_sandbox_policy(args.sandbox_policy.as_deref()).await?;
 
                 local
                     .run_until(crate::tasks::start(
@@ -403,6 +397,8 @@ pub async fn run_cli_with_args(args: MantissaCli) -> Result<()> {
                     .await?;
             }
             JobsCommand::Run(args) => {
+                let sandbox_policy = read_sandbox_policy(args.sandbox_policy.as_deref()).await?;
+
                 local
                     .run_until(crate::jobs::run(
                         &cfg,
@@ -424,6 +420,7 @@ pub async fn run_cli_with_args(args: MantissaCli) -> Result<()> {
                             execution_platform: &args.execution_platform,
                             isolation_mode: &args.isolation_mode,
                             isolation_profile: args.isolation_profile.as_deref(),
+                            sandbox_policy: sandbox_policy.as_ref(),
                             volumes: &args.volumes,
                         },
                     ))
@@ -921,6 +918,19 @@ pub async fn run_cli_with_args(args: MantissaCli) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Reads the same RON restrictions for raw task and job submissions.
+async fn read_sandbox_policy(path: Option<&Path>) -> Result<Option<RuntimeSandboxPolicy>> {
+    let Some(path) = path else {
+        return Ok(None);
+    };
+
+    let policy = tokio::fs::read_to_string(path)
+        .await
+        .with_context(|| format!("read sandbox policy from {}", path.display()))?;
+
+    Ok(Some(RuntimeSandboxPolicy::decode_env_value(&policy)?))
 }
 
 /// Resolves the passphrase used to unlock or initialize the local master key envelope.

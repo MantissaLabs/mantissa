@@ -14,7 +14,9 @@ use mantissa::runtime::types::{
 };
 use mantissa::task::types::{TaskStateFilter, TaskValue};
 use mantissa::workload::model::{ExecutionPlatform, IsolationMode};
-use mantissa::workload::model::{WorkloadAdmissionState, WorkloadPhase, WorkloadSpec};
+use mantissa::workload::model::{
+    WorkloadAdmissionState, WorkloadPhase, WorkloadSpec, WorkloadStateFilter,
+};
 use mantissa::workload::types::{WorkloadAdmissionMode, WorkloadDeploymentPolicy};
 use mantissa_protocol::agents::{
     AgentRunStatus as ProtoAgentRunStatus, AgentSessionStatus as ProtoAgentSessionStatus, agents,
@@ -29,6 +31,76 @@ use uuid::Uuid;
 
 const OVERCOMMITTED_CPU_MILLIS: u64 = 500_000;
 const OVERCOMMITTED_MEMORY_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+
+local_test!(agents_reject_unknown_selectors_before_admission, {
+    let _guard = RuntimeBackendOverrideGuard::install_default();
+    let node = TestNode::new().await;
+    let controllers = &node.node.controllers;
+    let scheduler = controllers
+        .scheduler
+        .snapshot()
+        .await
+        .expect("read scheduler");
+    let cases = [
+        ("unknown", "sandboxed", "invalid execution platform"),
+        ("oci", "unknown", "invalid isolation mode"),
+        ("oci", "", "invalid isolation mode"),
+    ];
+
+    for (platform, isolation, expected_error) in cases {
+        let mut request = node.node.clients.cluster.agents.submit_request();
+        {
+            let mut session = request.get().init_session();
+            session.set_name("invalid-agent");
+            session.set_image("ghcr.io/mantissa/demo-agent:latest");
+            session.set_cpu_millis(250);
+            session.set_memory_bytes(128 << 20);
+            session.set_pending_input("start a run");
+            session.set_execution_platform(platform);
+            session.set_isolation_mode(isolation);
+        }
+
+        let error = request
+            .send()
+            .promise
+            .await
+            .err()
+            .expect("invalid RPC must be rejected");
+
+        assert!(error.to_string().contains(expected_error), "{error}");
+    }
+
+    assert!(
+        controllers
+            .agents
+            .list_sessions()
+            .expect("agent sessions")
+            .is_empty()
+    );
+    assert!(
+        controllers
+            .agents
+            .list_runs(None)
+            .expect("agent runs")
+            .is_empty()
+    );
+    assert!(
+        controllers
+            .workloads
+            .list_workloads(&WorkloadStateFilter::all())
+            .await
+            .expect("workloads")
+            .is_empty()
+    );
+    assert_eq!(
+        controllers
+            .scheduler
+            .snapshot()
+            .await
+            .expect("read scheduler"),
+        scheduler
+    );
+});
 
 local_test!(
     agents_submit_launches_sandbox_run_and_returns_to_waiting_input,

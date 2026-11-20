@@ -3,8 +3,31 @@ use mantissa_sandbox_policy::wire::{read_policy, write_policy};
 
 use crate::runtime::resources::RuntimeReservation;
 use crate::runtime::types::{RuntimeSandboxPolicy, RuntimeSupportContract};
+use crate::workload::model::{ExecutionPlatform, IsolationMode};
 
 use super::{ExecutionAssignment, ResolvedExecution, SelectedExecutionPlatform};
+
+/// Rejects an unknown wire selector before it can choose a different runtime.
+pub(crate) fn read_execution_platform(
+    value: capnp::text::Reader<'_>,
+) -> capnp::Result<ExecutionPlatform> {
+    let value = value.to_str()?;
+    value.parse().map_err(|()| {
+        capnp::Error::failed(format!(
+            "invalid execution platform '{value}', expected 'oci' or 'microvm'"
+        ))
+    })
+}
+
+/// Rejects an unknown wire selector before it can change the requested isolation.
+pub(crate) fn read_isolation_mode(value: capnp::text::Reader<'_>) -> capnp::Result<IsolationMode> {
+    let value = value.to_str()?;
+    value.parse().map_err(|()| {
+        capnp::Error::failed(format!(
+            "invalid isolation mode '{value}', expected 'standard' or 'sandboxed'"
+        ))
+    })
+}
 
 /// Decoded execution choices kept separate from local runtime ownership.
 #[derive(Default)]

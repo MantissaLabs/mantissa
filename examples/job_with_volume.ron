@@ -32,6 +32,10 @@
             cpu_millis: 250,
             memory_mb: 128,
         ),
+        sandbox_policy: Some((
+            network: allow_all,
+            filesystem: [(path: "/workspace", access: read_write)],
+        )),
         termination_grace_period_secs: Some(30),
         volumes: [
             (

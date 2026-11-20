@@ -115,15 +115,15 @@ The nested `execution` block answers execution-template questions:
 | --- | --- |
 | `image`, `command`, `tty` | Runtime entrypoint behavior |
 | `resources` | CPU, memory, and GPU requests |
+| `sandbox_policy` | Filesystem and network rules for every sandboxed attempt |
 | `termination_grace_period_secs` | Grace period before forced stop |
 | `pre_stop_command` | Command run inside the instance before shutdown |
 | `env`, `secret_files` | Environment and mounted secrets |
 | `volumes`, `networks` | Mounted volumes and attached overlay networks |
 | `liveness` | Optional local liveness probe |
 
-One design rule is worth keeping in mind: runtime selection is not embedded
-inside `execution`. It stays at the top level because platform and isolation
-belong to controller intent, not to the reusable execution payload itself.
+The top-level fields select the runtime and isolation mode. The `execution`
+block supplies the sandbox rules that each attempt receives.
 
 ## Example Manifests
 
@@ -159,11 +159,10 @@ shared model recognizes `standard` and `sandboxed`.
 `isolation_profile` is an optional named runtime policy layered on top of those
 two fields.
 
-This means a job can ask for OCI execution with standard isolation, OCI
-execution with a sandboxed profile such as `oci-default`, or a future MicroVM
-backend once one exists. The job controller persists that runtime intent
-durably, so retries and owner failover relaunch the same kind of attempt rather
-than reconstructing defaults.
+Sandboxed jobs require `execution.sandbox_policy` in the manifest or
+`--sandbox-policy <file.ron>` with raw CLI flags. Standard jobs omit the policy.
+The job controller saves the platform, isolation mode, profile, and policy so
+each retry or attempt after owner failover uses the same settings.
 
 ## Retry Semantics
 

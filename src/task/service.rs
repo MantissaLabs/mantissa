@@ -11,8 +11,9 @@ use crate::workload::capnp_codec::{
     encode_port_bindings, encode_secret_files, encode_secret_ref, encode_task_liveness_probe,
     encode_task_restart_policy, encode_volume_mounts,
 };
+use crate::workload::execution::codec::{read_execution_platform, read_isolation_mode};
 use crate::workload::manager::{WorkloadManager, WorkloadStartRequest, match_task_id_prefix};
-use crate::workload::model::{ExecutionPlatform, IsolationMode, WorkloadPhase, WorkloadSpec};
+use crate::workload::model::{IsolationMode, WorkloadPhase, WorkloadSpec};
 use crate::workload::types::ResolvedExecutionSpec;
 use capnp::Error;
 use mantissa_protocol::task::{
@@ -170,6 +171,7 @@ pub fn write_spec(mut builder: task_spec::Builder, spec: &TaskSpec) {
     encode_volume_mounts(&mut volume_builder, &spec.volumes);
 }
 
+/// Reads a saved task projection without substituting for invalid execution selectors.
 pub fn read_spec(reader: task_spec::Reader) -> Result<TaskSpec, Error> {
     let execution_metadata =
         crate::workload::execution::codec::read_metadata(reader.get_execution_metadata()?)?;
@@ -294,8 +296,8 @@ pub fn read_spec(reader: task_spec::Reader) -> Result<TaskSpec, Error> {
         id,
         name,
         image,
-        execution_platform: read_execution_platform(reader.get_execution_platform()?.to_str()?),
-        isolation_mode: read_isolation_mode(reader.get_isolation_mode()?.to_str()?),
+        execution_platform: read_execution_platform(reader.get_execution_platform()?)?,
+        isolation_mode: read_isolation_mode(reader.get_isolation_mode()?)?,
         isolation_profile: read_optional_text(reader.get_isolation_profile()?),
         state: state_from_str(state),
         phase_reason: if phase_reason.is_empty() {
@@ -1123,14 +1125,6 @@ impl task::Server for TaskService {
     }
 }
 
-fn read_execution_platform(value: &str) -> ExecutionPlatform {
-    value.parse().unwrap_or(ExecutionPlatform::Oci)
-}
-
-fn read_isolation_mode(value: &str) -> IsolationMode {
-    value.parse().unwrap_or(IsolationMode::Standard)
-}
-
 fn read_optional_text(reader: capnp::text::Reader<'_>) -> Option<String> {
     let value = reader.to_str().ok()?.trim().to_string();
     (!value.is_empty()).then_some(value)
@@ -1145,18 +1139,8 @@ fn read_optional_text(reader: capnp::text::Reader<'_>) -> Option<String> {
 fn read_task_start_request(
     reader: task_start_request::Reader<'_>,
 ) -> Result<WorkloadStartRequest, Error> {
-    let platform = reader.get_execution_platform()?.to_str()?;
-    let execution_platform = platform.parse().map_err(|()| {
-        Error::failed(format!(
-            "invalid execution platform '{platform}', expected 'oci' or 'microvm'"
-        ))
-    })?;
-    let mode = reader.get_isolation_mode()?.to_str()?;
-    let isolation_mode = mode.parse().map_err(|()| {
-        Error::failed(format!(
-            "invalid isolation mode '{mode}', expected 'standard' or 'sandboxed'"
-        ))
-    })?;
+    let execution_platform = read_execution_platform(reader.get_execution_platform()?)?;
+    let isolation_mode = read_isolation_mode(reader.get_isolation_mode()?)?;
     let profile = reader
         .get_isolation_profile()?
         .to_str()

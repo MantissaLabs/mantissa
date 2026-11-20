@@ -9,6 +9,7 @@ use crate::workload::capnp_codec::{
     encode_env_vars, encode_placement_policy, encode_port_bindings, encode_secret_files,
     encode_secret_ref, encode_task_liveness_probe, encode_volume_mounts,
 };
+use crate::workload::execution::codec::{read_execution_platform, read_isolation_mode};
 use crate::workload::model::{ExecutionPlatform, IsolationMode, WorkloadPhase, WorkloadSpec};
 use crate::workload::network_prerequisites::WorkloadNetworkRequirement;
 use crate::workload::types::{ResolvedExecutionSpec, WorkloadAdmissionPolicy};
@@ -444,8 +445,8 @@ fn read_job_record(reader: job_record::Reader<'_>) -> Result<JobSpecValue, Error
         id,
         name,
         execution,
-        parse_execution_platform(reader.get_execution_platform()?.to_str()?)?,
-        parse_isolation_mode(reader.get_isolation_mode()?.to_str()?)?,
+        read_execution_platform(reader.get_execution_platform()?)?,
+        read_isolation_mode(reader.get_isolation_mode()?)?,
         read_optional_text(reader.get_isolation_profile()?.to_str()?),
         retry_policy,
     );
@@ -597,8 +598,8 @@ fn read_job_submit_spec(
     Ok(DecodedJobSubmitSpec {
         name: reader.get_name()?.to_str()?.to_string(),
         execution: read_job_execution(reader.get_execution()?)?,
-        execution_platform: parse_execution_platform(reader.get_execution_platform()?.to_str()?)?,
-        isolation_mode: parse_isolation_mode(reader.get_isolation_mode()?.to_str()?)?,
+        execution_platform: read_execution_platform(reader.get_execution_platform()?)?,
+        isolation_mode: read_isolation_mode(reader.get_isolation_mode()?)?,
         isolation_profile: read_optional_text(reader.get_isolation_profile()?.to_str()?),
         retry_policy: read_job_retry_policy(reader.get_retry_policy()?),
         deployment_policy: if reader.has_deployment_policy() {
@@ -657,24 +658,6 @@ fn read_optional_uuid(data: &[u8]) -> Option<Uuid> {
         let mut bytes = [0u8; 16];
         bytes.copy_from_slice(data);
         Uuid::from_bytes(bytes)
-    })
-}
-
-/// Parses one execution-platform text identifier from the public jobs schema.
-fn parse_execution_platform(raw: &str) -> Result<ExecutionPlatform, Error> {
-    raw.parse().map_err(|()| {
-        Error::failed(format!(
-            "invalid execution platform '{raw}'; expected 'oci' or 'microvm'"
-        ))
-    })
-}
-
-/// Parses one isolation-mode text identifier from the public jobs schema.
-fn parse_isolation_mode(raw: &str) -> Result<IsolationMode, Error> {
-    raw.parse().map_err(|()| {
-        Error::failed(format!(
-            "invalid isolation mode '{raw}'; expected 'standard' or 'sandboxed'"
-        ))
     })
 }
 

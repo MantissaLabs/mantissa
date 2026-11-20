@@ -12,15 +12,15 @@ use mantissa::runtime::testing::IN_MEMORY_RUNTIME_BACKEND_KIND;
 use mantissa::runtime::types::{
     RuntimeAttachmentTarget, RuntimeBackend, RuntimeCapabilities, RuntimeCreateRequest,
     RuntimeError, RuntimeEvents, RuntimeInfo, RuntimeListScope, RuntimeNetworkConfig,
-    RuntimeResult,
+    RuntimeResult, RuntimeSandboxNetworkMode, RuntimeSandboxPolicy,
 };
 use mantissa::server::headless::{HeadlessConfig, HeadlessKeys, HeadlessNode, HeadlessTransport};
 use mantissa::task::types::{TaskStateFilter, TaskValue};
 use mantissa::workload::model::{ExecutionPlatform, IsolationMode, WorkloadAdmissionState};
-use mantissa::workload::model::{WorkloadPhase, WorkloadSpec};
+use mantissa::workload::model::{WorkloadPhase, WorkloadSpec, WorkloadStateFilter};
 use mantissa::workload::types::{WorkloadAdmissionMode, WorkloadDeploymentPolicy};
 use mantissa_net::noise::NoiseKeys;
-use mantissa_protocol::jobs::{JobStatus as ProtoJobStatus, jobs};
+use mantissa_protocol::jobs::{JobStatus as ProtoJobStatus, job_submit_spec, jobs};
 use mantissa_store::uuid_key::UuidKey;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -343,15 +343,28 @@ local_test!(jobs_delete_requires_terminal_state_and_removes_job, {
 local_test!(jobs_runtime_selection_reaches_workload_attempts, {
     let _guard = RuntimeBackendOverrideGuard::install_default();
     let node = TestNode::new().await;
+    let policy = RuntimeSandboxPolicy {
+        network: RuntimeSandboxNetworkMode::Blocked,
+        ..Default::default()
+    };
 
-    let job_id = submit_job_with_runtime(
+    let job_id = submit_job_with_spec(
         &node.node.clients.cluster.jobs,
         "sandboxed-job",
         0,
         0,
-        "oci",
-        "sandboxed",
-        Some("oci-default"),
+        |spec| {
+            spec.set_isolation_mode("sandboxed");
+            spec.set_isolation_profile("oci-default");
+            let mut execution = spec.reborrow().get_execution().expect("job execution");
+            mantissa_sandbox_policy::wire::write_policy(
+                &policy,
+                execution
+                    .reborrow()
+                    .init_execution_metadata()
+                    .init_sandbox_policy(),
+            );
+        },
     )
     .await
     .expect("submit sandboxed job");
@@ -383,6 +396,7 @@ local_test!(jobs_runtime_selection_reaches_workload_attempts, {
     assert_eq!(workload.execution_platform, ExecutionPlatform::Oci);
     assert_eq!(workload.isolation_mode, IsolationMode::Sandboxed);
     assert_eq!(workload.isolation_profile.as_deref(), Some("oci-default"));
+    assert_eq!(workload.sandbox_policy.as_ref(), Some(&policy));
 
     let inspected = inspect_job(&node.node.clients.cluster.jobs, job_id)
         .await
@@ -395,6 +409,87 @@ local_test!(jobs_runtime_selection_reaches_workload_attempts, {
                 && attempt.isolation_profile.as_deref() == Some("oci-default")
         }),
         "derived attempt summaries should expose the requested runtime selection"
+    );
+});
+
+local_test!(jobs_reject_invalid_isolation_before_admission, {
+    let _guard = RuntimeBackendOverrideGuard::install_default();
+    let node = TestNode::new().await;
+    let controllers = &node.node.controllers;
+    let scheduler = controllers
+        .scheduler
+        .snapshot()
+        .await
+        .expect("read scheduler");
+    let cases = [
+        (
+            "unknown platform",
+            "unknown",
+            "standard",
+            false,
+            "invalid execution platform",
+        ),
+        (
+            "unknown isolation",
+            "oci",
+            "unknown",
+            false,
+            "invalid isolation mode",
+        ),
+        (
+            "missing policy",
+            "oci",
+            "sandboxed",
+            false,
+            "requires a sandbox policy",
+        ),
+        (
+            "unexpected policy",
+            "oci",
+            "standard",
+            true,
+            "requires sandboxed isolation",
+        ),
+    ];
+
+    for (name, platform, isolation, has_policy, expected_error) in cases {
+        let error = submit_job_with_spec(&node.node.clients.cluster.jobs, name, 0, 0, |spec| {
+            spec.set_execution_platform(platform);
+            spec.set_isolation_mode(isolation);
+
+            if has_policy {
+                let execution = spec.reborrow().get_execution().expect("job execution");
+                mantissa_sandbox_policy::wire::write_policy(
+                    &RuntimeSandboxPolicy::default(),
+                    execution.init_execution_metadata().init_sandbox_policy(),
+                );
+            }
+        })
+        .await
+        .expect_err("invalid RPC must be rejected");
+
+        assert!(
+            error.to_string().contains(expected_error),
+            "{name}: {error}"
+        );
+    }
+
+    assert!(controllers.jobs.list_jobs().expect("jobs").is_empty());
+    assert!(
+        controllers
+            .workloads
+            .list_workloads(&WorkloadStateFilter::all())
+            .await
+            .expect("workloads")
+            .is_empty()
+    );
+    assert_eq!(
+        controllers
+            .scheduler
+            .snapshot()
+            .await
+            .expect("read scheduler"),
+        scheduler
     );
 });
 
@@ -779,16 +874,7 @@ async fn submit_job(
     max_retries: u32,
     retry_backoff_secs: u32,
 ) -> Result<Uuid, capnp::Error> {
-    submit_job_with_runtime(
-        client,
-        name,
-        max_retries,
-        retry_backoff_secs,
-        "oci",
-        "standard",
-        None,
-    )
-    .await
+    submit_job_with_spec(client, name, max_retries, retry_backoff_secs, |_| {}).await
 }
 
 /// Submits one first-class job with explicit deployment deadlines and execution networks.
@@ -888,23 +974,20 @@ async fn submit_job_with_admission_resources(
     read_uuid(response.get()?.get_job_id()?)
 }
 
-/// Submits one first-class job with explicit runtime selection and returns the generated id.
-async fn submit_job_with_runtime(
+/// Prepares a valid job RPC, then lets caller tests adjust the fields they exercise.
+async fn submit_job_with_spec(
     client: &jobs::Client,
     name: &str,
     max_retries: u32,
     retry_backoff_secs: u32,
-    execution_platform: &str,
-    isolation_mode: &str,
-    isolation_profile: Option<&str>,
+    configure: impl FnOnce(&mut job_submit_spec::Builder<'_>),
 ) -> Result<Uuid, capnp::Error> {
     let mut request = client.submit_request();
     {
         let mut builder = request.get().init_spec();
         builder.set_name(name);
-        builder.set_execution_platform(execution_platform);
-        builder.set_isolation_mode(isolation_mode);
-        builder.set_isolation_profile(isolation_profile.unwrap_or_default());
+        builder.set_execution_platform("oci");
+        builder.set_isolation_mode("standard");
         let mut execution = builder.reborrow().init_execution();
         execution.set_image("ghcr.io/mantissa/demo-job:latest");
         execution.set_tty(false);
@@ -919,6 +1002,8 @@ async fn submit_job_with_runtime(
         let mut retry_policy = builder.reborrow().init_retry_policy();
         retry_policy.set_max_retries(max_retries);
         retry_policy.set_backoff_secs(retry_backoff_secs);
+
+        configure(&mut builder);
     }
     let response = request.send().promise.await?;
     read_uuid(response.get()?.get_job_id()?)

@@ -482,11 +482,11 @@ struct WorkloadSpec {
   leaseCoordinatorNodeId @31 :Data;
   # 16-byte UUID of the node that coordinated the prepared lease, empty when unset.
 
-  executionPlatform @32 :Text;
-  # Execution platform used to host this workload.
+  executionPlatform @32 :Text = "oci";
+  # Execution platform used to host this workload. Defaults to oci.
 
-  isolationMode @33 :Text;
-  # Isolation contract used to host this workload.
+  isolationMode @33 :Text = "standard";
+  # Isolation contract used to host this workload. Defaults to standard.
 
   isolationProfile @34 :Text;
   # Optional named isolation profile used when the workload requests sandboxed execution.
@@ -554,11 +554,11 @@ struct WorkloadStatus {
   lastTerminalObservedLaunch @14 :UInt64;
   # Last launch attempt observed as terminal, 0 means unset.
 
-  executionPlatform @15 :Text;
-  # Execution platform used to host this workload.
+  executionPlatform @15 :Text = "oci";
+  # Execution platform used to host this workload. Defaults to oci.
 
-  isolationMode @16 :Text;
-  # Isolation contract used to host this workload.
+  isolationMode @16 :Text = "standard";
+  # Isolation contract used to host this workload. Defaults to standard.
 
   isolationProfile @17 :Text;
   # Optional named isolation profile used when the workload requests sandboxed execution.
@@ -593,11 +593,11 @@ struct WorkloadStartRequest {
   gpuDeviceIds @8 :List(Text);
   # Optional concrete GPU device identifiers.
 
-  executionPlatform @9 :Text;
-  # Execution platform requested by the caller.
+  executionPlatform @9 :Text = "oci";
+  # Execution platform requested by the caller. Defaults to oci.
 
-  isolationMode @10 :Text;
-  # Isolation contract requested by the caller.
+  isolationMode @10 :Text = "standard";
+  # Isolation contract requested by the caller. Defaults to standard.
 
   isolationProfile @11 :Text;
   # Optional named isolation profile.

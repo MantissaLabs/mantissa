@@ -2,7 +2,7 @@ use crate::config::ClientConfig;
 use crate::connection;
 use crate::jobs::manifest::{
     EnvironmentVariable, JobDeploymentPolicySpec, JobManifest, LivenessProbe, SecretFileProjection,
-    load_manifest_from_path,
+    load_manifest_from_path, validate_job_sandbox_policy,
 };
 use crate::runtime_contract::{
     normalize_execution_platform, normalize_isolation_mode, normalize_isolation_profile,
@@ -21,6 +21,7 @@ use crate::workload_wire::{
 };
 use anyhow::{Result, anyhow};
 use mantissa_protocol::jobs::{job_execution, job_retry_policy, job_submit_spec};
+use mantissa_sandbox_policy::RuntimeSandboxPolicy;
 use std::collections::HashMap;
 use std::path::Path;
 use uuid::Uuid;
@@ -56,6 +57,7 @@ pub struct JobRunOptions<'a> {
     pub execution_platform: &'a str,
     pub isolation_mode: &'a str,
     pub isolation_profile: Option<&'a str>,
+    pub sandbox_policy: Option<&'a RuntimeSandboxPolicy>,
     pub volumes: &'a [String],
 }
 
@@ -90,6 +92,7 @@ struct PreparedJobSubmitSpec {
 /// One prepared execution template ready for jobs wire encoding.
 struct PreparedJobExecution {
     image: String,
+    sandbox_policy: Option<RuntimeSandboxPolicy>,
     command: Vec<String>,
     tty: bool,
     cpu_millis: u64,
@@ -121,6 +124,7 @@ pub async fn run(cfg: &ClientConfig, options: &JobRunOptions<'_>) -> Result<JobR
 
 /// Submits one already parsed job manifest through the jobs control-plane capability.
 pub async fn run_manifest(cfg: &ClientConfig, manifest: &JobManifest) -> Result<JobRunResult> {
+    manifest.validate()?;
     let prepared = prepare_manifest_submit_spec_from_manifest(cfg, manifest).await?;
     submit_prepared_job(cfg, prepared).await
 }
@@ -188,15 +192,18 @@ async fn prepare_raw_submit_spec(
         anyhow::bail!("registry_auth secret name must not be empty");
     }
 
-    let resolved_volumes = volumes::resolve_cli_volume_mounts(cfg, options.volumes).await?;
     let execution_platform = normalize_execution_platform(options.execution_platform)?;
     let isolation_mode = normalize_isolation_mode(options.isolation_mode)?;
     let isolation_profile = normalize_isolation_profile(options.isolation_profile);
+    validate_job_sandbox_policy(&isolation_mode, options.sandbox_policy)?;
+
+    let resolved_volumes = volumes::resolve_cli_volume_mounts(cfg, options.volumes).await?;
 
     Ok(PreparedJobSubmitSpec {
         name: name.to_string(),
         execution: PreparedJobExecution {
             image: image.to_string(),
+            sandbox_policy: options.sandbox_policy.cloned(),
             command: options.command.to_vec(),
             tty: options.tty,
             cpu_millis: options.cpu_millis.unwrap_or(DEFAULT_CPU_MILLIS),
@@ -289,6 +296,7 @@ fn prepared_execution_from_manifest(
 
     Ok(PreparedJobExecution {
         image: execution.image.clone(),
+        sandbox_policy: execution.sandbox_policy.clone(),
         command: execution.command.clone(),
         tty: execution.tty,
         cpu_millis: execution.resources.cpu_millis,
@@ -350,6 +358,16 @@ fn write_job_execution(
     builder.set_memory_bytes(execution.memory_bytes);
     builder.set_gpu_count(execution.gpu_count);
     builder.set_termination_grace_period_secs(execution.termination_grace_period_secs.unwrap_or(0));
+
+    if let Some(policy) = &execution.sandbox_policy {
+        mantissa_sandbox_policy::wire::write_policy(
+            policy,
+            builder
+                .reborrow()
+                .init_execution_metadata()
+                .init_sandbox_policy(),
+        );
+    }
 
     let mut command = builder
         .reborrow()

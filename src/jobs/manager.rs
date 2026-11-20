@@ -14,7 +14,7 @@ use crate::workload::network_prerequisites::{
     WorkloadNetworkPrerequisites, WorkloadNetworkRequirement,
 };
 use crate::workload::types::{WorkloadAdmissionPolicy, validate_execution_resource_request};
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, ensure};
 use async_channel::{Receiver, Sender};
 use chrono::Utc;
 use mantissa_health::{HealthMonitor, Status as HealthStatus};
@@ -125,7 +125,8 @@ impl JobController {
 
     /// Submits one new finite job using the shared workload execution template.
     pub async fn submit(&self, mut request: JobSubmitRequest) -> Result<JobSubmission> {
-        validate_job_execution(&request.execution)?;
+        validate_job_execution(&request.execution, request.isolation_mode)?;
+
         self.network_prerequisites
             .ensure_required_networks("job submission", &request.required_networks)
             .await?;
@@ -825,8 +826,11 @@ fn compare_job_attempt_workloads(left: &WorkloadSpec, right: &WorkloadSpec) -> s
         .then_with(|| right.id.cmp(&left.id))
 }
 
-/// Rejects execution settings that conflict with the job controller's finite-run semantics.
-fn validate_job_execution(execution: &crate::workload::types::ResolvedExecutionSpec) -> Result<()> {
+/// Rejects invalid job settings before admission can resolve images or persist a job.
+fn validate_job_execution(
+    execution: &crate::workload::types::ResolvedExecutionSpec,
+    isolation: IsolationMode,
+) -> Result<()> {
     validate_execution_resource_request(
         "job execution",
         execution.cpu_millis,
@@ -834,9 +838,19 @@ fn validate_job_execution(execution: &crate::workload::types::ResolvedExecutionS
     )?;
     if execution.restart_policy.is_some() {
         return Err(anyhow!(
-            "jobs do not support workload restart_policy; use job retry_policy instead"
+            "jobs use retry_policy instead of workload restart_policy"
         ));
     }
+
+    ensure!(
+        isolation != IsolationMode::Sandboxed || execution.sandbox_policy.is_some(),
+        "sandboxed isolation requires a sandbox policy"
+    );
+    ensure!(
+        isolation == IsolationMode::Sandboxed || execution.sandbox_policy.is_none(),
+        "a sandbox policy requires sandboxed isolation"
+    );
+
     Ok(())
 }
 
@@ -972,7 +986,7 @@ mod tests {
         execution.cpu_millis = 0;
         execution.memory_bytes = 0;
 
-        let error = validate_job_execution(&execution)
+        let error = validate_job_execution(&execution, IsolationMode::Standard)
             .expect_err("missing resource request must fail validation");
 
         assert!(

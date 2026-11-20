@@ -13,7 +13,7 @@ use crate::workload::capnp_codec::{
     encode_placement_policy, encode_secret_files, encode_secret_ref, encode_task_liveness_probe,
     encode_task_restart_policy, encode_volume_mounts,
 };
-use crate::workload::model::{ExecutionPlatform, IsolationMode};
+use crate::workload::execution::codec::{read_execution_platform, read_isolation_mode};
 use crate::workload::types::ResolvedExecutionSpec;
 use capnp::Error;
 use mantissa_protocol::agents::{
@@ -358,8 +358,8 @@ pub fn read_agent_session_spec(
         read_optional_uuid(reader.get_id()?).unwrap_or_else(Uuid::new_v4),
         reader.get_name()?.to_str()?.to_string(),
         execution,
-        read_execution_platform(reader.get_execution_platform()?.to_str()?),
-        read_isolation_mode(reader.get_isolation_mode()?.to_str()?),
+        read_execution_platform(reader.get_execution_platform()?)?,
+        read_isolation_mode(reader.get_isolation_mode()?)?,
         normalize_text(reader.get_isolation_profile()?),
         read_workspace_policy(reader.get_workspace()?)?,
         read_tool_policy(reader.get_tools()?)?,
@@ -436,8 +436,8 @@ pub fn read_agent_run_spec(reader: agent_run_spec::Reader<'_>) -> Result<AgentRu
         read_uuid(reader.get_session_id()?)?,
         reader.get_session_name()?.to_str()?.to_string(),
         read_run_execution(reader.reborrow())?,
-        read_execution_platform(reader.get_execution_platform()?.to_str()?),
-        read_isolation_mode(reader.get_isolation_mode()?.to_str()?),
+        read_execution_platform(reader.get_execution_platform()?)?,
+        read_isolation_mode(reader.get_isolation_mode()?)?,
         normalize_text(reader.get_isolation_profile()?),
         normalize_text(reader.get_prompt()?),
     );
@@ -985,14 +985,6 @@ fn read_optional_uuid(data: &[u8]) -> Option<Uuid> {
     Some(Uuid::from_bytes(bytes))
 }
 
-fn read_execution_platform(value: &str) -> ExecutionPlatform {
-    value.parse().unwrap_or(ExecutionPlatform::Oci)
-}
-
-fn read_isolation_mode(value: &str) -> IsolationMode {
-    value.parse().unwrap_or(IsolationMode::Sandboxed)
-}
-
 fn normalize_text(reader: capnp::text::Reader<'_>) -> Option<String> {
     let value = reader.to_str().ok()?.trim().to_string();
     (!value.is_empty()).then_some(value)
@@ -1006,6 +998,7 @@ mod tests {
         PlacementConstraint, PlacementConstraintSelector, PlacementPolicy, PlacementStrategy,
     };
     use crate::store::replicated::agents::open_agent_store;
+    use crate::workload::model::{ExecutionPlatform, IsolationMode};
     use mantissa_store::uuid_key::UuidKey;
     use std::sync::Arc;
     use tempfile::tempdir;

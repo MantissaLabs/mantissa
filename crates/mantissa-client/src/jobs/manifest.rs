@@ -13,7 +13,8 @@ pub use crate::workload_submit::{
     ManifestPortBinding, ManifestPortProtocol, PlacementConstraint, PlacementConstraintOperator,
     PlacementConstraintSelector, PlacementStrategy,
 };
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, ensure};
+use mantissa_sandbox_policy::RuntimeSandboxPolicy;
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::fs;
@@ -266,6 +267,9 @@ pub struct LivenessProbe {
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct JobExecutionSpec {
     pub image: String,
+    /// Sandbox restrictions applied to every attempt. Required for sandboxed isolation.
+    #[serde(default)]
+    pub sandbox_policy: Option<RuntimeSandboxPolicy>,
     #[serde(default)]
     pub command: Vec<String>,
     #[serde(default)]
@@ -307,7 +311,8 @@ impl JobManifest {
         validate_declared_networks(&self.networks, "job manifest")?;
 
         normalize_execution_platform(&self.execution_platform)?;
-        normalize_isolation_mode(&self.isolation_mode)?;
+        let isolation = normalize_isolation_mode(&self.isolation_mode)?;
+        validate_job_sandbox_policy(&isolation, self.execution.sandbox_policy.as_ref())?;
 
         let declared_volume_names = validate_declared_volumes(&self.volumes)?;
         validate_execution(&self.execution, &declared_volume_names)?;
@@ -402,6 +407,23 @@ pub fn load_manifest_from_path(path: &Path) -> Result<JobManifest> {
     manifest.isolation_profile = normalize_isolation_profile(manifest.isolation_profile.as_deref());
     manifest.validate()?;
     Ok(manifest)
+}
+
+/// Rejects policy and mode combinations that cannot be admitted by the daemon.
+pub(super) fn validate_job_sandbox_policy(
+    isolation: &str,
+    policy: Option<&RuntimeSandboxPolicy>,
+) -> Result<()> {
+    ensure!(
+        isolation != "sandboxed" || policy.is_some(),
+        "sandboxed isolation requires a sandbox policy"
+    );
+    ensure!(
+        isolation == "sandboxed" || policy.is_none(),
+        "a sandbox policy requires sandboxed isolation"
+    );
+
+    Ok(())
 }
 
 fn validate_declared_volumes(volumes: &[JobVolumeSpec]) -> Result<HashSet<String>> {
@@ -776,6 +798,7 @@ mod tests {
             networks: Vec::new(),
             execution: JobExecutionSpec {
                 image: "ghcr.io/demo/job:latest".to_string(),
+                sandbox_policy: None,
                 command: vec!["echo".to_string(), "hello".to_string()],
                 tty: false,
                 resources: JobExecutionResources {

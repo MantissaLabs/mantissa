@@ -1582,6 +1582,17 @@
           "resources": {
             "$ref": "#/components/schemas/JobExecutionResources"
           },
+          "sandbox_policy": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/RuntimeSandboxPolicy",
+                "description": "Sandbox restrictions applied to every attempt. Required for sandboxed isolation."
+              }
+            ]
+          },
           "secret_files": {
             "items": {
               "$ref": "#/components/schemas/SecretFileProjection"
