@@ -33,6 +33,7 @@ mod lifecycle;
 mod logs;
 mod process;
 mod restart;
+mod sandbox;
 mod state;
 mod volumes;
 
@@ -42,6 +43,7 @@ mod tests;
 use guest::{Endpoint, Guests, Operation, Reply};
 use host::{Paths, Tools};
 use process::OwnedProcess;
+use sandbox::SandboxSupport;
 use state::{Stage, State};
 
 const NETWORK_ATTACHMENTS: &str = "network-attachments";
@@ -72,7 +74,7 @@ struct Inner {
     logs: crate::store::local::runtime::logs::RuntimeLogStore,
     guests: Guests,
     ready: AtomicBool,
-    sandbox_unavailable: AtomicBool,
+    sandbox: SandboxSupport,
     _lock: File,
 }
 
@@ -159,6 +161,8 @@ impl FirecrackerRuntimeBackend {
             ..Default::default()
         };
         configuration.validate()?;
+        let sandbox = SandboxSupport::new(config.boot_bundle.as_deref())?;
+
         let checked = config.clone();
         let (tools, lock) = tokio::task::spawn_blocking(move || {
             let lock = host::initialize(&checked, node_id)?;
@@ -205,7 +209,7 @@ impl FirecrackerRuntimeBackend {
                 creation: Mutex::new(()),
                 guests: Guests::new().await.map_err(anyhow::Error::from)?,
                 ready: AtomicBool::new(ready),
-                sandbox_unavailable: AtomicBool::new(false),
+                sandbox,
                 _lock: lock,
             }),
         };
@@ -756,7 +760,7 @@ impl RuntimeBackend for FirecrackerRuntimeBackend {
         health
     }
 
-    /// Advertises networking and volume mounts only when their host providers are available.
+    /// Publishes host features and the sandbox capability of the configured boot bundle.
     fn advertised_support(&self) -> RuntimeSupportProfile {
         if !self.inner.ready.load(Ordering::Acquire) {
             return RuntimeSupportProfile::from_contracts([]);
@@ -773,7 +777,7 @@ impl RuntimeBackend for FirecrackerRuntimeBackend {
                 .chain(std::iter::once(VOLUME_MOUNTS).filter(|_| self.inner.volumes.is_some()))
                 .map(str::to_owned)
                 .chain(self.capabilities().feature_flags()),
-            !self.inner.sandbox_unavailable.load(Ordering::Acquire),
+            self.inner.sandbox.advertised(),
         )
     }
 }

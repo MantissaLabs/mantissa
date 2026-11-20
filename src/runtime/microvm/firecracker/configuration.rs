@@ -19,15 +19,24 @@ impl FirecrackerRuntimeBackend {
             .limit(Duration::from_secs(self.inner.config.startup_timeout_secs));
         deadline.check("preparing the runtime instance")?;
         validate_request(&request)?;
+
+        let requested_boot = request
+            .boot
+            .as_ref()
+            .context("verified microVM boot files are missing")?;
         ensure!(
             request.sandbox_policy.is_none()
-                || !self.inner.sandbox_unavailable.load(Ordering::Acquire),
-            "guest sandbox enforcement is unavailable on this node"
+                || self
+                    .inner
+                    .sandbox
+                    .allows_manifest(&requested_boot.files.manifest_digest),
+            "boot bundle cannot enforce the requested sandbox policy"
         );
         ensure!(
             request.block_volumes.is_empty() || self.inner.volumes.is_some(),
             "replicated-volume runtime is unavailable"
         );
+
         let launch = request
             .launch
             .as_ref()
@@ -72,10 +81,6 @@ impl FirecrackerRuntimeBackend {
             launch_attempt: launch.attempt,
         };
 
-        let requested_boot = request
-            .boot
-            .as_ref()
-            .context("verified microVM boot files are missing")?;
         let boot = deadline
             .run(
                 "preparing runtime boot files",

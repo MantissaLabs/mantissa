@@ -102,8 +102,7 @@ fn configuration_round_trips_disks_limits_routes_groups_secrets_and_policy() {
     assert!(!diagnostic.contains("private-file-contents"));
 }
 
-/// Invalid limits and overlapping destinations must leave the supervisor ready for a
-/// valid request.
+/// A rejected configuration must leave the supervisor ready for a valid request.
 #[tokio::test]
 async fn rejected_configuration_never_changes_guest_state() {
     tokio::task::LocalSet::new()
@@ -172,6 +171,19 @@ async fn rejected_configuration_never_changes_guest_state() {
                     "rejected {case} changed the guest state"
                 );
             }
+
+            let mut sandboxed = valid.clone();
+            sandboxed.sandbox = Some(Default::default());
+            let error = supervisor
+                .configure(sandboxed)
+                .await
+                .expect_err("guest without sandbox enforcement accepted a sandbox policy");
+
+            assert_eq!(
+                error.to_string(),
+                "guest sandbox enforcement is unavailable"
+            );
+            assert_eq!(supervisor.inspect().phase, Phase::AwaitingConfiguration);
 
             supervisor.configure(valid).await.unwrap();
 

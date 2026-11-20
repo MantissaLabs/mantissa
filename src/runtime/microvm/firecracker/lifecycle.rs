@@ -260,9 +260,13 @@ impl FirecrackerRuntimeBackend {
             else {
                 return Err(failure("unexpected guest sandbox reply"));
             };
-            self.inner
-                .sandbox_unavailable
-                .store(!sandbox_ready, Ordering::Release);
+
+            self.inner.sandbox.record_guest_check(
+                &instance.state.boot_reference,
+                &instance.state.boot_manifest,
+                sandbox_ready,
+            );
+
             if configuration.sandbox.is_some() && !sandbox_ready {
                 return Err(failure(
                     "guest kernel could not enforce the requested sandbox policy",
