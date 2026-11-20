@@ -1821,7 +1821,14 @@ mod tests {
             .join(format!("workload-reopen-{}.redb", Uuid::new_v4()));
         let db = Arc::new(mantissa_store::database::Database::create(db_path).expect("create db"));
         let actor = Uuid::new_v4();
-        let complete = sample_complete_workload_value();
+        let mut complete = sample_complete_workload_value();
+        let (mut execution, _, _) = crate::workload::execution::test_execution_metadata();
+        execution.boot_bundle_reference =
+            Some(format!("registry.example/boot@sha256:{}", "12".repeat(32)));
+        execution.image_platforms[0].boot_manifest_digest =
+            Some(format!("sha256:{}", "34".repeat(32)));
+        execution.preparation_format = 1;
+        complete.resolved_execution = Some(execution);
         let status_only = sample_status_only_workload_value();
         let complete_key = UuidKey::from(complete.id);
         let status_only_key = UuidKey::from(status_only.id);

@@ -898,8 +898,8 @@ struct ResolvedExecution {
   imageDigest @1 :Text;
   # Verified application index or manifest digest.
 
-  bootBundleDigest @2 :Text;
-  # Approved boot artifact digest, empty for OCI execution.
+  bootBundleReference @2 :Text;
+  # Approved boot repository and index digest, empty for OCI execution.
 
   preparationFormat @3 :UInt32;
   # Filesystem preparation format selected by this revision.

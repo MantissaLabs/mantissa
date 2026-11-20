@@ -4967,7 +4967,7 @@
               "null"
             ]
           },
-          "boot_bundle_digest": {
+          "boot_bundle_reference": {
             "type": [
               "string",
               "null"

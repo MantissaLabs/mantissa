@@ -267,7 +267,7 @@ impl Default for RuntimeExecOptions {
 pub struct RuntimeCreateRequest {
     pub name: String,
     pub image: super::records::RuntimeImage,
-    pub boot: Option<std::sync::Arc<crate::images::PreparedBoot>>,
+    pub boot: Option<crate::images::PreparedBoot>,
     pub launch: Option<super::records::RuntimeLaunchIdentity>,
     pub startup_deadline: StartupDeadline,
     pub execution_platform: ExecutionPlatform,

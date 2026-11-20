@@ -22,8 +22,8 @@ struct FirecrackerState {
   applicationLease @5 :Data;
   # Private writable disk owned by the image service.
 
-  bootIndex @6 :Text;
-  # Signed boot index accepted with the workload.
+  bootReference @6 :Text;
+  # Repository and signed index digest approved for the workload.
 
   bootManifest @7 :Text;
   # Architecture-specific boot files used by this launch.

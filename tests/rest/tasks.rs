@@ -629,7 +629,7 @@ local_test!(rest_tasks_inspect_preserves_runtime_configuration, {
     let architecture = "aarch64";
     let image_digest = format!("sha256:{}", "a".repeat(64));
     let image_manifest = format!("sha256:{}", "b".repeat(64));
-    let boot_bundle = format!("sha256:{}", "c".repeat(64));
+    let boot_bundle = format!("registry.example/boot@sha256:{}", "c".repeat(64));
     let boot_manifest = format!("sha256:{}", "d".repeat(64));
     let mut contract = RuntimeSupportContract::new(
         task.execution_platform,
@@ -660,7 +660,7 @@ local_test!(rest_tasks_inspect_preserves_runtime_configuration, {
     task.resolved_execution = Some(ResolvedExecution {
         source_reference: task.image.clone(),
         image_digest: image_digest.clone(),
-        boot_bundle_digest: Some(boot_bundle.clone()),
+        boot_bundle_reference: Some(boot_bundle.clone()),
         preparation_format: 1,
         sandbox_policy: Some(RuntimeSandboxPolicy {
             network: RuntimeSandboxNetworkMode::Blocked,
@@ -761,7 +761,7 @@ local_test!(rest_tasks_inspect_preserves_runtime_configuration, {
             "architecture": architecture,
             "image_digest": image_digest,
             "image_manifest_digest": image_manifest,
-            "boot_bundle_digest": boot_bundle,
+            "boot_bundle_reference": boot_bundle,
             "boot_manifest_digest": boot_manifest,
             "preparation_format": 1,
             "sandbox_policy": {

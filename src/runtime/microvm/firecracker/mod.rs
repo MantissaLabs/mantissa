@@ -91,7 +91,7 @@ struct Instance {
     state: State,
     paths: Paths,
     image: Option<Arc<PreparedImage>>,
-    boot: Option<Arc<PreparedBoot>>,
+    boot: Option<PreparedBoot>,
     configuration: Option<Configuration>,
     deadline: StartupDeadline,
     guest_unreachable_since: Option<tokio::time::Instant>,

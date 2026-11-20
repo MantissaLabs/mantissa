@@ -25,7 +25,7 @@ pub(super) struct State {
     pub uid: u32,
     pub cid: u32,
     pub application_lease: Uuid,
-    pub boot_index: String,
+    pub boot_reference: String,
     pub boot_manifest: String,
     pub executable_digest: String,
     pub created: i64,
@@ -55,7 +55,7 @@ impl State {
         target.set_uid(self.uid);
         target.set_cid(self.cid);
         target.set_application_lease(self.application_lease.as_bytes());
-        target.set_boot_index(&self.boot_index);
+        target.set_boot_reference(&self.boot_reference);
         target.set_boot_manifest(&self.boot_manifest);
         target.set_executable_digest(&self.executable_digest);
         target.set_created(self.created);
@@ -205,7 +205,7 @@ impl State {
             uid: source.get_uid(),
             cid: source.get_cid(),
             application_lease,
-            boot_index: source.get_boot_index()?.to_str()?.to_owned(),
+            boot_reference: source.get_boot_reference()?.to_str()?.to_owned(),
             boot_manifest: source.get_boot_manifest()?.to_str()?.to_owned(),
             executable_digest: source.get_executable_digest()?.to_str()?.to_owned(),
             created: source.get_created(),
@@ -261,7 +261,7 @@ mod tests {
             uid: 3_000_000,
             cid: 3,
             application_lease: Uuid::new_v4(),
-            boot_index: "accepted-boot-index".into(),
+            boot_reference: format!("registry.example/boot@sha256:{}", "12".repeat(32)),
             boot_manifest: "selected-architecture-manifest".into(),
             executable_digest: "verified-firecracker-digest".into(),
             created: 1_700_000_000,

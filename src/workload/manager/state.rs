@@ -46,7 +46,7 @@ use super::{
 pub(super) struct PreparedLaunchImage {
     pub selected: crate::runtime::set::RuntimeSelection,
     pub image: crate::runtime::records::RuntimeImage,
-    pub boot: Option<std::sync::Arc<crate::images::PreparedBoot>>,
+    pub boot: Option<crate::images::PreparedBoot>,
     pub deadline: StartupDeadline,
 }
 
@@ -1375,9 +1375,9 @@ impl WorkloadManager {
                     "pulling microVM boot files",
                     self.runtime.images.prepare_boot(
                         resolved
-                            .boot_bundle_digest
+                            .boot_bundle_reference
                             .as_deref()
-                            .ok_or_else(|| anyhow!("microVM boot index is unresolved"))?,
+                            .ok_or_else(|| anyhow!("microVM boot reference is unresolved"))?,
                         platform
                             .boot_manifest_digest
                             .as_deref()

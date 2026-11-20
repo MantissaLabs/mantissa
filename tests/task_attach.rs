@@ -468,7 +468,12 @@ local_test!(task_attach_relay_over_tcp_sessions, {
         builder.set_sink(capnp_new_client(CollectingTaskAttachSink::default()));
     }
     let response = request.send().promise.await.expect("attach before detach");
-    let detached = response.get().unwrap().get_session().unwrap();
+    let detached = response
+        .get()
+        .expect("read second attach response")
+        .get_session()
+        .expect("read session for detach");
+
     tokio::time::timeout(Duration::from_secs(5), owner_manager.started.notified())
         .await
         .expect("second attachment should reach the runtime");

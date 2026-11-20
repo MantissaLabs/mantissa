@@ -190,12 +190,12 @@ pub(super) fn prepare(
     let alias = paths.jail.join("exec/firecracker");
     bind(&descriptor_path(&tools.firecracker), &alias, true)?;
     bind(
-        &boot.directory.join("kernel"),
+        &boot.files.directory.join("kernel"),
         &paths.root.join("boot/kernel"),
         true,
     )?;
     bind(
-        &boot.directory.join("initramfs.cpio"),
+        &boot.files.directory.join("initramfs.cpio"),
         &paths.root.join("boot/initramfs.cpio"),
         true,
     )?;

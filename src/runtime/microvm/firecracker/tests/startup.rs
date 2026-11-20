@@ -101,7 +101,7 @@ async fn firecracker_startup_reports_rejected_boot_source() -> Result<()> {
             backend.prepare_instance(&handle).await?;
 
             // Reproduce the old cache mode after verification to make the jailed open fail.
-            let kernel = boot.directory.join("kernel");
+            let kernel = boot.files.directory.join("kernel");
             std::fs::set_permissions(kernel, std::fs::Permissions::from_mode(0o600))?;
 
             let error = backend

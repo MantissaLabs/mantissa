@@ -886,10 +886,13 @@ impl FirecrackerRuntimeBackend {
                 let boot = self
                     .inner
                     .images
-                    .prepare_boot(&instance.state.boot_index, &instance.state.boot_manifest)
+                    .prepare_boot(
+                        &instance.state.boot_reference,
+                        &instance.state.boot_manifest,
+                    )
                     .await?;
                 ensure!(
-                    boot.configuration.programs.build == instance.state.guest_build,
+                    boot.files.configuration.programs.build == instance.state.guest_build,
                     "recovered guest build does not match its boot artifact"
                 );
                 ensure!(

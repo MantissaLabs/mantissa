@@ -48,7 +48,12 @@ pub(crate) fn write_metadata(
         let mut target = builder.reborrow().init_resolved();
         target.set_source_reference(&resolved.source_reference);
         target.set_image_digest(&resolved.image_digest);
-        target.set_boot_bundle_digest(resolved.boot_bundle_digest.as_deref().unwrap_or_default());
+        target.set_boot_bundle_reference(
+            resolved
+                .boot_bundle_reference
+                .as_deref()
+                .unwrap_or_default(),
+        );
         target.set_preparation_format(resolved.preparation_format);
 
         let mut platforms = target
@@ -82,7 +87,7 @@ pub(crate) fn read_metadata(
 ) -> capnp::Result<ExecutionMetadata> {
     let resolved = if reader.has_resolved() {
         let value = reader.get_resolved()?;
-        let boot = value.get_boot_bundle_digest()?.to_str()?;
+        let boot = value.get_boot_bundle_reference()?.to_str()?;
         let platforms = value.get_image_platforms()?;
         if platforms.len() > 32 {
             return Err(capnp::Error::failed(
@@ -106,7 +111,7 @@ pub(crate) fn read_metadata(
                 .collect::<capnp::Result<_>>()?,
             source_reference: value.get_source_reference()?.to_str()?.into(),
             image_digest: value.get_image_digest()?.to_str()?.into(),
-            boot_bundle_digest: (!boot.is_empty()).then(|| boot.into()),
+            boot_bundle_reference: (!boot.is_empty()).then(|| boot.into()),
             preparation_format: value.get_preparation_format(),
             sandbox_policy: value
                 .has_sandbox_policy()

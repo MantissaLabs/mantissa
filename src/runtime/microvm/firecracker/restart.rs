@@ -4,7 +4,7 @@ use super::*;
 
 pub(super) struct BootConfiguration {
     pub configuration: Configuration,
-    pub boot: Arc<PreparedBoot>,
+    pub boot: PreparedBoot,
     pub egress: Option<MicrovmEgressConfig>,
     pub deadline: StartupDeadline,
 }
@@ -47,8 +47,9 @@ impl FirecrackerRuntimeBackend {
         ensure!(
             request.reservation == Some(instance.record.resources)
                 && launch.slot_ids == instance.record.slot_ids
-                && boot.boot.manifest_digest == instance.state.boot_manifest,
-            "microVM retry changed the admitted resources or boot files"
+                && boot.boot.reference == instance.state.boot_reference
+                && boot.boot.files.manifest_digest == instance.state.boot_manifest,
+            "microVM retry changed the admitted resources or boot bundle"
         );
 
         let image = instance

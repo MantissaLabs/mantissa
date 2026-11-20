@@ -18,7 +18,7 @@ pub struct TaskExecutionMetadata {
     pub architecture: Option<String>,
     pub image_digest: Option<String>,
     pub image_manifest_digest: Option<String>,
-    pub boot_bundle_digest: Option<String>,
+    pub boot_bundle_reference: Option<String>,
     pub boot_manifest_digest: Option<String>,
     pub preparation_format: Option<u32>,
     pub sandbox_policy: Option<RuntimeSandboxPolicy>,
@@ -42,7 +42,7 @@ impl TaskExecutionMetadata {
         if metadata.has_resolved() {
             let resolved = metadata.get_resolved()?;
             execution.image_digest = optional_text(resolved.get_image_digest()?)?;
-            execution.boot_bundle_digest = optional_text(resolved.get_boot_bundle_digest()?)?;
+            execution.boot_bundle_reference = optional_text(resolved.get_boot_bundle_reference()?)?;
             execution.preparation_format = Some(resolved.get_preparation_format());
             if resolved.has_sandbox_policy() {
                 policy = Some(resolved.get_sandbox_policy()?);

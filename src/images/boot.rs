@@ -16,19 +16,24 @@ use super::{ImageError, ImageResult};
 
 const MAX_METADATA_BYTES: u64 = 1024 * 1024;
 
-/// Verified boot files retained by every instance using this index and architecture.
+/// Approved repository reference paired with the verified files for this launch.
+#[derive(Clone)]
+pub struct PreparedBoot {
+    pub(crate) reference: String,
+    pub(crate) files: Arc<BootFiles>,
+}
+
+/// Verified boot files shared across repositories serving the same signed index.
 /// Eviction releases the storage charge only after instances stop using these files
 /// and the files are removed.
-pub struct PreparedBoot {
-    pub index_digest: String,
-    pub manifest_digest: String,
-    pub directory: PathBuf,
-    pub configuration: BootConfiguration,
+pub(crate) struct BootFiles {
+    pub(crate) manifest_digest: String,
+    pub(crate) directory: PathBuf,
+    pub(crate) configuration: BootConfiguration,
     _storage: Arc<RuntimeStorageReservation>,
 }
 
 struct BootMetadata {
-    index_digest: String,
     manifest_digest: String,
     configuration: BootConfiguration,
     index_bytes: Vec<u8>,
@@ -43,7 +48,7 @@ pub(super) struct BootCache {
     root: PathBuf,
     disks: Arc<DiskCache>,
     policy: SignaturePolicy,
-    entries: Mutex<BTreeMap<String, Arc<PreparedBoot>>>,
+    entries: Mutex<BTreeMap<String, Arc<BootFiles>>>,
     preparation: tokio::sync::Mutex<()>,
     waiters: Semaphore,
     cleanup: Mutex<Vec<PendingCleanup>>,
@@ -119,7 +124,7 @@ impl BootCache {
             let index: BootIndex = serde_json::from_slice(&index_bytes).map_err(boot_format)?;
             let selected = index.select(std::env::consts::ARCH).map_err(boot_format)?;
             let index_digest = digest(&index_bytes);
-            let metadata = local_metadata(&directory, &index_digest, &selected.digest).await?;
+            let metadata = local_metadata(&directory, &selected.digest).await?;
             let expected_key = cache_key(&index_digest, std::env::consts::ARCH)?;
 
             if entry.file_name().to_str() != Some(expected_key.as_str()) {
@@ -131,8 +136,7 @@ impl BootCache {
             verify_files(&directory, &metadata.configuration).await?;
             let bytes = metadata_bytes(&metadata)?;
             let storage = Arc::new(cache.disks.restore_storage(bytes)?);
-            let prepared = Arc::new(PreparedBoot {
-                index_digest,
+            let prepared = Arc::new(BootFiles {
                 manifest_digest: selected.digest.clone(),
                 directory,
                 configuration: metadata.configuration,
@@ -149,7 +153,7 @@ impl BootCache {
         self: &Arc<Self>,
         session: RegistrySession,
         expected_manifest: &str,
-    ) -> ImageResult<Arc<PreparedBoot>> {
+    ) -> ImageResult<Arc<BootFiles>> {
         let index_digest = session.reference.digest().ok_or_else(|| {
             ImageError::Unsupported("boot bundle must use an immutable digest".into())
         })?;
@@ -230,8 +234,7 @@ impl BootCache {
         std::fs::File::open(self.root.join("entries"))
             .and_then(|directory| directory.sync_all())
             .map_err(boot_io)?;
-        let prepared = Arc::new(PreparedBoot {
-            index_digest: metadata.index_digest,
+        let prepared = Arc::new(BootFiles {
             manifest_digest: metadata.manifest_digest,
             directory,
             configuration: metadata.configuration,
@@ -248,7 +251,7 @@ impl BootCache {
         &self,
         index: &str,
         manifest: &str,
-    ) -> ImageResult<Option<Arc<PreparedBoot>>> {
+    ) -> ImageResult<Option<Arc<BootFiles>>> {
         let key = cache_key(index, std::env::consts::ARCH)?;
         self.entries
             .lock()
@@ -378,7 +381,6 @@ async fn fetch_metadata(
         .map_err(boot_format)?;
 
     Ok(BootMetadata {
-        index_digest,
         manifest_digest: selected.digest.clone(),
         configuration,
         index_bytes,
@@ -407,11 +409,7 @@ async fn fetch_platform(
 }
 
 /// Revalidates cache metadata from its signed index rather than trusting a completion filename.
-async fn local_metadata(
-    directory: &Path,
-    index_digest: &str,
-    manifest_digest: &str,
-) -> ImageResult<BootMetadata> {
+async fn local_metadata(directory: &Path, manifest_digest: &str) -> ImageResult<BootMetadata> {
     let index_bytes = super::read_file(&directory.join("index.json"), MAX_METADATA_BYTES)
         .await
         .map_err(boot_io)?;
@@ -438,7 +436,6 @@ async fn local_metadata(
         .map_err(boot_io)?;
 
     Ok(BootMetadata {
-        index_digest: index_digest.into(),
         manifest_digest: manifest_digest.into(),
         configuration,
         index_bytes,
@@ -503,7 +500,7 @@ fn payloads(
 }
 
 /// Prevents a cached architecture from replacing the manifest selected during placement.
-fn check_selected(prepared: Arc<PreparedBoot>, expected: &str) -> ImageResult<Arc<PreparedBoot>> {
+fn check_selected(prepared: Arc<BootFiles>, expected: &str) -> ImageResult<Arc<BootFiles>> {
     if prepared.manifest_digest != expected {
         return Err(ImageError::Verification(
             "cached boot manifest differs from the saved assignment".into(),

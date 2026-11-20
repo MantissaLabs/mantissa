@@ -229,7 +229,10 @@ pub(crate) fn render_execution_metadata(
         ("Architecture", execution.architecture.as_deref()),
         ("Image digest", execution.image_digest.as_deref()),
         ("Image manifest", execution.image_manifest_digest.as_deref()),
-        ("Boot bundle", execution.boot_bundle_digest.as_deref()),
+        (
+            "Boot bundle reference",
+            execution.boot_bundle_reference.as_deref(),
+        ),
         ("Boot manifest", execution.boot_manifest_digest.as_deref()),
     ] {
         if let Some(value) = value {

@@ -21,7 +21,7 @@ use super::{
 
 /// Shared launch inputs used by single-task and batch local startup paths.
 pub(super) struct InstanceLaunchRequest<'a> {
-    pub boot: Option<&'a std::sync::Arc<crate::images::PreparedBoot>>,
+    pub boot: Option<&'a crate::images::PreparedBoot>,
     pub deadline: StartupDeadline,
     pub task_epoch: u64,
     pub launch_attempt: u64,

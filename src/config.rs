@@ -956,7 +956,7 @@ pub struct MicrovmEgressConfig {
 }
 
 impl Default for MicrovmRuntimeConfig {
-    /// Keeps microVM execution opt-in until the operator selects a verified boot bundle.
+    /// Keeps local microVM execution opt-in and leaves the submission default unset.
     fn default() -> Self {
         Self {
             enabled: false,
@@ -1001,38 +1001,37 @@ fn default_runtime_enabled() -> bool {
 }
 
 impl RuntimeRegistryConfig {
-    /// Rejects unsafe runtime paths and unbounded preparation before any worker starts.
+    /// Validates submission trust on any node and checks local budgets only on workers.
     pub fn validate(&self) -> anyhow::Result<()> {
         let microvm = &self.microvm;
+        if let Some(bundle) = &microvm.boot_bundle {
+            crate::workload::execution::parse_boot_reference(bundle)
+                .map_err(|error| anyhow::anyhow!("runtimes.microvm.boot_bundle: {error}"))?;
+        }
+
+        if microvm.enabled || microvm.boot_bundle.is_some() {
+            let signatures = &microvm.boot_signatures;
+            let certificate_identity = signatures
+                .identity
+                .as_deref()
+                .is_some_and(|value| !value.trim().is_empty())
+                && signatures
+                    .issuer
+                    .as_deref()
+                    .is_some_and(|value| !value.trim().is_empty());
+            anyhow::ensure!(
+                signatures.required
+                    && signatures.public_keys.len() <= 32
+                    && (!signatures.public_keys.is_empty()
+                        || (certificate_identity && signatures.trusted_root.is_some())),
+                "microVM boot artifacts require a trusted key or a certificate identity, issuer, and trust root"
+            );
+        }
+
         if !microvm.enabled {
             return Ok(());
         }
 
-        let bundle = microvm.boot_bundle.as_deref().ok_or_else(|| {
-            anyhow::anyhow!("runtimes.microvm.boot_bundle must select an approved bundle digest")
-        })?;
-        let digest = bundle.rsplit_once("@sha256:").map(|(_, digest)| digest);
-        anyhow::ensure!(
-            digest
-                .is_some_and(|digest| digest.len() == 64
-                    && digest.bytes().all(|byte| byte.is_ascii_hexdigit())),
-            "runtimes.microvm.boot_bundle must be pinned by SHA-256 digest"
-        );
-        let signatures = &microvm.boot_signatures;
-        anyhow::ensure!(
-            signatures.required
-                && signatures.public_keys.len() <= 32
-                && (!signatures.public_keys.is_empty()
-                    || (signatures
-                        .identity
-                        .as_ref()
-                        .is_some_and(|value| !value.is_empty())
-                        && signatures
-                            .issuer
-                            .as_ref()
-                            .is_some_and(|value| !value.is_empty()))),
-            "microVM boot artifacts require a trusted signer"
-        );
         anyhow::ensure!(
             microvm.state_root.is_absolute() && microvm.cache_root.is_absolute(),
             "microVM state and cache roots must be absolute"
@@ -2921,22 +2920,15 @@ mod tests {
         )
     }
 
-    /// Enabled microVM preparation requires immutable inputs and bounded node-wide budgets.
+    /// Checks boot trust on submitters and worker budgets only where VMs can run locally.
     #[test]
     fn microvm_configuration_rejects_mutable_bundles_and_unbounded_budgets() {
         let mut config = Config::default();
-        config.runtimes.microvm.enabled = true;
-        config.runtimes.microvm.boot_bundle = None;
-        config.runtimes.microvm.boot_signatures = crate::images::config::SignaturePolicy {
-            required: true,
-            ..Default::default()
-        };
-
+        config.validate().expect("Docker-only node with no guest");
         assert!(
-            config.validate().is_err(),
-            "enabled microVM runtime requires a boot bundle"
+            !config.runtimes.microvm.enabled,
+            "submission checks must run with the worker disabled"
         );
-
         config.runtimes.microvm.boot_bundle = Some("registry.example/boot:latest".into());
 
         assert!(
@@ -2954,11 +2946,19 @@ mod tests {
         config.runtimes.microvm.boot_signatures.identity = Some("release@example.com".into());
         config.runtimes.microvm.boot_signatures.issuer = Some("https://issuer.example".into());
 
+        assert!(
+            config.validate().is_err(),
+            "certificate-based trust must provide a trust root"
+        );
+        config.runtimes.microvm.boot_signatures.trusted_root = Some("trusted-root.json".into());
+        config.runtimes.microvm.max_parallel_preparations = 0;
+
         config
             .validate()
-            .expect("immutable boot bundle with an explicit signing identity");
+            .expect("submission does not require a local preparation worker");
 
-        config.runtimes.microvm.max_parallel_preparations = 0;
+        config.runtimes.microvm.enabled = true;
+        config.runtimes.microvm.boot_bundle = None;
 
         assert!(
             config.validate().is_err(),
@@ -2966,6 +2966,9 @@ mod tests {
         );
 
         config.runtimes.microvm.max_parallel_preparations = 2;
+        config
+            .validate()
+            .expect("worker can launch accepted references without a submission default");
         config.runtimes.microvm.cache_root = config.runtimes.microvm.state_root.join("cache");
 
         assert!(

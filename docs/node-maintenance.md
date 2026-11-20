@@ -261,6 +261,34 @@ For a downgrade:
 The durable publication generation makes a same-node downgrade visible even if
 an older, higher-schema advertisement is still present in peer stores.
 
+### Resubmit older Firecracker workloads after an upgrade
+
+If Mantissa asks you to resubmit a Firecracker workload after an upgrade, the
+old record is missing the repository where it can download the boot bundle.
+The saved digest identifies the exact bundle. Changing the default boot
+bundle applies to new submissions, so it takes a new submission to save the
+repository for that workload.
+
+Before upgrading, pause submissions and save the affected workload manifests.
+Stop those workloads and wait for their VMs to release any volumes. Stop all
+daemons, back up their state, and replace all binaries before bringing the
+cluster back online. [Backup procedure](disaster-recovery.md#backup-procedure)
+
+1. Find the old boot digest with `mantissa tasks inspect <id> --details`. Use
+   the previous configuration or deployment records to find the repository
+   that supplied it.
+2. Set `runtimes.microvm.boot_bundle` on the daemon that will receive the new
+   submission. Use the full reference, for example
+   `registry.example/boot@<saved-digest>`. If that daemon is already running,
+   restart it to apply the setting. If the old bundle cannot be found or its
+   signature fails verification, choose an approved signed bundle before
+   resubmitting.
+3. If an old VM is still running, stop its workload and wait for it to release
+   any volumes. Resubmit the service, job, agent, or standalone task with its
+   existing volume references. Pin the application image to its saved digest
+   if you need the same application version. Check that the replacement starts
+   before resuming submissions.
+
 ## Storage Payloads
 
 Redb rows use Cap'n Proto payloads. Replicated CRDT stores use Mantissa-owned

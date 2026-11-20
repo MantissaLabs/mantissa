@@ -196,15 +196,15 @@ impl Fixture {
     }
 
     /// Prepares the signed kernel and initramfs for the admission resolved by this fixture.
-    async fn boot(&self) -> Result<Arc<PreparedBoot>> {
+    async fn boot(&self) -> Result<PreparedBoot> {
         let platform = self.accepted.platform(std::env::consts::ARCH)?;
         let boot = self
             .images
             .prepare_boot(
                 self.accepted
-                    .boot_bundle_digest
+                    .boot_bundle_reference
                     .as_deref()
-                    .context("accepted boot index")?,
+                    .context("accepted boot reference")?,
                 platform
                     .boot_manifest_digest
                     .as_deref()
@@ -337,7 +337,7 @@ fn enabled() -> bool {
 /// Checks the file modes seen by the jail independently of the daemon umask.
 fn check_boot_mode(boot: &PreparedBoot, expected: u32) -> Result<()> {
     for name in ["kernel", "initramfs.cpio"] {
-        let permissions = std::fs::metadata(boot.directory.join(name))?.permissions();
+        let permissions = std::fs::metadata(boot.files.directory.join(name))?.permissions();
         let mode = permissions.mode() & 0o777;
         assert_eq!(mode, expected, "{name} has the wrong jail permissions");
     }
@@ -433,7 +433,7 @@ async fn firecracker_runtime_adopts_the_same_running_application() -> Result<()>
             // Recreate a cache entry left by a daemon running with a private umask.
             for name in ["kernel", "initramfs.cpio"] {
                 let mode = std::fs::Permissions::from_mode(0o600);
-                std::fs::set_permissions(boot.directory.join(name), mode)?;
+                std::fs::set_permissions(boot.files.directory.join(name), mode)?;
             }
             drop(boot);
 

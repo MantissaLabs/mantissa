@@ -80,13 +80,13 @@ impl FirecrackerRuntimeBackend {
             .run(
                 "preparing runtime boot files",
                 self.inner.images.prepare_boot(
-                    &requested_boot.index_digest,
-                    &requested_boot.manifest_digest,
+                    &requested_boot.reference,
+                    &requested_boot.files.manifest_digest,
                 ),
             )
             .await??;
         ensure!(
-            boot.configuration.programs.architecture == base.architecture
+            boot.files.configuration.programs.architecture == base.architecture
                 && base.architecture == std::env::consts::ARCH,
             "application and boot files do not match the host architecture"
         );
@@ -225,8 +225,8 @@ impl FirecrackerRuntimeBackend {
             uid,
             cid,
             application_lease: lease_id,
-            boot_index: boot.index_digest.clone(),
-            boot_manifest: boot.manifest_digest.clone(),
+            boot_reference: boot.reference.clone(),
+            boot_manifest: boot.files.manifest_digest.clone(),
             executable_digest: tools.digest.clone(),
             created,
             guest_pid: 0,
@@ -237,7 +237,7 @@ impl FirecrackerRuntimeBackend {
             awaiting_start: true,
             startup_failed: false,
             tty: request.tty,
-            guest_build: boot.configuration.programs.build.clone(),
+            guest_build: boot.files.configuration.programs.build.clone(),
             image_digest: image.manifest_digest.clone(),
             host_boot_id: self.inner.host_boot_id,
             volumes: request

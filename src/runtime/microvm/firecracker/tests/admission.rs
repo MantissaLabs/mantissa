@@ -136,7 +136,7 @@ async fn firecracker_runtime_starts_sandboxed_task_through_public_api() -> Resul
                     "inspect did not report the admitted image"
                 );
                 ensure!(
-                    metadata.boot_bundle_digest == fixture.accepted.boot_bundle_digest,
+                    metadata.boot_bundle_reference == fixture.accepted.boot_bundle_reference,
                     "inspect did not report the admitted boot bundle"
                 );
                 ensure!(
@@ -294,8 +294,8 @@ async fn verify_service_launch(
         Some(fixture.accepted.image_digest.as_str()),
     );
     assert_eq!(
-        metadata.boot_bundle_digest,
-        fixture.accepted.boot_bundle_digest
+        metadata.boot_bundle_reference,
+        fixture.accepted.boot_bundle_reference
     );
     let policy = metadata.sandbox_policy.context("replica policy")?;
     assert_eq!(policy.network, RuntimeSandboxNetworkMode::Blocked);
@@ -311,7 +311,7 @@ async fn verify_service_boot_fault(
 ) -> Result<()> {
     let manifest = service_manifest(&fixture._registry.image())?;
     let boot = fixture.boot().await?;
-    let kernel = boot.directory.join("kernel");
+    let kernel = boot.files.directory.join("kernel");
     std::fs::set_permissions(kernel, std::fs::Permissions::from_mode(0o600))?;
 
     let deployment = services::deploy_manifest(client, &manifest).await?;

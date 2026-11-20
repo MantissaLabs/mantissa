@@ -8,7 +8,9 @@ use tokio_util::sync::CancellationToken;
 use crate::config::MicrovmRuntimeConfig;
 use crate::runtime::records::PreparedImage;
 use crate::runtime::registry_auth::RegistryAuth;
-use crate::workload::execution::{ImagePlatformManifest, ResolvedExecution};
+use crate::workload::execution::{
+    ImagePlatformManifest, ResolvedExecution, parse_boot_reference, validate_boot_reference,
+};
 use crate::workload::model::ExecutionPlatform;
 use crate::workload::types::ExecutionSpec;
 
@@ -91,22 +93,13 @@ impl ImageService {
             .try_acquire_owned()
             .map_err(|_| ImageError::Capacity("image submission queue is full".into()))?;
 
-        let boot = if platform == ExecutionPlatform::MicroVm {
-            Some(
-                self.runtime
-                    .boot_bundle
-                    .as_deref()
-                    .and_then(|reference| {
-                        reference
-                            .rsplit_once('@')
-                            .map(|(_, digest)| digest.to_string())
-                    })
-                    .ok_or_else(|| {
-                        ImageError::Unsupported(
-                            "microVM execution requires an approved boot bundle".into(),
-                        )
-                    })?,
-            )
+        let boot_reference = if platform == ExecutionPlatform::MicroVm {
+            let source = self.runtime.boot_bundle.as_deref().ok_or_else(|| {
+                ImageError::Unsupported("microVM execution requires an approved boot bundle".into())
+            })?;
+            let reference = parse_boot_reference(source)
+                .map_err(|error| ImageError::Unsupported(error.to_string()))?;
+            Some(reference.whole())
         } else {
             None
         };
@@ -182,10 +175,7 @@ impl ImageService {
             })
             .collect();
 
-        if platform == ExecutionPlatform::MicroVm {
-            let source = self.runtime.boot_bundle.as_deref().ok_or_else(|| {
-                ImageError::Unsupported("microVM boot bundle is not configured".into())
-            })?;
+        if let Some(source) = &boot_reference {
             let session = self.boot_session(source).await?;
             tokio::time::timeout(
                 Duration::from_secs(self.configuration.deadline_secs),
@@ -202,7 +192,7 @@ impl ImageService {
         let resolved = ResolvedExecution {
             source_reference: execution.image.clone(),
             image_digest: digest,
-            boot_bundle_digest: boot,
+            boot_bundle_reference: boot_reference,
             preparation_format: if platform == ExecutionPlatform::MicroVm {
                 crate::images::preparation::PREPARATION_FORMAT
             } else {
@@ -330,33 +320,35 @@ impl ImageService {
             })
     }
 
-    /// Selects only the boot files saved with this workload's architecture assignment.
+    /// Pulls accepted boot files from their approved repository when the local cache is cold.
     pub(crate) async fn prepare_boot(
         &self,
-        index_digest: &str,
+        source: &str,
         manifest_digest: &str,
-    ) -> ImageResult<Arc<super::PreparedBoot>> {
+    ) -> ImageResult<super::PreparedBoot> {
+        let reference = validate_boot_reference(source)
+            .map_err(|error| ImageError::Verification(error.to_string()))?;
+        let index_digest = reference.digest().ok_or_else(|| {
+            ImageError::Verification("boot bundle index digest is missing".into())
+        })?;
         let cache = self.boot_cache().await?;
 
-        if let Some(prepared) = cache.cached(index_digest, manifest_digest)? {
-            return Ok(prepared);
-        }
+        let files = if let Some(files) = cache.cached(index_digest, manifest_digest)? {
+            files
+        } else {
+            let session = self.boot_session(source).await?;
+            tokio::time::timeout(
+                Duration::from_secs(self.configuration.deadline_secs),
+                cache.prepare(session, manifest_digest),
+            )
+            .await
+            .map_err(|_| ImageError::Transport("boot download deadline exceeded".into()))??
+        };
 
-        let configured = self.runtime.boot_bundle.as_deref().ok_or_else(|| {
-            ImageError::Unsupported("microVM boot bundle is not configured".into())
-        })?;
-        let reference: oci_client::Reference = configured
-            .parse()
-            .map_err(|_| ImageError::Unsupported("invalid configured boot reference".into()))?;
-        let source = reference.clone_with_digest(index_digest.to_owned()).whole();
-        let session = self.boot_session(&source).await?;
-
-        tokio::time::timeout(
-            Duration::from_secs(self.configuration.deadline_secs),
-            cache.prepare(session, manifest_digest),
-        )
-        .await
-        .map_err(|_| ImageError::Transport("boot download deadline exceeded".into()))?
+        Ok(super::PreparedBoot {
+            reference: source.into(),
+            files,
+        })
     }
 
     /// Restores boot and application storage charges before runtime recovery admits new work.

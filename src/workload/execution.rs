@@ -11,7 +11,7 @@ pub(crate) mod codec;
 pub struct ResolvedExecution {
     pub source_reference: String,
     pub image_digest: String,
-    pub boot_bundle_digest: Option<String>,
+    pub boot_bundle_reference: Option<String>,
     pub preparation_format: u32,
     pub sandbox_policy: Option<RuntimeSandboxPolicy>,
     pub image_platforms: Vec<ImagePlatformManifest>,
@@ -146,23 +146,57 @@ impl ResolvedExecution {
         }
 
         if microvm {
-            let digest = self.boot_bundle_digest.as_deref().ok_or_else(|| {
-                anyhow::anyhow!("resolved microVM execution requires a boot bundle digest")
+            let reference = self.boot_bundle_reference.as_deref().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "resolved microVM execution requires a pinned boot bundle reference"
+                )
             })?;
-            validate_digest(digest)?;
+            validate_boot_reference(reference)?;
             anyhow::ensure!(
                 self.preparation_format != 0,
                 "resolved microVM execution requires a preparation format"
             );
         } else {
             anyhow::ensure!(
-                self.boot_bundle_digest.is_none(),
+                self.boot_bundle_reference.is_none(),
                 "OCI execution cannot select a boot bundle"
             );
         }
 
         Ok(())
     }
+}
+
+/// Keeps the approved registry and repository with the immutable SHA-256 index.
+pub(crate) fn parse_boot_reference(source: &str) -> anyhow::Result<oci_client::Reference> {
+    let reference: oci_client::Reference = source
+        .parse()
+        .map_err(|_| anyhow::anyhow!("invalid OCI boot bundle reference"))?;
+    let digest = reference
+        .digest()
+        .ok_or_else(|| anyhow::anyhow!("boot bundle reference must be pinned by SHA-256 digest"))?;
+    validate_digest(digest)?;
+
+    Ok(oci_client::Reference::with_digest(
+        reference.registry().to_ascii_lowercase(),
+        reference.repository().to_owned(),
+        digest.to_ascii_lowercase(),
+    ))
+}
+
+/// Rejects old digest-only rows and prevents different spellings of the same saved reference.
+pub(crate) fn validate_boot_reference(source: &str) -> anyhow::Result<oci_client::Reference> {
+    anyhow::ensure!(
+        source.contains('@'),
+        "saved boot bundle has no approved repository reference, resubmit the microVM workload"
+    );
+    let reference = parse_boot_reference(source)?;
+    anyhow::ensure!(
+        reference.whole() == source,
+        "saved boot bundle reference must contain a normalized registry, repository, and digest"
+    );
+
+    Ok(reference)
 }
 
 /// Checks descriptor identities shared by controller revisions and platform assignments.
@@ -187,7 +221,7 @@ pub(crate) fn test_execution_metadata()
     let resolved = ResolvedExecution {
         source_reference: "registry.example/application:latest".into(),
         image_digest: format!("sha256:{}", "ab".repeat(32)),
-        boot_bundle_digest: None,
+        boot_bundle_reference: None,
         preparation_format: 0,
         sandbox_policy: Some(policy.clone()),
         image_platforms: vec![ImagePlatformManifest {
@@ -212,4 +246,32 @@ pub(crate) fn test_execution_metadata()
     };
 
     (resolved, policy, assignment)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Admission removes mutable tags while keeping the approved repository and exact digest.
+    #[test]
+    fn boot_reference_normalizes_a_tagged_digest() {
+        let digest = format!("sha256:{}", "ab".repeat(32));
+        let source = format!("Registry.example:5000/guest/kernel:release@{digest}");
+        let expected = format!("registry.example:5000/guest/kernel@{digest}");
+
+        let reference = parse_boot_reference(&source).expect("parse approved boot reference");
+
+        assert_eq!(reference.whole(), expected);
+        assert_eq!(reference.digest(), Some(digest.as_str()));
+    }
+
+    /// Legacy rows remain identifiable but cannot be launched against the current default.
+    #[test]
+    fn boot_reference_rejects_a_legacy_digest_without_a_repository() {
+        let digest = format!("sha256:{}", "ab".repeat(32));
+
+        let error = validate_boot_reference(&digest).expect_err("digest-only record must fail");
+
+        assert!(error.to_string().contains("resubmit the microVM workload"));
+    }
 }

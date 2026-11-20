@@ -848,7 +848,8 @@ mod tests {
         let (mut image, _, _) = crate::workload::execution::test_execution_metadata();
         image.sandbox_policy = None;
         image.preparation_format = 1;
-        image.boot_bundle_digest = Some(format!("sha256:{}", "ef".repeat(32)));
+        image.boot_bundle_reference =
+            Some(format!("registry.example/boot@sha256:{}", "ef".repeat(32)));
         image.image_platforms[0].boot_manifest_digest = Some(format!("sha256:{}", "de".repeat(32)));
         vm.execution.resolved_execution = Some(image);
         let container = template_with_constraints("container", 1, Vec::new());
