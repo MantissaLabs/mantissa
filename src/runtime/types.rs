@@ -32,6 +32,10 @@ pub enum RuntimeError {
     #[error("Workload startup deadline exceeded while {0}")]
     StartupTimeout(&'static str),
 
+    /// A bounded boot diagnostic suitable for task and service status.
+    #[error("Workload startup failed: {0}")]
+    StartupFailed(String),
+
     #[error("Guest control unavailable: {0}")]
     GuestControlUnavailable(String),
 

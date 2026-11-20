@@ -19,7 +19,8 @@ use crate::network::types::{
 };
 use crate::network::wireguard;
 use crate::runtime::types::{
-    RuntimeAttachmentTarget, RuntimeInstanceRef, RuntimeNetworkConfig, StartupDeadline,
+    RuntimeAttachmentTarget, RuntimeError, RuntimeInstanceRef, RuntimeNetworkConfig,
+    StartupDeadline,
 };
 use crate::timing::jittered_interval;
 use crate::workload::model::{
@@ -1134,11 +1135,28 @@ impl WorkloadManager {
         {
             for (mut attachment, _) in configured {
                 attachment.set_state(NetworkAttachmentState::Error, Some(error.to_string()));
-                self.networking
+
+                if let Err(persist_error) = self
+                    .networking
                     .network_registry
                     .upsert_attachment(attachment)
-                    .await?;
+                    .await
+                {
+                    warn!(
+                        %task_id,
+                        %persist_error,
+                        "failed to record runtime network attachment error"
+                    );
+                }
             }
+
+            if matches!(
+                error,
+                RuntimeError::StartupTimeout(_) | RuntimeError::StartupFailed(_)
+            ) {
+                return Err(error.into());
+            }
+
             return Err(anyhow::Error::new(error)
                 .context("configure runtime networks after host provisioning"));
         }

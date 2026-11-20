@@ -51,7 +51,9 @@ impl FirecrackerRuntimeBackend {
             Mutation::Remove(force) => self.remove(instance, force).await,
         };
 
-        if let Err(error @ RuntimeError::StartupTimeout(_)) = &result {
+        if let Err(error @ (RuntimeError::StartupTimeout(_) | RuntimeError::StartupFailed(_))) =
+            &result
+        {
             instance.state.startup_failed = true;
             instance.state.awaiting_start = false;
             instance.state.error = error.to_string();
@@ -245,7 +247,8 @@ impl FirecrackerRuntimeBackend {
                 "booting the microVM",
                 self.boot_guest(instance, networks, &configuration, &endpoint),
             )
-            .await??;
+            .await?
+            .map_err(|error| RuntimeError::StartupFailed(error.to_string()))?;
         self.save(instance, Stage::Configuring)?;
 
         let operation = async {

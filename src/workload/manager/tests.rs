@@ -13632,18 +13632,23 @@ async fn runtime_network_configuration_precedes_payload_and_readiness() {
     );
 }
 
-/// Guest configuration failure must release all reserved addresses without starting the payload.
+/// A failed guest boot must preserve its cause and release reserved addresses before payload start.
 #[tokio::test]
 async fn runtime_network_configuration_failure_rolls_back_launch() {
     let (manager, backend, registry, provisioner, request) = setup_staged_network_launch().await;
     let task_id = request.id.unwrap();
-    *backend.network_configuration_error.lock().await = Some(RuntimeError::OperationFailed(
-        "guest configuration rejected".to_string(),
-    ));
+    let failure = RuntimeError::StartupFailed(
+        "Firecracker /boot-source: kernel cannot be opened".to_string(),
+    );
+    *backend.network_configuration_error.lock().await = Some(failure.clone());
 
-    let result = manager.start_workloads_batch(vec![request]).await;
+    let error = manager
+        .start_workloads_batch(vec![request])
+        .await
+        .expect_err("the VMM rejected the guest boot source");
 
-    assert!(result.is_err());
+    assert_eq!(error.downcast_ref::<RuntimeError>(), Some(&failure));
+    assert_eq!(error.to_string(), failure.to_string());
     assert_eq!(
         *backend.launch_stages.lock().await,
         ["create", "prepare", "configure"]
@@ -13657,6 +13662,35 @@ async fn runtime_network_configuration_failure_rolls_back_launch() {
             .is_empty()
     );
     assert!(provisioner.attachments.lock().await.is_empty());
+}
+
+/// Keeps the boot fault in the task record after reconciliation rolls back the runtime.
+#[tokio::test]
+async fn reconcile_keeps_boot_failure_for_task_inspection() {
+    let (manager, scheduler, backend, _registry) = setup_manager().await;
+    let slot = SlotSpec::new(1, SlotCapacity::new(500, 128 << 20, 0));
+    scheduler.init_slots(vec![slot.clone()]).await.unwrap();
+
+    let mut spec = test_task_spec(&manager, "rejected-boot-source");
+    spec.slot_id = Some(slot.slot_id);
+    spec.slot_ids = vec![slot.slot_id];
+    manager.persist_spec(&spec).await.unwrap();
+
+    let failure = RuntimeError::StartupFailed(
+        "Firecracker /boot-source: kernel cannot be opened".to_string(),
+    );
+    *backend.network_configuration_error.lock().await = Some(failure.clone());
+
+    let error = manager
+        .reconcile_local_task(spec.clone())
+        .await
+        .expect_err("the VMM rejected the guest boot source");
+    let failed = manager.load_spec(spec.id).await.unwrap();
+
+    assert_eq!(error.downcast_ref::<RuntimeError>(), Some(&failure));
+    assert_eq!(failed.state, WorkloadPhase::Failed);
+    assert_eq!(failed.phase_reason, Some(failure.to_string()));
+    assert!(failed.slot_ids.is_empty());
 }
 
 /// Preparation failure must release the address reservations that existed before creation.

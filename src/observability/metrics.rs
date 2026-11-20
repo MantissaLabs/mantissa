@@ -401,6 +401,7 @@ pub fn runtime_error_reason(error: &RuntimeError) -> &'static str {
         RuntimeError::NotFound(_) => "not_found",
         RuntimeError::Timeout => "timeout",
         RuntimeError::StartupTimeout(_) => "startup_timeout",
+        RuntimeError::StartupFailed(_) => "startup_failed",
         RuntimeError::GuestControlUnavailable(_) => "guest_control_unavailable",
         RuntimeError::CleanupPending(_) => "cleanup_pending",
         RuntimeError::OperationFailed(_) => "operation_failed",

@@ -448,18 +448,32 @@ async fn local_metadata(
     })
 }
 
-/// Checks the full kernel and initramfs away from the guest control executor.
+/// Verifies the boot payloads before making them readable by the jail's non-root user.
+/// The cache root stays private and the jail mounts the files read-only.
 async fn verify_files(directory: &Path, configuration: &BootConfiguration) -> ImageResult<()> {
     let directory = directory.to_path_buf();
     let configuration = configuration.clone();
     let version = firecracker_version()?;
 
     tokio::task::spawn_blocking(move || {
-        configuration.verify(&directory, std::env::consts::ARCH, &version)
+        configuration
+            .verify(&directory, std::env::consts::ARCH, &version)
+            .map_err(boot_format)?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            for name in ["kernel", "initramfs.cpio"] {
+                let mode = std::fs::Permissions::from_mode(0o444);
+                std::fs::set_permissions(directory.join(name), mode).map_err(boot_io)?;
+            }
+        }
+
+        Ok(())
     })
     .await
     .map_err(|_| ImageError::Verification("boot verification task stopped".into()))?
-    .map_err(boot_format)
 }
 
 /// Accounts for delivered files and their bounded verification metadata before download.

@@ -170,6 +170,19 @@ async fn firecracker_runtime_starts_sandboxed_task_through_public_api() -> Resul
 /// A service template must launch on a Firecracker-only node and retain its admitted artifacts.
 #[tokio::test]
 async fn firecracker_runtime_starts_service_through_public_api() -> Result<()> {
+    with_service_node(verify_service_launch).await
+}
+
+/// A boot failure must remain visible through the public service status RPC.
+#[tokio::test]
+async fn firecracker_runtime_reports_service_boot_fault() -> Result<()> {
+    with_service_node(verify_service_boot_fault).await
+}
+
+/// Runs a deployment against the real runtime and shuts down its test node before cleanup.
+async fn with_service_node(
+    verify: impl AsyncFnOnce(&HeadlessNode, &ClientConfig, &Fixture) -> Result<()>,
+) -> Result<()> {
     if !enabled() {
         return Ok(());
     }
@@ -190,7 +203,18 @@ async fn firecracker_runtime_starts_service_through_public_api() -> Result<()> {
             })
             .await?;
 
-            let launch = verify_service_launch(&node, &fixture).await;
+            let launch = async {
+                let socket = node
+                    .start_local_admin_socket_at(fixture._directory.path().join("services.sock"))
+                    .await?;
+                let client = ClientConfig {
+                    socket: Some(socket),
+                    ..Default::default()
+                };
+
+                Box::pin(verify(&node, &client, &fixture)).await
+            }
+            .await;
             let shutdown = node.shutdown().await;
 
             launch.and(shutdown.map_err(Into::into))
@@ -201,17 +225,9 @@ async fn firecracker_runtime_starts_service_through_public_api() -> Result<()> {
     result.and(cleanup)
 }
 
-/// Uses public deployment and inspection calls, then checks the actual replica assignment.
-async fn verify_service_launch(node: &HeadlessNode, fixture: &Fixture) -> Result<()> {
-    let socket = node
-        .start_local_admin_socket_at(fixture._directory.path().join("services.sock"))
-        .await?;
-    let client = ClientConfig {
-        socket: Some(socket),
-        ..Default::default()
-    };
-    let image = fixture._registry.image();
-    let manifest: services::ServiceManifest = ron::from_str(&format!(
+/// Exercises the same microVM service configuration in successful and failed boots.
+fn service_manifest(image: &str) -> Result<services::ServiceManifest> {
+    Ok(ron::from_str(&format!(
         r#"(
             name: "microvm-service",
             tasks: [(
@@ -228,9 +244,17 @@ async fn verify_service_launch(node: &HeadlessNode, fixture: &Fixture) -> Result
                 resources: (cpu_millis: 500, memory_mb: 64),
             )],
         )"#,
-    ))?;
+    ))?)
+}
 
-    let deployment = services::deploy_manifest(&client, &manifest).await?;
+/// Uses public deployment and inspection calls, then checks the actual replica assignment.
+async fn verify_service_launch(
+    node: &HeadlessNode,
+    client: &ClientConfig,
+    fixture: &Fixture,
+) -> Result<()> {
+    let manifest = service_manifest(&fixture._registry.image())?;
+    let deployment = services::deploy_manifest(client, &manifest).await?;
     let registry = node.controllers.services.registry();
     let service = tokio::time::timeout(Duration::from_secs(60), async {
         let mut poll = tokio::time::interval(Duration::from_millis(100));
@@ -257,7 +281,7 @@ async fn verify_service_launch(node: &HeadlessNode, fixture: &Fixture) -> Result
     let replica_id = service
         .assigned_replica_id(0)
         .context("service replica ID")?;
-    let inspection = tasks::inspect(&client, &replica_id.to_string()).await?;
+    let inspection = tasks::inspect(client, &replica_id.to_string()).await?;
     let spec = inspection.spec()?;
     let metadata = tasks::TaskExecutionMetadata::from_spec(spec)?.context("replica assignment")?;
 
@@ -275,6 +299,47 @@ async fn verify_service_launch(node: &HeadlessNode, fixture: &Fixture) -> Result
     );
     let policy = metadata.sandbox_policy.context("replica policy")?;
     assert_eq!(policy.network, RuntimeSandboxNetworkMode::Blocked);
+
+    Ok(())
+}
+
+/// Rejects the kernel open and waits for the service API to expose the VMM's reason.
+async fn verify_service_boot_fault(
+    _node: &HeadlessNode,
+    client: &ClientConfig,
+    fixture: &Fixture,
+) -> Result<()> {
+    let manifest = service_manifest(&fixture._registry.image())?;
+    let boot = fixture.boot().await?;
+    let kernel = boot.directory.join("kernel");
+    std::fs::set_permissions(kernel, std::fs::Permissions::from_mode(0o600))?;
+
+    let deployment = services::deploy_manifest(client, &manifest).await?;
+    let detail = tokio::time::timeout(Duration::from_secs(30), async {
+        let mut poll = tokio::time::interval(Duration::from_millis(100));
+
+        loop {
+            poll.tick().await;
+            let inspection = services::inspect(client, &deployment.service_id.to_string()).await?;
+            let spec = inspection.snapshot()?.get_service()?;
+            let detail = spec.get_status_detail()?.to_str()?;
+
+            if !detail.is_empty() {
+                return Ok::<_, anyhow::Error>(detail.to_owned());
+            }
+        }
+    })
+    .await
+    .context("service status did not report the boot failure")??;
+
+    ensure!(
+        detail.contains("/boot-source"),
+        "missing boot operation in {detail}"
+    );
+    ensure!(
+        detail.contains("Permission denied"),
+        "missing VMM cause in {detail}"
+    );
 
     Ok(())
 }

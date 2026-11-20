@@ -8,6 +8,7 @@ use serde::Deserialize;
 use crate::runtime::types::{RuntimeError, RuntimeResult};
 
 const MAX_RESPONSE_BYTES: usize = 4096;
+const MAX_FAULT_CHARS: usize = 512;
 
 /// Bounded HTTP over the private VMM socket, separate from the guest's vsock endpoint.
 pub(super) struct Api {
@@ -19,6 +20,11 @@ pub(super) struct InstanceInfo {
     pub id: String,
     pub state: String,
     pub vmm_version: String,
+}
+
+#[derive(Deserialize)]
+struct Fault {
+    fault_message: String,
 }
 
 impl Api {
@@ -87,17 +93,89 @@ impl Api {
         }
 
         if status != StatusCode::OK && status != StatusCode::NO_CONTENT {
-            return Err(RuntimeError::backend(
-                Some(status.as_u16()),
-                format!("Firecracker {path}: {}", String::from_utf8_lossy(&bytes)),
-            ));
+            return Err(rejection(path, status, &bytes));
         }
 
         Ok(bytes)
     }
 }
 
+/// Keeps a bounded VMM fault for inspection without exposing the raw HTTP response.
+fn rejection(path: &str, status: StatusCode, body: &[u8]) -> RuntimeError {
+    let reason = serde_json::from_slice::<Fault>(body)
+        .map(|fault| {
+            fault
+                .fault_message
+                .chars()
+                .take(MAX_FAULT_CHARS)
+                .map(|character| {
+                    if character.is_control() || character.is_whitespace() {
+                        ' '
+                    } else {
+                        character
+                    }
+                })
+                .collect::<String>()
+        })
+        .unwrap_or_default();
+
+    let reason = reason.trim();
+    let message = if reason.is_empty() {
+        format!("Firecracker {path}: HTTP {status}")
+    } else {
+        format!("Firecracker {path}: {reason}")
+    };
+
+    RuntimeError::backend(Some(status.as_u16()), message)
+}
+
 /// Keeps transport failures associated with their VMM operation.
 fn failure(operation: &str, error: impl std::fmt::Display) -> RuntimeError {
     RuntimeError::OperationFailed(format!("Firecracker {operation}: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Keeps the fault useful for inspection while ignoring other response fields and controls.
+    #[test]
+    fn firecracker_api_reports_only_the_bounded_fault_message() {
+        let detail = "kernel cannot be opened";
+        let long_suffix = "x".repeat(MAX_FAULT_CHARS * 2);
+        let body = serde_json::json!({
+            "fault_message": format!("{detail}\n{long_suffix}"),
+            "settings": "unrelated response field",
+        });
+
+        let error = rejection(
+            "/boot-source",
+            StatusCode::BAD_REQUEST,
+            body.to_string().as_bytes(),
+        );
+
+        let suffix = "x".repeat(MAX_FAULT_CHARS - detail.len() - 1);
+        assert_eq!(
+            error,
+            RuntimeError::backend(
+                Some(400),
+                format!("Firecracker /boot-source: {detail} {suffix}")
+            )
+        );
+    }
+
+    /// Keeps the failed operation visible when the body has no recognized fault.
+    #[test]
+    fn firecracker_api_falls_back_to_status_for_an_unknown_error_body() {
+        let error = rejection(
+            "/actions",
+            StatusCode::BAD_REQUEST,
+            b"unstructured response",
+        );
+
+        assert_eq!(
+            error,
+            RuntimeError::backend(Some(400), "Firecracker /actions: HTTP 400 Bad Request")
+        );
+    }
 }

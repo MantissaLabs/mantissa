@@ -1,6 +1,8 @@
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
 use anyhow::Context;
+use futures::FutureExt;
 use mantissa_guest_build::registry::Settings;
 use mantissa_store::database::Database;
 use serde_json::json;
@@ -20,6 +22,7 @@ mod admission;
 mod attach;
 mod health;
 mod networking;
+mod registry;
 mod secrets;
 mod startup;
 
@@ -179,42 +182,20 @@ impl Fixture {
         ));
     }
 
-    /// New submissions must reauthorize boot access even when accepted workloads can use warm files.
-    async fn check_boot_authorization(&self) -> Result<()> {
-        let path = self
-            .config
-            .boot_credentials
-            .as_ref()
-            .context("boot credentials path")?;
-        let credentials = std::fs::read(path)?;
-        std::fs::write(path, br#"{"auths":{}}"#)?;
-        let mut execution: crate::workload::types::ExecutionSpec<Uuid> =
-            serde_json::from_value(json!({
-                "image": self._registry.image(),
-                "cpu_millis": 1000,
-                "memory_bytes": 64 << 20,
-            }))?;
-        let denied = self
-            .images
-            .resolve_new(&mut execution, ExecutionPlatform::MicroVm, None)
-            .await;
-        std::fs::write(path, credentials)?;
-
-        ensure!(
-            denied.is_err() && execution.resolved_execution.is_none(),
-            "warm boot files authorized a new submission without registry access"
-        );
+    /// Releases the backend lock before restoring the daemon's runtime and image state.
+    async fn reopen_backend(
+        &mut self,
+        backend: &mut Option<FirecrackerRuntimeBackend>,
+    ) -> Result<()> {
+        drop(backend.take());
+        self.reopen_images();
+        *backend = Some(self.backend().await?);
 
         Ok(())
     }
 
-    /// Supplies a verified base and explicit reservation before the backend owns disk allocation.
-    async fn request(&self, name: &str) -> Result<RuntimeCreateRequest> {
-        let workload_id = Uuid::new_v4();
-        let base = self
-            .images
-            .prepare_application(&self.accepted, None, None)
-            .await?;
+    /// Prepares the signed kernel and initramfs for the admission resolved by this fixture.
+    async fn boot(&self) -> Result<Arc<PreparedBoot>> {
         let platform = self.accepted.platform(std::env::consts::ARCH)?;
         let boot = self
             .images
@@ -229,6 +210,18 @@ impl Fixture {
                     .context("accepted boot architecture")?,
             )
             .await?;
+
+        Ok(boot)
+    }
+
+    /// Supplies a verified base and explicit reservation before the backend owns disk allocation.
+    async fn request(&self, name: &str) -> Result<RuntimeCreateRequest> {
+        let workload_id = Uuid::new_v4();
+        let base = self
+            .images
+            .prepare_application(&self.accepted, None, None)
+            .await?;
+        let boot = self.boot().await?;
         let reservation = self.config.overhead.reserve(1000, 64 << 20, true)?;
 
         Ok(RuntimeCreateRequest {
@@ -251,6 +244,37 @@ impl Fixture {
             reservation: Some(reservation),
             ..Default::default()
         })
+    }
+
+    /// Removes any VM the test owns, even when an assertion unwinds during adoption.
+    async fn with_cleanup(
+        &mut self,
+        exercise: impl AsyncFnOnce(&mut Self, &mut Option<FirecrackerRuntimeBackend>) -> Result<()>,
+    ) -> Result<()> {
+        let mut active = Some(self.backend().await?);
+        let exercise = Box::pin(exercise(self, &mut active));
+        let outcome = std::panic::AssertUnwindSafe(exercise).catch_unwind().await;
+
+        let cleanup = async {
+            if active.is_none() {
+                Box::pin(self.reopen_backend(&mut active)).await?;
+            }
+
+            let backend = active
+                .as_ref()
+                .context("no backend available for cleanup")?;
+            Box::pin(self.cleanup(backend)).await
+        }
+        .await;
+
+        if let Err(error) = &cleanup {
+            eprintln!("Firecracker fixture cleanup failed: {error:#}");
+        }
+
+        match outcome {
+            Ok(result) => result.and(cleanup),
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
     }
 
     /// Makes leaked resources a test failure rather than leaving them for a later suite.
@@ -289,6 +313,17 @@ impl Fixture {
         );
         std::fs::remove_dir(host::cgroup_parent(self.node_id))?;
 
+        for directory in ["instances", "jailer/firecracker"] {
+            let path = self.config.state_root.join(directory);
+            if path.try_exists()? {
+                ensure!(
+                    std::fs::read_dir(&path)?.next().is_none(),
+                    "test left VM files or mounts in {}",
+                    path.display()
+                );
+            }
+        }
+
         Ok(())
     }
 }
@@ -296,6 +331,38 @@ impl Fixture {
 /// Limits privileged VMM creation to the explicit local Firecracker suite.
 fn enabled() -> bool {
     std::env::var_os("MANTISSA_RUN_GUEST_TESTS").is_some()
+}
+
+/// Checks the file modes seen by the jail independently of the daemon umask.
+fn check_boot_mode(boot: &PreparedBoot, expected: u32) -> Result<()> {
+    for name in ["kernel", "initramfs.cpio"] {
+        let permissions = std::fs::metadata(boot.directory.join(name))?.permissions();
+        let mode = permissions.mode() & 0o777;
+        assert_eq!(mode, expected, "{name} has the wrong jail permissions");
+    }
+
+    Ok(())
+}
+
+/// Confirms the VMM and its mounted files are gone after recovery or removal.
+fn check_removed(
+    paths: &host::Paths,
+    identity: crate::runtime::records::RuntimeProcessIdentity,
+) -> Result<()> {
+    let pid = i32::try_from(identity.pid)?;
+    let same_process_alive = procfs::process::Process::new(pid).is_ok_and(|process| {
+        process.is_alive()
+            && process
+                .stat()
+                .is_ok_and(|stat| stat.starttime == identity.start_time_ticks)
+    });
+    assert!(!same_process_alive, "the removed VMM is still alive");
+
+    for path in [&paths.jail, &paths.instance, &paths.cgroup] {
+        assert!(!path.try_exists()?, "teardown left {}", path.display());
+    }
+
+    Ok(())
 }
 
 /// Exhausts console storage before daemon recovery so a full log cannot hide a broken VM.
@@ -322,133 +389,145 @@ async fn firecracker_runtime_adopts_the_same_running_application() -> Result<()>
 
     let _serial = PRIVILEGED_TEST.lock().await;
     let mut fixture = Fixture::new().await?;
-    let backend = fixture.backend().await?;
-    let runtimes = RuntimeSet::singleton("firecracker", Arc::new(backend.clone()));
-    let reference = runtimes
-        .create_instance(fixture.request("surviving-application").await?)
-        .await?;
-    let result = async {
-        runtimes.prepare_instance(&reference).await?;
-        ensure!(
-            runtimes.start_instance(&reference).await.is_err(),
-            "application started before configuration"
-        );
-        runtimes
-            .configure_instance_networks(&reference, &[])
+    fixture
+        .with_cleanup(async |fixture, active| {
+            let backend = active.as_ref().context("initial runtime backend")?;
+            let boot = fixture.boot().await?;
+            check_boot_mode(&boot, 0o444)?;
+
+            let runtimes = RuntimeSet::singleton("firecracker", Arc::new(backend.clone()));
+            let reference = runtimes
+                .create_instance(fixture.request("surviving-application").await?)
+                .await?;
+
+            runtimes.prepare_instance(&reference).await?;
+            ensure!(
+                runtimes.start_instance(&reference).await.is_err(),
+                "application started before configuration"
+            );
+            runtimes
+                .configure_instance_networks(&reference, &[])
+                .await?;
+            runtimes
+                .configure_instance_networks(&reference, &[])
+                .await?;
+
+            let instance = backend.instance(&reference.handle)?;
+            let mut instance = instance.lock().await;
+            instance.state.awaiting_start = false;
+            backend.save(&mut instance, Stage::Starting)?;
+            let started = backend.guest_status(&instance, Operation::Start).await?;
+            ensure!(
+                started.phase == Phase::Running,
+                "guest fixture did not start"
+            );
+            fill_console(&instance.paths.instance.join("console/vmm.log"))?;
+
+            let guest_pid = started.pid;
+            let process = instance.record.process.context("saved VMM process")?;
+            let paths = instance.paths.clone();
+            drop(instance);
+            drop(runtimes);
+
+            // Recreate a cache entry left by a daemon running with a private umask.
+            for name in ["kernel", "initramfs.cpio"] {
+                let mode = std::fs::Permissions::from_mode(0o600);
+                std::fs::set_permissions(boot.directory.join(name), mode)?;
+            }
+            drop(boot);
+
+            fixture.config.uid_start += 100;
+            fixture.reopen_backend(active).await?;
+            let backend = active.as_ref().context("restored runtime backend")?;
+            let runtimes = RuntimeSet::singleton("firecracker", Arc::new(backend.clone()));
+
+            let restored_boot = fixture.boot().await?;
+            check_boot_mode(&restored_boot, 0o444)?;
+
+            let info = runtimes.inspect_instance(&reference).await?;
+            ensure!(
+                info.state.running == Some(true),
+                "daemon recovery did not adopt the application: {info:?}"
+            );
+            ensure!(info.state.pid.is_none(), "guest PID escaped as a host PID");
+            runtimes.start_instance(&reference).await?;
+
+            let instance = backend.instance(&reference.handle)?;
+            let instance = instance.lock().await;
+            ensure!(
+                instance.state.guest_pid == guest_pid && instance.record.process == Some(process),
+                "recovery replaced the original guest or VMM process"
+            );
+            let previous_cid = instance.state.cid;
+            let console = std::fs::metadata(instance.paths.instance.join("console/vmm.log"))?;
+            ensure!(
+                console.len() > 0 && console.len() <= host::CONSOLE_BYTES,
+                "console lost its fixed capacity across daemon recovery"
+            );
+            drop(instance);
+
+            let command = ["/payload".to_owned(), "exec".to_owned()];
+            let result = runtimes
+                .exec_instance(&reference, &command, Some(Duration::from_secs(2)))
+                .await?;
+            assert_eq!(result.exit_code, Some(7));
+
+            let (log_output, mut logs) = tokio::sync::mpsc::channel(1);
+            let options = RuntimeLogsOptions {
+                follow: true,
+                ..Default::default()
+            };
+            let reader = runtimes.stream_instance_logs(&reference, &options, log_output);
+            let receive = async move {
+                let frame = logs.recv().await.context("application log frame")?;
+                assert_eq!(frame.stream, RuntimeLogStream::StdOut);
+                assert_eq!(frame.message, b"ready:runtime\n");
+                Ok::<_, anyhow::Error>(())
+            };
+            let (logs_result, frame_result) = tokio::time::timeout(Duration::from_secs(3), async {
+                tokio::join!(reader, receive)
+            })
             .await?;
-        runtimes
-            .configure_instance_networks(&reference, &[])
-            .await?;
-        let instance = backend.instance(&reference.handle)?;
-        let mut instance = instance.lock().await;
-        instance.state.awaiting_start = false;
-        backend.save(&mut instance, Stage::Starting)?;
-        let started = backend.guest_status(&instance, Operation::Start).await?;
-        ensure!(
-            started.phase == Phase::Running,
-            "guest fixture did not start"
-        );
-        fill_console(&instance.paths.instance.join("console/vmm.log"))?;
+            logs_result?;
+            frame_result?;
 
-        Ok::<_, anyhow::Error>(started.pid)
-    }
-    .await;
+            let usage = runtimes.sample_instance_usage(&reference).await?;
+            let vmm = usage.host_vmm.context("VMM cgroup counters")?;
+            assert!(usage.memory_current_bytes > 0);
+            assert!(vmm.memory_current_bytes > usage.memory_current_bytes);
 
-    if result.is_err() {
-        fixture.cleanup(&backend).await?;
-    }
+            let additional = backend
+                .create_instance(fixture.request("new-host-identity-range").await?)
+                .await?;
+            let additional_instance = backend.instance(&additional)?;
+            let additional_instance = additional_instance.lock().await;
+            ensure!(
+                additional_instance.state.cid != previous_cid,
+                "a changed UID range reused a surviving VM's vsock address"
+            );
+            drop(additional_instance);
 
-    let guest_pid = result?;
-    let process = fixture.store.list()?[0]
-        .process
-        .context("saved VMM process")?;
-    drop(runtimes);
-    drop(backend);
-    fixture.config.uid_start += 100;
-    fixture.reopen_images();
-    let backend = fixture.backend().await?;
-    let runtimes = RuntimeSet::singleton("firecracker", Arc::new(backend.clone()));
-    let result = async {
-        fixture.check_boot_authorization().await?;
-        let info = runtimes.inspect_instance(&reference).await?;
-        ensure!(
-            info.state.running == Some(true),
-            "daemon recovery did not adopt the application: {info:?}"
-        );
-        ensure!(info.state.pid.is_none(), "guest PID escaped as a host PID");
-        runtimes.start_instance(&reference).await?;
-        let instance = backend.instance(&reference.handle)?;
-        let instance = instance.lock().await;
-        ensure!(
-            instance.state.guest_pid == guest_pid && instance.record.process == Some(process),
-            "recovery replaced the original guest or VMM process"
-        );
-        let previous_cid = instance.state.cid;
-        let console = std::fs::metadata(instance.paths.instance.join("console/vmm.log"))?;
-        ensure!(
-            console.len() > 0 && console.len() <= host::CONSOLE_BYTES,
-            "console lost its fixed capacity across daemon recovery"
-        );
-        drop(instance);
+            backend.prepare_instance(&additional).await?;
+            backend
+                .configure_instance_networks(&additional, &[])
+                .await?;
+            backend.start_instance(&additional).await?;
+            backend.remove_instance(&additional, true, false).await?;
 
-        let command = ["/payload".to_owned(), "exec".to_owned()];
-        let result = runtimes
-            .exec_instance(&reference, &command, Some(Duration::from_secs(2)))
-            .await?;
-        assert_eq!(result.exit_code, Some(7));
+            runtimes
+                .stop_instance(&reference, Some(Duration::from_secs(1)))
+                .await?;
+            ensure!(
+                runtimes.inspect_instance(&reference).await?.state.running == Some(false),
+                "stopped VM is still running"
+            );
+            runtimes.remove_instance(&reference, false, false).await?;
+            runtimes.remove_instance(&reference, false, false).await?;
+            check_removed(&paths, process)?;
 
-        let (log_output, mut logs) = tokio::sync::mpsc::channel(1);
-        let options = RuntimeLogsOptions {
-            follow: true,
-            ..Default::default()
-        };
-        let reader = runtimes.stream_instance_logs(&reference, &options, log_output);
-        let receive = async move {
-            let frame = logs.recv().await.context("application log frame")?;
-            assert_eq!(frame.stream, RuntimeLogStream::StdOut);
-            assert_eq!(frame.message, b"ready:runtime\n");
-            Ok::<_, anyhow::Error>(())
-        };
-        let (logs_result, frame_result) = tokio::time::timeout(Duration::from_secs(3), async {
-            tokio::join!(reader, receive)
+            Ok(())
         })
-        .await?;
-        logs_result?;
-        frame_result?;
-
-        let usage = runtimes.sample_instance_usage(&reference).await?;
-        let vmm = usage.host_vmm.context("VMM cgroup counters")?;
-        assert!(usage.memory_current_bytes > 0);
-        assert!(vmm.memory_current_bytes > usage.memory_current_bytes);
-
-        let additional = backend
-            .create_instance(fixture.request("new-host-identity-range").await?)
-            .await?;
-        let additional_instance = backend.instance(&additional)?;
-        let additional_instance = additional_instance.lock().await;
-        ensure!(
-            additional_instance.state.cid != previous_cid,
-            "a changed UID range reused a surviving VM's vsock address"
-        );
-        drop(additional_instance);
-        backend.remove_instance(&additional, true, false).await?;
-
-        runtimes
-            .stop_instance(&reference, Some(Duration::from_secs(1)))
-            .await?;
-        ensure!(
-            runtimes.inspect_instance(&reference).await?.state.running == Some(false),
-            "stopped VM is still running"
-        );
-        runtimes.remove_instance(&reference, false, false).await?;
-        runtimes.remove_instance(&reference, false, false).await?;
-
-        Ok(())
-    }
-    .await;
-    let cleanup = fixture.cleanup(&backend).await;
-
-    result.and(cleanup)
+        .await
 }
 
 /// Applies one policy to the initial workload and later exec in a verified guest.

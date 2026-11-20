@@ -2535,7 +2535,7 @@ impl WorkloadManager {
         task_stop_timeout(task_grace_period_secs)
     }
 
-    /// Marks a task as failed and frees any resources it owned.
+    /// Frees a failed task's resources and keeps safe startup diagnostics for task inspection.
     pub(super) async fn mark_task_failed(
         &self,
         mut spec: WorkloadSpec,
@@ -2614,7 +2614,12 @@ impl WorkloadManager {
         spec.last_terminal_observed_launch = Some(spec.launch_attempt);
         spec.phase_reason = error
             .downcast_ref::<RuntimeError>()
-            .filter(|error| matches!(error, RuntimeError::StartupTimeout(_)))
+            .filter(|error| {
+                matches!(
+                    error,
+                    RuntimeError::StartupTimeout(_) | RuntimeError::StartupFailed(_)
+                )
+            })
             .map(ToString::to_string);
         spec.phase_progress = None;
         spec.updated_at = Utc::now().to_rfc3339();
