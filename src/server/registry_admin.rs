@@ -138,6 +138,29 @@ impl registry_admin::Server for RegistryAdmin {
             .await
             .map_err(|error| Error::failed(format!("image deletion did not complete: {error:#}")))
     }
+
+    /// Streams an OCI archive from the administrator and returns the durable release reference.
+    async fn import_image(
+        self: Rc<Self>,
+        params: registry_admin::ImportImageParams,
+        mut results: registry_admin::ImportImageResults,
+    ) -> Result<(), Error> {
+        let input = params.get()?;
+        let cluster = self.cluster.as_ref().ok_or_else(|| {
+            Error::failed("registry peer service is unavailable on this node".into())
+        })?;
+        let imported = cluster
+            .import_image(input.get_destination()?.to_str()?, input.get_source()?)
+            .await
+            .map_err(|error| Error::failed(format!("image import failed: {error:#}")))?;
+
+        let mut output = results.get().init_image();
+        output.set_reference(&imported.reference);
+        output.set_digest(imported.digest.to_string());
+        output.set_copies(imported.copies);
+
+        Ok(())
+    }
 }
 
 /// Reads a bounded batch of exact digests so deletion cannot act on a tag or name alone.

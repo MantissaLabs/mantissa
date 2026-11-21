@@ -21,17 +21,49 @@ const UPLOAD_UUID: &str = "docker-upload-uuid";
 const CONTENT_DIGEST: &str = "docker-content-digest";
 const INVENTORY_PAGE: usize = 128;
 
+/// Distinguishes scoped OCI writes from publication begun through a member's admin socket.
+#[derive(Clone, Copy)]
+pub(super) enum WriteAccess {
+    Grant(Uuid),
+    AdminImport,
+}
+
+impl WriteAccess {
+    /// Requires a scoped grant for deletion and cross-repository mounts.
+    fn grant(self) -> mantissa_registry::Result<Uuid> {
+        match self {
+            Self::Grant(grant) => Ok(grant),
+            Self::AdminImport => Err(Error::Denied),
+        }
+    }
+}
+
 impl RegistryCluster {
     /// Serializes writes at the recorded owner and waits for replica commits before returning 201.
     pub(super) async fn coordinate(
         &self,
         view: ClusterViewId,
         mut placement: RepositoryPlacement,
-        grant: Uuid,
+        access: WriteAccess,
         request: Request,
     ) -> mantissa_registry::Result<Response> {
         let (repository, operation) = Operation::parse(&request)?;
-        self.verify_grant(view, &repository, &operation, request.method(), grant)?;
+        match access {
+            WriteAccess::Grant(grant) => {
+                self.verify_grant(view, &repository, &operation, request.method(), grant)?;
+            }
+            WriteAccess::AdminImport => match (request.method(), &operation) {
+                (&Method::PUT, Operation::Manifest(_)) => {}
+                (
+                    &Method::POST,
+                    Operation::Start {
+                        digest: Some(_),
+                        mount: None,
+                    },
+                ) => {}
+                _ => return Err(Error::Denied),
+            },
+        }
         if placement.owner != self.state.node {
             return Err(Error::Unavailable);
         }
@@ -74,7 +106,7 @@ impl RegistryCluster {
         self.require_writable(view, &repository, &placement)?;
         if let Operation::DeleteTag(tag) = operation {
             return self
-                .unlink_tag(view, &repository, &tag, &placement, grant)
+                .unlink_tag(view, &repository, &tag, &placement, access.grant()?)
                 .await;
         }
         if let Operation::RetireManifest(digest) = operation {
@@ -95,8 +127,8 @@ impl RegistryCluster {
             self.enforce_full_on_holders(view, &placement).await?;
         }
 
-        let response = self
-            .stage_request(view, &repository, &operation, grant, request)
+        let mut response = self
+            .stage_request(view, &repository, &operation, access, request)
             .await?;
         if response.status() == StatusCode::CREATED {
             let digest = response
@@ -107,6 +139,12 @@ impl RegistryCluster {
                 .parse()?;
             self.finish_replication(view, &repository, &operation, &placement, digest)
                 .await?;
+            if matches!(access, WriteAccess::AdminImport) {
+                response.headers_mut().insert(
+                    super::import::DURABLE_COPIES,
+                    HeaderValue::from(placement.holders.len()),
+                );
+            }
         }
         self.require_view(view)?;
 
@@ -176,7 +214,7 @@ impl RegistryCluster {
         view: ClusterViewId,
         repository: &str,
         operation: &Operation,
-        grant: Uuid,
+        access: WriteAccess,
         mut request: Request,
     ) -> mantissa_registry::Result<Response> {
         match operation {
@@ -212,7 +250,7 @@ impl RegistryCluster {
                         .await;
                 }
                 if let Some(mounted) = self
-                    .mount_from_holder(view, source, repository, *digest, grant)
+                    .mount_from_holder(view, source, repository, *digest, access.grant()?)
                     .await?
                 {
                     return Ok(mounted);
@@ -849,8 +887,8 @@ impl RegistryCluster {
     }
 }
 
-/// Encodes the local blob upload path used while copying content between members.
-fn blob_destination(repository: &str, digest: Digest) -> String {
+/// Builds a digest-addressed upload path used by both imports and replica transfers.
+pub(super) fn blob_destination(repository: &str, digest: Digest) -> String {
     format!("/v2/{repository}/blobs/uploads/?digest={digest}")
 }
 

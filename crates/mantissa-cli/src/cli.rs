@@ -149,6 +149,12 @@ pub enum Command {
         cmd: RestCommand,
     },
 
+    /// Import images into the cluster registry
+    Images {
+        #[command(subcommand)]
+        cmd: ImagesCommand,
+    },
+
     /// Administer the built-in OCI registry
     Registry {
         #[command(subcommand)]
@@ -530,6 +536,19 @@ pub enum TokenCommand {
     Show,
     /// Rotates the token on the node
     Rotate,
+}
+
+#[derive(clap::Subcommand, Debug)]
+pub enum ImagesCommand {
+    /// Import an OCI archive or layout directory
+    Import {
+        /// Path on the machine running the CLI
+        source: std::path::PathBuf,
+
+        /// Cluster repository and version, such as examples/busybox:1.37.0
+        #[arg(long = "as", value_name = "REPOSITORY:VERSION")]
+        destination: String,
+    },
 }
 
 #[derive(clap::Subcommand, Debug)]

@@ -15,8 +15,9 @@ futures = "0.3.31"
 mantissa-protocol = { path = "../mantissa-protocol" }
 mantissa-net = { path = "../mantissa-net" }
 mantissa-sandbox-policy = { path = "../mantissa-sandbox-policy", features = ["wire"] }
-tokio = { version = "1.54.1", features = ["io-util", "net", "rt", "sync", "time"] }
-tokio-util = { version = "0.7", features = ["compat"] }
+tokio = { version = "1.54.1", features = ["fs", "io-util", "net", "rt", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["compat", "io-util"] }
+tar = { version = "0.4", default-features = false }
 uuid = { version = "1", features = ["v4", "serde"] }
 serde = { version = "1", features = ["derive"] }
 ron = "0.10.1"

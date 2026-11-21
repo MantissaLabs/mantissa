@@ -56,6 +56,9 @@ pub(super) enum PeerOperation {
         placement: RepositoryPlacement,
         grant: Uuid,
     },
+    Import {
+        placement: RepositoryPlacement,
+    },
     Read {
         placement: RepositoryPlacement,
         grant: Uuid,
@@ -289,7 +292,22 @@ impl RegistryCluster {
                 Ok(axum::Json(placement).into_response())
             }
             PeerOperation::Coordinate { placement, grant } => {
-                self.coordinate(view, placement, grant, request).await
+                self.coordinate(
+                    view,
+                    placement,
+                    super::publication::WriteAccess::Grant(grant),
+                    request,
+                )
+                .await
+            }
+            PeerOperation::Import { placement } => {
+                self.coordinate(
+                    view,
+                    placement,
+                    super::publication::WriteAccess::AdminImport,
+                    request,
+                )
+                .await
             }
             PeerOperation::Read { placement, grant } => {
                 self.serve_read(view, placement, grant, request).await
@@ -485,6 +503,7 @@ impl PeerOperation {
     fn changes_repository(&self) -> bool {
         match self {
             Self::Coordinate { .. }
+            | Self::Import { .. }
             | Self::Commit { .. }
             | Self::Install { .. }
             | Self::Activate { .. }

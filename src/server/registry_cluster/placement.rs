@@ -194,17 +194,11 @@ impl RegistryCluster {
         &self,
         view: ClusterViewId,
         repository: &str,
-        headers: &HeaderMap,
+        needed_bytes: u64,
     ) -> mantissa_registry::Result<RepositoryPlacement> {
         let candidates = self.candidates(view)?;
         let target = self.state.catalog.replica_target();
         let required = self.write_count(view, target, candidates.len()).await?;
-        let needed_bytes = headers
-            .get(http::header::CONTENT_LENGTH)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse().ok())
-            .unwrap_or_default();
-
         let placement = self
             .state
             .catalog

@@ -4,6 +4,9 @@ use uuid::Uuid;
 
 use crate::{config::ClientConfig, connection};
 
+mod import;
+pub use import::{ImportedImage, import_image};
+
 /// Provides the saved repository permissions and expiry without exposing login material.
 #[derive(Debug)]
 pub struct RegistryGrant {

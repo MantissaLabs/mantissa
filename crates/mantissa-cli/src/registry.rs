@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
@@ -104,4 +105,17 @@ fn action_name(action: RegistryAction) -> &'static str {
         RegistryAction::Push => "push",
         RegistryAction::Delete => "delete",
     }
+}
+/// Displays the image identity and confirmed copies returned by the registry owner.
+pub(crate) async fn import_image(
+    config: &ClientConfig,
+    source: &Path,
+    destination: &str,
+) -> Result<()> {
+    let image = registry::import_image(config, source, destination).await?;
+    crate::output::emit_line(image.reference);
+    crate::output::emit_line(format!("Digest {}", image.digest));
+    crate::output::emit_line(format!("Durable copies {}", image.copies));
+
+    Ok(())
 }

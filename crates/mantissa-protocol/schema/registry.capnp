@@ -20,6 +20,20 @@ struct RegistryGrant {
   revoked @2 :Bool;
 }
 
+const imageImportChunkBytes :UInt32 = 262144;
+
+interface ImageImportSource {
+  # Reads the caller's archive over the admin connection without sending host paths.
+  read @0 () -> (data :Data);
+  # Returns at most imageImportChunkBytes bytes. An empty chunk ends the archive.
+}
+
+struct ImportedImage {
+  reference @0 :Text;
+  digest @1 :Text;
+  copies @2 :UInt16;
+}
+
 interface RegistryAdmin {
   # Manages grants and image retirement through the local admin socket.
 
@@ -38,4 +52,7 @@ interface RegistryAdmin {
 
   reclaimRetired @4 (images :List(Text)) -> ();
   # Confirms deletion of retired repository@digest references before local file cleanup.
+
+  importImage @5 (destination :Text, source :ImageImportSource) -> (image :ImportedImage);
+  # Publishes an OCI archive and returns only after its release tag is durable.
 }

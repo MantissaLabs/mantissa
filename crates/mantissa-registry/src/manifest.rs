@@ -158,7 +158,7 @@ impl ManifestMetadata {
     }
 
     /// Extracts a bounded graph while preserving blob and artifact media types verbatim.
-    pub(crate) fn parse(media_type: &str, bytes: &[u8]) -> Result<Self> {
+    pub fn parse(media_type: &str, bytes: &[u8]) -> Result<Self> {
         if bytes.len() > MAX_MANIFEST_BYTES {
             return Err(Error::Manifest("document exceeds its byte limit"));
         }

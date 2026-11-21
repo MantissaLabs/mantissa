@@ -2,6 +2,7 @@
 
 mod cache;
 mod deletion;
+mod import;
 mod merge;
 mod placement;
 mod publication;
@@ -83,6 +84,7 @@ struct RegistryClusterState {
     workload_submissions: WorkloadSubmissions,
     retirement_references: RetirementReferences,
     retirement_scan: Arc<Semaphore>,
+    image_import: Semaphore,
     store: ContentStore,
     local: Router,
     inbound: Arc<Semaphore>,
@@ -110,6 +112,7 @@ impl RegistryCluster {
             workload_submissions: deps.workload_submissions,
             retirement_references: deps.retirement_references,
             retirement_scan: Arc::new(Semaphore::new(1)),
+            image_import: Semaphore::new(1),
             local: mantissa_registry::local_router(store.clone()),
             store,
             inbound: Arc::new(Semaphore::new(64)),
@@ -221,7 +224,15 @@ impl RegistryCluster {
             placement::Lookup::Uncertain if requires_repository => {
                 return Err(Error::Unavailable);
             }
-            _ => self.allocate(view, &repository, request.headers()).await?,
+            _ => {
+                let needed_bytes = request
+                    .headers()
+                    .get(http::header::CONTENT_LENGTH)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or_default();
+                self.allocate(view, &repository, needed_bytes).await?
+            }
         };
 
         if let Some(ticket) = ticket {

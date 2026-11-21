@@ -3479,6 +3479,7 @@ dependencies = [
  "mantissa-sandbox-policy",
  "ron",
  "serde",
+ "tar",
  "tokio",
  "tokio-util",
  "utoipa",

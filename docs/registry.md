@@ -102,6 +102,22 @@ an image and its signature may need a second run after the image holders
 remove the signature's reference. Mantissa keeps the deletion decisions it
 has already saved.
 
+## Import an OCI archive or layout
+
+Run the import from a cluster member with access to the local admin socket.
+The source can be an OCI tar archive or a directory containing `oci-layout`,
+`index.json`, and the digest-named blobs.
+If `index.json` lists multiple entries, it must name one primary image.
+The other entries must be attached to that image or one of its manifests.
+
+```sh
+mantissa images import ./busybox.oci.tar --as examples/busybox:1.37.0
+```
+
+Mantissa verifies the full image and its attached artifacts before publishing.
+It saves the exact manifest bytes on the image holders and publishes the tag
+last. The command prints the cluster reference, digest, and durable copy count.
+
 ## Split and merge
 
 A split preview lists the repositories each child inherits. During a split,
