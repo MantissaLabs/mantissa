@@ -39,7 +39,7 @@ pub struct RunHandles {
     pub tcp_addr: std::net::SocketAddr,
     pub unix_task: Option<tokio::task::JoinHandle<()>>,
     registry_task: Option<tokio::task::JoinHandle<()>>,
-    registry_bootstrap: Option<tokio::task::JoinHandle<()>>,
+    registry_maintenance: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl RunHandles {
@@ -98,8 +98,8 @@ impl RunHandles {
     /// Headless nodes use this instead of graceful transport shutdown to keep
     /// the integration tests deterministic and quick.
     pub fn abort(self) {
-        if let Some(bootstrap) = self.registry_bootstrap {
-            bootstrap.abort();
+        if let Some(maintenance) = self.registry_maintenance {
+            maintenance.abort();
         }
         if let Some(registry) = self.registry_task {
             registry.abort();
@@ -374,10 +374,10 @@ impl Server {
             tcp_addr: bound,
             unix_task,
             registry_task: None,
-            registry_bootstrap: self
+            registry_maintenance: self
                 .registry_cluster
                 .clone()
-                .map(|cluster| tokio::spawn(async move { cluster.complete_bootstrap().await })),
+                .map(|cluster| tokio::spawn(async move { cluster.maintain().await })),
         })
     }
 

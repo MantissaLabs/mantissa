@@ -5,14 +5,13 @@ use std::path::PathBuf;
 
 use redb::{ReadableDatabase, ReadableTable, WriteTransaction};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 
 use super::store::{
     COMPLETED_UPLOADS, COMPLETIONS_BY_EXPIRY, MANIFESTS, MEMBERS, REFERRERS, REPOSITORY_BYTES,
-    TAG_ORDER, TAGS, UPLOADS, sync_directory,
+    TAG_ORDER, TAGS, UPLOADS, file_digest, sync_directory,
 };
 use crate::manifest::validate_repository;
 use crate::{
@@ -506,13 +505,7 @@ impl ContentStore {
             return Err(Error::RepositoryQuota);
         }
 
-        let available = self.filesystem_available_bytes()?;
-        let disk_remaining = available
-            .saturating_sub(self.0.limits.disk_headroom_bytes)
-            .saturating_sub(state.bytes);
-        if bytes > disk_remaining || available < self.0.limits.disk_headroom_bytes {
-            return Err(Error::DiskHeadroom);
-        }
+        self.require_disk_space(state.bytes, bytes)?;
 
         state.bytes += bytes;
         *state
@@ -538,6 +531,22 @@ impl ContentStore {
     fn filesystem_available_bytes(&self) -> Result<u64> {
         let space = rustix::fs::statvfs(&self.0.staging).map_err(io::Error::from)?;
         Ok(space.f_bavail.saturating_mul(space.f_frsize))
+    }
+
+    /// Preserves filesystem headroom for both new uploads and temporary repair files.
+    pub(super) fn require_disk_space(&self, reserved: u64, bytes: u64) -> Result<()> {
+        let minimum = self.0.limits.disk_headroom_bytes;
+        let available = self.filesystem_available_bytes()?;
+        if available < minimum {
+            return Err(Error::DiskHeadroom);
+        }
+
+        let remaining = (available - minimum).saturating_sub(reserved);
+        if bytes > remaining {
+            return Err(Error::DiskHeadroom);
+        }
+
+        Ok(())
     }
 
     /// Loads the durable session only for its owning repository.
@@ -767,15 +776,6 @@ fn write_part(
     file.sync_all()?;
 
     Ok(written)
-}
-
-/// Hashes the entire acknowledged file with constant memory after the final part.
-fn file_digest(file: &mut File) -> Result<Digest> {
-    file.rewind()?;
-    let mut hash = Sha256::new();
-    io::copy(file, &mut hash)?;
-
-    Ok(Digest(hash.finalize().into()))
 }
 
 /// Allows a resumed publication to reuse a file that was already moved or deduplicated.

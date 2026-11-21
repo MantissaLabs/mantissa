@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, DirBuilder, File};
-use std::io;
+use std::io::{self, Seek};
 use std::ops::Bound::{Excluded, Included};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -10,6 +10,7 @@ use std::task::{Context, Poll};
 
 use parking_lot::Mutex;
 use redb::{Database, ReadableDatabase, TableDefinition};
+use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncRead, AsyncSeek, ReadBuf};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
@@ -19,6 +20,7 @@ use crate::{
     UploadId,
 };
 
+mod repair;
 mod repository;
 
 pub(super) type DigestKey = [u8; 32];
@@ -189,6 +191,24 @@ impl ContentStore {
         Ok(members
             .get((repository, digest.0))?
             .map(|value| value.value()))
+    }
+
+    /// Checks the file behind a repository member even when replicated metadata is unchanged.
+    /// Run this on a blocking thread because it reads the entire file.
+    pub fn verify_blob(&self, repository: &str, digest: Digest) -> Result<bool> {
+        let Some(size) = self.blob_size(repository, digest)? else {
+            return Ok(false);
+        };
+        let mut file = match File::open(self.blob_path(digest)) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        if file.metadata()?.len() != size {
+            return Ok(false);
+        }
+
+        Ok(file_digest(&mut file)? == digest)
     }
 
     /// Lists a bounded page of repository members for bootstrap replication.
@@ -384,6 +404,15 @@ impl ContentStore {
             _permit: permit,
         })
     }
+}
+
+/// Hashes a complete file for upload finalization or for checking a stored replica.
+pub(super) fn file_digest(file: &mut File) -> Result<Digest> {
+    file.rewind()?;
+    let mut hash = Sha256::new();
+    io::copy(file, &mut hash)?;
+
+    Ok(Digest(hash.finalize().into()))
 }
 
 /// Creates registry directories with owner-only access and rejects symlink substitutions.

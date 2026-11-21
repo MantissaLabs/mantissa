@@ -110,6 +110,86 @@ async fn registry_upload_resumes_and_rejects_wrong_digests() -> TestResult {
     Ok(())
 }
 
+/// Restores a damaged file after restart without changing the repository index.
+#[tokio::test]
+async fn registry_repairs_stored_bytes_without_changing_membership() -> TestResult {
+    const LAYER: &[u8] = b"verified layer";
+    const CORRUPT_LAYER: &[u8] = b"modified layer";
+
+    let limits = Limits::default();
+    let (directory, store) = fixture(limits);
+    let id = staged(&store, REPOSITORY, LAYER).await;
+    let size = LAYER.len() as u64;
+    let digest = Digest::of(LAYER);
+    store.finish_upload(REPOSITORY, id, size, digest)?;
+    assert!(
+        store.verify_blob(REPOSITORY, digest)?,
+        "the published bytes match the repository digest"
+    );
+
+    let root = directory.path().join("registry");
+    let path = fs::read_dir(root.join("blobs/sha256"))?
+        .next()
+        .expect("the published file has a directory entry")?
+        .path();
+    drop(store);
+    fs::write(&path, CORRUPT_LAYER)?;
+
+    let store = ContentStore::open(&root, limits)?;
+    assert_eq!(
+        store.blob_size(REPOSITORY, digest)?,
+        Some(size),
+        "the index still records the original digest and size"
+    );
+    assert_eq!(
+        path.metadata()?.len(),
+        size,
+        "the corrupted bytes have the same size"
+    );
+    assert!(
+        !store.verify_blob(REPOSITORY, digest)?,
+        "verification detects corruption that a length check misses"
+    );
+
+    let wrong_digest = store.restore_blob(REPOSITORY, digest, CORRUPT_LAYER).await;
+    let wrong_size = store.restore_blob(REPOSITORY, digest, &b"short"[..]).await;
+
+    assert!(matches!(wrong_digest, Err(Error::DigestMismatch)));
+    assert!(matches!(wrong_size, Err(Error::SizeMismatch)));
+    assert_eq!(
+        fs::read(&path)?,
+        CORRUPT_LAYER,
+        "rejected bytes must never reach the stored file"
+    );
+
+    fs::remove_file(&path)?;
+    assert!(
+        !store.verify_blob(REPOSITORY, digest)?,
+        "verification detects a missing file even with repository membership"
+    );
+
+    store.restore_blob(REPOSITORY, digest, LAYER).await?;
+
+    assert_eq!(
+        store.blob_size(REPOSITORY, digest)?,
+        Some(size),
+        "repair keeps the existing repository membership"
+    );
+    assert_eq!(fs::read(path)?, LAYER, "repair restores the original bytes");
+    assert!(store.verify_blob(REPOSITORY, digest)?);
+    assert!(
+        store.blob_size(OTHER_REPOSITORY, digest)?.is_none(),
+        "repair creates no membership in another repository"
+    );
+    assert_eq!(
+        fs::read_dir(root.join("staging"))?.count(),
+        0,
+        "both failed and successful repairs clean up their staging files"
+    );
+
+    Ok(())
+}
+
 /// Concurrent completions share a file while visibility and quota belong to each repository.
 #[tokio::test]
 async fn registry_deduplicates_concurrent_publications() -> TestResult {

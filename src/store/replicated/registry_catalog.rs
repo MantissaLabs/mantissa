@@ -526,13 +526,42 @@ impl RegistryCatalog {
         view: ClusterViewId,
         holder: Uuid,
     ) -> Result<BTreeSet<String>> {
+        self.with_holder_repositories(view, holder, |repositories| {
+            repositories.cloned().unwrap_or_default()
+        })
+    }
+
+    /// Advances the integrity scan without cloning the holder's complete repository list.
+    pub(crate) fn next_repository_for_holder(
+        &self,
+        view: ClusterViewId,
+        holder: Uuid,
+        after: &str,
+    ) -> Result<Option<String>> {
+        use std::ops::Bound::{Excluded, Unbounded};
+
+        self.with_holder_repositories(view, holder, |repositories| {
+            repositories?
+                .range::<str, _>((Excluded(after), Unbounded))
+                .next()
+                .cloned()
+        })
+    }
+
+    /// Shares the derived placement index between lookups and holder maintenance.
+    fn with_holder_repositories<T>(
+        &self,
+        view: ClusterViewId,
+        holder: Uuid,
+        read: impl FnOnce(Option<&BTreeSet<String>>) -> T,
+    ) -> Result<T> {
         let partition = self.partition(view)?;
         let generation = partition.store.change_clock();
         let mut cache = partition.placements.lock();
         if let Some(index) = cache.as_ref()
             && index.generation == generation
         {
-            return Ok(index.by_holder.get(&holder).cloned().unwrap_or_default());
+            return Ok(read(index.by_holder.get(&holder)));
         }
 
         let mut by_holder = BTreeMap::<_, BTreeSet<_>>::new();
@@ -559,7 +588,7 @@ impl RegistryCatalog {
             }
         }
 
-        let repositories = by_holder.get(&holder).cloned().unwrap_or_default();
+        let repositories = read(by_holder.get(&holder));
         *cache = Some(PlacementIndex {
             generation,
             by_holder,

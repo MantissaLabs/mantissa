@@ -538,6 +538,34 @@ impl HeadlessNode {
         Ok(node)
     }
 
+    /// Tests registry maintenance with real peer transfers and a caller-owned content directory.
+    #[cfg(feature = "testkit")]
+    pub async fn new_tcp_with_registry(
+        content: mantissa_registry::ContentStore,
+    ) -> io::Result<Box<Self>> {
+        let state = create_headless_state()?;
+        let config = HeadlessConfig {
+            transport: HeadlessTransport::Tcp {
+                addr: "127.0.0.1:0".into(),
+            },
+            sync_tick: Some(Duration::from_millis(40)),
+            ..HeadlessConfig::default()
+        };
+        let mut node = Self::start_with_stores(
+            state.database,
+            state.id,
+            state.keys,
+            config,
+            None,
+            Some(content),
+        )
+        .await
+        .map_err(to_io)?;
+        node.resources.temporary_directory = Some(state.temporary_directory);
+
+        Ok(node)
+    }
+
     /// Quick-start **in-process** node with a custom sync tick.
     pub async fn new_inproc_with_tick(tick: Duration) -> io::Result<Box<Self>> {
         Self::new_inproc_custom(Some(tick), None, None).await

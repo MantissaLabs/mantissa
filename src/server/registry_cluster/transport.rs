@@ -45,6 +45,9 @@ pub(super) enum PeerOperation {
         placement: RepositoryPlacement,
         grant: Uuid,
     },
+    RepairRead {
+        placement: RepositoryPlacement,
+    },
     Replica {
         placement: RepositoryPlacement,
     },
@@ -211,6 +214,9 @@ impl RegistryCluster {
             }
             PeerOperation::Read { placement, grant } => {
                 self.serve_read(view, placement, grant, request).await
+            }
+            PeerOperation::RepairRead { placement } => {
+                self.serve_repair(view, source, placement, request).await
             }
             PeerOperation::Replica { placement } => {
                 self.accept_replica(view, source, placement, request).await

@@ -79,6 +79,10 @@ outages leave existing content readable from a surviving holder and make writes 
 until the required copies can be persisted. Transfers between members use the existing
 Mantissa peer port.
 
+Each holder starts checking its stored registry files at startup and repeats the check in
+small batches. If a file is missing or damaged, Mantissa tries another recorded holder and
+checks the replacement's digest before installing it.
+
 ## Example
 
 ```ron

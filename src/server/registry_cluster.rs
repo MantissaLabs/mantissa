@@ -2,6 +2,7 @@
 
 mod placement;
 mod publication;
+mod scrub;
 #[cfg(test)]
 mod tests;
 mod tickets;
@@ -93,6 +94,11 @@ impl RegistryCluster {
                     .unwrap_or_else(registry_error)
             })
         })
+    }
+
+    /// Runs content verification alongside bootstrap so a large copy cannot delay both tasks.
+    pub(super) async fn maintain(&self) {
+        tokio::join!(self.complete_bootstrap(), self.scrub());
     }
 
     /// Routes writes through the recorded owner and tries surviving holders for reads.
