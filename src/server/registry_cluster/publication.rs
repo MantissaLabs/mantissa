@@ -2,15 +2,15 @@ use std::io;
 
 use axum::body::Body;
 use axum::extract::Request;
-use axum::response::Response;
-use futures::future::BoxFuture;
+use axum::response::{IntoResponse, Response};
+use futures::{TryStreamExt, future::BoxFuture};
 use http::header::{CONTENT_LENGTH, CONTENT_TYPE, LOCATION};
 use http::{HeaderValue, Method, StatusCode};
 use mantissa_registry::{Digest, Error, ManifestReference, Operation, validate_repository};
-use tokio_util::io::ReaderStream;
+use tokio_util::io::{ReaderStream, StreamReader};
 use uuid::Uuid;
 
-use super::transport::PeerOperation;
+use super::transport::{PeerOperation, ReplicaPlacement};
 use super::{RegistryCluster, catalog_error, request};
 use crate::cluster::ClusterViewId;
 use crate::store::replicated::registry_catalog::RepositoryPlacement;
@@ -43,6 +43,9 @@ impl RegistryCluster {
 
         let _writer = self.writer(&repository).lock().await;
         if let Some(current) = self.local_placement(view, &repository)? {
+            if current.revision != placement.revision {
+                return Err(Error::Unavailable);
+            }
             if current.owner != self.0.node {
                 return Err(Error::Unavailable);
             }
@@ -61,6 +64,8 @@ impl RegistryCluster {
                 .await
                 .map_err(catalog_error)?;
         }
+
+        self.require_writable(view, &repository, &placement)?;
 
         let finalizes = match &operation {
             Operation::Manifest(_) | Operation::Start { .. } => true,
@@ -212,20 +217,21 @@ impl RegistryCluster {
         placement: &RepositoryPlacement,
         digest: Digest,
     ) -> mantissa_registry::Result<()> {
+        let replica = ReplicaPlacement::Current(placement.clone());
         let Operation::Manifest(reference) = operation else {
             for holder in self.other_holders(placement) {
-                self.copy_blob(view, repository, placement, holder, digest)
+                self.copy_blob(view, repository, &replica, holder, digest)
                     .await?;
             }
             return Ok(());
         };
 
         for holder in self.other_holders(placement) {
-            self.copy_manifest_tree(view, repository, placement, holder, reference, digest)
+            self.copy_manifest_tree(view, repository, &replica, holder, reference, digest)
                 .await?;
         }
         for holder in self.other_holders(placement) {
-            self.commit_on_holder(view, repository, placement, holder, reference, digest)
+            self.commit_on_holder(view, repository, &replica, holder, reference, digest)
                 .await?;
         }
         self.commit_publication(view, repository, reference, digest)
@@ -253,6 +259,9 @@ impl RegistryCluster {
             return Err(Error::Unavailable);
         }
         if let Some(previous) = self.local_placement(view, repository)? {
+            if previous.revision != placement.revision {
+                return Err(Error::Unavailable);
+            }
             if previous.owner != placement.owner
                 || previous.required_replicas != placement.required_replicas
             {
@@ -263,7 +272,7 @@ impl RegistryCluster {
             }
         }
 
-        Ok(())
+        self.require_writable(view, repository, placement)
     }
 
     /// Uses the local repository checks to verify and durably install a replica.
@@ -271,14 +280,49 @@ impl RegistryCluster {
         &self,
         view: ClusterViewId,
         source: Uuid,
-        placement: RepositoryPlacement,
+        placement: ReplicaPlacement,
         request: Request,
     ) -> mantissa_registry::Result<Response> {
         let (repository, operation) = Operation::parse(&request)?;
-        self.authorize_copy(view, source, &repository, &placement)?;
+        if let (&Method::HEAD, ReplicaPlacement::Replacement(_), Operation::Blob(digest)) =
+            (request.method(), &placement, &operation)
+        {
+            self.authorize_replica(view, source, &repository, &placement)?;
+            let status = if self.verify_stored_blob(&repository, *digest).await? {
+                StatusCode::OK
+            } else {
+                StatusCode::NOT_FOUND
+            };
+
+            return Ok(status.into_response());
+        }
+
+        let _writer = self
+            .writer(&repository)
+            .try_lock()
+            .map_err(|_| Error::Unavailable)?;
+        self.authorize_replica(view, source, &repository, &placement)?;
         match operation {
             Operation::Blob(_) if request.method() == Method::HEAD => {}
             Operation::Manifest(_) if matches!(*request.method(), Method::PUT | Method::HEAD) => {}
+            Operation::Start {
+                digest: Some(digest),
+                mount: None,
+            } if matches!(placement, ReplicaPlacement::Replacement(_)) => {
+                if self.0.store.blob_size(&repository, digest)?.is_some() {
+                    let stream = request
+                        .into_body()
+                        .into_data_stream()
+                        .map_err(io::Error::other);
+                    self.0
+                        .store
+                        .restore_blob(&repository, digest, StreamReader::new(stream))
+                        .await?;
+                    self.require_view(view)?;
+
+                    return created_blob(&repository, digest);
+                }
+            }
             Operation::Start {
                 digest: Some(_),
                 mount: None,
@@ -293,11 +337,11 @@ impl RegistryCluster {
     }
 
     /// Skips replicas that already hold the blob and streams the rest from the verified file.
-    async fn copy_blob(
+    pub(super) async fn copy_blob(
         &self,
         view: ClusterViewId,
         repository: &str,
-        placement: &RepositoryPlacement,
+        placement: &ReplicaPlacement,
         holder: Uuid,
         digest: Digest,
     ) -> mantissa_registry::Result<()> {
@@ -337,11 +381,11 @@ impl RegistryCluster {
     }
 
     /// Copies missing manifest children before sending their parent with its original bytes.
-    fn copy_manifest_tree<'a>(
+    pub(super) fn copy_manifest_tree<'a>(
         &'a self,
         view: ClusterViewId,
         repository: &'a str,
-        placement: &'a RepositoryPlacement,
+        placement: &'a ReplicaPlacement,
         holder: Uuid,
         reference: &'a str,
         digest: Digest,
@@ -420,11 +464,11 @@ impl RegistryCluster {
     }
 
     /// Persists a replica's publication record after the owner has confirmed its copies.
-    async fn commit_on_holder(
+    pub(super) async fn commit_on_holder(
         &self,
         view: ClusterViewId,
         repository: &str,
-        placement: &RepositoryPlacement,
+        placement: &ReplicaPlacement,
         holder: Uuid,
         reference: &str,
         digest: Digest,
@@ -488,7 +532,7 @@ impl RegistryCluster {
         &self,
         view: ClusterViewId,
         repository: &str,
-        placement: &RepositoryPlacement,
+        placement: &ReplicaPlacement,
         holder: Uuid,
     ) -> mantissa_registry::Result<()> {
         let mut cursor = None;
@@ -531,7 +575,7 @@ impl RegistryCluster {
         &self,
         view: ClusterViewId,
         repository: &str,
-        placement: &RepositoryPlacement,
+        placement: &ReplicaPlacement,
         holder: Uuid,
     ) -> mantissa_registry::Result<()> {
         let mut cursor: Option<String> = None;

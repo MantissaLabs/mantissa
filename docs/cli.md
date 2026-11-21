@@ -96,3 +96,6 @@ invalidate the login and its access tokens. To rotate credentials, create a repl
 update the publisher login, and revoke the old ID. Grants replicate within the active cluster
 view. A member stops accepting a revoked grant when it receives the catalog update.
 Deleting repository content requires a separate `delete` action.
+
+See [Registry storage and availability](registry.md) for how Mantissa stores images and
+serves them during node maintenance or outages.

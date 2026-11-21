@@ -1,7 +1,9 @@
 //! Routes OCI requests to the holders named in the active registry catalog.
 
+mod cache;
 mod placement;
 mod publication;
+mod replacement;
 mod scrub;
 #[cfg(test)]
 mod tests;
@@ -61,11 +63,15 @@ struct Cluster {
     inbound: Arc<Semaphore>,
     outbound: Arc<Semaphore>,
     writers: [Mutex<()>; REPOSITORY_LOCKS],
+    cache: cache::LayerCache,
+    #[cfg(feature = "testkit")]
+    holder_blob_reads: std::sync::atomic::AtomicUsize,
 }
 
 impl RegistryCluster {
     /// Holds one content store and the membership state used by both OCI and peer transfers.
     pub(super) fn new(store: ContentStore, deps: RegistryClusterDependencies) -> Self {
+        let cache = cache::LayerCache::new(deps.catalog.read_cache_bytes());
         Self(Arc::new(Cluster {
             node: deps.node,
             signing_key: deps.signing_key,
@@ -79,6 +85,9 @@ impl RegistryCluster {
             inbound: Arc::new(Semaphore::new(64)),
             outbound: Arc::new(Semaphore::new(64)),
             writers: std::array::from_fn(|_| Mutex::new(())),
+            cache,
+            #[cfg(feature = "testkit")]
+            holder_blob_reads: std::sync::atomic::AtomicUsize::new(0),
         }))
     }
 
@@ -94,6 +103,14 @@ impl RegistryCluster {
                     .unwrap_or_else(registry_error)
             })
         })
+    }
+
+    /// Counts full blob reads at this holder for the distributed cache regression test.
+    #[cfg(feature = "testkit")]
+    pub(super) fn holder_blob_reads(&self) -> usize {
+        self.0
+            .holder_blob_reads
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Runs content verification alongside bootstrap so a large copy cannot delay both tasks.

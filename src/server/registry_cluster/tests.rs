@@ -83,6 +83,7 @@ async fn registry_pull_survives_owner_loss_before_gossip() -> Result<(), Box<dyn
             wait_for_grant(&cold, view, grant).await?;
 
             let placement = RepositoryPlacement {
+                revision: 0,
                 owner: owner.id,
                 required_replicas: 2,
                 holders: [owner.id, replica.id].into(),

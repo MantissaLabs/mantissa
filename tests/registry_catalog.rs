@@ -130,6 +130,286 @@ local_test!(registry_repairs_corrupt_file_with_equal_catalog_roots, {
     );
 });
 
+// Restores the full copy count after losing the owner and keeps the old files available for recovery.
+local_test!(registry_replaces_a_failed_owner, {
+    const MEDIA_TYPE: &str = "application/vnd.oci.image.index.v1+json";
+
+    let first_directory = tempfile::tempdir().expect("first registry directory");
+    let second_directory = tempfile::tempdir().expect("second registry directory");
+    let spare_directory = tempfile::tempdir().expect("spare registry directory");
+    let first_store =
+        ContentStore::open(first_directory.path(), Limits::default()).expect("first content store");
+    let second_store = ContentStore::open(second_directory.path(), Limits::default())
+        .expect("second content store");
+    let spare_store =
+        ContentStore::open(spare_directory.path(), Limits::default()).expect("spare content store");
+    let first = HeadlessNode::new_tcp_with_registry(first_store.clone())
+        .await
+        .expect("first node");
+    let second = HeadlessNode::new_tcp_with_registry(second_store.clone())
+        .await
+        .expect("second node");
+    let spare = HeadlessNode::new_tcp_with_registry(spare_store.clone())
+        .await
+        .expect("spare node");
+    let token = first
+        .current_join_token()
+        .await
+        .expect("cluster join token");
+    for node in [&second, &spare] {
+        node.join_anchor_addr(&first.client_addr(), &token)
+            .await
+            .expect("join the cluster");
+    }
+
+    let catalog = first.controllers.topology.registry_catalog();
+    let view = first.controllers.topology.active_cluster_view();
+    let candidates = [first.id, second.id].map(|node| StorageCandidate {
+        node,
+        available_bytes: 1024,
+        failure_domain: None,
+    });
+    let initial = catalog
+        .plan_placement(view, REPOSITORY, 1, &candidates)
+        .await
+        .expect("place the release on the initial holders");
+    let manifest = serde_json::to_vec(&serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": MEDIA_TYPE,
+        "manifests": [],
+    }))
+    .expect("encode release");
+    let digest = Digest::of(&manifest);
+    for store in [&first_store, &second_store] {
+        store
+            .put_manifest(
+                REPOSITORY,
+                ManifestReference::Tag("v1"),
+                MEDIA_TYPE,
+                &manifest,
+            )
+            .expect("save the release to the initial holders");
+    }
+    catalog
+        .record_publication(view, REPOSITORY, Some("v1"), digest)
+        .await
+        .expect("publish the release in the catalog");
+    assert!(
+        wait_until(
+            Duration::from_secs(12),
+            Duration::from_millis(25),
+            || async {
+                let root = catalog_root(&first, view).await.ok().flatten();
+                root.is_some()
+                    && catalog_root(&second, view).await.ok().flatten() == root
+                    && catalog_root(&spare, view).await.ok().flatten() == root
+            }
+        )
+        .await,
+        "all members must know the initial placement before the owner stops"
+    );
+
+    let (mut owner, survivor) = if initial.owner == first.id {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    owner.stop_runtime_background_tasks_for_test().await;
+    owner.stop().await.expect("stop the owner");
+    let health = survivor.registries.peers.health_monitor();
+    health.handle_down_event(owner.id, u64::MAX);
+
+    let catalog = survivor.controllers.topology.registry_catalog();
+    assert!(
+        wait_until(
+            Duration::from_secs(12),
+            Duration::from_millis(25),
+            || async {
+                let Ok(placements) = catalog.placements(view, REPOSITORY) else {
+                    return false;
+                };
+                let Some(placement) = placements.first() else {
+                    return false;
+                };
+
+                placement.owner == survivor.id && placement.holders.contains(&spare.id)
+            }
+        )
+        .await,
+        "the surviving holder should activate the spare and become the owner"
+    );
+
+    let expected = [survivor.id, spare.id].into();
+    let placements = catalog
+        .placements(view, REPOSITORY)
+        .expect("read the new placement");
+    assert_eq!(placements.len(), 1, "only the new placement is active");
+    let placement = placements.first().expect("the active placement");
+    assert_eq!(
+        placement.holders, expected,
+        "the spare replaces the failed owner"
+    );
+    assert_eq!(placement.required_replicas, initial.required_replicas);
+    assert!(
+        spare_store
+            .verify_blob(REPOSITORY, digest)
+            .expect("verify the replacement"),
+        "the spare must store the exact release bytes before activation"
+    );
+    assert!(
+        first_store
+            .verify_blob(REPOSITORY, digest)
+            .expect("verify the first copy"),
+        "replacing a holder never removes its files"
+    );
+    assert!(
+        second_store
+            .verify_blob(REPOSITORY, digest)
+            .expect("verify the second copy"),
+        "replacing a holder never removes its files"
+    );
+});
+
+// Sends one cold burst through real registry peers and counts the full reads at the holders.
+local_test!(registry_cold_reads_share_at_most_eight_holder_transfers, {
+    const READERS: usize = 10;
+    const LAYER: &[u8] = b"one verified layer read by several nodes";
+    const OTHER_REPOSITORY: &str = "examples/unlinked";
+
+    let directory = tempfile::tempdir().expect("cluster registry directory");
+    let digest = Digest::of(LAYER);
+    let mut nodes = Vec::new();
+    for index in 0..READERS + 2 {
+        let path = directory.path().join(format!("registry-{index}"));
+        let store = ContentStore::open(path, Limits::default()).expect("open registry storage");
+        if index < 2 {
+            let upload = store.begin_upload(REPOSITORY).expect("stage the layer");
+            let size = LAYER.len() as u64;
+            store
+                .append_upload(REPOSITORY, upload, 0, size, LAYER)
+                .await
+                .expect("write the layer bytes");
+            store
+                .finish_upload(REPOSITORY, upload, size, digest)
+                .expect("publish the verified layer");
+        }
+
+        nodes.push(
+            HeadlessNode::new_tcp_with_registry(store)
+                .await
+                .expect("start registry node"),
+        );
+    }
+
+    let anchor = &nodes[0];
+    let token = anchor
+        .current_join_token()
+        .await
+        .expect("cluster join token");
+    for node in &nodes[1..] {
+        node.join_anchor_addr(&anchor.client_addr(), &token)
+            .await
+            .expect("join registry node");
+    }
+    let view = anchor.controllers.topology.active_cluster_view();
+    let catalog = anchor.controllers.topology.registry_catalog();
+    let candidates: Vec<_> = nodes[..2]
+        .iter()
+        .map(|node| StorageCandidate {
+            node: node.id,
+            available_bytes: 1024,
+            failure_domain: None,
+        })
+        .collect();
+    for repository in [REPOSITORY, OTHER_REPOSITORY] {
+        catalog
+            .plan_placement(view, repository, 1, &candidates)
+            .await
+            .expect("record the holders");
+    }
+    let (grant, _) = catalog
+        .create_grant(GrantSpec {
+            repositories: [REPOSITORY.to_owned(), OTHER_REPOSITORY.to_owned()].into(),
+            actions: [Action::Pull].into(),
+            expires_at: u64::MAX,
+        })
+        .await
+        .expect("allow pulls from both repositories");
+
+    assert!(
+        wait_until(
+            Duration::from_secs(20),
+            Duration::from_millis(25),
+            || async {
+                let root = catalog_root(anchor, view).await.ok().flatten();
+                for node in &nodes {
+                    let Ok(peers) = node.registries.peers.peer_values_snapshot() else {
+                        return false;
+                    };
+                    if peers
+                        .iter()
+                        .filter(|(_, peer)| peer.readiness.is_ready())
+                        .count()
+                        != nodes.len()
+                    {
+                        return false;
+                    }
+                    if root.is_none() || catalog_root(node, view).await.ok().flatten() != root {
+                        return false;
+                    }
+                }
+
+                true
+            }
+        )
+        .await,
+        "cache peers must agree on membership and the repository catalog before the burst"
+    );
+
+    let path = format!("/v2/{REPOSITORY}/blobs/{digest}");
+    let mut pulls = Vec::new();
+    for node in &nodes[2..] {
+        for _ in 0..3 {
+            pulls.push(node.read_registry_for_test(grant, &path));
+        }
+    }
+    for response in futures::future::join_all(pulls).await {
+        let response = response.expect("send the read");
+        assert_eq!(
+            response.status(),
+            http::StatusCode::OK,
+            "each cold pull succeeds"
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), LAYER.len())
+            .await
+            .expect("read the verified layer");
+        assert_eq!(
+            bytes.as_ref(),
+            LAYER,
+            "every reader gets the original bytes"
+        );
+    }
+
+    let full_reads: usize = nodes[..2]
+        .iter()
+        .map(|node| node.registry_holder_blob_reads_for_test())
+        .sum();
+    assert!(
+        (1..=8).contains(&full_reads),
+        "the cold burst fetched the layer from holders {full_reads} times"
+    );
+    let unrelated = format!("/v2/{OTHER_REPOSITORY}/blobs/{digest}");
+    let response = nodes[2]
+        .read_registry_for_test(grant, &unrelated)
+        .await
+        .expect("send an authorized read for an unlinked digest");
+    assert_eq!(
+        response.status(),
+        http::StatusCode::NOT_FOUND,
+        "a warm file does not grant membership in another repository"
+    );
+});
+
 // A late joiner reconstructs the catalog by range repair after missing every original hint.
 local_test!(
     registry_catalog_repairs_ten_thousand_releases_without_layer_storage,

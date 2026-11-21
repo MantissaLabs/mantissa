@@ -14,8 +14,9 @@ pub use manifest::{
 };
 pub use oci::auth::RegistryAuth;
 pub use oci::cluster::{ClusterHandler, Operation, local_router, registry_error};
+pub use oci::download::cached_layer_response;
 pub use oci::{Action, serve_loopback};
-pub use store::{Blob, ContentStore, Limits, ReferrerPage, StoredManifest};
+pub use store::{Blob, CachedLayer, ContentStore, Limits, ReferrerPage, StoredManifest};
 pub use tls::{BoundRegistry, ListenerConfig};
 pub use upload::UPLOAD_LIFETIME_SECS;
 pub use uuid::Uuid as UploadId;

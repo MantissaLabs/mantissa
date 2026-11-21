@@ -23,6 +23,7 @@ use crate::{
 mod repair;
 mod repository;
 
+pub use repair::CachedLayer;
 pub(super) type DigestKey = [u8; 32];
 pub(super) const MEMBERS: TableDefinition<(&str, DigestKey), u64> = TableDefinition::new("members");
 pub(super) const MANIFESTS: TableDefinition<(&str, DigestKey), &[u8]> =
@@ -191,6 +192,15 @@ impl ContentStore {
         Ok(members
             .get((repository, digest.0))?
             .map(|value| value.value()))
+    }
+
+    /// Estimates target disk space for copying a complete repository to another holder.
+    pub fn repository_bytes(&self, repository: &str) -> Result<u64> {
+        validate_repository(repository)?;
+        let read = self.0.database.begin_read()?;
+        let sizes = read.open_table(REPOSITORY_BYTES)?;
+
+        Ok(sizes.get(repository)?.map_or(0, |entry| entry.value()))
     }
 
     /// Checks the file behind a repository member even when replicated metadata is unchanged.

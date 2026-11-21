@@ -13,6 +13,7 @@ pub const MAX_REPLICAS: u16 = 32;
 pub struct RegistryStorageConfig {
     pub enabled: bool,
     pub replicas: u16,
+    pub read_cache_bytes: u64,
 }
 
 impl Default for RegistryStorageConfig {
@@ -21,6 +22,7 @@ impl Default for RegistryStorageConfig {
         Self {
             enabled: true,
             replicas: 2,
+            read_cache_bytes: 4 * 1024 * 1024 * 1024,
         }
     }
 }
@@ -46,6 +48,7 @@ pub struct StorageCandidate {
 /// Records the holder set and required copies that were chosen for this repository.
 #[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct RepositoryPlacement {
+    pub revision: u64,
     pub required_replicas: u16,
     pub holders: BTreeSet<Uuid>,
     pub owner: Uuid,
@@ -112,6 +115,7 @@ impl RepositoryPlacement {
             .map(|rank| rank.node)
             .ok_or(CatalogError::InsufficientHolders)?;
         let placement = Self {
+            revision: 0,
             required_replicas,
             holders,
             owner,
@@ -119,6 +123,35 @@ impl RepositoryPlacement {
         placement.validate()?;
 
         Ok(placement)
+    }
+}
+
+/// Names the old and new holder sets while a surviving holder copies and verifies the repository.
+#[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+pub(crate) struct HolderReplacement {
+    pub previous: RepositoryPlacement,
+    pub next: RepositoryPlacement,
+}
+
+impl HolderReplacement {
+    /// Requires a surviving coordinator and preserves both the recorded policy and copy count.
+    pub(crate) fn validate(&self) -> Result<(), CatalogError> {
+        self.previous.validate()?;
+        self.next.validate()?;
+        if self.previous.revision.checked_add(1) != Some(self.next.revision) {
+            return Err(CatalogError::PlacementConflict);
+        }
+        if self.previous.required_replicas != self.next.required_replicas {
+            return Err(CatalogError::PlacementConflict);
+        }
+        if self.previous.holders.len() != self.next.holders.len() {
+            return Err(CatalogError::InsufficientHolders);
+        }
+        if !self.previous.holders.contains(&self.next.owner) {
+            return Err(CatalogError::PlacementConflict);
+        }
+
+        Ok(())
     }
 }
 

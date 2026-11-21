@@ -566,6 +566,37 @@ impl HeadlessNode {
         Ok(node)
     }
 
+    /// Runs a test pull through OCI routing with the same scoped grant checked at each peer.
+    #[cfg(feature = "testkit")]
+    pub async fn read_registry_for_test(
+        &self,
+        grant: Uuid,
+        path: &str,
+    ) -> io::Result<axum::response::Response> {
+        let cluster = self
+            .lifecycle
+            .server
+            .registry_cluster
+            .as_ref()
+            .ok_or_else(|| io::Error::other("test registry is unavailable"))?;
+        let request = axum::extract::Request::get(path)
+            .body(axum::body::Body::empty())
+            .map_err(io::Error::other)?;
+        let (repository, operation) =
+            mantissa_registry::Operation::parse(&request).map_err(io::Error::other)?;
+
+        Ok(cluster.handler()(repository, operation, grant, request).await)
+    }
+
+    /// Reports full blob downloads that reached this node's holder storage.
+    #[cfg(feature = "testkit")]
+    pub fn registry_holder_blob_reads_for_test(&self) -> usize {
+        self.lifecycle.server.registry_cluster.as_ref().map_or(
+            0,
+            super::registry_cluster::RegistryCluster::holder_blob_reads,
+        )
+    }
+
     /// Quick-start **in-process** node with a custom sync tick.
     pub async fn new_inproc_with_tick(tick: Duration) -> io::Result<Box<Self>> {
         Self::new_inproc_custom(Some(tick), None, None).await

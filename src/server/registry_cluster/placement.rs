@@ -8,7 +8,7 @@ use mantissa_health::Status as HealthStatus;
 use mantissa_registry::{Error, ManifestReference, Operation, registry_error};
 use uuid::Uuid;
 
-use super::transport::PeerOperation;
+use super::transport::{PeerOperation, ReplicaPlacement};
 use super::{RegistryCluster, catalog_error, request};
 use crate::cluster::ClusterViewId;
 use crate::store::replicated::registry_catalog::{RepositoryPlacement, StorageCandidate};
@@ -93,6 +93,13 @@ impl RegistryCluster {
                 .check_placement(&placement)
                 .map_err(catalog_error)?;
             if let Some(previous) = &selected {
+                if previous.revision > placement.revision {
+                    continue;
+                }
+                if placement.revision > previous.revision {
+                    selected = Some(placement);
+                    continue;
+                }
                 if previous.required_replicas != placement.required_replicas
                     || previous.owner != placement.owner
                 {
@@ -117,7 +124,10 @@ impl RegistryCluster {
     }
 
     /// Combines registry capacity reports with active peers and failure domains.
-    fn candidates(&self, view: ClusterViewId) -> mantissa_registry::Result<Vec<StorageCandidate>> {
+    pub(super) fn candidates(
+        &self,
+        view: ClusterViewId,
+    ) -> mantissa_registry::Result<Vec<StorageCandidate>> {
         let capacity = self
             .0
             .catalog
@@ -153,7 +163,7 @@ impl RegistryCluster {
     }
 
     /// Reads current peer membership for a fresh placement or a catalog miss.
-    fn active_peers(
+    pub(super) fn active_peers(
         &self,
         view: ClusterViewId,
     ) -> mantissa_registry::Result<Vec<(Uuid, PeerValue)>> {
@@ -244,6 +254,7 @@ impl RegistryCluster {
         if placement.owner != self.0.node {
             return Err(Error::Unavailable);
         }
+        self.require_writable(view, repository, placement)?;
         if placement.holders.len() == usize::from(placement.required_replicas) {
             return Ok(placement.clone());
         }
@@ -270,8 +281,9 @@ impl RegistryCluster {
             .map_err(catalog_error)?;
         let mut expanded = placement.clone();
         expanded.holders.extend(&added.holders);
+        let replica = ReplicaPlacement::Current(expanded.clone());
         for holder in &added.holders {
-            self.copy_repository(view, repository, &expanded, *holder)
+            self.copy_repository(view, repository, &replica, *holder)
                 .await?;
         }
 
@@ -383,6 +395,17 @@ impl RegistryCluster {
             let Some(placement) = self.local_placement(view, &repository)? else {
                 continue;
             };
+            match self
+                .replace_unavailable_holders(view, &repository, &placement)
+                .await
+            {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::debug!(%error, %repository, "registry holder replacement will retry");
+                    continue;
+                }
+            }
             if placement.owner != self.0.node
                 || placement.holders.len() == usize::from(placement.required_replicas)
             {
@@ -413,6 +436,23 @@ impl RegistryCluster {
             Lookup::Uncertain => return Err(Error::Unavailable),
         };
         let method = request.method().clone();
+        if let (&Method::GET, Ok((_, Operation::Blob(digest)))) =
+            (&method, Operation::parse(&request))
+        {
+            let cached = self
+                .try_cached_read(
+                    view,
+                    &placement,
+                    grant,
+                    digest,
+                    request.uri(),
+                    request.headers(),
+                )
+                .await;
+            if let Some(response) = cached {
+                return Ok(response);
+            }
+        }
         let path = request
             .uri()
             .path_and_query()
@@ -438,7 +478,7 @@ impl RegistryCluster {
     }
 
     /// Forwards only the read headers so retries never reuse a consumed HTTP body.
-    async fn fetch_from_holders(
+    pub(super) async fn fetch_from_holders(
         &self,
         view: ClusterViewId,
         placement: &RepositoryPlacement,
@@ -449,7 +489,12 @@ impl RegistryCluster {
     ) -> mantissa_registry::Result<Response> {
         let mut definitive = None;
         let mut unavailable = false;
-        for node in &placement.holders {
+        let local = placement.holders.get(&self.0.node);
+        let remote = placement
+            .holders
+            .iter()
+            .filter(|node| **node != self.0.node);
+        for node in local.into_iter().chain(remote) {
             let mut forwarded = super::request(method.clone(), path, Body::empty())?;
             *forwarded.headers_mut() = headers.clone();
             let operation = PeerOperation::Read {
@@ -492,13 +537,16 @@ impl RegistryCluster {
         if !current.holders.contains(&self.0.node) {
             return Err(Error::Unavailable);
         }
+        if current.revision != placement.revision {
+            return Err(Error::Unavailable);
+        }
         if current.owner != placement.owner
             || current.required_replicas != placement.required_replicas
         {
             return Err(Error::Unavailable);
         }
 
-        if let Operation::Manifest(reference) = operation {
+        if let Operation::Manifest(reference) = &operation {
             if let Ok(digest) = reference.parse() {
                 let published = self
                     .0
@@ -512,7 +560,7 @@ impl RegistryCluster {
                 let target = self
                     .0
                     .catalog
-                    .resolve_tag(view, &repository, &reference)
+                    .resolve_tag(view, &repository, reference)
                     .map_err(catalog_error)?;
                 let Some(expected) = target else {
                     return Ok(registry_error(Error::ManifestUnknown));
@@ -520,14 +568,25 @@ impl RegistryCluster {
                 let local = self
                     .0
                     .store
-                    .manifest_info(&repository, ManifestReference::Tag(&reference))?;
+                    .manifest_info(&repository, ManifestReference::Tag(reference))?;
                 if local.map(|(digest, _, _)| digest) != Some(expected) {
                     return Err(Error::Unavailable);
                 }
             }
         }
 
-        Ok(self.local(request).await)
+        #[cfg(feature = "testkit")]
+        let full_blob_read =
+            matches!(operation, Operation::Blob(_)) && request.method() == Method::GET;
+        let response = self.local(request).await;
+        #[cfg(feature = "testkit")]
+        if full_blob_read && response.status() == StatusCode::OK {
+            self.0
+                .holder_blob_reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+
+        Ok(response)
     }
 
     /// Returns the remote holders when the owner is coordinating a replicated write.

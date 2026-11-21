@@ -1,15 +1,18 @@
 use std::io::SeekFrom;
+use std::sync::Arc;
 
 use axum::body::{Body, to_bytes};
 use axum::extract::Request;
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use futures_util::StreamExt;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt};
+use tokio::sync::OwnedSemaphorePermit;
 use tokio_util::io::ReaderStream;
 
 use super::error::{ApiError, ApiResult};
 use super::{Action, CONTENT_DIGEST, OCI_SUBJECT, OCTET_STREAM, Registry, created, set_header};
-use crate::{Blob, Digest, Error, MAX_MANIFEST_BYTES, ManifestMetadata, ManifestReference};
+use crate::{CachedLayer, Digest, Error, MAX_MANIFEST_BYTES, ManifestMetadata, ManifestReference};
 
 impl Registry {
     /// Serves digest-addressed blobs, including resumable reads, within one repository.
@@ -58,7 +61,8 @@ impl Registry {
             .await?
             .ok_or_else(|| ApiError::missing("BLOB_UNKNOWN", "unknown blob"))?;
 
-        read_blob(blob, digest, request.headers()).await
+        let size = blob.size;
+        read_blob(blob, size, digest, request.headers()).await
     }
 
     /// Dispatches a manifest name to the original-byte read, publication, or unlink operation.
@@ -234,9 +238,37 @@ fn content(
     Ok(response)
 }
 
+/// Serves verified cached bytes using the same ranges and headers as a holder.
+pub async fn cached_layer_response(
+    layer: Arc<CachedLayer>,
+    digest: Digest,
+    headers: &HeaderMap,
+    permit: OwnedSemaphorePermit,
+) -> Response {
+    let file = match layer.open() {
+        Ok(file) => file,
+        Err(error) => return ApiError::from(Error::Io(error)).into_response(),
+    };
+    let response = read_blob(file, layer.size, digest, headers)
+        .await
+        .into_response();
+
+    response.map(|body| {
+        Body::from_stream(body.into_data_stream().map(move |frame| {
+            // Keep both the file and the download slot until the response is dropped.
+            let _response = (&layer, &permit);
+            frame
+        }))
+    })
+}
+
 /// Opens only the requested slice of a blob when the client is resuming a download.
-async fn read_blob(mut blob: Blob, digest: Digest, headers: &HeaderMap) -> ApiResult<Response> {
-    let size = blob.size;
+async fn read_blob(
+    mut blob: impl AsyncRead + AsyncSeek + Unpin + Send + 'static,
+    size: u64,
+    digest: Digest,
+    headers: &HeaderMap,
+) -> ApiResult<Response> {
     let Some((start, end)) = byte_range(headers, size)? else {
         let body = Body::from_stream(ReaderStream::new(blob));
 

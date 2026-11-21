@@ -18,7 +18,7 @@ use uuid::Uuid;
 
 use super::RegistryCluster;
 use crate::cluster::ClusterViewId;
-use crate::store::replicated::registry_catalog::RepositoryPlacement;
+use crate::store::replicated::registry_catalog::{HolderReplacement, RepositoryPlacement};
 
 const CONTEXT: &str = "mantissa-registry-context";
 const MAX_CONTEXT_BYTES: usize = 8192;
@@ -30,6 +30,13 @@ struct Context {
     source: Uuid,
     view: ClusterViewId,
     operation: PeerOperation,
+}
+
+/// Separates ordinary replication from a copy that prepares a different holder set.
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) enum ReplicaPlacement {
+    Current(RepositoryPlacement),
+    Replacement(HolderReplacement),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -45,20 +52,28 @@ pub(super) enum PeerOperation {
         placement: RepositoryPlacement,
         grant: Uuid,
     },
+    CacheRead {
+        placement: RepositoryPlacement,
+        grant: Uuid,
+    },
     RepairRead {
         placement: RepositoryPlacement,
     },
     Replica {
-        placement: RepositoryPlacement,
+        placement: ReplicaPlacement,
     },
     Commit {
-        placement: RepositoryPlacement,
+        placement: ReplicaPlacement,
         repository: String,
         reference: String,
         digest: Digest,
     },
     Install {
         placement: RepositoryPlacement,
+        repository: String,
+    },
+    Activate {
+        replacement: HolderReplacement,
         repository: String,
     },
     Durability {
@@ -133,7 +148,7 @@ impl RegistryCluster {
     }
 
     /// Stops a streaming request or response if its view changes before the next frame.
-    fn fence_body(&self, view: ClusterViewId, body: Body) -> Body {
+    pub(super) fn fence_body(&self, view: ClusterViewId, body: Body) -> Body {
         let cluster = self.clone();
         Body::from_stream(body.into_data_stream().map(move |frame| {
             cluster.require_view(view).map_err(std::io::Error::other)?;
@@ -215,6 +230,10 @@ impl RegistryCluster {
             PeerOperation::Read { placement, grant } => {
                 self.serve_read(view, placement, grant, request).await
             }
+            PeerOperation::CacheRead { placement, grant } => {
+                self.serve_cached_read(view, placement, grant, request)
+                    .await
+            }
             PeerOperation::RepairRead { placement } => {
                 self.serve_repair(view, source, placement, request).await
             }
@@ -227,7 +246,11 @@ impl RegistryCluster {
                 reference,
                 digest,
             } => {
-                self.authorize_copy(view, source, &repository, &placement)?;
+                let _writer = self
+                    .writer(&repository)
+                    .try_lock()
+                    .map_err(|_| Error::Unavailable)?;
+                self.authorize_replica(view, source, &repository, &placement)?;
                 self.commit_publication(view, &repository, &reference, digest)
                     .await?;
                 Ok(StatusCode::NO_CONTENT.into_response())
@@ -236,12 +259,33 @@ impl RegistryCluster {
                 placement,
                 repository,
             } => {
+                let _writer = self
+                    .writer(&repository)
+                    .try_lock()
+                    .map_err(|_| Error::Unavailable)?;
                 self.authorize_copy(view, source, &repository, &placement)?;
                 self.0
                     .catalog
                     .install_placement(view, &repository, placement)
                     .await
                     .map_err(super::catalog_error)?;
+                Ok(StatusCode::NO_CONTENT.into_response())
+            }
+            PeerOperation::Activate {
+                replacement,
+                repository,
+            } => {
+                let _writer = self
+                    .writer(&repository)
+                    .try_lock()
+                    .map_err(|_| Error::Unavailable)?;
+                self.authorize_replacement(view, source, &repository, &replacement)?;
+                self.0
+                    .catalog
+                    .replace_placement(view, &repository, &replacement)
+                    .await
+                    .map_err(super::catalog_error)?;
+
                 Ok(StatusCode::NO_CONTENT.into_response())
             }
             PeerOperation::Durability { replicas } => {

@@ -1,0 +1,42 @@
+# Registry storage and availability
+
+An image holder is a cluster member assigned to store a durable copy of an
+image repository. Mantissa transfers images between members over the existing
+peer port. Clients can publish or pull images through any enabled OCI
+listener. [Registry settings](configuration.md#oci-registry) ·
+[Registry credentials](cli.md#registry-credentials)
+
+## Starting a cluster
+
+A new cluster can accept pushes using the storage nodes it has. With a
+replica target of three, a one-node cluster can store the first copy.
+Mantissa copies existing images to a second and third image holder as
+eligible nodes become ready.
+
+Once enough eligible nodes are available to meet the target, Mantissa
+requires that number of copies for new pushes in the active cluster view.
+When an image holder goes offline, clients can still pull from a surviving
+image holder. A push can return `503 Service Unavailable` until the required
+copies can be stored again.
+
+## Repair and maintenance
+
+Image holders begin checking stored files at startup and repeat those checks
+in the background. If a file is missing or damaged, Mantissa tries another
+image holder and verifies the replacement bytes before installing them.
+
+When an image holder fails or starts draining, Mantissa can restore the
+required copy count if an image holder survives and enough eligible nodes
+are available. Mantissa copies the repository, catches up with writes
+accepted during the transfer, and verifies the copies before activating
+the replacement. The previous image holder keeps its files for recovery.
+[Node maintenance](node-maintenance.md)
+
+## Image downloads
+
+When several clients request the same image layer before it is cached,
+Mantissa can route those requests through up to eight nodes in a large
+cluster. Each of those nodes downloads and verifies the layer once for its
+waiting clients. Each request still requires pull permission and the layer
+must belong to the requested repository.
+Only durable copies kept by image holders count toward the replica target.

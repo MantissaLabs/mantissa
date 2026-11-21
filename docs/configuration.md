@@ -53,8 +53,7 @@ For clients on other hosts, provide a certificate for the advertised address and
 The advertised URL is used for token challenges and upload locations. Restart the daemon when
 changing the listener settings. See [registry credentials](cli.md#registry-credentials) for login.
 
-Registry storage is enabled by default on each daemon, independently of its OCI listener.
-To choose three durable holders for newly allocated repositories, set this policy on each member.
+To require three durable copies for newly allocated repositories, set this policy on each member.
 
 ```ron
 (
@@ -65,23 +64,17 @@ To choose three durable holders for newly allocated repositories, set this polic
 )
 ```
 
-The default is two replicas. The accepted count is 1 through 32. The catalog records the
-required count with each repository, so a configuration change applies to future allocations.
-Set `registry_storage.enabled` to `false` to exclude a node from new placements. Use the node
-label `registry.failure-domain` to identify machines that share a rack or zone. Mantissa prefers
-distinct labeled domains when selecting holders with enough disk space.
+- `registry_storage.enabled` defaults to `true` independently of the OCI listener.
+  Set it to `false` to exclude a node when Mantissa chooses where to store durable copies.
+- `registry_storage.replicas` defaults to `2` and accepts values from 1 through 32.
+  Changes apply to newly allocated repositories.
+- `registry_storage.read_cache_bytes` limits temporary image download files on one daemon.
+  It defaults to 4 GiB (4,294,967,296 bytes). Set it to `0` to disable caching on that daemon.
+- Set the `registry.failure-domain` node label to identify machines that share a rack or
+  zone. Mantissa prefers to choose image holders from different labeled domains when possible.
 
-During cluster setup, Mantissa uses the eligible storage nodes available and copies existing
-content to new holders as they become ready. With `replicas: 3`, a cluster can begin with one
-copy, then add a second and a third as storage nodes join. Once the cluster reaches the
-configured count, Mantissa makes that count mandatory for the active cluster view. Later
-outages leave existing content readable from a surviving holder and make writes retryable
-until the required copies can be persisted. Transfers between members use the existing
-Mantissa peer port.
-
-Each holder starts checking its stored registry files at startup and repeats the check in
-small batches. If a file is missing or damaged, Mantissa tries another recorded holder and
-checks the replacement's digest before installing it.
+See [Registry storage and availability](registry.md) for what to expect during cluster
+setup, node maintenance, and outages.
 
 ## Example
 

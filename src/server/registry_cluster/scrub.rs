@@ -80,11 +80,7 @@ impl RegistryCluster {
 
         for digest in members {
             self.require_view(view)?;
-            let store = self.0.store.clone();
-            let name = repository.clone();
-            let verified = tokio::task::spawn_blocking(move || store.verify_blob(&name, digest))
-                .await
-                .map_err(io::Error::other)??;
+            let verified = self.verify_stored_blob(repository, digest).await?;
             if verified {
                 continue;
             }
@@ -100,8 +96,21 @@ impl RegistryCluster {
         Ok(())
     }
 
+    /// Verifies stored bytes on the blocking pool so large files do not delay peer requests.
+    pub(super) async fn verify_stored_blob(
+        &self,
+        repository: &str,
+        digest: Digest,
+    ) -> Result<bool> {
+        let store = self.0.store.clone();
+        let repository = repository.to_owned();
+        tokio::task::spawn_blocking(move || store.verify_blob(&repository, digest))
+            .await
+            .map_err(io::Error::other)?
+    }
+
     /// Tries the other recorded holders and accepts only a digest-verified replacement.
-    async fn restore_from_holders(
+    pub(super) async fn restore_from_holders(
         &self,
         view: ClusterViewId,
         repository: &str,

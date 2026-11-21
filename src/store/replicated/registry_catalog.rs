@@ -2,6 +2,7 @@
 
 mod placement;
 
+pub(crate) use placement::HolderReplacement;
 pub use placement::{RegistryStorageConfig, RepositoryPlacement, StorageCandidate};
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -121,6 +122,11 @@ enum Row {
     Durability {
         replicas: u16,
     },
+    Replacement {
+        repository: String,
+        replacement: HolderReplacement,
+        complete: bool,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -131,12 +137,18 @@ enum RowType {
     Grant = 4,
     Storage = 5,
     Durability = 6,
+    Replacement = 7,
 }
 
 impl RegistryCatalog {
     /// Returns the configured target used for new repository placements.
     pub(crate) fn replica_target(&self) -> u16 {
         self.0.policy.replicas
+    }
+
+    /// Bounds temporary layer storage separately from the repository's durable replicas.
+    pub(crate) fn read_cache_bytes(&self) -> u64 {
+        self.0.policy.read_cache_bytes
     }
 
     /// Returns whether writes have crossed the one-way transition to the target replica count.
@@ -207,6 +219,9 @@ impl RegistryCatalog {
                 if previous.owner != placement.owner {
                     return None;
                 }
+                if previous.revision != placement.revision {
+                    return None;
+                }
                 if previous.holders == placement.holders
                     || !previous.holders.is_subset(&placement.holders)
                 {
@@ -246,6 +261,134 @@ impl RegistryCatalog {
     /// Checks a peer's placement before accepting data transfers or recording publication.
     pub(crate) fn check_placement(&self, placement: &RepositoryPlacement) -> Result<()> {
         placement.validate()
+    }
+
+    /// Loads the write pause for a specific placement and preserves concurrent proposals.
+    pub(crate) fn replacements(
+        &self,
+        view: ClusterViewId,
+        repository: &str,
+        revision: u64,
+    ) -> Result<BTreeMap<HolderReplacement, bool>> {
+        let key = RowType::Replacement.key(&[repository.as_bytes(), &revision.to_be_bytes()]);
+        let rows = self.partition(view)?.values(&key)?;
+        let mut replacements = BTreeMap::new();
+        for row in rows {
+            if row.key() != key {
+                continue;
+            }
+            let Row::Replacement {
+                repository: name,
+                replacement,
+                complete,
+            } = row
+            else {
+                continue;
+            };
+            if name != repository {
+                continue;
+            }
+
+            *replacements.entry(replacement).or_insert(false) |= complete;
+        }
+
+        Ok(replacements)
+    }
+
+    /// Persists the old placement's write pause before a replacement can become active.
+    pub(crate) async fn pause_placement(
+        &self,
+        view: ClusterViewId,
+        repository: &str,
+        replacement: &HolderReplacement,
+    ) -> Result<()> {
+        mantissa_registry::validate_repository(repository)?;
+        replacement.validate()?;
+        let partition = self.partition(view)?;
+        let row = Row::Replacement {
+            repository: repository.to_owned(),
+            replacement: replacement.clone(),
+            complete: false,
+        };
+        let changed = partition
+            .store
+            .update_value(&row.key(), |current| current.is_none().then_some(row))
+            .await?;
+        let recorded = self.replacements(view, repository, replacement.previous.revision)?;
+        if recorded.len() != 1 || !recorded.contains_key(replacement) {
+            return Err(CatalogError::PlacementConflict);
+        }
+        if changed {
+            self.announce(view);
+        }
+
+        Ok(())
+    }
+
+    /// Records that all new holders activated the placement so restart need not replay it.
+    pub(crate) async fn finish_replacement(
+        &self,
+        view: ClusterViewId,
+        repository: &str,
+        replacement: &HolderReplacement,
+    ) -> Result<()> {
+        let partition = self.partition(view)?;
+        let pending = Row::Replacement {
+            repository: repository.to_owned(),
+            replacement: replacement.clone(),
+            complete: false,
+        };
+        let completed = Row::Replacement {
+            repository: repository.to_owned(),
+            replacement: replacement.clone(),
+            complete: true,
+        };
+        let changed = partition
+            .store
+            .update_value(&pending.key(), |current| {
+                (current?.as_slice() == [pending]).then_some(completed)
+            })
+            .await?;
+        if changed {
+            self.announce(view);
+        }
+
+        Ok(())
+    }
+
+    /// Activates verified holders only while the previous placement is still the known predecessor.
+    pub(crate) async fn replace_placement(
+        &self,
+        view: ClusterViewId,
+        repository: &str,
+        replacement: &HolderReplacement,
+    ) -> Result<()> {
+        self.pause_placement(view, repository, replacement).await?;
+        let partition = self.partition(view)?;
+        let row = Row::Placement {
+            repository: repository.to_owned(),
+            placement: replacement.next.clone(),
+        };
+        let previous = Row::Placement {
+            repository: repository.to_owned(),
+            placement: replacement.previous.clone(),
+        };
+        let changed = partition
+            .store
+            .update_value(&row.key(), |current| match current {
+                Some(current) if current.as_slice() == [previous] => Some(row),
+                _ => None,
+            })
+            .await?;
+
+        if single_placement(partition.placements(repository)?)? != replacement.next {
+            return Err(CatalogError::PlacementConflict);
+        }
+        if changed {
+            self.announce(view);
+        }
+
+        Ok(())
     }
 
     /// Opens the catalog alongside node state and binds its operations to the active view.
@@ -876,6 +1019,14 @@ impl Row {
             Self::Grant { id, .. } => RowType::Grant.key(&[id.as_bytes()]),
             Self::Storage { node, .. } => RowType::Storage.key(&[node.as_bytes()]),
             Self::Durability { replicas } => RowType::Durability.key(&[&replicas.to_be_bytes()]),
+            Self::Replacement {
+                repository,
+                replacement,
+                ..
+            } => RowType::Replacement.key(&[
+                repository.as_bytes(),
+                &replacement.previous.revision.to_be_bytes(),
+            ]),
         }
     }
 
@@ -904,6 +1055,14 @@ impl Row {
                 if !(1..=placement::MAX_REPLICAS).contains(replicas) {
                     return Err(CatalogError::ReplicaCount);
                 }
+            }
+            Self::Replacement {
+                repository,
+                replacement,
+                ..
+            } => {
+                mantissa_registry::validate_repository(repository)?;
+                replacement.validate()?;
             }
         }
 
