@@ -28,6 +28,12 @@ pub(super) async fn start_daemon_transports(
         .clone();
 
     let listener = BoundRegistry::bind(config, &store).await?;
+    let handler = runtime
+        .server
+        .registry_cluster
+        .as_ref()
+        .ok_or_else(|| io::Error::other("registry cluster service is unavailable"))?
+        .handler();
     let issuer = runtime.server.identity.id;
     let signing_key = &runtime.server.identity.signing_key;
     let local_key = signing_key.verifying_key().to_bytes();
@@ -56,7 +62,7 @@ pub(super) async fn start_daemon_transports(
         tracing::info!(ca = %path.display(), "local OCI registry CA");
     }
     handles.registry_task = Some(tokio::spawn(async move {
-        if let Err(error) = listener.serve(store, auth).await {
+        if let Err(error) = listener.serve_cluster(store, auth, handler).await {
             tracing::error!(%error, "OCI registry listener stopped");
         }
     }));

@@ -11,7 +11,8 @@ use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 
 use super::store::{
-    MANIFESTS, MEMBERS, REFERRERS, REPOSITORY_BYTES, TAG_ORDER, TAGS, UPLOADS, sync_directory,
+    COMPLETED_UPLOADS, COMPLETIONS_BY_EXPIRY, MANIFESTS, MEMBERS, REFERRERS, REPOSITORY_BYTES,
+    TAG_ORDER, TAGS, UPLOADS, sync_directory,
 };
 use crate::manifest::validate_repository;
 use crate::{
@@ -20,6 +21,7 @@ use crate::{
 };
 
 const BUFFER_BYTES: usize = 64 * 1024;
+pub const UPLOAD_LIFETIME_SECS: u64 = 24 * 60 * 60;
 
 #[derive(Deserialize, Serialize)]
 struct Upload {
@@ -76,6 +78,24 @@ impl ContentStore {
     /// Returns the offset acknowledged by Redb and checks that the session belongs to this repository.
     pub fn upload_offset(&self, repository: &str, id: UploadId) -> Result<u64> {
         Ok(self.upload(repository, id)?.offset)
+    }
+
+    /// Recovers a finalized blob when the client retries before its replicas have committed.
+    pub fn completed_upload(&self, repository: &str, id: UploadId) -> Result<Option<Digest>> {
+        let read = self.0.database.begin_read()?;
+        let completions = read.open_table(COMPLETED_UPLOADS)?;
+        let Some(completion) = completions.get(id.as_bytes())? else {
+            return Ok(None);
+        };
+        let (name, digest, expiry) = completion.value();
+        if name != repository {
+            return Ok(None);
+        }
+        if expiry <= crate::grants::now() {
+            return Ok(None);
+        }
+
+        Ok(Some(Digest(digest)))
     }
 
     /// Streams one exact-size part and acknowledges its new offset after syncing the file.
@@ -439,6 +459,8 @@ impl ContentStore {
                 }
             };
             index_manifest(&write, key, manifest, &metadata)?;
+        } else {
+            save_completion(&write, id, key)?;
         }
         write.open_table(UPLOADS)?.remove(id.as_bytes())?;
         write.commit()?;
@@ -623,6 +645,29 @@ impl Drop for Reservation<'_> {
             }
         }
     }
+}
+
+/// Saves the retry receipt with the completion and removes a bounded batch of expired receipts.
+fn save_completion(write: &WriteTransaction, id: UploadId, key: (&str, [u8; 32])) -> Result<()> {
+    let now = crate::grants::now();
+    let expiry = now.saturating_add(UPLOAD_LIFETIME_SECS);
+    let mut completions = write.open_table(COMPLETED_UPLOADS)?;
+    let mut by_expiry = write.open_table(COMPLETIONS_BY_EXPIRY)?;
+    let mut expired = Vec::new();
+    for entry in by_expiry.range(..=(now, &[u8::MAX; 16]))?.take(16) {
+        let (key, _) = entry?;
+        let (expiry, id) = key.value();
+        expired.push((expiry, *id));
+    }
+
+    for (expiry, id) in expired {
+        by_expiry.remove((expiry, &id))?;
+        completions.remove(&id)?;
+    }
+    completions.insert(id.as_bytes(), (key.0, key.1, expiry))?;
+    by_expiry.insert((expiry, id.as_bytes()), ())?;
+
+    Ok(())
 }
 
 /// Updates the upload together with its repository's durable quota in the caller's transaction.

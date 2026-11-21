@@ -106,7 +106,7 @@ impl RegistryAuth {
         &self,
         headers: &HeaderMap,
         required: &[Permission<'_>],
-    ) -> ApiResult<()> {
+    ) -> ApiResult<Uuid> {
         let Some(token) = authorization(headers, "Bearer") else {
             return Err(self.challenge(required));
         };
@@ -135,7 +135,7 @@ impl RegistryAuth {
             }
         }
 
-        Ok(())
+        Ok(claims.sub)
     }
 
     /// Reads the grant on every authenticated request, including pings and cached layer reads.

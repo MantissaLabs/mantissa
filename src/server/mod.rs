@@ -19,6 +19,7 @@ pub mod config;
 pub mod credential;
 pub mod headless;
 mod registry_admin;
+mod registry_cluster;
 mod service;
 pub mod session;
 pub(crate) mod session_bootstrap;
@@ -38,6 +39,7 @@ pub struct RunHandles {
     pub tcp_addr: std::net::SocketAddr,
     pub unix_task: Option<tokio::task::JoinHandle<()>>,
     registry_task: Option<tokio::task::JoinHandle<()>>,
+    registry_bootstrap: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl RunHandles {
@@ -96,6 +98,9 @@ impl RunHandles {
     /// Headless nodes use this instead of graceful transport shutdown to keep
     /// the integration tests deterministic and quick.
     pub fn abort(self) {
+        if let Some(bootstrap) = self.registry_bootstrap {
+            bootstrap.abort();
+        }
         if let Some(registry) = self.registry_task {
             registry.abort();
         }
@@ -204,6 +209,7 @@ pub(crate) struct ServerDependencies {
     pub noise_keys: Arc<NoiseKeys>,
     pub replicated_volumes: Option<Arc<crate::volumes::replicated::ReplicatedVolumeRuntime>>,
     pub registry_store: Option<mantissa_registry::ContentStore>,
+    registry_cluster: Option<registry_cluster::RegistryCluster>,
 }
 
 /// Fully wired server implementation exported over Cap'n Proto.
@@ -221,6 +227,7 @@ pub struct Server {
     replicated_volumes:
         Arc<parking_lot::Mutex<Option<Arc<crate::volumes::replicated::ReplicatedVolumeRuntime>>>>,
     registry_store: Option<mantissa_registry::ContentStore>,
+    registry_cluster: Option<registry_cluster::RegistryCluster>,
 }
 
 impl Server {
@@ -256,6 +263,7 @@ impl Server {
             liveness,
             replicated_volumes: Arc::new(parking_lot::Mutex::new(deps.replicated_volumes)),
             registry_store: deps.registry_store,
+            registry_cluster: deps.registry_cluster,
         }
     }
 
@@ -338,6 +346,9 @@ impl Server {
                 self.transport.noise_keys.clone(),
                 psk_provider,
                 peer_verifier,
+                self.registry_cluster
+                    .as_ref()
+                    .map(registry_cluster::RegistryCluster::peer_listener),
             )
             .await
             .map_err(|error| std::io::Error::other(error.to_string()))?;
@@ -363,6 +374,10 @@ impl Server {
             tcp_addr: bound,
             unix_task,
             registry_task: None,
+            registry_bootstrap: self
+                .registry_cluster
+                .clone()
+                .map(|cluster| tokio::spawn(async move { cluster.complete_bootstrap().await })),
         })
     }
 

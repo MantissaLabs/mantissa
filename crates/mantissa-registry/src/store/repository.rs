@@ -49,7 +49,7 @@ impl ContentStore {
     }
 
     /// Finds the next tag page in OCI lexical order while retaining only one page in memory.
-    pub(crate) fn tags(
+    pub fn tags(
         &self,
         repository: &str,
         last: Option<&str>,

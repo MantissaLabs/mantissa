@@ -71,6 +71,14 @@ Set `registry_storage.enabled` to `false` to exclude a node from new placements.
 label `registry.failure-domain` to identify machines that share a rack or zone. Mantissa prefers
 distinct labeled domains when selecting holders with enough disk space.
 
+During cluster setup, Mantissa uses the eligible storage nodes available and copies existing
+content to new holders as they become ready. With `replicas: 3`, a cluster can begin with one
+copy, then add a second and a third as storage nodes join. Once the cluster reaches the
+configured count, Mantissa makes that count mandatory for the active cluster view. Later
+outages leave existing content readable from a surviving holder and make writes retryable
+until the required copies can be persisted. Transfers between members use the existing
+Mantissa peer port.
+
 ## Example
 
 ```ron

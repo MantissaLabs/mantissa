@@ -13,9 +13,11 @@ pub use manifest::{
     validate_repository,
 };
 pub use oci::auth::RegistryAuth;
+pub use oci::cluster::{ClusterHandler, Operation, local_router, registry_error};
 pub use oci::{Action, serve_loopback};
 pub use store::{Blob, ContentStore, Limits, ReferrerPage, StoredManifest};
 pub use tls::{BoundRegistry, ListenerConfig};
+pub use upload::UPLOAD_LIFETIME_SECS;
 pub use uuid::Uuid as UploadId;
 
 use std::io;
@@ -29,10 +31,18 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub enum Error {
     #[error("invalid registry repository name")]
     Repository,
+    #[error("unknown registry repository")]
+    RepositoryUnknown,
+    #[error("repository access denied")]
+    Denied,
     #[error("invalid manifest tag")]
     Tag,
+    #[error("unknown registry manifest")]
+    ManifestUnknown,
     #[error("registry tag is already bound to a different manifest")]
     ImmutableTag,
+    #[error("the required registry holders are unavailable")]
+    Unavailable,
     #[error("expected a lowercase SHA-256 digest")]
     Digest,
     #[error("uploaded bytes do not match the expected digest")]

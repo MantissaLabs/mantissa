@@ -1,0 +1,596 @@
+use std::io;
+
+use axum::body::Body;
+use axum::extract::Request;
+use axum::response::Response;
+use futures::future::BoxFuture;
+use http::header::{CONTENT_LENGTH, CONTENT_TYPE, LOCATION};
+use http::{HeaderValue, Method, StatusCode};
+use mantissa_registry::{Digest, Error, ManifestReference, Operation, validate_repository};
+use tokio_util::io::ReaderStream;
+use uuid::Uuid;
+
+use super::transport::PeerOperation;
+use super::{RegistryCluster, catalog_error, request};
+use crate::cluster::ClusterViewId;
+use crate::store::replicated::registry_catalog::RepositoryPlacement;
+
+const UPLOAD_UUID: &str = "docker-upload-uuid";
+const CONTENT_DIGEST: &str = "docker-content-digest";
+const INVENTORY_PAGE: usize = 128;
+
+impl RegistryCluster {
+    /// Serializes writes at the recorded owner and waits for replica commits before returning 201.
+    pub(super) async fn coordinate(
+        &self,
+        view: ClusterViewId,
+        mut placement: RepositoryPlacement,
+        grant: Uuid,
+        request: Request,
+    ) -> mantissa_registry::Result<Response> {
+        let (repository, operation) = Operation::parse(&request)?;
+        self.verify_grant(view, &repository, &operation, request.method(), grant)?;
+        if placement.owner != self.0.node {
+            return Err(Error::Unavailable);
+        }
+
+        let method = request.method().clone();
+        match &operation {
+            Operation::Start { .. } | Operation::Upload { .. } => {}
+            Operation::Manifest(_) if method == Method::PUT => {}
+            _ => return Err(Error::Unavailable),
+        }
+
+        let _writer = self.writer(&repository).lock().await;
+        if let Some(current) = self.local_placement(view, &repository)? {
+            if current.owner != self.0.node {
+                return Err(Error::Unavailable);
+            }
+            if current.required_replicas != placement.required_replicas {
+                return Err(Error::Unavailable);
+            }
+            if !placement.holders.is_subset(&current.holders) {
+                return Err(Error::Unavailable);
+            }
+
+            placement = current;
+        } else {
+            self.0
+                .catalog
+                .install_placement(view, &repository, placement.clone())
+                .await
+                .map_err(catalog_error)?;
+        }
+
+        let finalizes = match &operation {
+            Operation::Manifest(_) | Operation::Start { .. } => true,
+            Operation::Upload { .. } => method == Method::PUT,
+            _ => false,
+        };
+        if finalizes {
+            placement = self.expand_placement(view, &repository, &placement).await?;
+            self.install_on_holders(view, &repository, &placement)
+                .await?;
+            self.enforce_full_on_holders(view, &placement).await?;
+        }
+
+        let response = self
+            .stage_request(view, &repository, &operation, grant, request)
+            .await?;
+        if response.status() == StatusCode::CREATED {
+            let digest = response
+                .headers()
+                .get(CONTENT_DIGEST)
+                .and_then(|header| header.to_str().ok())
+                .ok_or(Error::State("stored content has no digest"))?
+                .parse()?;
+            self.finish_replication(view, &repository, &operation, &placement, digest)
+                .await?;
+        }
+        self.require_view(view)?;
+
+        self.sign_location(view, &repository, response)
+    }
+
+    /// Restores a completed upload on retry or runs the checked OCI request against owner storage.
+    async fn stage_request(
+        &self,
+        view: ClusterViewId,
+        repository: &str,
+        operation: &Operation,
+        grant: Uuid,
+        request: Request,
+    ) -> mantissa_registry::Result<Response> {
+        match operation {
+            Operation::Upload {
+                id,
+                digest: Some(digest),
+            } => {
+                let id = id.parse().map_err(|_| Error::UploadUnknown)?;
+                if let Some(completed) = self.0.store.completed_upload(repository, id)? {
+                    if completed != *digest {
+                        return Err(Error::DigestMismatch);
+                    }
+                    return created_blob(repository, *digest);
+                }
+            }
+            Operation::Start {
+                mount: Some((source, digest)),
+                ..
+            } => {
+                if let Some(mounted) = self
+                    .mount_from_holder(view, source, repository, *digest, grant)
+                    .await?
+                {
+                    return Ok(mounted);
+                }
+            }
+            _ => {}
+        }
+
+        Ok(self.local(request).await)
+    }
+
+    /// Streams an authorized source blob when the owner cannot mount it locally.
+    async fn mount_from_holder(
+        &self,
+        view: ClusterViewId,
+        source: &str,
+        repository: &str,
+        digest: Digest,
+        grant: Uuid,
+    ) -> mantissa_registry::Result<Option<Response>> {
+        if self.0.store.blob_size(source, digest)?.is_some() {
+            return Ok(None);
+        }
+
+        let get = request(
+            Method::GET,
+            &format!("/v2/{source}/blobs/{digest}"),
+            Body::empty(),
+        )?;
+        let response = self.read(view, source, grant, get).await?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !response.status().is_success() {
+            return Err(Error::Unavailable);
+        }
+
+        let length = response.headers().get(CONTENT_LENGTH).cloned();
+        let mut put = request(
+            Method::POST,
+            &blob_destination(repository, digest),
+            response.into_body(),
+        )?;
+        if let Some(length) = length {
+            put.headers_mut().insert(CONTENT_LENGTH, length);
+        }
+        let response = self.local(put).await;
+        if response.status() != StatusCode::CREATED {
+            return Err(Error::Unavailable);
+        }
+
+        Ok(Some(response))
+    }
+
+    /// Replaces the local upload UUID with a signed continuation usable through any member.
+    fn sign_location(
+        &self,
+        view: ClusterViewId,
+        repository: &str,
+        mut response: Response,
+    ) -> mantissa_registry::Result<Response> {
+        let Some(session) = response.headers().get(UPLOAD_UUID) else {
+            return Ok(response);
+        };
+        let session = session
+            .to_str()
+            .map_err(io::Error::other)?
+            .parse()
+            .map_err(io::Error::other)?;
+        let ticket = self.sign_upload(view, repository, session)?;
+        let location = format!("/v2/{repository}/blobs/uploads/{ticket}");
+        response.headers_mut().insert(
+            LOCATION,
+            HeaderValue::from_str(&location).map_err(io::Error::other)?,
+        );
+        response.headers_mut().insert(
+            UPLOAD_UUID,
+            HeaderValue::from_str(&ticket).map_err(io::Error::other)?,
+        );
+
+        Ok(response)
+    }
+
+    /// Confirms bytes on every holder before recording a publication or acknowledging a blob.
+    async fn finish_replication(
+        &self,
+        view: ClusterViewId,
+        repository: &str,
+        operation: &Operation,
+        placement: &RepositoryPlacement,
+        digest: Digest,
+    ) -> mantissa_registry::Result<()> {
+        let Operation::Manifest(reference) = operation else {
+            for holder in self.other_holders(placement) {
+                self.copy_blob(view, repository, placement, holder, digest)
+                    .await?;
+            }
+            return Ok(());
+        };
+
+        for holder in self.other_holders(placement) {
+            self.copy_manifest_tree(view, repository, placement, holder, reference, digest)
+                .await?;
+        }
+        for holder in self.other_holders(placement) {
+            self.commit_on_holder(view, repository, placement, holder, reference, digest)
+                .await?;
+        }
+        self.commit_publication(view, repository, reference, digest)
+            .await?;
+        self.0.catalog.announce(view);
+
+        Ok(())
+    }
+
+    /// Verifies that a replica request came from this placement's owner in the current view.
+    pub(super) fn authorize_copy(
+        &self,
+        view: ClusterViewId,
+        source: Uuid,
+        repository: &str,
+        placement: &RepositoryPlacement,
+    ) -> mantissa_registry::Result<()> {
+        validate_repository(repository)?;
+        self.require_view(view)?;
+        self.0
+            .catalog
+            .check_placement(placement)
+            .map_err(catalog_error)?;
+        if source != placement.owner || !placement.holders.contains(&self.0.node) {
+            return Err(Error::Unavailable);
+        }
+        if let Some(previous) = self.local_placement(view, repository)? {
+            if previous.owner != placement.owner
+                || previous.required_replicas != placement.required_replicas
+            {
+                return Err(Error::Unavailable);
+            }
+            if !previous.holders.is_subset(&placement.holders) {
+                return Err(Error::Unavailable);
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Uses the local repository checks to verify and durably install a replica.
+    pub(super) async fn accept_replica(
+        &self,
+        view: ClusterViewId,
+        source: Uuid,
+        placement: RepositoryPlacement,
+        request: Request,
+    ) -> mantissa_registry::Result<Response> {
+        let (repository, operation) = Operation::parse(&request)?;
+        self.authorize_copy(view, source, &repository, &placement)?;
+        match operation {
+            Operation::Blob(_) if request.method() == Method::HEAD => {}
+            Operation::Manifest(_) if matches!(*request.method(), Method::PUT | Method::HEAD) => {}
+            Operation::Start {
+                digest: Some(_),
+                mount: None,
+            } => {}
+            _ => return Err(Error::Unavailable),
+        }
+
+        let response = self.local(request).await;
+        self.require_view(view)?;
+
+        Ok(response)
+    }
+
+    /// Skips replicas that already hold the blob and streams the rest from the verified file.
+    async fn copy_blob(
+        &self,
+        view: ClusterViewId,
+        repository: &str,
+        placement: &RepositoryPlacement,
+        holder: Uuid,
+        digest: Digest,
+    ) -> mantissa_registry::Result<()> {
+        let operation = PeerOperation::Replica {
+            placement: placement.clone(),
+        };
+        let head = request(
+            Method::HEAD,
+            &format!("/v2/{repository}/blobs/{digest}"),
+            Body::empty(),
+        )?;
+        let response = self.route(holder, view, operation, head).await?;
+        if response.status().is_success() {
+            return Ok(());
+        }
+        if response.status() != StatusCode::NOT_FOUND {
+            return Err(Error::Unavailable);
+        }
+
+        let blob = self
+            .0
+            .store
+            .open_blob(repository, digest)?
+            .ok_or(Error::Unavailable)?;
+        let size = blob.size;
+        let mut put = request(
+            Method::POST,
+            &blob_destination(repository, digest),
+            Body::from_stream(ReaderStream::new(blob)),
+        )?;
+        put.headers_mut().insert(CONTENT_LENGTH, header_size(size)?);
+        let operation = PeerOperation::Replica {
+            placement: placement.clone(),
+        };
+        let response = self.route(holder, view, operation, put).await?;
+        require_created(response)
+    }
+
+    /// Copies missing manifest children before sending their parent with its original bytes.
+    fn copy_manifest_tree<'a>(
+        &'a self,
+        view: ClusterViewId,
+        repository: &'a str,
+        placement: &'a RepositoryPlacement,
+        holder: Uuid,
+        reference: &'a str,
+        digest: Digest,
+    ) -> BoxFuture<'a, mantissa_registry::Result<()>> {
+        Box::pin(async move {
+            let path = format!("/v2/{repository}/manifests/{reference}");
+            let head = request(Method::HEAD, &path, Body::empty())?;
+            let operation = PeerOperation::Replica {
+                placement: placement.clone(),
+            };
+            let response = self.route(holder, view, operation, head).await?;
+            if response.status().is_success() {
+                let existing = response
+                    .headers()
+                    .get(CONTENT_DIGEST)
+                    .and_then(|header| header.to_str().ok())
+                    .and_then(|value| value.parse().ok());
+                if existing == Some(digest) {
+                    return Ok(());
+                }
+                return Err(Error::ImmutableTag);
+            }
+            if response.status() != StatusCode::NOT_FOUND {
+                return Err(Error::Unavailable);
+            }
+
+            let source = ManifestReference::Digest(digest);
+            let (_, metadata, _) = self
+                .0
+                .store
+                .manifest_info(repository, source)?
+                .ok_or(Error::ManifestBlobUnknown)?;
+            for descriptor in metadata.config.iter().chain(&metadata.layers) {
+                self.copy_blob(
+                    view,
+                    repository,
+                    placement,
+                    holder,
+                    descriptor.digest.parse()?,
+                )
+                .await?;
+            }
+            for child in &metadata.manifests {
+                self.copy_manifest_tree(
+                    view,
+                    repository,
+                    placement,
+                    holder,
+                    &child.digest,
+                    child.digest.parse()?,
+                )
+                .await?;
+            }
+
+            let manifest = self
+                .0
+                .store
+                .open_manifest(repository, source)?
+                .ok_or(Error::ManifestBlobUnknown)?;
+            let length = header_size(manifest.body.size)?;
+            let media_type =
+                HeaderValue::from_str(&manifest.metadata.media_type).map_err(io::Error::other)?;
+            let mut put = request(
+                Method::PUT,
+                &path,
+                Body::from_stream(ReaderStream::new(manifest.body)),
+            )?;
+            put.headers_mut().insert(CONTENT_LENGTH, length);
+            put.headers_mut().insert(CONTENT_TYPE, media_type);
+            let operation = PeerOperation::Replica {
+                placement: placement.clone(),
+            };
+            let response = self.route(holder, view, operation, put).await?;
+            require_created(response)
+        })
+    }
+
+    /// Persists a replica's publication record after the owner has confirmed its copies.
+    async fn commit_on_holder(
+        &self,
+        view: ClusterViewId,
+        repository: &str,
+        placement: &RepositoryPlacement,
+        holder: Uuid,
+        reference: &str,
+        digest: Digest,
+    ) -> mantissa_registry::Result<()> {
+        let commit = PeerOperation::Commit {
+            repository: repository.to_owned(),
+            placement: placement.clone(),
+            reference: reference.to_owned(),
+            digest,
+        };
+        let response = self
+            .route(
+                holder,
+                view,
+                commit,
+                request(Method::PUT, "/", Body::empty())?,
+            )
+            .await?;
+        if !response.status().is_success() {
+            return Err(Error::Unavailable);
+        }
+
+        Ok(())
+    }
+
+    /// Validates the exact durable local manifest before writing its catalog record.
+    pub(super) async fn commit_publication(
+        &self,
+        view: ClusterViewId,
+        repository: &str,
+        reference: &str,
+        digest: Digest,
+    ) -> mantissa_registry::Result<()> {
+        self.require_view(view)?;
+        let tag = match reference.parse::<Digest>() {
+            Ok(expected) if expected == digest => None,
+            Ok(_) => return Err(Error::DigestMismatch),
+            Err(_) => Some(reference),
+        };
+        let reference = tag.map_or(ManifestReference::Digest(digest), ManifestReference::Tag);
+        let (actual, _, _) = self
+            .0
+            .store
+            .manifest_info(repository, reference)?
+            .ok_or(Error::ManifestBlobUnknown)?;
+        if actual != digest {
+            return Err(Error::DigestMismatch);
+        }
+
+        self.0
+            .catalog
+            .stage_publication(view, repository, tag, digest)
+            .await
+            .map_err(catalog_error)?;
+
+        Ok(())
+    }
+
+    /// Backfills existing content and release records before a provisional placement grows.
+    pub(super) async fn copy_repository(
+        &self,
+        view: ClusterViewId,
+        repository: &str,
+        placement: &RepositoryPlacement,
+        holder: Uuid,
+    ) -> mantissa_registry::Result<()> {
+        let mut cursor = None;
+        loop {
+            let members = self
+                .0
+                .store
+                .repository_members(repository, cursor, INVENTORY_PAGE)?;
+            if members.is_empty() {
+                break;
+            }
+            cursor = members.last().copied();
+            for digest in members {
+                self.require_view(view)?;
+                let published = self
+                    .0
+                    .catalog
+                    .is_published(view, repository, digest)
+                    .map_err(catalog_error)?;
+                if published {
+                    let reference = digest.to_string();
+                    self.copy_manifest_tree(
+                        view, repository, placement, holder, &reference, digest,
+                    )
+                    .await?;
+                    self.commit_on_holder(view, repository, placement, holder, &reference, digest)
+                        .await?;
+                } else {
+                    self.copy_blob(view, repository, placement, holder, digest)
+                        .await?;
+                }
+            }
+        }
+
+        self.copy_tags(view, repository, placement, holder).await
+    }
+
+    /// Recreates each published version only when the copied digest has a durable catalog record.
+    async fn copy_tags(
+        &self,
+        view: ClusterViewId,
+        repository: &str,
+        placement: &RepositoryPlacement,
+        holder: Uuid,
+    ) -> mantissa_registry::Result<()> {
+        let mut cursor: Option<String> = None;
+        loop {
+            let Some(tags) = self
+                .0
+                .store
+                .tags(repository, cursor.as_deref(), INVENTORY_PAGE)?
+            else {
+                return Ok(());
+            };
+            if tags.is_empty() {
+                return Ok(());
+            }
+
+            cursor = tags.last().cloned();
+            for tag in tags {
+                let digest = self
+                    .0
+                    .catalog
+                    .resolve_tag(view, repository, &tag)
+                    .map_err(catalog_error)?;
+                if let Some(digest) = digest {
+                    self.copy_manifest_tree(view, repository, placement, holder, &tag, digest)
+                        .await?;
+                    self.commit_on_holder(view, repository, placement, holder, &tag, digest)
+                        .await?;
+                }
+            }
+        }
+    }
+}
+
+/// Encodes the local blob upload path used while copying content between members.
+fn blob_destination(repository: &str, digest: Digest) -> String {
+    format!("/v2/{repository}/blobs/uploads/?digest={digest}")
+}
+
+/// Provides the ordinary OCI success response for a resumed blob finalization.
+fn created_blob(repository: &str, digest: Digest) -> mantissa_registry::Result<Response> {
+    let location = format!("/v2/{repository}/blobs/{digest}");
+    Ok(Response::builder()
+        .status(StatusCode::CREATED)
+        .header(CONTENT_DIGEST, digest.to_string())
+        .header(LOCATION, location)
+        .body(Body::empty())
+        .map_err(io::Error::other)?)
+}
+
+/// Supplies the known verified length to the receiving holder's upload admission.
+fn header_size(size: u64) -> mantissa_registry::Result<HeaderValue> {
+    HeaderValue::from_str(&size.to_string()).map_err(|error| io::Error::other(error).into())
+}
+
+/// Requires an actual storage acknowledgement before the owner advances publication.
+fn require_created(response: Response) -> mantissa_registry::Result<()> {
+    match response.status() {
+        StatusCode::CREATED => Ok(()),
+        StatusCode::CONFLICT => Err(Error::ImmutableTag),
+        _ => Err(Error::Unavailable),
+    }
+}

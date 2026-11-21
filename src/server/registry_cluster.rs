@@ -1,0 +1,251 @@
+//! Routes OCI requests to the holders named in the active registry catalog.
+
+mod placement;
+mod publication;
+#[cfg(test)]
+mod tests;
+mod tickets;
+mod transport;
+
+use std::io;
+use std::sync::Arc;
+
+use axum::Router;
+use axum::body::Body;
+use axum::extract::Request;
+use axum::response::Response;
+use ed25519_dalek::SigningKey;
+use http::Method;
+use mantissa_net::noise::NoiseKeys;
+use mantissa_registry::{
+    ClusterHandler, ContentStore, Error, GrantReader, Operation, registry_error,
+};
+use mantissa_store::uuid_key::UuidKey;
+use tokio::sync::{Mutex, Semaphore};
+use tower::ServiceExt;
+use uuid::Uuid;
+
+use crate::cluster::{ClusterViewId, ClusterViewState};
+use crate::store::replicated::peers::PeersStore;
+use crate::store::replicated::registry_catalog::RegistryCatalog;
+use crate::topology::peers::PeerValue;
+
+use self::transport::PeerOperation;
+
+const REPOSITORY_LOCKS: usize = 64;
+
+#[derive(Clone)]
+pub(super) struct RegistryCluster(Arc<Cluster>);
+
+pub(super) struct RegistryClusterDependencies {
+    pub node: Uuid,
+    pub signing_key: SigningKey,
+    pub noise_keys: Arc<NoiseKeys>,
+    pub view: ClusterViewState,
+    pub catalog: RegistryCatalog,
+    pub peers: PeersStore,
+    pub health: Arc<mantissa_health::HealthMonitor>,
+}
+
+struct Cluster {
+    node: Uuid,
+    signing_key: SigningKey,
+    noise_keys: Arc<NoiseKeys>,
+    view: ClusterViewState,
+    catalog: RegistryCatalog,
+    peers: PeersStore,
+    health: Arc<mantissa_health::HealthMonitor>,
+    store: ContentStore,
+    local: Router,
+    inbound: Arc<Semaphore>,
+    outbound: Arc<Semaphore>,
+    writers: [Mutex<()>; REPOSITORY_LOCKS],
+}
+
+impl RegistryCluster {
+    /// Holds one content store and the membership state used by both OCI and peer transfers.
+    pub(super) fn new(store: ContentStore, deps: RegistryClusterDependencies) -> Self {
+        Self(Arc::new(Cluster {
+            node: deps.node,
+            signing_key: deps.signing_key,
+            noise_keys: deps.noise_keys,
+            view: deps.view,
+            catalog: deps.catalog,
+            peers: deps.peers,
+            health: deps.health,
+            local: mantissa_registry::local_router(store.clone()),
+            store,
+            inbound: Arc::new(Semaphore::new(64)),
+            outbound: Arc::new(Semaphore::new(64)),
+            writers: std::array::from_fn(|_| Mutex::new(())),
+        }))
+    }
+
+    /// Delegates validated OCI operations after the public listener has checked their grant.
+    pub(super) fn handler(&self) -> ClusterHandler {
+        let cluster = self.clone();
+        Arc::new(move |repository, operation, grant, request| {
+            let cluster = cluster.clone();
+            Box::pin(async move {
+                cluster
+                    .ingress(repository, operation, grant, request)
+                    .await
+                    .unwrap_or_else(registry_error)
+            })
+        })
+    }
+
+    /// Routes writes through the recorded owner and tries surviving holders for reads.
+    async fn ingress(
+        &self,
+        repository: String,
+        operation: Operation,
+        grant: Uuid,
+        mut request: Request,
+    ) -> mantissa_registry::Result<Response> {
+        let view = self.0.view.active_view();
+        let method = request.method().clone();
+        let is_write = match &operation {
+            Operation::Start { .. } | Operation::Upload { .. } => true,
+            Operation::Manifest(_) => method == Method::PUT,
+            _ => false,
+        };
+
+        if !is_write {
+            return self.read(view, &repository, grant, request).await;
+        }
+
+        let ticket = match &operation {
+            Operation::Upload { id, .. } => Some(self.open_upload_ticket(id, view, &repository)?),
+            _ => None,
+        };
+        let placement = match self.find_placement(view, &repository).await? {
+            placement::Lookup::Found(placement) => placement,
+            placement::Lookup::Absent if ticket.is_some() => return Err(Error::UploadUnknown),
+            placement::Lookup::Uncertain if ticket.is_some() => return Err(Error::Unavailable),
+            _ => self.allocate(view, &repository, request.headers()).await?,
+        };
+
+        if let Some(ticket) = ticket {
+            if ticket.owner != placement.owner {
+                return Err(Error::UploadUnknown);
+            }
+            let query = request
+                .uri()
+                .query()
+                .map(|query| format!("?{query}"))
+                .unwrap_or_default();
+            *request.uri_mut() =
+                format!("/v2/{repository}/blobs/uploads/{}{query}", ticket.session)
+                    .parse()
+                    .map_err(io::Error::other)?;
+        }
+
+        let owner = placement.owner;
+        let command = PeerOperation::Coordinate { placement, grant };
+        self.route(owner, view, command, request).await
+    }
+
+    /// Revalidates membership and identity when using a peer's advertised address or key.
+    fn member(&self, view: ClusterViewId, node: Uuid) -> mantissa_registry::Result<PeerValue> {
+        self.require_view(view)?;
+        if !self.0.view.includes_node(&node) {
+            return Err(Error::Unavailable);
+        }
+
+        let register = self
+            .0
+            .peers
+            .get_reg(&UuidKey::from(node))
+            .map_err(io::Error::other)?;
+        let peer = register
+            .as_ref()
+            .and_then(PeerValue::select_reg)
+            .ok_or(Error::Unavailable)?;
+        if !peer.is_active() {
+            return Err(Error::Unavailable);
+        }
+
+        let key =
+            ed25519_dalek::VerifyingKey::from_bytes(&peer.signing_pub).map_err(io::Error::other)?;
+        crate::node::identity::verify_peer_identity(
+            &key,
+            &node,
+            &peer.noise_static_pub,
+            &peer.identity_sig,
+        )
+        .map_err(io::Error::other)?;
+
+        Ok(peer)
+    }
+
+    /// Rejects a request that crossed a split or merge while a transfer was running.
+    fn require_view(&self, view: ClusterViewId) -> mantissa_registry::Result<()> {
+        if self.0.view.active_view() != view {
+            return Err(Error::Unavailable);
+        }
+
+        Ok(())
+    }
+
+    /// Checks the original grant on the holder, including source authorization for mounts.
+    fn verify_grant(
+        &self,
+        view: ClusterViewId,
+        repository: &str,
+        operation: &Operation,
+        method: &Method,
+        grant: Uuid,
+    ) -> mantissa_registry::Result<()> {
+        let record = self
+            .0
+            .catalog
+            .grant(&view.to_string(), grant)?
+            .ok_or(Error::Unavailable)?;
+        for (name, action) in operation.permissions(repository, method) {
+            if !record.authorizes(name, action) {
+                return Err(Error::Denied);
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Serves a scoped request against the local index with the standard OCI response rules.
+    async fn local(&self, mut request: Request) -> Response {
+        // Each router matches the local storage path independently of the public listener.
+        request.extensions_mut().clear();
+        match self.0.local.clone().oneshot(request).await {
+            Ok(response) => response,
+            Err(never) => match never {},
+        }
+    }
+
+    /// Serializes publication and holder expansion for the same repository.
+    fn writer(&self, repository: &str) -> &Mutex<()> {
+        let hash = blake3::hash(repository.as_bytes());
+        &self.0.writers[usize::from(hash.as_bytes()[0]) % REPOSITORY_LOCKS]
+    }
+}
+
+/// Builds an internal request that shares URI validation with the main OCI listener.
+fn request(method: Method, path: &str, body: Body) -> mantissa_registry::Result<Request> {
+    Ok(Request::builder()
+        .method(method)
+        .uri(path)
+        .body(body)
+        .map_err(io::Error::other)?)
+}
+
+/// Translates catalog conflicts or unavailable rows into retryable registry operations.
+fn catalog_error(error: crate::store::replicated::registry_catalog::CatalogError) -> Error {
+    use crate::store::replicated::registry_catalog::CatalogError;
+    match error {
+        CatalogError::ImmutableTag | CatalogError::TagConflict => Error::ImmutableTag,
+        CatalogError::Registry(error) => error,
+        error => {
+            tracing::debug!(%error, "registry catalog could not route request");
+            Error::Unavailable
+        }
+    }
+}

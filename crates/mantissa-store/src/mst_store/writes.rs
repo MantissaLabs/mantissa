@@ -38,48 +38,51 @@ where
     {
         let _write_guard = self.write_lock.lock().await;
         self.ensure_mst_matches_storage().await?;
-        let w = self.begin_write()?;
-        let kb = Self::encode_key(k);
         let new_reg = {
-            let mut values = w.open_table(T::values()).map_err(into_store_error)?;
-            let current = match values.get(kb.as_slice()).map_err(into_store_error)? {
-                Some(row) => Some(Self::decode_reg(row.value())?),
-                None => None,
+            let w = self.begin_write()?;
+            let kb = Self::encode_key(k);
+            let new_reg = {
+                let mut values = w.open_table(T::values()).map_err(into_store_error)?;
+                let current = match values.get(kb.as_slice()).map_err(into_store_error)? {
+                    Some(row) => Some(Self::decode_reg(row.value())?),
+                    None => None,
+                };
+                let snapshot = current.as_ref().map(C::snapshot_reg);
+                let Some(value) = update(snapshot.as_ref()) else {
+                    return Ok(false);
+                };
+                let new_reg = C::upsert_reg(current, &self.actor, value);
+                values
+                    .insert(kb.as_slice(), Self::encode_reg(&new_reg)?.as_slice())
+                    .map_err(into_store_error)?;
+                new_reg
             };
-            let snapshot = current.as_ref().map(C::snapshot_reg);
-            let Some(value) = update(snapshot.as_ref()) else {
-                return Ok(false);
-            };
-            let new_reg = C::upsert_reg(current, &self.actor, value);
-            values
-                .insert(kb.as_slice(), Self::encode_reg(&new_reg)?.as_slice())
-                .map_err(into_store_error)?;
+
+            {
+                // A value row makes any existing tombstone obsolete for this key. Clear both
+                // tombstone tables inside the same write transaction that observed the latest
+                // register so a stale read cannot overwrite a concurrent local update.
+                let mut tombs = w.open_table(T::tombs()).map_err(into_store_error)?;
+                let mut tombs_by_observed = w
+                    .open_table(T::tombs_by_observed())
+                    .map_err(into_store_error)?;
+                let existing = match tombs.get(kb.as_slice()).map_err(into_store_error)? {
+                    Some(row) => Some(Self::decode_tombstone(row.value())?),
+                    None => None,
+                };
+
+                if let Some(record) = existing {
+                    let index_key = tombstone_observed_index_key(kb.as_slice(), &record);
+                    let _ = tombs_by_observed
+                        .remove(index_key.as_slice())
+                        .map_err(into_store_error)?;
+                }
+
+                let _ = tombs.remove(kb.as_slice()).map_err(into_store_error)?;
+            }
+            self.commit_store_write(w, true)?;
             new_reg
         };
-
-        {
-            // A value row makes any existing tombstone obsolete for this key. Clear both
-            // tombstone tables inside the same write transaction that observed the latest
-            // register so a stale read cannot overwrite a concurrent local update.
-            let mut tombs = w.open_table(T::tombs()).map_err(into_store_error)?;
-            let mut tombs_by_observed = w
-                .open_table(T::tombs_by_observed())
-                .map_err(into_store_error)?;
-            let existing = match tombs.get(kb.as_slice()).map_err(into_store_error)? {
-                Some(row) => Some(Self::decode_tombstone(row.value())?),
-                None => None,
-            };
-
-            if let Some(record) = existing {
-                let index_key = tombstone_observed_index_key(kb.as_slice(), &record);
-                let _ = tombs_by_observed
-                    .remove(index_key.as_slice())
-                    .map_err(into_store_error)?;
-            }
-
-            let _ = tombs.remove(kb.as_slice()).map_err(into_store_error)?;
-        }
-        self.commit_store_write(w, true)?;
 
         // Publish the indexed generation only after applying the committed register.
         // If cancelled while waiting for this lock, readers rebuild the MST from disk.
@@ -122,48 +125,50 @@ where
         let _write_guard = self.write_lock.lock().await;
         self.ensure_mst_matches_storage().await?;
         let mut merged: Vec<(C::Key, C::Reg)> = Vec::with_capacity(requested.len());
-        let w = self.begin_write()?;
         {
-            let mut values = w.open_table(T::values()).map_err(into_store_error)?;
-            let mut tombs = w.open_table(T::tombs()).map_err(into_store_error)?;
-            let mut tombs_by_observed = w
-                .open_table(T::tombs_by_observed())
-                .map_err(into_store_error)?;
-            for (key, value) in requested {
-                let kb = Self::encode_key(&key);
-                let current = match values.get(kb.as_slice()).map_err(into_store_error)? {
-                    Some(row) => Some(Self::decode_reg(row.value())?),
-                    None => None,
-                };
-                let snapshot = current.as_ref().map(C::snapshot_reg);
-                if !should_write(&key, snapshot.as_ref(), &value) {
-                    return Ok(false);
-                }
-                let reg = C::upsert_reg(current, &self.actor, value);
-                values
-                    .insert(kb.as_slice(), Self::encode_reg(&reg)?.as_slice())
+            let w = self.begin_write()?;
+            {
+                let mut values = w.open_table(T::values()).map_err(into_store_error)?;
+                let mut tombs = w.open_table(T::tombs()).map_err(into_store_error)?;
+                let mut tombs_by_observed = w
+                    .open_table(T::tombs_by_observed())
                     .map_err(into_store_error)?;
-
-                // Batch upserts have the same tombstone-clearing semantics as a
-                // single upsert. The merge happens in this write transaction so
-                // each key observes the latest durable register before writing.
-                let existing = match tombs.get(kb.as_slice()).map_err(into_store_error)? {
-                    Some(row) => Some(Self::decode_tombstone(row.value())?),
-                    None => None,
-                };
-
-                if let Some(record) = existing {
-                    let index_key = tombstone_observed_index_key(kb.as_slice(), &record);
-                    let _ = tombs_by_observed
-                        .remove(index_key.as_slice())
+                for (key, value) in requested {
+                    let kb = Self::encode_key(&key);
+                    let current = match values.get(kb.as_slice()).map_err(into_store_error)? {
+                        Some(row) => Some(Self::decode_reg(row.value())?),
+                        None => None,
+                    };
+                    let snapshot = current.as_ref().map(C::snapshot_reg);
+                    if !should_write(&key, snapshot.as_ref(), &value) {
+                        return Ok(false);
+                    }
+                    let reg = C::upsert_reg(current, &self.actor, value);
+                    values
+                        .insert(kb.as_slice(), Self::encode_reg(&reg)?.as_slice())
                         .map_err(into_store_error)?;
-                }
 
-                let _ = tombs.remove(kb.as_slice()).map_err(into_store_error)?;
-                merged.push((key, reg));
+                    // Batch upserts have the same tombstone-clearing semantics as a
+                    // single upsert. The merge happens in this write transaction so
+                    // each key observes the latest durable register before writing.
+                    let existing = match tombs.get(kb.as_slice()).map_err(into_store_error)? {
+                        Some(row) => Some(Self::decode_tombstone(row.value())?),
+                        None => None,
+                    };
+
+                    if let Some(record) = existing {
+                        let index_key = tombstone_observed_index_key(kb.as_slice(), &record);
+                        let _ = tombs_by_observed
+                            .remove(index_key.as_slice())
+                            .map_err(into_store_error)?;
+                    }
+
+                    let _ = tombs.remove(kb.as_slice()).map_err(into_store_error)?;
+                    merged.push((key, reg));
+                }
             }
+            self.commit_store_write(w, true)?;
         }
-        self.commit_store_write(w, true)?;
 
         let mut tree = self.mst.write().await;
         for (key, reg) in &merged {

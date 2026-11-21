@@ -32,6 +32,7 @@ tokio-util = { version = "0.7", features = ["io"] }
 futures-util = "0.3"
 serde_urlencoded = "0.7"
 tracing = "0.1"
+tower = { version = "0.5", features = ["util"] }
 url = "2"
 uuid = { version = "1", features = ["serde", "v4"] }
 zeroize = "1"

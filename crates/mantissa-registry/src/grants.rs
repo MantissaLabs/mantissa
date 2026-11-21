@@ -70,6 +70,15 @@ pub trait GrantReader: Send + Sync {
 }
 
 impl GrantRecord {
+    /// Checks the grant again on a holder before accepting an ingress request.
+    pub fn authorizes(&self, repository: &str, action: Action) -> bool {
+        if self.revoked || self.spec.expires_at <= now() {
+            return false;
+        }
+
+        self.spec.allows(repository, action)
+    }
+
     /// Compares the immutable login policy and verifier when grant updates converge.
     pub fn same_login(&self, other: &Self) -> bool {
         self.spec == other.spec && self.verifier == other.verifier

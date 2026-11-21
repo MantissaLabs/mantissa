@@ -112,6 +112,9 @@ impl RateLimiter {
     }
 }
 
+/// Handles a dedicated registry stream after Noise has verified its peer static key.
+pub type RegistryStreamHandler = Arc<dyn Fn([u8; 32], crate::noise::NoiseStream) + Send + Sync>;
+
 /// Accept-loop used by both blocking and non-blocking variants.
 async fn accept_loop(
     listener: TcpListener,
@@ -119,6 +122,7 @@ async fn accept_loop(
     noise_keys: Arc<crate::noise::NoiseKeys>,
     psk_provider: Arc<dyn NoisePskProvider>,
     peer_verifier: Rc<dyn NoisePeerVerifier>,
+    registry: Option<RegistryStreamHandler>,
 ) {
     let handshake_limit = resolve_handshake_limit();
     let handshake_semaphore = Arc::new(Semaphore::new(handshake_limit));
@@ -173,6 +177,7 @@ async fn accept_loop(
         let peer_verifier = peer_verifier.clone();
         let rate_limiter = rate_limiter.clone();
         let invalid_token_limiter = invalid_token_limiter.clone();
+        let registry = registry.clone();
 
         tokio::task::spawn_local(async move {
             // Keep the handshake permit only for expensive handshake steps.
@@ -317,6 +322,13 @@ async fn accept_loop(
                 return;
             }
 
+            if let HandshakeKind::Registry(peer) = handshake.kind {
+                if let Some(registry) = registry {
+                    registry(peer, handshake.stream);
+                }
+                return;
+            }
+
             let (reader, writer) = handshake.stream.into_split();
 
             let network = twoparty::VatNetwork::new(
@@ -373,6 +385,7 @@ pub async fn start_tcp_secure_listener(
         noise_keys,
         psk_provider,
         peer_verifier,
+        None,
     )
     .await;
     Ok(())
@@ -388,6 +401,7 @@ pub async fn start_tcp_secure_listener_nonblocking_with_ready(
     noise_keys: Arc<crate::noise::NoiseKeys>,
     psk_provider: Arc<dyn NoisePskProvider>,
     peer_verifier: Rc<dyn NoisePeerVerifier>,
+    registry: Option<RegistryStreamHandler>,
 ) -> Result<
     (
         tokio::task::JoinHandle<()>,
@@ -412,6 +426,7 @@ pub async fn start_tcp_secure_listener_nonblocking_with_ready(
             noise_keys,
             psk_provider,
             peer_verifier,
+            registry,
         )
         .await;
     });

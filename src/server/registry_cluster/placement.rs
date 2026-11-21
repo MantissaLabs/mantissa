@@ -1,0 +1,545 @@
+use std::time::Duration;
+
+use axum::body::{Body, to_bytes};
+use axum::extract::Request;
+use axum::response::Response;
+use http::{HeaderMap, Method, StatusCode};
+use mantissa_health::Status as HealthStatus;
+use mantissa_registry::{Error, ManifestReference, Operation, registry_error};
+use uuid::Uuid;
+
+use super::transport::PeerOperation;
+use super::{RegistryCluster, catalog_error, request};
+use crate::cluster::ClusterViewId;
+use crate::store::replicated::registry_catalog::{RepositoryPlacement, StorageCandidate};
+use crate::topology::peers::PeerValue;
+
+const LOOKUP_PEERS: usize = 8;
+
+pub(super) enum Lookup {
+    Found(RepositoryPlacement),
+    Absent,
+    Uncertain,
+}
+
+impl RegistryCluster {
+    /// Reads an agreed placement or blocks routing until competing records are reconciled.
+    pub(super) fn local_placement(
+        &self,
+        view: ClusterViewId,
+        repository: &str,
+    ) -> mantissa_registry::Result<Option<RepositoryPlacement>> {
+        let placements = self
+            .0
+            .catalog
+            .placements(view, repository)
+            .map_err(catalog_error)?;
+        if placements.len() > 1 {
+            return Err(Error::Unavailable);
+        }
+
+        Ok(placements.into_iter().next())
+    }
+
+    /// Reads locally known metadata and asks peers only after a catalog miss.
+    pub(super) async fn find_placement(
+        &self,
+        view: ClusterViewId,
+        repository: &str,
+    ) -> mantissa_registry::Result<Lookup> {
+        if let Some(placement) = self.local_placement(view, repository)? {
+            return Ok(Lookup::Found(placement));
+        }
+
+        self.lookup_peers(view, repository).await
+    }
+
+    /// Probes a bounded set of peers for metadata while preserving uncertain misses.
+    async fn lookup_peers(
+        &self,
+        view: ClusterViewId,
+        repository: &str,
+    ) -> mantissa_registry::Result<Lookup> {
+        let mut peers = self.active_peers(view)?;
+        peers.retain(|(node, _)| *node != self.0.node);
+        let mut uncertain = peers.len() > LOOKUP_PEERS;
+        let mut selected: Option<RepositoryPlacement> = None;
+        for (node, _) in peers.into_iter().take(LOOKUP_PEERS) {
+            let operation = PeerOperation::Lookup {
+                repository: repository.to_owned(),
+            };
+            let message = request(Method::GET, "/", Body::empty())?;
+            let Ok(Ok(result)) = tokio::time::timeout(Duration::from_secs(2), async {
+                let response = self.route(node, view, operation, message).await?;
+                if !response.status().is_success() {
+                    return Err(Error::Unavailable);
+                }
+
+                let bytes = to_bytes(response.into_body(), 4096)
+                    .await
+                    .map_err(std::io::Error::other)?;
+                Ok::<Option<RepositoryPlacement>, Error>(serde_json::from_slice(&bytes)?)
+            })
+            .await
+            else {
+                uncertain = true;
+                continue;
+            };
+            let Some(placement) = result else {
+                continue;
+            };
+            self.0
+                .catalog
+                .check_placement(&placement)
+                .map_err(catalog_error)?;
+            if let Some(previous) = &selected {
+                if previous.required_replicas != placement.required_replicas
+                    || previous.owner != placement.owner
+                {
+                    return Err(Error::Unavailable);
+                }
+                if placement.holders.is_subset(&previous.holders) {
+                    continue;
+                }
+                if !previous.holders.is_subset(&placement.holders) {
+                    return Err(Error::Unavailable);
+                }
+            }
+
+            selected = Some(placement);
+        }
+
+        match selected {
+            Some(placement) => Ok(Lookup::Found(placement)),
+            None if uncertain => Ok(Lookup::Uncertain),
+            None => Ok(Lookup::Absent),
+        }
+    }
+
+    /// Combines registry capacity reports with active peers and failure domains.
+    fn candidates(&self, view: ClusterViewId) -> mantissa_registry::Result<Vec<StorageCandidate>> {
+        let capacity = self
+            .0
+            .catalog
+            .storage_capacity(view)
+            .map_err(catalog_error)?;
+        let health = self.0.health.snapshot();
+        let mut candidates = Vec::new();
+        for (node, peer) in self.active_peers(view)? {
+            let Some(available_bytes) = capacity.get(&node).copied() else {
+                continue;
+            };
+            if !peer.readiness.is_ready() || peer.scheduling.drain_requested {
+                continue;
+            }
+            if matches!(health.get(&node), Some(HealthStatus::Down)) || available_bytes == 0 {
+                continue;
+            }
+            let failure_domain = peer
+                .labels
+                .labels
+                .iter()
+                .find(|label| label.key == "registry.failure-domain")
+                .map(|label| label.value.clone());
+
+            candidates.push(StorageCandidate {
+                node,
+                available_bytes,
+                failure_domain,
+            });
+        }
+
+        Ok(candidates)
+    }
+
+    /// Reads current peer membership for a fresh placement or a catalog miss.
+    fn active_peers(
+        &self,
+        view: ClusterViewId,
+    ) -> mantissa_registry::Result<Vec<(Uuid, PeerValue)>> {
+        self.require_view(view)?;
+        let (rows, _) = self
+            .0
+            .peers
+            .load_all_regs()
+            .map_err(std::io::Error::other)?;
+        let mut peers = Vec::new();
+        for (key, register) in rows {
+            let node = key.to_uuid();
+            if !self.0.view.includes_node(&node) {
+                continue;
+            }
+            if let Some(peer) = PeerValue::select_reg(&register).filter(PeerValue::is_active) {
+                peers.push((node, peer));
+            }
+        }
+
+        Ok(peers)
+    }
+
+    /// Gives a new repository as many eligible holders as bootstrap currently allows.
+    pub(super) async fn allocate(
+        &self,
+        view: ClusterViewId,
+        repository: &str,
+        headers: &HeaderMap,
+    ) -> mantissa_registry::Result<RepositoryPlacement> {
+        let candidates = self.candidates(view)?;
+        let target = self.0.catalog.replica_target();
+        let required = self.write_count(view, target, candidates.len()).await?;
+        let needed_bytes = headers
+            .get(http::header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse().ok())
+            .unwrap_or_default();
+
+        let placement = self
+            .0
+            .catalog
+            .choose_holders(repository, target, required, needed_bytes, &candidates)
+            .map_err(catalog_error)?;
+        self.0
+            .catalog
+            .install_placement(view, repository, placement.clone())
+            .await
+            .map_err(catalog_error)?;
+
+        Ok(placement)
+    }
+
+    /// Permanently closes bootstrap for this target after enough storage members are ready.
+    async fn write_count(
+        &self,
+        view: ClusterViewId,
+        target: u16,
+        eligible: usize,
+    ) -> mantissa_registry::Result<u16> {
+        if eligible >= usize::from(target) {
+            self.0
+                .catalog
+                .require_full_replication(view, target)
+                .await
+                .map_err(catalog_error)?;
+            return Ok(target);
+        }
+        if self
+            .0
+            .catalog
+            .requires_full_replication(view, target)
+            .map_err(catalog_error)?
+        {
+            return Ok(target);
+        }
+
+        u16::try_from(eligible).map_err(|_| Error::Unavailable)
+    }
+
+    /// Extends the owner-held placement as nodes join while retaining all prior holders.
+    pub(super) async fn expand_placement(
+        &self,
+        view: ClusterViewId,
+        repository: &str,
+        placement: &RepositoryPlacement,
+    ) -> mantissa_registry::Result<RepositoryPlacement> {
+        if placement.owner != self.0.node {
+            return Err(Error::Unavailable);
+        }
+        if placement.holders.len() == usize::from(placement.required_replicas) {
+            return Ok(placement.clone());
+        }
+
+        let candidates = self.candidates(view)?;
+        let required = self
+            .write_count(view, placement.required_replicas, candidates.len())
+            .await?;
+        let extra = usize::from(required).saturating_sub(placement.holders.len());
+        if extra == 0 {
+            return Ok(placement.clone());
+        }
+
+        let existing = &placement.holders;
+        let spares: Vec<_> = candidates
+            .into_iter()
+            .filter(|entry| !existing.contains(&entry.node))
+            .collect();
+        let extra = u16::try_from(extra).map_err(|_| Error::Unavailable)?;
+        let added = self
+            .0
+            .catalog
+            .choose_holders(repository, extra, extra, 1, &spares)
+            .map_err(catalog_error)?;
+        let mut expanded = placement.clone();
+        expanded.holders.extend(&added.holders);
+        for holder in &added.holders {
+            self.copy_repository(view, repository, &expanded, *holder)
+                .await?;
+        }
+
+        self.install_on_holders(view, repository, &expanded).await?;
+        self.0
+            .catalog
+            .install_placement(view, repository, expanded.clone())
+            .await
+            .map_err(catalog_error)?;
+
+        Ok(expanded)
+    }
+
+    /// Records the planned holder set at replicas once their bootstrap content is complete.
+    pub(super) async fn install_on_holders(
+        &self,
+        view: ClusterViewId,
+        repository: &str,
+        placement: &RepositoryPlacement,
+    ) -> mantissa_registry::Result<()> {
+        for holder in self.other_holders(placement) {
+            let install = PeerOperation::Install {
+                repository: repository.to_owned(),
+                placement: placement.clone(),
+            };
+            let response = self
+                .route(
+                    holder,
+                    view,
+                    install,
+                    request(Method::PUT, "/", Body::empty())?,
+                )
+                .await?;
+            if !response.status().is_success() {
+                return Err(Error::Unavailable);
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Persists the bootstrap decision at the holders before their first full write.
+    pub(super) async fn enforce_full_on_holders(
+        &self,
+        view: ClusterViewId,
+        placement: &RepositoryPlacement,
+    ) -> mantissa_registry::Result<()> {
+        if placement.holders.len() < usize::from(placement.required_replicas) {
+            return Ok(());
+        }
+
+        self.0
+            .catalog
+            .require_full_replication(view, placement.required_replicas)
+            .await
+            .map_err(catalog_error)?;
+        for holder in self.other_holders(placement) {
+            let operation = PeerOperation::Durability {
+                replicas: placement.required_replicas,
+            };
+            let response = self
+                .route(
+                    holder,
+                    view,
+                    operation,
+                    request(Method::PUT, "/", Body::empty())?,
+                )
+                .await?;
+            if !response.status().is_success() {
+                return Err(Error::Unavailable);
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Catches up provisional repositories owned by this node as storage members arrive.
+    pub(in crate::server) async fn complete_bootstrap(&self) {
+        let mut interval = tokio::time::interval(Duration::from_secs(2));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            let view = self.0.view.active_view();
+            if let Err(error) = self.bootstrap_pass(view).await {
+                tracing::debug!(%error, "registry bootstrap will retry");
+            }
+        }
+    }
+
+    /// Walks the local holder index and skips repositories at their configured durability.
+    async fn bootstrap_pass(&self, view: ClusterViewId) -> mantissa_registry::Result<()> {
+        let target = self.0.catalog.replica_target();
+        if !self
+            .0
+            .catalog
+            .requires_full_replication(view, target)
+            .map_err(catalog_error)?
+        {
+            let available = self.candidates(view)?.len();
+            self.write_count(view, target, available).await?;
+        }
+
+        let repositories = self
+            .0
+            .catalog
+            .repositories_for_holder(view, self.0.node)
+            .map_err(catalog_error)?;
+        for repository in repositories {
+            let Some(placement) = self.local_placement(view, &repository)? else {
+                continue;
+            };
+            if placement.owner != self.0.node
+                || placement.holders.len() == usize::from(placement.required_replicas)
+            {
+                continue;
+            }
+            let Ok(_writer) = self.writer(&repository).try_lock() else {
+                continue;
+            };
+            if let Err(error) = self.expand_placement(view, &repository, &placement).await {
+                tracing::debug!(%error, %repository, "registry holders are still catching up");
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Tries another holder when a read's first route is unavailable.
+    pub(super) async fn read(
+        &self,
+        view: ClusterViewId,
+        repository: &str,
+        grant: Uuid,
+        request: Request,
+    ) -> mantissa_registry::Result<Response> {
+        let placement = match self.find_placement(view, repository).await? {
+            Lookup::Found(placement) => placement,
+            Lookup::Absent => return Ok(registry_error(Error::RepositoryUnknown)),
+            Lookup::Uncertain => return Err(Error::Unavailable),
+        };
+        let method = request.method().clone();
+        let path = request
+            .uri()
+            .path_and_query()
+            .map_or("/", |value| value.as_str())
+            .to_owned();
+        let headers = request.headers().clone();
+        let response = self
+            .fetch_from_holders(view, &placement, grant, &method, &path, &headers)
+            .await;
+        if !matches!(response, Err(Error::Unavailable)) {
+            return response;
+        }
+
+        let Lookup::Found(refreshed) = self.lookup_peers(view, repository).await? else {
+            return response;
+        };
+        if refreshed == placement {
+            return response;
+        }
+
+        self.fetch_from_holders(view, &refreshed, grant, &method, &path, &headers)
+            .await
+    }
+
+    /// Forwards only the read headers so retries never reuse a consumed HTTP body.
+    async fn fetch_from_holders(
+        &self,
+        view: ClusterViewId,
+        placement: &RepositoryPlacement,
+        grant: Uuid,
+        method: &Method,
+        path: &str,
+        headers: &HeaderMap,
+    ) -> mantissa_registry::Result<Response> {
+        let mut definitive = None;
+        let mut unavailable = false;
+        for node in &placement.holders {
+            let mut forwarded = super::request(method.clone(), path, Body::empty())?;
+            *forwarded.headers_mut() = headers.clone();
+            let operation = PeerOperation::Read {
+                placement: placement.clone(),
+                grant,
+            };
+            match self.route(*node, view, operation, forwarded).await {
+                Ok(response) if response.status().is_success() => return Ok(response),
+                Ok(response) if response.status() == StatusCode::NOT_FOUND => {
+                    definitive = Some(response)
+                }
+                Ok(response) if response.status().is_client_error() => return Ok(response),
+                Err(Error::Denied) => return Err(Error::Denied),
+                _ => unavailable = true,
+            }
+        }
+        if unavailable {
+            return Err(Error::Unavailable);
+        }
+
+        definitive.ok_or(Error::Unavailable)
+    }
+
+    /// Checks local ownership and publication before exposing manifest bytes to a reader.
+    pub(super) async fn serve_read(
+        &self,
+        view: ClusterViewId,
+        placement: RepositoryPlacement,
+        grant: Uuid,
+        request: Request,
+    ) -> mantissa_registry::Result<Response> {
+        let (repository, operation) = Operation::parse(&request)?;
+        self.verify_grant(view, &repository, &operation, request.method(), grant)?;
+        if !matches!(*request.method(), Method::GET | Method::HEAD) {
+            return Err(Error::Unavailable);
+        }
+        let Some(current) = self.local_placement(view, &repository)? else {
+            return Err(Error::Unavailable);
+        };
+        if !current.holders.contains(&self.0.node) {
+            return Err(Error::Unavailable);
+        }
+        if current.owner != placement.owner
+            || current.required_replicas != placement.required_replicas
+        {
+            return Err(Error::Unavailable);
+        }
+
+        if let Operation::Manifest(reference) = operation {
+            if let Ok(digest) = reference.parse() {
+                let published = self
+                    .0
+                    .catalog
+                    .is_published(view, &repository, digest)
+                    .map_err(catalog_error)?;
+                if !published {
+                    return Ok(registry_error(Error::ManifestUnknown));
+                }
+            } else {
+                let target = self
+                    .0
+                    .catalog
+                    .resolve_tag(view, &repository, &reference)
+                    .map_err(catalog_error)?;
+                let Some(expected) = target else {
+                    return Ok(registry_error(Error::ManifestUnknown));
+                };
+                let local = self
+                    .0
+                    .store
+                    .manifest_info(&repository, ManifestReference::Tag(&reference))?;
+                if local.map(|(digest, _, _)| digest) != Some(expected) {
+                    return Err(Error::Unavailable);
+                }
+            }
+        }
+
+        Ok(self.local(request).await)
+    }
+
+    /// Returns the remote holders when the owner is coordinating a replicated write.
+    pub(super) fn other_holders<'a>(
+        &self,
+        placement: &'a RepositoryPlacement,
+    ) -> impl Iterator<Item = Uuid> + 'a {
+        let local = self.0.node;
+        placement
+            .holders
+            .iter()
+            .copied()
+            .filter(move |node| *node != local)
+    }
+}

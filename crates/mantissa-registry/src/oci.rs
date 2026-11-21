@@ -14,6 +14,7 @@ use crate::ContentStore;
 use crate::manifest::validate_repository;
 
 pub(super) mod auth;
+pub(super) mod cluster;
 mod discovery;
 mod download;
 mod error;
@@ -54,6 +55,7 @@ type Authorizer = dyn Fn(&HeaderMap, Action, &str) -> bool + Send + Sync;
 struct Registry {
     store: ContentStore,
     access: Access,
+    cluster: Option<cluster::ClusterHandler>,
 }
 
 #[derive(Clone)]
@@ -89,6 +91,7 @@ pub async fn serve_loopback(
     let registry = Registry {
         store,
         access: Access::Loopback(Arc::new(authorize)),
+        cluster: None,
     };
 
     axum::serve(listener, router().with_state(registry))
@@ -97,12 +100,17 @@ pub async fn serve_loopback(
 }
 
 /// Enables the token exchange only on the TLS listener and uses its advertised origin.
-pub(super) fn authenticated_router(store: ContentStore, auth: RegistryAuth) -> Router {
+pub(super) fn authenticated_router(
+    store: ContentStore,
+    auth: RegistryAuth,
+    cluster: Option<cluster::ClusterHandler>,
+) -> Router {
     router()
         .route("/token", get(auth::token))
         .with_state(Registry {
             store,
             access: Access::Tls(auth),
+            cluster,
         })
 }
 
@@ -165,6 +173,19 @@ impl Registry {
         let (repository, route) = Route::parse(path)?;
         validate_repository(repository)?;
 
+        if let Some(handler) = &self.cluster {
+            let operation = cluster::Operation::from_route(route, &request)?;
+            let Access::Tls(auth) = &self.access else {
+                return Err(ApiError::denied());
+            };
+            let permissions = operation.permissions(repository, request.method());
+            let grant = auth.require(request.headers(), &permissions).await?;
+            let mut response = handler(repository.to_owned(), operation, grant, request).await;
+            self.set_location(&mut response)?;
+
+            return Ok(response);
+        }
+
         let mut response = match route {
             Route::Blob(digest) => self.blob(repository, digest, request).await,
             Route::Manifest(reference) => self.manifest(repository, reference, request).await,
@@ -173,22 +194,28 @@ impl Registry {
             Route::Tags => self.tags(repository, request).await,
             Route::Referrers(digest) => self.referrers(repository, digest, request).await,
         }?;
+        self.set_location(&mut response)?;
 
+        Ok(response)
+    }
+
+    /// Keeps continuation requests on the advertised registry origin.
+    fn set_location(&self, response: &mut Response) -> ApiResult<()> {
         if let Access::Tls(auth) = &self.access
             && let Some(location) = response.headers().get(header::LOCATION)
         {
             let location = location.to_str().map_err(ApiError::worker)?;
             let url = format!("{}{location}", auth.origin());
-            set_header(&mut response, header::LOCATION, &url)?;
+            set_header(response, header::LOCATION, &url)?;
         }
 
-        Ok(response)
+        Ok(())
     }
 
     /// Rejects a request before its repository metadata or content can be read or changed.
     async fn require(&self, headers: &HeaderMap, required: &[Permission<'_>]) -> ApiResult<()> {
         let authorize = match &self.access {
-            Access::Tls(auth) => return auth.require(headers, required).await,
+            Access::Tls(auth) => return auth.require(headers, required).await.map(|_| ()),
             Access::Loopback(authorize) => authorize,
         };
         for (repository, action) in required {

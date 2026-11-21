@@ -1,0 +1,261 @@
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::extract::Request;
+use axum::response::{IntoResponse, Response};
+use futures::StreamExt;
+use http::header::{AUTHORIZATION, CONNECTION, HOST};
+use http::{HeaderValue, StatusCode};
+use hyper::client::conn::http1;
+use hyper::service::service_fn;
+use hyper_util::rt::{TokioIo, TokioTimer};
+use mantissa_net::noise::{NoiseStream, client_handshake_registry};
+use mantissa_net::tcp_secure::RegistryStreamHandler;
+use mantissa_registry::{Digest, Error, registry_error, validate_repository};
+use serde::{Deserialize, Serialize};
+use tokio::net::TcpStream;
+use uuid::Uuid;
+
+use super::RegistryCluster;
+use crate::cluster::ClusterViewId;
+use crate::store::replicated::registry_catalog::RepositoryPlacement;
+
+const CONTEXT: &str = "mantissa-registry-context";
+const MAX_CONTEXT_BYTES: usize = 8192;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const TRANSFER_LIMIT: Duration = Duration::from_secs(3600);
+
+#[derive(Serialize, Deserialize)]
+struct Context {
+    source: Uuid,
+    view: ClusterViewId,
+    operation: PeerOperation,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) enum PeerOperation {
+    Lookup {
+        repository: String,
+    },
+    Coordinate {
+        placement: RepositoryPlacement,
+        grant: Uuid,
+    },
+    Read {
+        placement: RepositoryPlacement,
+        grant: Uuid,
+    },
+    Replica {
+        placement: RepositoryPlacement,
+    },
+    Commit {
+        placement: RepositoryPlacement,
+        repository: String,
+        reference: String,
+        digest: Digest,
+    },
+    Install {
+        placement: RepositoryPlacement,
+        repository: String,
+    },
+    Durability {
+        replicas: u16,
+    },
+}
+
+impl RegistryCluster {
+    /// Attaches the registry to the ordinary peer listener with its own transfer permits.
+    pub(in crate::server) fn peer_listener(&self) -> RegistryStreamHandler {
+        let cluster = self.clone();
+        std::sync::Arc::new(move |key, stream| {
+            let Ok(permit) = cluster.0.inbound.clone().try_acquire_owned() else {
+                return;
+            };
+            let cluster = cluster.clone();
+            tokio::spawn(async move {
+                let _permit = permit;
+                let _ = tokio::time::timeout(TRANSFER_LIMIT, cluster.serve_peer(key, stream)).await;
+            });
+        })
+    }
+
+    /// Reuses streaming HTTP framing inside Noise without exposing a second network listener.
+    async fn serve_peer(&self, key: [u8; 32], stream: NoiseStream) -> Result<(), hyper::Error> {
+        let cluster = self.clone();
+        let handler = service_fn(move |request: http::Request<hyper::body::Incoming>| {
+            let cluster = cluster.clone();
+            async move {
+                let answer = cluster
+                    .authenticated_peer(key, request.map(Body::new))
+                    .await;
+                Ok::<_, std::convert::Infallible>(answer.unwrap_or_else(registry_error))
+            }
+        });
+
+        hyper::server::conn::http1::Builder::new()
+            .keep_alive(false)
+            .timer(TokioTimer::new())
+            .header_read_timeout(CONNECT_TIMEOUT)
+            .serve_connection(TokioIo::new(stream), handler)
+            .await
+    }
+
+    /// Accepts only the node identity proven by Noise and its current view.
+    async fn authenticated_peer(
+        &self,
+        key: [u8; 32],
+        mut request: Request,
+    ) -> mantissa_registry::Result<Response> {
+        let context = request
+            .headers_mut()
+            .remove(CONTEXT)
+            .ok_or(Error::Unavailable)?;
+        if context.len() > MAX_CONTEXT_BYTES {
+            return Err(Error::Unavailable);
+        }
+
+        let context: Context = serde_json::from_slice(context.as_bytes())?;
+        let peer = self.member(context.view, context.source)?;
+        if peer.noise_static_pub != key {
+            return Err(Error::Unavailable);
+        }
+
+        let view = context.view;
+        let request = request.map(|body| self.fence_body(view, body));
+        let response = self
+            .peer_operation(view, context.source, context.operation, request)
+            .await?;
+
+        Ok(response.map(|body| self.fence_body(view, body)))
+    }
+
+    /// Stops a streaming request or response if its view changes before the next frame.
+    fn fence_body(&self, view: ClusterViewId, body: Body) -> Body {
+        let cluster = self.clone();
+        Body::from_stream(body.into_data_stream().map(move |frame| {
+            cluster.require_view(view).map_err(std::io::Error::other)?;
+            frame.map_err(std::io::Error::other)
+        }))
+    }
+
+    /// Runs a scoped request on a holder, using the same operations for local and remote holders.
+    pub(super) async fn route(
+        &self,
+        node: Uuid,
+        view: ClusterViewId,
+        operation: PeerOperation,
+        mut request: Request,
+    ) -> mantissa_registry::Result<Response> {
+        self.require_view(view)?;
+        if node == self.0.node {
+            return Box::pin(self.peer_operation(view, node, operation, request)).await;
+        }
+
+        let permit = self
+            .0
+            .outbound
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Error::Unavailable)?;
+        let peer = self.member(view, node)?;
+        let stream = tokio::time::timeout(CONNECT_TIMEOUT, async {
+            let tcp = TcpStream::connect(&peer.address).await?;
+            client_handshake_registry(tcp, &self.0.noise_keys, &peer.noise_static_pub).await
+        })
+        .await
+        .map_err(transfer_error)?
+        .map_err(transfer_error)?;
+        let (mut sender, connection) = http1::handshake(TokioIo::new(stream))
+            .await
+            .map_err(transfer_error)?;
+        tokio::spawn(async move {
+            let _permit = permit;
+            let _ = tokio::time::timeout(TRANSFER_LIMIT, connection).await;
+        });
+
+        let context = serde_json::to_vec(&Context {
+            source: self.0.node,
+            view,
+            operation,
+        })?;
+        let headers = request.headers_mut();
+        headers.remove(AUTHORIZATION);
+        headers.insert(HOST, HeaderValue::from_static("mantissa-registry"));
+        headers.insert(CONNECTION, HeaderValue::from_static("close"));
+        headers.insert(
+            CONTEXT,
+            HeaderValue::from_bytes(&context).map_err(transfer_error)?,
+        );
+
+        let response = sender.send_request(request).await.map_err(transfer_error)?;
+        Ok(response.map(Body::new))
+    }
+
+    /// Dispatches authenticated peer operations after checking their repository and placement.
+    async fn peer_operation(
+        &self,
+        view: ClusterViewId,
+        source: Uuid,
+        operation: PeerOperation,
+        request: Request,
+    ) -> mantissa_registry::Result<Response> {
+        self.require_view(view)?;
+        match operation {
+            PeerOperation::Lookup { repository } => {
+                validate_repository(&repository)?;
+                let placement = self.local_placement(view, &repository)?;
+                Ok(axum::Json(placement).into_response())
+            }
+            PeerOperation::Coordinate { placement, grant } => {
+                self.coordinate(view, placement, grant, request).await
+            }
+            PeerOperation::Read { placement, grant } => {
+                self.serve_read(view, placement, grant, request).await
+            }
+            PeerOperation::Replica { placement } => {
+                self.accept_replica(view, source, placement, request).await
+            }
+            PeerOperation::Commit {
+                placement,
+                repository,
+                reference,
+                digest,
+            } => {
+                self.authorize_copy(view, source, &repository, &placement)?;
+                self.commit_publication(view, &repository, &reference, digest)
+                    .await?;
+                Ok(StatusCode::NO_CONTENT.into_response())
+            }
+            PeerOperation::Install {
+                placement,
+                repository,
+            } => {
+                self.authorize_copy(view, source, &repository, &placement)?;
+                self.0
+                    .catalog
+                    .install_placement(view, &repository, placement)
+                    .await
+                    .map_err(super::catalog_error)?;
+                Ok(StatusCode::NO_CONTENT.into_response())
+            }
+            PeerOperation::Durability { replicas } => {
+                if !(1..=32).contains(&replicas) {
+                    return Err(Error::Unavailable);
+                }
+
+                self.0
+                    .catalog
+                    .require_full_replication(view, replicas)
+                    .await
+                    .map_err(super::catalog_error)?;
+                Ok(StatusCode::NO_CONTENT.into_response())
+            }
+        }
+    }
+}
+
+/// Leaves an interrupted peer operation retryable without exposing the network error in OCI.
+fn transfer_error(error: impl std::fmt::Display) -> Error {
+    tracing::debug!(%error, "registry peer transfer interrupted");
+    Error::Unavailable
+}

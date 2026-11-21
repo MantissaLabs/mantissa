@@ -25,6 +25,8 @@ pub enum HandshakeKind {
     Join,
     /// Handshake authenticated a known peer static key with the IK pattern.
     Peer,
+    /// Authenticated a peer opening a registry data stream.
+    Registry([u8; 32]),
 }
 
 /// Result of a server-side Noise handshake, including the authenticated kind.
@@ -270,6 +272,27 @@ pub async fn client_handshake_peer(
     keys: &NoiseKeys,
     responder_static: &[u8; 32],
 ) -> io::Result<NoiseStream> {
+    client_peer_handshake(tcp, keys, responder_static, &[]).await
+}
+
+const REGISTRY_HANDSHAKE: &[u8] = b"mantissa-registry";
+
+/// Selects the registry stream inside the authenticated peer handshake.
+pub async fn client_handshake_registry(
+    tcp: tokio::net::TcpStream,
+    keys: &NoiseKeys,
+    responder_static: &[u8; 32],
+) -> io::Result<NoiseStream> {
+    client_peer_handshake(tcp, keys, responder_static, REGISTRY_HANDSHAKE).await
+}
+
+/// Pins the receiving key while authenticating any requested peer stream kind.
+async fn client_peer_handshake(
+    tcp: tokio::net::TcpStream,
+    keys: &NoiseKeys,
+    responder_static: &[u8; 32],
+    payload: &[u8],
+) -> io::Result<NoiseStream> {
     let pk_bytes = keys.private.to_bytes();
 
     let builder = snow::Builder::new(parsed_noise_params(NOISE_PARAMS_PEER)?)
@@ -285,7 +308,7 @@ pub async fn client_handshake_peer(
 
     let mut out = vec![0u8; 65535];
     let n = hs
-        .write_message(&[], &mut out)
+        .write_message(payload, &mut out)
         .map_err(|e| io::Error::other(e.to_string()))?;
     write_framed(&mut wr, &out[..n]).await?;
 
@@ -510,7 +533,7 @@ pub async fn server_handshake_select(
 
     let mut out = vec![0u8; 65535];
     match hs.read_message(first_frame, &mut out) {
-        Ok(_) => {
+        Ok(payload_len) => {
             let remote = hs
                 .get_remote_static()
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing peer static"))?;
@@ -518,6 +541,25 @@ pub async fn server_handshake_select(
             if !verifier.is_allowed(remote).await? {
                 return Err(ServerHandshakeError::UnknownPeer);
             }
+            let kind = match &out[..payload_len] {
+                [] => HandshakeKind::Peer,
+                payload if payload == REGISTRY_HANDSHAKE => {
+                    let key = remote.try_into().map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "invalid registry peer static key",
+                        )
+                    })?;
+                    HandshakeKind::Registry(key)
+                }
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "unknown Noise peer stream",
+                    )
+                    .into());
+                }
+            };
 
             let mut wr = wr;
             let n = hs
@@ -531,7 +573,7 @@ pub async fn server_handshake_select(
 
             Ok(ServerHandshake {
                 stream: NoiseStream::new(rd, wr, transport),
-                kind: HandshakeKind::Peer,
+                kind,
                 join_probe: false,
             })
         }

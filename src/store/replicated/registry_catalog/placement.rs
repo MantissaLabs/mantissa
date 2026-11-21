@@ -48,6 +48,7 @@ pub struct StorageCandidate {
 pub struct RepositoryPlacement {
     pub required_replicas: u16,
     pub holders: BTreeSet<Uuid>,
+    pub owner: Uuid,
 }
 
 impl RepositoryPlacement {
@@ -56,8 +57,11 @@ impl RepositoryPlacement {
         if !(1..=MAX_REPLICAS).contains(&self.required_replicas) {
             return Err(CatalogError::ReplicaCount);
         }
-        if self.holders.len() != usize::from(self.required_replicas) {
+        if self.holders.is_empty() || self.holders.len() > usize::from(self.required_replicas) {
             return Err(CatalogError::InsufficientHolders);
+        }
+        if !self.holders.contains(&self.owner) {
+            return Err(CatalogError::PlacementConflict);
         }
 
         Ok(())
@@ -100,9 +104,17 @@ impl RepositoryPlacement {
             holders.extend(highest(eligible, remaining));
         }
 
+        // Rank the selected holders so repository owners are spread across nodes as well.
+        let owner = holders
+            .iter()
+            .map(|node| Rank::new(repository, *node))
+            .max()
+            .map(|rank| rank.node)
+            .ok_or(CatalogError::InsufficientHolders)?;
         let placement = Self {
             required_replicas,
             holders,
+            owner,
         };
         placement.validate()?;
 

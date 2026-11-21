@@ -153,6 +153,26 @@ impl BoundRegistry {
 
     /// Serves only TLS requests while the daemon owns the listener task.
     pub async fn serve(self, store: ContentStore, auth: RegistryAuth) -> io::Result<()> {
+        self.serve_with_handler(store, auth, None).await
+    }
+
+    /// Serves the OCI listener with repository requests delegated to the cluster.
+    pub async fn serve_cluster(
+        self,
+        store: ContentStore,
+        auth: RegistryAuth,
+        handler: crate::ClusterHandler,
+    ) -> io::Result<()> {
+        self.serve_with_handler(store, auth, Some(handler)).await
+    }
+
+    /// Keeps listener ownership and TLS validation common to both request backends.
+    async fn serve_with_handler(
+        self,
+        store: ContentStore,
+        auth: RegistryAuth,
+        handler: Option<crate::ClusterHandler>,
+    ) -> io::Result<()> {
         if auth.origin() != self.origin {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -160,7 +180,7 @@ impl BoundRegistry {
             ));
         }
 
-        let router = oci::authenticated_router(store, auth);
+        let router = oci::authenticated_router(store, auth, handler);
         let connections = CloseConnections(axum_server::Handle::new());
         axum_server::from_tcp_rustls(self.listener, self.tls)?
             .handle(connections.0.clone())

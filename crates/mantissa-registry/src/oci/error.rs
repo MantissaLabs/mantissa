@@ -150,6 +150,9 @@ impl From<Error> for ApiError {
     fn from(error: Error) -> Self {
         match error {
             Error::Repository => Self::invalid_name(),
+            Error::RepositoryUnknown => Self::missing("NAME_UNKNOWN", "unknown repository"),
+            Error::Denied => Self::denied(),
+            Error::ManifestUnknown => Self::missing("MANIFEST_UNKNOWN", "unknown manifest"),
             Error::Tag | Error::Manifest(_) => Self::new(
                 StatusCode::BAD_REQUEST,
                 "MANIFEST_INVALID",
@@ -159,6 +162,11 @@ impl From<Error> for ApiError {
                 StatusCode::CONFLICT,
                 "DENIED",
                 "registry tag is already bound to a different manifest",
+            ),
+            Error::Unavailable => Self::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "UNAVAILABLE",
+                "registry holders are unavailable, retry the request",
             ),
             Error::ManifestBlobUnknown => Self::new(
                 StatusCode::BAD_REQUEST,

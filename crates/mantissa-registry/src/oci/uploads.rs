@@ -16,15 +16,15 @@ use crate::{Digest, Error, UploadId};
 const UPLOAD_UUID: &str = "docker-upload-uuid";
 
 #[derive(Deserialize)]
-struct StartQuery {
-    digest: Option<String>,
-    mount: Option<String>,
-    from: Option<String>,
+pub(super) struct StartQuery {
+    pub digest: Option<String>,
+    pub mount: Option<String>,
+    pub from: Option<String>,
 }
 
 #[derive(Deserialize)]
-struct FinishQuery {
-    digest: String,
+pub(super) struct FinishQuery {
+    pub digest: String,
 }
 
 impl Registry {

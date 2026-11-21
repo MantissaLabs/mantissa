@@ -31,6 +31,10 @@ pub(super) const TAG_ORDER: TableDefinition<(&str, &str, &str), ()> =
 pub(super) const REFERRERS: TableDefinition<(&str, DigestKey, DigestKey), ()> =
     TableDefinition::new("referrers");
 pub(super) const UPLOADS: TableDefinition<&[u8; 16], &[u8]> = TableDefinition::new("uploads");
+pub(super) const COMPLETED_UPLOADS: TableDefinition<&[u8; 16], (&str, DigestKey, u64)> =
+    TableDefinition::new("completed_uploads");
+pub(super) const COMPLETIONS_BY_EXPIRY: TableDefinition<(u64, &[u8; 16]), ()> =
+    TableDefinition::new("completed_upload_expiry");
 pub(super) const REPOSITORY_BYTES: TableDefinition<&str, u64> =
     TableDefinition::new("repository_bytes");
 
@@ -149,6 +153,8 @@ impl ContentStore {
         repository::open_tag_index(&write)?;
         write.open_table(REFERRERS)?;
         write.open_table(UPLOADS)?;
+        write.open_table(COMPLETED_UPLOADS)?;
+        write.open_table(COMPLETIONS_BY_EXPIRY)?;
         write.open_table(REPOSITORY_BYTES)?;
         write.open_table(crate::grants::GRANTS)?;
         write.commit()?;
@@ -185,6 +191,31 @@ impl ContentStore {
             .map(|value| value.value()))
     }
 
+    /// Lists a bounded page of repository members for bootstrap replication.
+    pub fn repository_members(
+        &self,
+        repository: &str,
+        after: Option<Digest>,
+        limit: usize,
+    ) -> Result<Vec<Digest>> {
+        validate_repository(repository)?;
+        let read = self.0.database.begin_read()?;
+        let members = read.open_table(MEMBERS)?;
+        let start = after.map_or(Included((repository, [0; 32])), |digest| {
+            Excluded((repository, digest.0))
+        });
+        let end = Included((repository, [u8::MAX; 32]));
+
+        members
+            .range((start, end))?
+            .take(limit)
+            .map(|entry| {
+                let (key, _) = entry?;
+                Ok(Digest(key.value().1))
+            })
+            .collect()
+    }
+
     /// Opens a present blob only if the named repository owns its digest.
     pub fn open_blob(&self, repository: &str, digest: Digest) -> Result<Option<Blob>> {
         self.blob_size(repository, digest)?
@@ -210,7 +241,7 @@ impl ContentStore {
     }
 
     /// Gives manifest HEAD the same identity as GET without taking a body transfer slot.
-    pub(crate) fn manifest_info(
+    pub fn manifest_info(
         &self,
         repository: &str,
         reference: ManifestReference<'_>,

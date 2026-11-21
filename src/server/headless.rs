@@ -259,7 +259,7 @@ impl HeadlessNode {
         keys: HeadlessKeys,
         cfg: HeadlessConfig,
     ) -> LocalBoxFuture<'static, Result<Box<Self>, Box<dyn std::error::Error>>> {
-        Self::new_with_optional_replicated_volume_listener(db, self_id, keys, cfg, None)
+        Self::start_with_stores(db, self_id, keys, cfg, None, None)
     }
 
     /// Builds a real node while preserving a test-reserved storage socket.
@@ -270,16 +270,17 @@ impl HeadlessNode {
         cfg: HeadlessConfig,
         listener: TcpListener,
     ) -> LocalBoxFuture<'static, Result<Box<Self>, Box<dyn std::error::Error>>> {
-        Self::new_with_optional_replicated_volume_listener(db, self_id, keys, cfg, Some(listener))
+        Self::start_with_stores(db, self_id, keys, cfg, Some(listener), None)
     }
 
     /// Keeps large bootstrap state and its result out of every constructor caller's stack.
-    fn new_with_optional_replicated_volume_listener(
+    fn start_with_stores(
         db: Arc<mantissa_store::database::Database>,
         self_id: Uuid,
         keys: HeadlessKeys,
         cfg: HeadlessConfig,
         replicated_volume_listener: Option<TcpListener>,
+        registry_store: Option<mantissa_registry::ContentStore>,
     ) -> LocalBoxFuture<'static, Result<Box<Self>, Box<dyn std::error::Error>>> {
         Box::pin(async move {
             let HeadlessKeys { noise, signing } = keys;
@@ -296,7 +297,7 @@ impl HeadlessNode {
             let node_client = capnp_rpc::new_client(node_obj.clone());
 
             // Use the daemon's bootstrap so tests exercise the real stores and controllers.
-            let ctx = BootstrapContext::from_parts(
+            let mut ctx = BootstrapContext::from_parts(
                 listen_addr,
                 self_id,
                 noise.clone(),
@@ -305,6 +306,7 @@ impl HeadlessNode {
                 node_obj,
                 node_client,
             );
+            ctx.registry_store = registry_store;
 
             let BootedRuntime {
                 stores,
@@ -348,6 +350,43 @@ impl HeadlessNode {
         let resp = req.send().promise.await?;
         let token = resp.get()?.get_token()?.to_string()?;
         Ok(token)
+    }
+
+    /// Gives registry tests independent durable stores and authenticated TCP peers.
+    #[cfg(test)]
+    pub(super) async fn registry_fixture(
+        seed: u8,
+    ) -> Result<(Box<Self>, super::registry_cluster::RegistryCluster), Box<dyn std::error::Error>>
+    {
+        let state = create_headless_state()?;
+        let content = mantissa_registry::ContentStore::open(
+            state.temporary_directory.join("registry"),
+            mantissa_registry::Limits::default(),
+        )?;
+        let keys = HeadlessKeys::new(
+            Arc::new(NoiseKeys::from_private_bytes([seed; 32])),
+            ed25519_dalek::SigningKey::from_bytes(&[seed; 32]),
+        );
+        let cfg = HeadlessConfig {
+            transport: HeadlessTransport::Tcp {
+                addr: "127.0.0.1:0".into(),
+            },
+            sync_tick: Some(Duration::from_millis(50)),
+            gossip_tick: Some(Duration::from_secs(60)),
+            ..HeadlessConfig::default()
+        };
+        let mut node =
+            Self::start_with_stores(state.database, state.id, keys, cfg, None, Some(content))
+                .await?;
+        node.resources.temporary_directory = Some(state.temporary_directory);
+        let registry = node
+            .lifecycle
+            .server
+            .registry_cluster
+            .clone()
+            .ok_or_else(|| io::Error::other("registry fixture did not start storage"))?;
+
+        Ok((node, registry))
     }
 
     /// From-parts wrapper for **in-process** transport.

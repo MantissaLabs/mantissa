@@ -118,6 +118,9 @@ enum Row {
         node: Uuid,
         available_bytes: Option<u64>,
     },
+    Durability {
+        replicas: u16,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -127,9 +130,124 @@ enum RowType {
     Publication = 3,
     Grant = 4,
     Storage = 5,
+    Durability = 6,
 }
 
 impl RegistryCatalog {
+    /// Returns the configured target used for new repository placements.
+    pub(crate) fn replica_target(&self) -> u16 {
+        self.0.policy.replicas
+    }
+
+    /// Returns whether writes have crossed the one-way transition to the target replica count.
+    pub(crate) fn requires_full_replication(
+        &self,
+        view: ClusterViewId,
+        replicas: u16,
+    ) -> Result<bool> {
+        let key = RowType::Durability.key(&[&replicas.to_be_bytes()]);
+        self.partition(view)?
+            .has_value(&key, &Row::Durability { replicas })
+    }
+
+    /// Stores the one-way transition so future node loss cannot reopen registry bootstrap.
+    pub(crate) async fn require_full_replication(
+        &self,
+        view: ClusterViewId,
+        replicas: u16,
+    ) -> Result<()> {
+        let partition = self.partition(view)?;
+        let row = Row::Durability { replicas };
+        let changed = partition
+            .store
+            .update_value(&row.key(), |current| current.is_none().then_some(row))
+            .await?;
+        if changed {
+            self.announce(view);
+        }
+
+        Ok(())
+    }
+
+    /// Writes the first placement or extends a provisional holder set after copying its content.
+    pub(crate) async fn install_placement(
+        &self,
+        view: ClusterViewId,
+        repository: &str,
+        placement: RepositoryPlacement,
+    ) -> Result<()> {
+        mantissa_registry::validate_repository(repository)?;
+        placement.validate()?;
+        let partition = self.partition(view)?;
+        let row = Row::Placement {
+            repository: repository.to_owned(),
+            placement: placement.clone(),
+        };
+        let changed = partition
+            .store
+            .update_value(&row.key(), |current| {
+                let Some(current) = current else {
+                    return Some(row);
+                };
+                if current.as_slice().len() != 1 {
+                    return None;
+                }
+                let Row::Placement {
+                    repository: current_repository,
+                    placement: previous,
+                } = &current.as_slice()[0]
+                else {
+                    return None;
+                };
+                if current_repository != repository
+                    || previous.required_replicas != placement.required_replicas
+                {
+                    return None;
+                }
+                if previous.owner != placement.owner {
+                    return None;
+                }
+                if previous.holders == placement.holders
+                    || !previous.holders.is_subset(&placement.holders)
+                {
+                    return None;
+                }
+
+                Some(row)
+            })
+            .await?;
+        let persisted = single_placement(partition.placements(repository)?)?;
+        if persisted != placement {
+            return Err(CatalogError::PlacementConflict);
+        }
+        if changed {
+            self.announce(view);
+        }
+
+        Ok(())
+    }
+
+    /// Chooses a holder set while preserving the configured target through bootstrap.
+    pub(crate) fn choose_holders(
+        &self,
+        repository: &str,
+        replicas: u16,
+        available: u16,
+        needed_bytes: u64,
+        candidates: &[StorageCandidate],
+    ) -> Result<RepositoryPlacement> {
+        let mut placement =
+            RepositoryPlacement::select(repository, available, needed_bytes, candidates)?;
+        placement.required_replicas = replicas;
+
+        Ok(placement)
+    }
+
+    /// Checks a peer's placement before accepting data transfers or recording publication.
+    pub(crate) fn check_placement(&self, placement: &RepositoryPlacement) -> Result<()> {
+        placement.validate()
+    }
+
     /// Opens the catalog alongside node state and binds its operations to the active view.
     pub(crate) fn new(
         database: &Database,
@@ -204,7 +322,7 @@ impl RegistryCatalog {
     }
 
     /// Wakes the gossip task after a change in the active catalog.
-    fn announce(&self, view: ClusterViewId) {
+    pub(crate) fn announce(&self, view: ClusterViewId) {
         if self.0.view.active_view() == view {
             self.0.changed.notify_one();
         }
@@ -458,6 +576,24 @@ impl RegistryCatalog {
         tag: Option<&str>,
         digest: Digest,
     ) -> Result<()> {
+        if self
+            .stage_publication(view, repository, tag, digest)
+            .await?
+        {
+            self.announce(view);
+        }
+
+        Ok(())
+    }
+
+    /// Persists a holder's publication record while the owner waits for the other holders.
+    pub(crate) async fn stage_publication(
+        &self,
+        view: ClusterViewId,
+        repository: &str,
+        tag: Option<&str>,
+        digest: Digest,
+    ) -> Result<bool> {
         mantissa_registry::validate_repository(repository)?;
         let partition = self.partition(view)?;
         let publication = Row::Publication {
@@ -484,7 +620,7 @@ impl RegistryCatalog {
             }
         }
         if already_recorded {
-            return Ok(());
+            return Ok(false);
         }
         let mut error = None;
         let changed = partition
@@ -505,11 +641,7 @@ impl RegistryCatalog {
         if let Some(error) = error {
             return Err(error);
         }
-        if changed {
-            self.announce(view);
-        }
-
-        Ok(())
+        Ok(changed)
     }
 
     /// Returns every digest bound to a version so a conflict never silently picks a winner.
@@ -714,6 +846,7 @@ impl Row {
             } => RowType::Publication.key(&[repository.as_bytes(), digest.to_string().as_bytes()]),
             Self::Grant { id, .. } => RowType::Grant.key(&[id.as_bytes()]),
             Self::Storage { node, .. } => RowType::Storage.key(&[node.as_bytes()]),
+            Self::Durability { replicas } => RowType::Durability.key(&[&replicas.to_be_bytes()]),
         }
     }
 
@@ -738,6 +871,11 @@ impl Row {
             }
             Self::Grant { record, .. } => record.spec.validate_scope()?,
             Self::Storage { .. } => {}
+            Self::Durability { replicas } => {
+                if !(1..=placement::MAX_REPLICAS).contains(replicas) {
+                    return Err(CatalogError::ReplicaCount);
+                }
+            }
         }
 
         Ok(())
