@@ -573,15 +573,26 @@ impl HeadlessNode {
         grant: Uuid,
         path: &str,
     ) -> io::Result<axum::response::Response> {
+        let request = axum::extract::Request::get(path)
+            .body(axum::body::Body::empty())
+            .map_err(io::Error::other)?;
+
+        self.registry_request_for_test(grant, request).await
+    }
+
+    /// Exercises cluster registry routing with the grant checked at the receiving image holder.
+    #[cfg(feature = "testkit")]
+    pub async fn registry_request_for_test(
+        &self,
+        grant: Uuid,
+        request: axum::extract::Request,
+    ) -> io::Result<axum::response::Response> {
         let cluster = self
             .lifecycle
             .server
             .registry_cluster
             .as_ref()
             .ok_or_else(|| io::Error::other("test registry is unavailable"))?;
-        let request = axum::extract::Request::get(path)
-            .body(axum::body::Body::empty())
-            .map_err(io::Error::other)?;
         let (repository, operation) =
             mantissa_registry::Operation::parse(&request).map_err(io::Error::other)?;
 

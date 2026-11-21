@@ -1,9 +1,11 @@
 use std::fs;
 use std::io::SeekFrom;
 use std::os::unix::fs::PermissionsExt;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
-use mantissa_registry::{ContentStore, Digest, Error, Limits, ManifestReference};
+use mantissa_registry::{
+    ContentStore, Digest, Error, Limits, ManifestReference, UPLOAD_LIFETIME_SECS,
+};
 use serde_json::json;
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, duplex};
@@ -106,6 +108,77 @@ async fn registry_upload_resumes_and_rejects_wrong_digests() -> TestResult {
 
     assert_eq!(blob.size, 12);
     assert_eq!(bytes, b"guest");
+
+    Ok(())
+}
+
+/// Frees abandoned upload space after restart while an active continuation keeps its claim.
+#[tokio::test]
+async fn registry_expires_abandoned_uploads_after_restart() -> TestResult {
+    const BYTES: &[u8] = b"layer";
+    let limits = Limits {
+        repository_bytes: BYTES.len() as u64,
+        ..Limits::default()
+    };
+    let (directory, store) = fixture(limits);
+    let abandoned = staged(&store, REPOSITORY, BYTES).await;
+    let active = store.begin_upload(OTHER_REPOSITORY)?;
+    drop(store);
+
+    let root = directory.path().join("registry");
+    let store = ContentStore::open(&root, limits)?;
+    let (mut writer, reader) = duplex(1);
+    let worker = store.clone();
+    let ongoing = tokio::spawn(async move {
+        worker
+            .append_upload(OTHER_REPOSITORY, active, 0, 4, reader)
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), writer.write_all(b"ab")).await??;
+    let before_expiry = SystemTime::now();
+    let after_expiry = before_expiry + Duration::from_secs(UPLOAD_LIFETIME_SECS + 1);
+
+    assert_eq!(
+        store.expire_uploads(before_expiry, 8)?,
+        0,
+        "recent uploads stay available"
+    );
+    assert_eq!(
+        store.expire_uploads(after_expiry, 8)?,
+        1,
+        "only the abandoned session can be claimed for expiry"
+    );
+    assert!(matches!(
+        store.upload_offset(REPOSITORY, abandoned),
+        Err(Error::UploadUnknown)
+    ));
+    assert_eq!(
+        store.repository_bytes(REPOSITORY)?,
+        0,
+        "expiry releases the staging quota"
+    );
+
+    writer.write_all(b"cd").await?;
+    writer.shutdown().await?;
+    assert_eq!(
+        ongoing.await??,
+        4,
+        "the in-progress request still advances its offset"
+    );
+    let digest = Digest::of(b"abcd");
+    store.finish_upload(OTHER_REPOSITORY, active, 4, digest)?;
+
+    assert_eq!(
+        store.expire_uploads(after_expiry, 8)?,
+        0,
+        "finalized uploads leave the expiry index"
+    );
+    assert!(store.verify_blob(OTHER_REPOSITORY, digest)?);
+    assert_eq!(
+        fs::read_dir(root.join("staging"))?.count(),
+        0,
+        "expiry and finalization release both staging files"
+    );
 
     Ok(())
 }

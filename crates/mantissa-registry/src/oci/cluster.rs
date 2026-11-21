@@ -21,6 +21,7 @@ pub type ClusterHandler =
 pub enum Operation {
     Blob(Digest),
     Manifest(String),
+    DeleteTag(String),
     Start {
         digest: Option<Digest>,
         mount: Option<(String, Digest)>,
@@ -55,6 +56,13 @@ impl Operation {
         let operation = match route {
             Route::Blob(digest) if matches!(*request.method(), Method::GET | Method::HEAD) => {
                 Self::Blob(digest.parse()?)
+            }
+            Route::Manifest(reference) if request.method() == Method::DELETE => {
+                if reference.starts_with("sha256:") {
+                    return Err(ApiError::method("GET, HEAD, PUT"));
+                }
+                ManifestReference::Tag(reference).validate()?;
+                Self::DeleteTag(reference.to_owned())
             }
             Route::Manifest(reference)
                 if matches!(*request.method(), Method::GET | Method::HEAD | Method::PUT) =>
@@ -103,7 +111,7 @@ impl Operation {
             Route::Blob(_) | Route::Tags | Route::Referrers(_) => {
                 return Err(ApiError::method("GET, HEAD"));
             }
-            Route::Manifest(_) => return Err(ApiError::method("GET, HEAD, PUT")),
+            Route::Manifest(_) => return Err(ApiError::method("GET, HEAD, PUT, DELETE")),
             Route::StartUpload => return Err(ApiError::method("POST")),
             Route::Upload(_) => return Err(ApiError::method("GET, PATCH, PUT, DELETE")),
         };
@@ -126,6 +134,7 @@ impl Operation {
             }
             Self::Start { .. } | Self::Upload { .. } => vec![(repository, Action::Push)],
             Self::Manifest(_) if method == Method::PUT => vec![(repository, Action::Push)],
+            Self::DeleteTag(_) => vec![(repository, Action::Delete)],
             _ => vec![(repository, Action::Pull)],
         }
     }

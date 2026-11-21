@@ -6,6 +6,44 @@ type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
 const REPOSITORY: &str = "tests/guest";
 const CONTENT: &[u8] = b"verified registry bytes";
 
+/// A saved part replaces the previous deadline so old index entries cannot delay cleanup.
+#[tokio::test]
+async fn a_saved_part_refreshes_the_upload_expiry() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let store = ContentStore::open(directory.path(), Limits::default())?;
+    let upload = Upload {
+        repository: REPOSITORY.to_owned(),
+        offset: 0,
+        last_activity: crate::grants::now() - 3600,
+        pending: None,
+    };
+    let previous_expiry = upload.expiry().expect("unverified upload deadline");
+    let id = store.create_upload_record(&upload, &[])?;
+
+    store
+        .append_upload(REPOSITORY, id, 0, CONTENT.len() as u64, CONTENT)
+        .await?;
+
+    let renewed = store.upload(REPOSITORY, id)?;
+    let renewed_expiry = renewed.expiry().expect("renewed upload deadline");
+    assert!(
+        renewed_expiry > previous_expiry,
+        "the saved part extends the deadline"
+    );
+    let read = store.0.database.begin_read()?;
+    let index = read.open_table(UPLOADS_BY_EXPIRY)?;
+    assert!(
+        index.get((previous_expiry, id.as_bytes()))?.is_none(),
+        "the old deadline is removed from the index"
+    );
+    assert!(
+        index.get((renewed_expiry, id.as_bytes()))?.is_some(),
+        "the renewed deadline is indexed"
+    );
+
+    Ok(())
+}
+
 /// A crash before a session insert or an offset update leaves no extra acknowledged bytes.
 #[tokio::test]
 async fn recovery_removes_unacknowledged_staging_bytes() -> TestResult {
@@ -58,6 +96,7 @@ fn recovery_completes_verified_publications_on_both_sides_of_the_rename() -> Tes
             &Upload {
                 repository: REPOSITORY.to_owned(),
                 offset: size,
+                last_activity: crate::grants::now(),
                 pending: Some(Publication {
                     digest: digest.0,
                     manifest: None,
@@ -120,6 +159,7 @@ fn recovery_commits_pending_manifest_indexes() -> TestResult {
         &Upload {
             repository: REPOSITORY.to_owned(),
             offset: bytes.len() as u64,
+            last_activity: crate::grants::now(),
             pending: Some(Publication {
                 digest: digest.0,
                 manifest: Some(ManifestPublication {

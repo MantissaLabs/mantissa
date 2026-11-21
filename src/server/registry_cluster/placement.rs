@@ -524,7 +524,7 @@ impl RegistryCluster {
         view: ClusterViewId,
         placement: RepositoryPlacement,
         grant: Uuid,
-        request: Request,
+        mut request: Request,
     ) -> mantissa_registry::Result<Response> {
         let (repository, operation) = Operation::parse(&request)?;
         self.verify_grant(view, &repository, &operation, request.method(), grant)?;
@@ -544,6 +544,19 @@ impl RegistryCluster {
             || current.required_replicas != placement.required_replicas
         {
             return Err(Error::Unavailable);
+        }
+
+        if matches!(operation, Operation::Tags) {
+            let catalog = self.0.catalog.clone();
+            request.extensions_mut().clear();
+            mantissa_registry::filter_tag_list(&mut request, move |tag| {
+                let targets = catalog
+                    .tag_targets(view, &repository, tag)
+                    .map_err(catalog_error)?;
+                Ok(!targets.is_empty())
+            });
+
+            return Ok(self.local_request(request).await);
         }
 
         if let Operation::Manifest(reference) = &operation {

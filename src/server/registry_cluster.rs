@@ -12,6 +12,7 @@ mod transport;
 
 use std::io;
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use axum::Router;
 use axum::body::Body;
@@ -36,6 +37,8 @@ use crate::topology::peers::PeerValue;
 use self::transport::PeerOperation;
 
 const REPOSITORY_LOCKS: usize = 64;
+const UPLOAD_EXPIRY_INTERVAL: Duration = Duration::from_secs(30);
+const UPLOAD_EXPIRY_BATCH: usize = 64;
 
 #[derive(Clone)]
 pub(super) struct RegistryCluster(Arc<Cluster>);
@@ -113,9 +116,33 @@ impl RegistryCluster {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Runs content verification alongside bootstrap so a large copy cannot delay both tasks.
+    /// Runs local expiry and file checks independently of transfers that add image holders.
     pub(super) async fn maintain(&self) {
-        tokio::join!(self.complete_bootstrap(), self.scrub());
+        tokio::join!(
+            self.complete_bootstrap(),
+            self.scrub(),
+            self.expire_uploads()
+        );
+    }
+
+    /// Returns disk space from abandoned sessions even when nobody sends more uploads.
+    async fn expire_uploads(&self) {
+        let mut timer = tokio::time::interval(UPLOAD_EXPIRY_INTERVAL);
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            timer.tick().await;
+            let store = self.0.store.clone();
+            let cleanup = tokio::task::spawn_blocking(move || {
+                store.expire_uploads(SystemTime::now(), UPLOAD_EXPIRY_BATCH)
+            });
+            match cleanup.await {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, "expired registry uploads could not be removed")
+                }
+                Err(error) => tracing::warn!(%error, "registry upload cleanup task failed"),
+            }
+        }
     }
 
     /// Routes writes through the recorded owner and tries surviving holders for reads.
@@ -129,7 +156,7 @@ impl RegistryCluster {
         let view = self.0.view.active_view();
         let method = request.method().clone();
         let is_write = match &operation {
-            Operation::Start { .. } | Operation::Upload { .. } => true,
+            Operation::Start { .. } | Operation::Upload { .. } | Operation::DeleteTag(_) => true,
             Operation::Manifest(_) => method == Method::PUT,
             _ => false,
         };
@@ -146,6 +173,12 @@ impl RegistryCluster {
             placement::Lookup::Found(placement) => placement,
             placement::Lookup::Absent if ticket.is_some() => return Err(Error::UploadUnknown),
             placement::Lookup::Uncertain if ticket.is_some() => return Err(Error::Unavailable),
+            placement::Lookup::Absent if matches!(operation, Operation::DeleteTag(_)) => {
+                return Err(Error::RepositoryUnknown);
+            }
+            placement::Lookup::Uncertain if matches!(operation, Operation::DeleteTag(_)) => {
+                return Err(Error::Unavailable);
+            }
             _ => self.allocate(view, &repository, request.headers()).await?,
         };
 
@@ -238,6 +271,11 @@ impl RegistryCluster {
     async fn local(&self, mut request: Request) -> Response {
         // Each router matches the local storage path independently of the public listener.
         request.extensions_mut().clear();
+        self.local_request(request).await
+    }
+
+    /// Runs the image holder's local OCI router after its caller has rebuilt any request scope.
+    async fn local_request(&self, request: Request) -> Response {
         match self.0.local.clone().oneshot(request).await {
             Ok(response) => response,
             Err(never) => match never {},

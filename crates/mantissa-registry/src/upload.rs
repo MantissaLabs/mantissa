@@ -2,6 +2,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Seek, SeekFrom, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use redb::{ReadableDatabase, ReadableTable, WriteTransaction};
 use serde::{Deserialize, Serialize};
@@ -11,7 +12,7 @@ use tokio::sync::oneshot;
 
 use super::store::{
     COMPLETED_UPLOADS, COMPLETIONS_BY_EXPIRY, MANIFESTS, MEMBERS, REFERRERS, REPOSITORY_BYTES,
-    TAG_ORDER, TAGS, UPLOADS, file_digest, sync_directory,
+    TAG_ORDER, TAGS, UPLOADS, UPLOADS_BY_EXPIRY, file_digest, sync_directory,
 };
 use crate::manifest::validate_repository;
 use crate::{
@@ -26,6 +27,7 @@ pub const UPLOAD_LIFETIME_SECS: u64 = 24 * 60 * 60;
 struct Upload {
     repository: String,
     offset: u64,
+    last_activity: u64,
     pending: Option<Publication>,
 }
 
@@ -68,6 +70,7 @@ impl ContentStore {
             &Upload {
                 repository: repository.to_owned(),
                 offset: 0,
+                last_activity: crate::grants::now(),
                 pending: None,
             },
             &[],
@@ -176,10 +179,11 @@ impl ContentStore {
                 return Err(Error::Finalizing);
             }
         } else {
+            let previous_expiry = upload.expiry();
             let mut file = self.staging_file(id, size)?;
             upload.verify_blob(&mut file, digest)?;
             let write = self.0.database.begin_write()?;
-            save_upload(&write, id, &upload)?;
+            save_upload(&write, id, &upload, previous_expiry)?;
             write.commit()?;
         }
 
@@ -191,19 +195,46 @@ impl ContentStore {
         let _transfer = self.transfer()?;
         let _claim = self.claim(id)?;
         let upload = self.upload(repository, id)?;
-        if upload.pending.is_some() {
-            return Err(Error::Finalizing);
+
+        self.release_upload(id, &upload)
+    }
+
+    /// Releases a bounded batch of expired sessions, rechecking activity under each upload claim.
+    pub fn expire_uploads(&self, cutoff: SystemTime, limit: usize) -> Result<usize> {
+        let cutoff = cutoff
+            .duration_since(UNIX_EPOCH)
+            .map_err(io::Error::other)?
+            .as_secs();
+        let expired = {
+            let read = self.0.database.begin_read()?;
+            let index = read.open_table(UPLOADS_BY_EXPIRY)?;
+            let mut expired = Vec::new();
+            for entry in index.range(..=(cutoff, &[u8::MAX; 16]))?.take(limit) {
+                let (key, _) = entry?;
+                let (_, id) = key.value();
+                expired.push(UploadId::from_bytes(*id));
+            }
+
+            expired
+        };
+
+        let mut released = 0;
+        for id in expired {
+            let _claim = match self.claim(id) {
+                Ok(claim) => claim,
+                Err(Error::UploadBusy) => continue,
+                Err(error) => return Err(error),
+            };
+            let Some(upload) = self.load_upload(id)? else {
+                continue;
+            };
+            if upload.expired_at(cutoff) {
+                self.release_upload(id, &upload)?;
+                released += 1;
+            }
         }
 
-        let write = self.0.database.begin_write()?;
-        write.open_table(UPLOADS)?.remove(id.as_bytes())?;
-        change_repository_bytes(&write, repository, upload.offset, u64::checked_sub)?;
-        write.commit()?;
-
-        fs::remove_file(self.staging_path(id))?;
-        sync_directory(&self.0.staging)?;
-
-        Ok(())
+        Ok(released)
     }
 
     /// Stores exact manifest bytes and atomically indexes their name, descriptors, and subject.
@@ -241,6 +272,7 @@ impl ContentStore {
         let upload = Upload {
             repository: repository.to_owned(),
             offset: bytes.len() as u64,
+            last_activity: crate::grants::now(),
             pending: Some(Publication {
                 digest: digest.0,
                 manifest: Some(ManifestPublication {
@@ -258,6 +290,7 @@ impl ContentStore {
 
     /// Restores acknowledged offsets and completes verified intents before the store serves reads.
     pub(super) fn recover_uploads(&self) -> Result<()> {
+        let now = crate::grants::now();
         let mut pending = Vec::new();
         let read = self.0.database.begin_read()?;
         let uploads = read.open_table(UPLOADS)?;
@@ -267,7 +300,7 @@ impl ContentStore {
             let upload: Upload = serde_json::from_slice(value.value())?;
             if upload.pending.is_some() {
                 pending.push((id, upload));
-            } else {
+            } else if !upload.expired_at(now) {
                 self.staging_file(id, upload.offset)?;
             }
         }
@@ -321,7 +354,7 @@ impl ContentStore {
         }
 
         let write = self.0.database.begin_write()?;
-        save_upload(&write, id, upload)?;
+        save_upload(&write, id, upload, None)?;
         change_repository_bytes(&write, &upload.repository, upload.offset, u64::checked_add)?;
         write.commit()?;
 
@@ -352,6 +385,7 @@ impl ContentStore {
         }
 
         let offset = upload.offset;
+        let previous_expiry = upload.expiry();
         if let Some(expected) = part.offset
             && expected != offset
         {
@@ -381,8 +415,9 @@ impl ContentStore {
         };
 
         // An error during commit can be ambiguous. Leave the synced bytes for offset recovery.
+        upload.last_activity = crate::grants::now();
         let write = self.0.database.begin_write()?;
-        save_upload(&write, id, &upload)?;
+        save_upload(&write, id, &upload, previous_expiry)?;
         change_repository_bytes(&write, repository, length, u64::checked_add)?;
         write.commit()?;
 
@@ -552,15 +587,43 @@ impl ContentStore {
     /// Loads the durable session only for its owning repository.
     fn upload(&self, repository: &str, id: UploadId) -> Result<Upload> {
         validate_repository(repository)?;
-        let read = self.0.database.begin_read()?;
-        let uploads = read.open_table(UPLOADS)?;
-        let value = uploads.get(id.as_bytes())?.ok_or(Error::UploadUnknown)?;
-        let upload: Upload = serde_json::from_slice(value.value())?;
+        let upload = self.load_upload(id)?.ok_or(Error::UploadUnknown)?;
         if upload.repository != repository {
+            return Err(Error::UploadUnknown);
+        }
+        if upload.expired_at(crate::grants::now()) {
             return Err(Error::UploadUnknown);
         }
 
         Ok(upload)
+    }
+
+    /// Reads the session record for both a client operation and the expiry check.
+    fn load_upload(&self, id: UploadId) -> Result<Option<Upload>> {
+        let read = self.0.database.begin_read()?;
+        let uploads = read.open_table(UPLOADS)?;
+        let Some(value) = uploads.get(id.as_bytes())? else {
+            return Ok(None);
+        };
+
+        Ok(Some(serde_json::from_slice(value.value())?))
+    }
+
+    /// Returns the session's quota before unlinking its temporary file, which restart can clean up.
+    fn release_upload(&self, id: UploadId, upload: &Upload) -> Result<()> {
+        let expiry = upload.expiry().ok_or(Error::Finalizing)?;
+        let write = self.0.database.begin_write()?;
+        write.open_table(UPLOADS)?.remove(id.as_bytes())?;
+        write
+            .open_table(UPLOADS_BY_EXPIRY)?
+            .remove((expiry, id.as_bytes()))?;
+        change_repository_bytes(&write, &upload.repository, upload.offset, u64::checked_sub)?;
+        write.commit()?;
+
+        remove_if_present(&self.staging_path(id))?;
+        sync_directory(&self.0.staging)?;
+
+        Ok(())
     }
 
     /// Uses a generated ID as the staging filename so repository names never enter file paths.
@@ -610,6 +673,18 @@ fn tag_is_already_bound(
 }
 
 impl Upload {
+    /// Schedules an unused session for cleanup while leaving verified publications to recovery.
+    fn expiry(&self) -> Option<u64> {
+        self.pending
+            .is_none()
+            .then(|| self.last_activity.saturating_add(UPLOAD_LIFETIME_SECS))
+    }
+
+    /// Applies the same inactivity cutoff to client requests and background cleanup.
+    fn expired_at(&self, cutoff: u64) -> bool {
+        self.expiry().is_some_and(|expiry| expiry <= cutoff)
+    }
+
     /// Records a finalization intent only after checking the entire staging file.
     fn verify_blob(&mut self, file: &mut File, expected: Digest) -> Result<()> {
         if file_digest(file)? != expected {
@@ -680,11 +755,26 @@ fn save_completion(write: &WriteTransaction, id: UploadId, key: (&str, [u8; 32])
 }
 
 /// Updates the upload together with its repository's durable quota in the caller's transaction.
-fn save_upload(write: &WriteTransaction, id: UploadId, upload: &Upload) -> Result<()> {
+fn save_upload(
+    write: &WriteTransaction,
+    id: UploadId,
+    upload: &Upload,
+    previous_expiry: Option<u64>,
+) -> Result<()> {
     let data = serde_json::to_vec(upload)?;
     write
         .open_table(UPLOADS)?
         .insert(id.as_bytes(), data.as_slice())?;
+    let expiry = upload.expiry();
+    if expiry != previous_expiry {
+        let mut index = write.open_table(UPLOADS_BY_EXPIRY)?;
+        if let Some(previous) = previous_expiry {
+            index.remove((previous, id.as_bytes()))?;
+        }
+        if let Some(expiry) = expiry {
+            index.insert((expiry, id.as_bytes()), ())?;
+        }
+    }
 
     Ok(())
 }

@@ -106,6 +106,10 @@ enum Row {
         tag: String,
         digest: Digest,
     },
+    TagUnlinked {
+        repository: String,
+        tag: String,
+    },
     Publication {
         repository: String,
         digest: Digest,
@@ -826,6 +830,12 @@ impl RegistryCatalog {
         let partition = self.partition(view)?;
         let key = RowType::Tag.key(&[repository.as_bytes(), tag.as_bytes()]);
         let rows = partition.values(&key)?;
+        if rows
+            .iter()
+            .any(|row| matches!(row, Row::TagUnlinked { .. }) && row.key() == key)
+        {
+            return Ok(BTreeSet::new());
+        }
 
         Ok(rows
             .into_iter()
@@ -838,6 +848,44 @@ impl RegistryCatalog {
                 _ => None,
             })
             .collect())
+    }
+
+    /// Removes a name while keeping the published digest available to existing references.
+    pub(crate) async fn unlink_tag(
+        &self,
+        view: ClusterViewId,
+        repository: &str,
+        tag: &str,
+    ) -> Result<bool> {
+        mantissa_registry::validate_repository(repository)?;
+        ManifestReference::Tag(tag).validate()?;
+        let partition = self.partition(view)?;
+        let marker = Row::TagUnlinked {
+            repository: repository.to_owned(),
+            tag: tag.to_owned(),
+        };
+        let key = marker.key();
+        let mut already_unlinked = false;
+        let changed = partition
+            .store
+            .update_value(&key, |current| {
+                let rows = current?.as_slice();
+                if rows.contains(&marker) {
+                    already_unlinked = true;
+                    return None;
+                }
+                if rows.iter().any(|row| row.key() == key) {
+                    return Some(marker.clone());
+                }
+
+                None
+            })
+            .await?;
+        if changed {
+            self.announce(view);
+        }
+
+        Ok(changed || already_unlinked)
     }
 
     /// Resolves a version only when all observed bindings agree and the digest is published.
@@ -1012,7 +1060,10 @@ impl Row {
             Self::Placement { repository, .. } => RowType::Placement.key(&[repository.as_bytes()]),
             Self::Tag {
                 repository, tag, ..
-            } => RowType::Tag.key(&[repository.as_bytes(), tag.as_bytes()]),
+            }
+            | Self::TagUnlinked { repository, tag } => {
+                RowType::Tag.key(&[repository.as_bytes(), tag.as_bytes()])
+            }
             Self::Publication {
                 repository, digest, ..
             } => RowType::Publication.key(&[repository.as_bytes(), digest.to_string().as_bytes()]),
@@ -1042,7 +1093,8 @@ impl Row {
             }
             Self::Tag {
                 repository, tag, ..
-            } => {
+            }
+            | Self::TagUnlinked { repository, tag } => {
                 mantissa_registry::validate_repository(repository)?;
                 ManifestReference::Tag(tag).validate()?;
             }

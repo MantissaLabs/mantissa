@@ -34,6 +34,8 @@ pub(super) const TAG_ORDER: TableDefinition<(&str, &str, &str), ()> =
 pub(super) const REFERRERS: TableDefinition<(&str, DigestKey, DigestKey), ()> =
     TableDefinition::new("referrers");
 pub(super) const UPLOADS: TableDefinition<&[u8; 16], &[u8]> = TableDefinition::new("uploads");
+pub(super) const UPLOADS_BY_EXPIRY: TableDefinition<(u64, &[u8; 16]), ()> =
+    TableDefinition::new("upload_expiry");
 pub(super) const COMPLETED_UPLOADS: TableDefinition<&[u8; 16], (&str, DigestKey, u64)> =
     TableDefinition::new("completed_uploads");
 pub(super) const COMPLETIONS_BY_EXPIRY: TableDefinition<(u64, &[u8; 16]), ()> =
@@ -156,6 +158,7 @@ impl ContentStore {
         repository::open_tag_index(&write)?;
         write.open_table(REFERRERS)?;
         write.open_table(UPLOADS)?;
+        write.open_table(UPLOADS_BY_EXPIRY)?;
         write.open_table(COMPLETED_UPLOADS)?;
         write.open_table(COMPLETIONS_BY_EXPIRY)?;
         write.open_table(REPOSITORY_BYTES)?;

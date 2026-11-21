@@ -36,7 +36,7 @@ impl RegistryCluster {
 
         let method = request.method().clone();
         match &operation {
-            Operation::Start { .. } | Operation::Upload { .. } => {}
+            Operation::Start { .. } | Operation::Upload { .. } | Operation::DeleteTag(_) => {}
             Operation::Manifest(_) if method == Method::PUT => {}
             _ => return Err(Error::Unavailable),
         }
@@ -66,6 +66,11 @@ impl RegistryCluster {
         }
 
         self.require_writable(view, &repository, &placement)?;
+        if let Operation::DeleteTag(tag) = operation {
+            return self
+                .unlink_tag(view, &repository, &tag, &placement, grant)
+                .await;
+        }
 
         let finalizes = match &operation {
             Operation::Manifest(_) | Operation::Start { .. } => true,
@@ -95,6 +100,63 @@ impl RegistryCluster {
         self.require_view(view)?;
 
         self.sign_location(view, &repository, response)
+    }
+
+    /// Unlinks a tag on all current image holders before acknowledging the deletion.
+    async fn unlink_tag(
+        &self,
+        view: ClusterViewId,
+        repository: &str,
+        tag: &str,
+        placement: &RepositoryPlacement,
+        grant: Uuid,
+    ) -> mantissa_registry::Result<Response> {
+        if !self
+            .remove_tag_binding(view, repository, tag, grant)
+            .await?
+        {
+            return Err(Error::ManifestUnknown);
+        }
+        for holder in self.other_holders(placement) {
+            let operation = PeerOperation::UnlinkTag {
+                placement: placement.clone(),
+                repository: repository.to_owned(),
+                tag: tag.to_owned(),
+                grant,
+            };
+            let response = self
+                .route(
+                    holder,
+                    view,
+                    operation,
+                    request(Method::DELETE, "/", Body::empty())?,
+                )
+                .await?;
+            if response.status() != StatusCode::ACCEPTED {
+                return Err(Error::Unavailable);
+            }
+        }
+        self.require_view(view)?;
+
+        Ok(StatusCode::ACCEPTED.into_response())
+    }
+
+    /// Checks deletion permission at each image holder and keeps the digest publication intact.
+    pub(super) async fn remove_tag_binding(
+        &self,
+        view: ClusterViewId,
+        repository: &str,
+        tag: &str,
+        grant: Uuid,
+    ) -> mantissa_registry::Result<bool> {
+        let operation = Operation::DeleteTag(tag.to_owned());
+        self.verify_grant(view, repository, &operation, &Method::DELETE, grant)?;
+
+        self.0
+            .catalog
+            .unlink_tag(view, repository, tag)
+            .await
+            .map_err(catalog_error)
     }
 
     /// Restores a completed upload on retry or runs the checked OCI request against owner storage.

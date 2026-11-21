@@ -72,6 +72,12 @@ pub(super) enum PeerOperation {
         placement: RepositoryPlacement,
         repository: String,
     },
+    UnlinkTag {
+        placement: RepositoryPlacement,
+        repository: String,
+        tag: String,
+        grant: Uuid,
+    },
     Activate {
         replacement: HolderReplacement,
         repository: String,
@@ -287,6 +293,26 @@ impl RegistryCluster {
                     .map_err(super::catalog_error)?;
 
                 Ok(StatusCode::NO_CONTENT.into_response())
+            }
+            PeerOperation::UnlinkTag {
+                placement,
+                repository,
+                tag,
+                grant,
+            } => {
+                let _writer = self
+                    .writer(&repository)
+                    .try_lock()
+                    .map_err(|_| Error::Unavailable)?;
+                self.authorize_copy(view, source, &repository, &placement)?;
+                if !self
+                    .remove_tag_binding(view, &repository, &tag, grant)
+                    .await?
+                {
+                    return Err(Error::ManifestUnknown);
+                }
+
+                Ok(StatusCode::ACCEPTED.into_response())
             }
             PeerOperation::Durability { replicas } => {
                 if !(1..=32).contains(&replicas) {

@@ -410,6 +410,161 @@ local_test!(registry_cold_reads_share_at_most_eight_holder_transfers, {
     );
 });
 
+// Removing a tag hides it from pulls and listings while the published digest stays available.
+local_test!(registry_unlinks_a_tag_without_retiring_its_digest, {
+    const MEDIA_TYPE: &str = "application/vnd.oci.image.index.v1+json";
+
+    let directory = tempfile::tempdir().expect("registry directory");
+    let first_store = ContentStore::open(directory.path().join("first"), Limits::default())
+        .expect("first content store");
+    let second_store = ContentStore::open(directory.path().join("second"), Limits::default())
+        .expect("second content store");
+    let first = HeadlessNode::new_tcp_with_registry(first_store.clone())
+        .await
+        .expect("first registry node");
+    let second = HeadlessNode::new_tcp_with_registry(second_store.clone())
+        .await
+        .expect("second registry node");
+    let token = first
+        .current_join_token()
+        .await
+        .expect("cluster join token");
+    second
+        .join_anchor_addr(&first.client_addr(), &token)
+        .await
+        .expect("join the cluster");
+
+    let view = first.controllers.topology.active_cluster_view();
+    let catalog = first.controllers.topology.registry_catalog();
+    let candidates = [first.id, second.id].map(|node| StorageCandidate {
+        node,
+        available_bytes: 1024,
+        failure_domain: None,
+    });
+    let placement = catalog
+        .plan_placement(view, REPOSITORY, 1, &candidates)
+        .await
+        .expect("record both image holders");
+    let manifest = serde_json::to_vec(&serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": MEDIA_TYPE,
+        "manifests": [],
+    }))
+    .expect("encode an OCI index");
+    let digest = Digest::of(&manifest);
+    for tag in ["a-old", "b-current", "c-next"] {
+        for store in [&first_store, &second_store] {
+            store
+                .put_manifest(
+                    REPOSITORY,
+                    ManifestReference::Tag(tag),
+                    MEDIA_TYPE,
+                    &manifest,
+                )
+                .expect("write the manifest to both image holders");
+        }
+        catalog
+            .record_publication(view, REPOSITORY, Some(tag), digest)
+            .await
+            .expect("publish the tag");
+    }
+
+    let (grant, _) = catalog
+        .create_grant(GrantSpec {
+            repositories: [REPOSITORY.to_owned()].into(),
+            actions: [Action::Pull, Action::Delete].into(),
+            expires_at: u64::MAX,
+        })
+        .await
+        .expect("create the registry grant");
+    assert!(
+        wait_until(
+            Duration::from_secs(10),
+            Duration::from_millis(25),
+            || async {
+                let root = catalog_root(&first, view).await.ok().flatten();
+                root.is_some() && catalog_root(&second, view).await.ok().flatten() == root
+            }
+        )
+        .await,
+        "both image holders know the published tags and the grant"
+    );
+
+    let client = if placement.owner == first.id {
+        &second
+    } else {
+        &first
+    };
+    let tag_path = format!("/v2/{REPOSITORY}/manifests/a-old");
+    let request = axum::extract::Request::delete(tag_path.as_str())
+        .body(axum::body::Body::empty())
+        .expect("build tag deletion");
+    let result = client
+        .registry_request_for_test(grant, request)
+        .await
+        .expect("unlink a tag");
+    assert_eq!(
+        result.status(),
+        http::StatusCode::ACCEPTED,
+        "the deletion reaches both image holders"
+    );
+
+    let digest_path = format!("/v2/{REPOSITORY}/manifests/{digest}");
+    let listing = format!("/v2/{REPOSITORY}/tags/list?n=1");
+    for node in [&first, &second] {
+        let tag = node
+            .read_registry_for_test(grant, &tag_path)
+            .await
+            .expect("read the removed tag");
+        assert_eq!(tag.status(), http::StatusCode::NOT_FOUND);
+
+        let retained = node
+            .read_registry_for_test(grant, &digest_path)
+            .await
+            .expect("read the original digest");
+        assert_eq!(retained.status(), http::StatusCode::OK);
+        let body = axum::body::to_bytes(retained.into_body(), manifest.len())
+            .await
+            .expect("retrieve the retained manifest");
+        assert_eq!(
+            body.as_ref(),
+            manifest,
+            "a retry by digest still gets the original bytes"
+        );
+
+        let tags = node
+            .read_registry_for_test(grant, &listing)
+            .await
+            .expect("list visible tags");
+        assert_eq!(tags.status(), http::StatusCode::OK);
+        assert!(
+            tags.headers()[http::header::LINK]
+                .to_str()
+                .expect("page link")
+                .contains("last=b-current")
+        );
+        let body = axum::body::to_bytes(tags.into_body(), 1024)
+            .await
+            .expect("read the tag page");
+        let page: serde_json::Value = serde_json::from_slice(&body).expect("decode the tag page");
+        assert_eq!(
+            page["tags"],
+            serde_json::json!(["b-current"]),
+            "the removed tag must not consume a slot on the page"
+        );
+    }
+
+    assert!(
+        matches!(
+            catalog
+                .record_publication(view, REPOSITORY, Some("a-old"), digest)
+                .await,
+            Err(CatalogError::ImmutableTag)
+        ),
+        "a delayed retry must not restore the removed tag"
+    );
+});
+
 // A late joiner reconstructs the catalog by range repair after missing every original hint.
 local_test!(
     registry_catalog_repairs_ten_thousand_releases_without_layer_storage,

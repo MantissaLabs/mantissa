@@ -40,3 +40,16 @@ cluster. Each of those nodes downloads and verifies the layer once for its
 waiting clients. Each request still requires pull permission and the layer
 must belong to the requested repository.
 Only durable copies kept by image holders count toward the replica target.
+
+## Resuming uploads
+
+Mantissa discards unfinished uploads after 24 hours of inactivity. Each
+successfully saved chunk restarts the timer. When an upload expires, Mantissa
+deletes its temporary file. The client then has to start a new upload.
+
+## Removing an image tag
+
+An OCI registry client with `delete` permission can remove a tag. The name
+disappears from pulls and tag listings. Clients that saved the image digest
+can still pull the image by that digest. The removed tag stays reserved,
+so future pushes to that tag return a conflict.

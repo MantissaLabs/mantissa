@@ -15,7 +15,7 @@ use crate::manifest::validate_repository;
 
 pub(super) mod auth;
 pub(super) mod cluster;
-mod discovery;
+pub(crate) mod discovery;
 pub(crate) mod download;
 mod error;
 mod uploads;

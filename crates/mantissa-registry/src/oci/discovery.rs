@@ -13,6 +13,17 @@ const MAX_TAG_PAGE: usize = 1000;
 const REFERRER_PAGE: usize = 100;
 const FILTERS_APPLIED: &str = "oci-filters-applied";
 
+type TagFilter = dyn Fn(&str) -> crate::Result<bool> + Send + Sync;
+
+/// Applies the cluster catalog's visibility rules to a holder's local tag list.
+pub fn filter_tag_list(
+    request: &mut Request,
+    visible: impl Fn(&str) -> crate::Result<bool> + Send + Sync + 'static,
+) {
+    let filter: Arc<TagFilter> = Arc::new(visible);
+    request.extensions_mut().insert(filter);
+}
+
 #[derive(Deserialize, Serialize)]
 struct TagQuery {
     n: Option<usize>,
@@ -58,8 +69,16 @@ impl Registry {
         }
 
         let name = repository.to_owned();
+        let visibility = request.extensions().get::<Arc<TagFilter>>().cloned();
         let mut tags = self
-            .storage(move |store| store.tags(&name, parameters.last.as_deref(), lookup))
+            .storage(move |store| {
+                let Some(visibility) = visibility else {
+                    return store.tags(&name, parameters.last.as_deref(), lookup);
+                };
+                store.visible_tags(&name, parameters.last.as_deref(), lookup, |tag| {
+                    visibility(tag)
+                })
+            })
             .await?
             .ok_or_else(|| ApiError::missing("NAME_UNKNOWN", "unknown repository"))?;
         let next = if tags.len() > limit {
@@ -163,3 +182,4 @@ fn next_link(response: &mut Response, path: &str, parameters: &impl Serialize) -
 
     set_header(response, header::LINK, &link)
 }
+use std::sync::Arc;

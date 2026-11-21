@@ -55,6 +55,17 @@ impl ContentStore {
         last: Option<&str>,
         limit: usize,
     ) -> Result<Option<Vec<String>>> {
+        self.visible_tags(repository, last, limit, |_| Ok(true))
+    }
+
+    /// Counts only visible names toward the requested page so deleted tags cannot hide later names.
+    pub(crate) fn visible_tags(
+        &self,
+        repository: &str,
+        last: Option<&str>,
+        limit: usize,
+        visible: impl Fn(&str) -> Result<bool>,
+    ) -> Result<Option<Vec<String>>> {
         validate_repository(repository)?;
         if let Some(last) = last {
             ManifestReference::Tag(last).validate()?;
@@ -75,10 +86,15 @@ impl ContentStore {
         };
         let end = Excluded((repository, "\u{10ffff}", ""));
         let mut page = Vec::new();
-        for entry in tags.range((start, end))?.take(limit) {
+        for entry in tags.range((start, end))? {
+            if page.len() == limit {
+                break;
+            }
             let (key, _) = entry?;
             let (_, _, tag) = key.value();
-            page.push(tag.to_owned());
+            if visible(tag)? {
+                page.push(tag.to_owned());
+            }
         }
 
         Ok(Some(page))
