@@ -144,6 +144,48 @@ fn http_response(status: &str, headers: &[(&str, &str)], body: &str) -> String {
     response
 }
 
+/// Preserves Docker Hub short names while limiting their token exchange to the official service.
+#[tokio::test]
+async fn image_transport_accepts_docker_hub_token_service_for_short_names() {
+    let docker_hub_token = reqwest::Url::parse("https://auth.docker.io/token").unwrap();
+    let untrusted_token_services = [
+        "http://auth.docker.io/token",
+        "https://auth.docker.io:444/token",
+        "https://auth.docker.io.example.com/token",
+    ];
+
+    for (image, docker_hub) in [
+        ("busybox:1.36", true),
+        ("curlimages/curl:8.9.1", true),
+        ("registry-1.docker.io/library/busybox:1.36", true),
+        ("registry.example.com/library/busybox:1.36", false),
+    ] {
+        let reference: oci_client::Reference = image.parse().unwrap();
+        let transport = RegistryTransport::new(
+            reference.resolve_registry(),
+            &RegistryConfig::default(),
+            Arc::new(ImagesConfig::default()),
+            Arc::new(Semaphore::new(1)),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            transport.credential_destination(&docker_hub_token),
+            docker_hub,
+            "only Docker Hub references should trust its token service by default: {image}"
+        );
+
+        for destination in untrusted_token_services {
+            let url = reqwest::Url::parse(destination).unwrap();
+            assert!(
+                !transport.credential_destination(&url),
+                "{image} must reject untrusted token service {destination}"
+            );
+        }
+    }
+}
+
 /// Private registry CAs must be explicitly configured and never disable hostname verification.
 #[tokio::test]
 async fn image_transport_requires_the_configured_private_ca() {

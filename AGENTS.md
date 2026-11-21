@@ -54,6 +54,9 @@ The system needs to be:
 - The source code needs to _breathe_. In new and modified code, use blank lines to separate logical steps within methods, such as validation, data transformation, policy handling, and response construction. Readers should be able to locate these groups while reviewing the method.
 - Keep related setup and variables together with the loop or operation that uses them. After that computation, put a blank line before processing its result or starting the next independent step.
 - Keep statements that form one logical step together. Do not add blank lines mechanically after every statement. Use whitespace to show these groups without adding comments that merely label each step.
+- Write distinct validation and policy rules as separate checks in the order they
+  apply. Return early when a check determines the result. Keep parts of a
+  condition together when they express one rule that reads clearly.
 - Apply the same grouping to tests: separate fixture setup, execution, and related assertion groups. Expand dense expected values, such as nested JSON objects, across multiple lines so their structure is easy to review.
 
 ## Naming, wording and commit messages
@@ -83,6 +86,8 @@ The system needs to be:
 
 ## Review
 
+- Read each changed condition alongside the code it controls. A reader should be
+  able to identify when the rule applies and what happens next from one reading.
 - Before finishing a patch, review every new or modified comment. A method comment must explain what the method does and why it exists in the surrounding code. Name the relevant data and components directly. When it protects correctness, explain the specific failure it prevents. Use well-written comments from the repository as references. Rewrite comments that merely restate the method name or rely on vague terms that require reading the implementation to understand.
 
 ## Commit & Pull Request Guidelines

@@ -69,18 +69,31 @@ impl RegistryTransport {
         })
     }
 
-    /// Rejects arbitrary credential destinations before the OCI client can send a request body.
+    /// Limits OCI credentials to the registry origin and its approved HTTPS token services.
     fn credential_destination(&self, url: &reqwest::Url) -> bool {
-        url.origin() == self.origin.origin()
-            || (url.scheme() == "https"
-                && url.host_str().is_some_and(|host| {
-                    (self.origin.host_str() == Some("registry-1.docker.io")
-                        && host == "auth.docker.io")
-                        || self
-                            .authentication_hosts
-                            .iter()
-                            .any(|allowed| allowed == url.authority())
-                }))
+        if url.origin() == self.origin.origin() {
+            return true;
+        }
+
+        if url.scheme() != "https" {
+            return false;
+        }
+
+        let authority = url.authority();
+
+        // Docker Hub short names resolve to its index host. Both Hub registry hosts
+        // use the same token service.
+        let docker_hub_registry = matches!(
+            self.origin.authority(),
+            "index.docker.io" | "registry-1.docker.io"
+        );
+        if docker_hub_registry && authority == "auth.docker.io" {
+            return true;
+        }
+
+        self.authentication_hosts
+            .iter()
+            .any(|allowed| allowed == authority)
     }
 
     /// Keeps redirects bounded and removes credentials permanently after crossing an origin.
