@@ -1,0 +1,25 @@
+[package]
+name = "mantissa-registry"
+version = "0.6.0"
+edition = "2024"
+license.workspace = true
+description = "Local OCI content storage for Mantissa"
+
+[lints]
+workspace = true
+
+[dependencies]
+hex = "0.4"
+parking_lot = { workspace = true }
+redb = "4.4.0"
+rustix = { version = "1.1.6", features = ["fs"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10.9"
+thiserror = "2"
+tokio = { version = "1.54.1", features = ["fs", "io-util", "macros", "rt", "sync"] }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1.54.1", features = ["time"] }

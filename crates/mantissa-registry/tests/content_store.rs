@@ -1,0 +1,380 @@
+use std::fs;
+use std::io::SeekFrom;
+use std::os::unix::fs::PermissionsExt;
+use std::time::Duration;
+
+use mantissa_registry::{ContentStore, Digest, Error, Limits, ManifestReference};
+use serde_json::json;
+use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, duplex};
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+const REPOSITORY: &str = "examples/guest";
+const OTHER_REPOSITORY: &str = "private/guest";
+const OCI_INDEX: &str = "application/vnd.oci.image.index.v1+json";
+const OCI_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
+const SIGNATURE: &str = "application/vnd.dev.sigstore.bundle.v0.3+json";
+
+/// Opens isolated storage with the same directory layout as a daemon.
+fn fixture(limits: Limits) -> (TempDir, ContentStore) {
+    let directory = tempfile::tempdir().expect("temporary data root");
+    let store =
+        ContentStore::open(directory.path().join("registry"), limits).expect("open content store");
+
+    (directory, store)
+}
+
+/// Starts and fills a session without publishing it, so tests can exercise finalization separately.
+async fn staged(
+    store: &ContentStore,
+    repository: &str,
+    bytes: &'static [u8],
+) -> mantissa_registry::UploadId {
+    let id = store.begin_upload(repository).expect("start upload");
+    let offset = store
+        .append_upload(repository, id, 0, bytes.len() as u64, bytes)
+        .await
+        .expect("append bytes");
+    assert_eq!(
+        offset,
+        bytes.len() as u64,
+        "complete part must advance offset"
+    );
+
+    id
+}
+
+/// Each completed offset survives restart and only matching content can become visible.
+#[tokio::test]
+async fn registry_upload_resumes_and_rejects_wrong_digests() -> TestResult {
+    let limits = Limits::default();
+    let (directory, store) = fixture(limits);
+    let id = staged(&store, REPOSITORY, b"signed ").await;
+    drop(store);
+
+    let root = directory.path().join("registry");
+    let store = ContentStore::open(&root, limits).expect("reopen staged upload");
+    assert_eq!(store.upload_offset(REPOSITORY, id)?, 7);
+    assert!(matches!(
+        store.upload_offset(OTHER_REPOSITORY, id),
+        Err(Error::UploadUnknown)
+    ));
+    assert!(matches!(
+        store
+            .append_upload(REPOSITORY, id, 0, 5, &b"guest"[..])
+            .await,
+        Err(Error::Offset { expected: 7 })
+    ));
+    assert!(matches!(
+        store
+            .append_upload(REPOSITORY, id, 7, 6, &b"guest"[..])
+            .await,
+        Err(Error::SizeMismatch)
+    ));
+    assert_eq!(store.upload_offset(REPOSITORY, id)?, 7);
+
+    let size = store
+        .append_upload(REPOSITORY, id, 7, 5, &b"guest"[..])
+        .await
+        .expect("resumed part");
+    let wrong = Digest::of(b"an unrelated digest");
+    assert!(matches!(
+        store.finish_upload(REPOSITORY, id, size, wrong),
+        Err(Error::DigestMismatch)
+    ));
+    assert_eq!(store.blob_size(REPOSITORY, wrong)?, None);
+    assert_eq!(store.upload_offset(REPOSITORY, id)?, size);
+
+    let digest = Digest::of(b"signed guest");
+    store
+        .finish_upload(REPOSITORY, id, size, digest)
+        .expect("publish verified upload");
+    drop(store);
+
+    let store = ContentStore::open(root, limits).expect("reopen published upload");
+    assert!(matches!(
+        store.upload_offset(REPOSITORY, id),
+        Err(Error::UploadUnknown)
+    ));
+    let mut blob = store
+        .open_blob(REPOSITORY, digest)?
+        .expect("published bytes");
+    let mut bytes = Vec::new();
+    blob.seek(SeekFrom::Start(7)).await?;
+    blob.read_to_end(&mut bytes).await?;
+
+    assert_eq!(blob.size, 12);
+    assert_eq!(bytes, b"guest");
+
+    Ok(())
+}
+
+/// Concurrent completions share a file while visibility and quota belong to each repository.
+#[tokio::test]
+async fn registry_deduplicates_concurrent_publications() -> TestResult {
+    const LAYER: &[u8] = b"shared layer";
+    let (directory, store) = fixture(Limits::default());
+    let first = staged(&store, REPOSITORY, LAYER).await;
+    let second = staged(&store, OTHER_REPOSITORY, LAYER).await;
+    let size = LAYER.len() as u64;
+    let digest = Digest::of(LAYER);
+
+    assert_eq!(store.blob_size(OTHER_REPOSITORY, digest)?, None);
+
+    let first_store = store.clone();
+    let second_store = store.clone();
+    let (first, second) = tokio::join!(
+        tokio::task::spawn_blocking(move || {
+            first_store.finish_upload(REPOSITORY, first, size, digest)
+        }),
+        tokio::task::spawn_blocking(move || {
+            second_store.finish_upload(OTHER_REPOSITORY, second, size, digest)
+        }),
+    );
+    first??;
+    second??;
+
+    let duplicate = staged(&store, REPOSITORY, LAYER).await;
+    store.finish_upload(REPOSITORY, duplicate, size, digest)?;
+
+    assert_eq!(store.blob_size(REPOSITORY, digest)?, Some(size));
+    assert_eq!(store.blob_size(OTHER_REPOSITORY, digest)?, Some(size));
+    assert_eq!(store.blob_size("another/repository", digest)?, None);
+
+    let root = directory.path().join("registry");
+    assert_eq!(fs::read_dir(root.join("blobs/sha256"))?.count(), 1);
+    assert_eq!(fs::read_dir(root.join("staging"))?.count(), 0);
+    assert_eq!(root.metadata()?.permissions().mode() & 0o777, 0o700);
+
+    Ok(())
+}
+
+/// A request reserves its part before reading, and unrelated requests cannot spend that space.
+#[tokio::test]
+async fn registry_bounds_concurrent_parts_and_repository_quota() -> TestResult {
+    let limits = Limits {
+        repository_bytes: 5,
+        concurrent_transfers: 2,
+        ..Limits::default()
+    };
+    let (_directory, store) = fixture(limits);
+    let first = store.begin_upload(REPOSITORY)?;
+    let second = store.begin_upload(REPOSITORY)?;
+    let (mut writer, reader) = duplex(1);
+
+    let uploading = store.clone();
+    let append = tokio::spawn(async move {
+        uploading
+            .append_upload(REPOSITORY, first, 0, 4, reader)
+            .await
+    });
+    writer.write_all(b"ab").await?;
+
+    assert!(matches!(
+        store
+            .append_upload(REPOSITORY, first, 0, 1, &b"e"[..])
+            .await,
+        Err(Error::UploadBusy)
+    ));
+    assert!(matches!(
+        store
+            .append_upload(REPOSITORY, second, 0, 2, &b"ef"[..])
+            .await,
+        Err(Error::RepositoryQuota)
+    ));
+    assert_eq!(store.upload_offset(REPOSITORY, second)?, 0);
+
+    writer.write_all(b"cd").await?;
+    writer.shutdown().await?;
+    assert_eq!(append.await??, 4);
+
+    store.cancel_upload(REPOSITORY, first)?;
+    let offset = store
+        .append_upload(REPOSITORY, second, 0, 5, &b"efghi"[..])
+        .await?;
+    assert_eq!(offset, 5);
+
+    Ok(())
+}
+
+/// A dropped request releases its claim after restoring the last committed offset.
+#[tokio::test]
+async fn registry_resumes_after_the_append_request_is_cancelled() -> TestResult {
+    let (_directory, store) = fixture(Limits::default());
+    let id = staged(&store, REPOSITORY, b"prefix").await;
+    let (mut writer, reader) = duplex(1);
+    let uploading = store.clone();
+    let append =
+        tokio::spawn(async move { uploading.append_upload(REPOSITORY, id, 6, 4, reader).await });
+
+    tokio::time::timeout(Duration::from_secs(5), writer.write_all(b"ab")).await??;
+    append.abort();
+    assert!(append.await.expect_err("cancelled request").is_cancelled());
+
+    let offset = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match store
+                .append_upload(REPOSITORY, id, 6, 4, &b"tail"[..])
+                .await
+            {
+                Err(Error::UploadBusy) => tokio::task::yield_now().await,
+                result => break result,
+            }
+        }
+    })
+    .await??;
+    assert_eq!(offset, 10, "retry must append to the last committed offset");
+    store.finish_upload(REPOSITORY, id, offset, Digest::of(b"prefixtail"))?;
+
+    Ok(())
+}
+
+/// Pressure cannot create a staging entry, and an active reader holds its transfer slot.
+#[tokio::test]
+async fn registry_enforces_disk_headroom_and_transfer_limit() -> TestResult {
+    let (directory, full) = fixture(Limits {
+        disk_headroom_bytes: u64::MAX,
+        ..Limits::default()
+    });
+
+    assert!(matches!(
+        full.begin_upload(REPOSITORY),
+        Err(Error::DiskHeadroom)
+    ));
+    assert_eq!(
+        fs::read_dir(directory.path().join("registry/staging"))?.count(),
+        0
+    );
+
+    let (_directory, store) = fixture(Limits {
+        concurrent_transfers: 1,
+        ..Limits::default()
+    });
+    let bytes = b"one file";
+    let id = staged(&store, REPOSITORY, bytes).await;
+    let digest = Digest::of(bytes);
+    store.finish_upload(REPOSITORY, id, bytes.len() as u64, digest)?;
+
+    let blob = store
+        .open_blob(REPOSITORY, digest)?
+        .expect("published blob");
+    assert!(matches!(
+        store.begin_upload(REPOSITORY),
+        Err(Error::TransferLimit)
+    ));
+
+    drop(blob);
+    assert!(store.begin_upload(REPOSITORY).is_ok());
+
+    Ok(())
+}
+
+/// Exact index bytes, platform links, and signatures remain available by name after restart.
+#[tokio::test]
+async fn registry_indexes_early_referrers_without_rewriting_the_signed_index() -> TestResult {
+    let limits = Limits::default();
+    let (directory, store) = fixture(limits);
+    let amd64 = Digest::of(b"amd64 architecture manifest");
+    let arm64 = Digest::of(b"arm64 architecture manifest");
+    let index = serde_json::to_vec_pretty(&json!({
+        "schemaVersion": 2,
+        "mediaType": OCI_INDEX,
+        "artifactType": "application/vnd.example.guest",
+        "manifests": [
+            {
+                "mediaType": OCI_MANIFEST,
+                "digest": amd64.to_string(),
+                "size": 27,
+                "platform": { "architecture": "amd64", "os": "linux" }
+            },
+            {
+                "mediaType": OCI_MANIFEST,
+                "digest": arm64.to_string(),
+                "size": 27,
+                "platform": { "architecture": "arm64", "os": "linux" }
+            }
+        ]
+    }))?;
+    let digest = Digest::of(&index);
+    let signed = serde_json::to_vec(&json!({
+        "schemaVersion": 2,
+        "mediaType": OCI_MANIFEST,
+        "artifactType": SIGNATURE,
+        "config": {
+            "mediaType": "application/vnd.oci.empty.v1+json",
+            "digest": Digest::of(b"{}").to_string(),
+            "size": 2
+        },
+        "layers": [],
+        "subject": {
+            "mediaType": OCI_INDEX,
+            "digest": digest.to_string(),
+            "size": index.len()
+        },
+        "annotations": { "org.opencontainers.artifact.description": "guest signature" }
+    }))?;
+    let attached = Digest::of(&signed);
+
+    store.put_manifest(
+        REPOSITORY,
+        ManifestReference::Digest(attached),
+        OCI_MANIFEST,
+        &signed,
+    )?;
+    assert!(
+        store
+            .open_manifest(REPOSITORY, ManifestReference::Digest(digest))?
+            .is_none()
+    );
+    let early = store.referrers(REPOSITORY, digest, None, 1)?;
+    assert_eq!(early.len(), 1);
+    assert_eq!(early[0].digest, attached);
+    assert_eq!(early[0].artifact_type.as_deref(), Some(SIGNATURE));
+
+    let tag = ManifestReference::Tag("1.4.3");
+    assert!(matches!(
+        store.put_manifest(
+            REPOSITORY,
+            ManifestReference::Digest(attached),
+            OCI_INDEX,
+            &index
+        ),
+        Err(Error::DigestMismatch)
+    ));
+    assert_eq!(
+        store.put_manifest(REPOSITORY, tag, OCI_INDEX, &index)?,
+        digest
+    );
+    drop(store);
+
+    let store = ContentStore::open(directory.path().join("registry"), limits)?;
+    let mut stored = store
+        .open_manifest(REPOSITORY, tag)?
+        .expect("indexed manifest");
+    let mut actual = Vec::new();
+    stored.body.read_to_end(&mut actual).await?;
+
+    assert_eq!(actual, index);
+    assert_eq!(stored.digest, digest);
+    assert_eq!(
+        stored.metadata.artifact_type.as_deref(),
+        Some("application/vnd.example.guest")
+    );
+    assert_eq!(stored.metadata.manifests[0].digest, amd64.to_string());
+    assert_eq!(stored.metadata.manifests[1].digest, arm64.to_string());
+    assert_eq!(store.referrers(REPOSITORY, digest, None, 1)?, early);
+    assert!(
+        store
+            .referrers(REPOSITORY, digest, Some(attached), 1)?
+            .is_empty()
+    );
+    assert!(
+        store
+            .referrers(OTHER_REPOSITORY, digest, None, 1)?
+            .is_empty()
+    );
+    assert!(store.open_manifest(OTHER_REPOSITORY, tag)?.is_none());
+
+    Ok(())
+}

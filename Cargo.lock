@@ -3361,6 +3361,7 @@ dependencies = [
  "mantissa-net",
  "mantissa-protocol",
  "mantissa-raft",
+ "mantissa-registry",
  "mantissa-rest",
  "mantissa-sandbox-policy",
  "mantissa-store",
@@ -3584,6 +3585,23 @@ dependencies = [
  "tokio-util",
  "tracing",
  "zeroize",
+]
+
+[[package]]
+name = "mantissa-registry"
+version = "0.6.0"
+dependencies = [
+ "hex",
+ "parking_lot",
+ "redb",
+ "rustix 1.1.6",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]

@@ -18,6 +18,7 @@ pub struct BootstrapContext {
     pub noise_keys: Arc<NoiseKeys>,
     pub signing_key: SigningKey,
     pub db: Arc<mantissa_store::database::Database>,
+    pub registry_store: Option<mantissa_registry::ContentStore>,
     pub node: node::Node,
     pub node_client: mantissa_protocol::node::node::Client,
 }
@@ -42,6 +43,7 @@ impl BootstrapContext {
             noise_keys,
             signing_key,
             db,
+            registry_store: None,
             node,
             node_client,
         }
@@ -60,6 +62,14 @@ impl BootstrapContext {
         let signing_key = sign_keys.sk;
 
         let db = Arc::new(open_default_database()?);
+        let registry_root = mantissa_net::paths::resolve_state_dir_path()?.join("registry");
+        let registry_store = tokio::task::spawn_blocking(move || {
+            mantissa_registry::ContentStore::open(
+                registry_root,
+                mantissa_registry::Limits::default(),
+            )
+        })
+        .await??;
 
         let self_id = load_or_create_node_id(&db)?;
 
@@ -74,6 +84,7 @@ impl BootstrapContext {
             noise_keys,
             signing_key,
             db,
+            registry_store: Some(registry_store),
             node,
             node_client,
         })

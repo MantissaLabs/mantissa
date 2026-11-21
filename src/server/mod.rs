@@ -187,6 +187,7 @@ pub(crate) struct ServerDependencies {
     pub session_store: AuthStore,
     pub noise_keys: Arc<NoiseKeys>,
     pub replicated_volumes: Option<Arc<crate::volumes::replicated::ReplicatedVolumeRuntime>>,
+    pub registry_store: Option<mantissa_registry::ContentStore>,
 }
 
 /// Fully wired server implementation exported over Cap'n Proto.
@@ -203,6 +204,7 @@ pub struct Server {
     liveness: Liveness,
     replicated_volumes:
         Arc<parking_lot::Mutex<Option<Arc<crate::volumes::replicated::ReplicatedVolumeRuntime>>>>,
+    registry_store: Option<mantissa_registry::ContentStore>,
 }
 
 impl Server {
@@ -237,7 +239,13 @@ impl Server {
             sessions,
             liveness,
             replicated_volumes: Arc::new(parking_lot::Mutex::new(deps.replicated_volumes)),
+            registry_store: deps.registry_store,
         }
+    }
+
+    /// Shares the daemon-owned content store with registry request handlers.
+    pub fn registry_store(&self) -> Option<&mantissa_registry::ContentStore> {
+        self.registry_store.as_ref()
     }
 
     /// Releases the storage runtime held by every clone of this stopped server.

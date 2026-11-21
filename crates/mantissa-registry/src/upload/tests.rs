@@ -1,0 +1,163 @@
+use super::*;
+use crate::Limits;
+
+type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
+
+const REPOSITORY: &str = "tests/guest";
+const CONTENT: &[u8] = b"verified registry bytes";
+
+/// A crash before a session insert or an offset update leaves no extra acknowledged bytes.
+#[tokio::test]
+async fn recovery_removes_unacknowledged_staging_bytes() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().join("registry");
+    let limits = Limits::default();
+    let store = ContentStore::open(&root, limits)?;
+    let id = store.begin_upload(REPOSITORY)?;
+    store
+        .append_upload(REPOSITORY, id, 0, 4, &b"part"[..])
+        .await?;
+    let staged = store.staging_path(id);
+    let orphan = store.staging_path(UploadId::new_v4());
+
+    // The file write completed before the process could commit the session or its new offset.
+    let mut file = OpenOptions::new().append(true).open(&staged)?;
+    file.write_all(b" uncommitted")?;
+    file.sync_all()?;
+    drop(file);
+    fs::write(&orphan, b"session never committed")?;
+    drop(store);
+
+    let store = ContentStore::open(&root, limits)?;
+
+    assert!(
+        !orphan.exists(),
+        "a staging name must have a durable upload row"
+    );
+    assert_eq!(fs::read(staged)?, b"part");
+    assert_eq!(store.upload_offset(REPOSITORY, id)?, 4);
+
+    Ok(())
+}
+
+/// Either filesystem state can follow a crash between the intent and membership commits.
+#[test]
+fn recovery_completes_verified_publications_on_both_sides_of_the_rename() -> TestResult {
+    for (boundary, moved, synced) in [
+        ("before rename", false, false),
+        ("after rename", true, false),
+        ("after directory sync", true, true),
+    ] {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().join("registry");
+        let limits = Limits::default();
+        let store = ContentStore::open(&root, limits)?;
+        let digest = Digest::of(CONTENT);
+        let size = CONTENT.len() as u64;
+        let id = store.create_upload_record(
+            &Upload {
+                repository: REPOSITORY.to_owned(),
+                offset: size,
+                pending: Some(Publication {
+                    digest: digest.0,
+                    manifest: None,
+                }),
+            },
+            CONTENT,
+        )?;
+        if moved {
+            fs::rename(store.staging_path(id), store.blob_path(digest))?;
+        }
+        if synced {
+            sync_directory(&store.0.blobs)?;
+            sync_directory(&store.0.staging)?;
+        }
+        assert_eq!(store.blob_size(REPOSITORY, digest)?, None, "{boundary}");
+        drop(store);
+
+        let store = ContentStore::open(&root, limits)?;
+
+        assert_eq!(
+            store.blob_size(REPOSITORY, digest)?,
+            Some(size),
+            "{boundary}"
+        );
+        assert_eq!(fs::read(store.blob_path(digest))?, CONTENT, "{boundary}");
+        assert!(
+            matches!(
+                store.upload_offset(REPOSITORY, id),
+                Err(Error::UploadUnknown)
+            ),
+            "{boundary}"
+        );
+        assert!(!store.staging_path(id).exists(), "{boundary}");
+    }
+
+    Ok(())
+}
+
+/// Recovery rebuilds the manifest name and subject link from a file moved before the index commit.
+#[test]
+fn recovery_commits_pending_manifest_indexes() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().join("registry");
+    let limits = Limits::default();
+    let store = ContentStore::open(&root, limits)?;
+    let media_type = "application/vnd.oci.image.index.v1+json";
+    let subject = Digest::of(b"guest image");
+    let bytes = serde_json::to_vec(&serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": media_type,
+        "manifests": [],
+        "subject": {
+            "mediaType": media_type,
+            "digest": subject.to_string(),
+            "size": 11
+        }
+    }))?;
+    let digest = Digest::of(&bytes);
+    let id = store.create_upload_record(
+        &Upload {
+            repository: REPOSITORY.to_owned(),
+            offset: bytes.len() as u64,
+            pending: Some(Publication {
+                digest: digest.0,
+                manifest: Some(ManifestPublication {
+                    media_type: media_type.into(),
+                    tag: Some("signed".into()),
+                }),
+            }),
+        },
+        &bytes,
+    )?;
+    fs::rename(store.staging_path(id), store.blob_path(digest))?;
+    drop(store);
+
+    let store = ContentStore::open(&root, limits)?;
+    let manifest = store
+        .open_manifest(REPOSITORY, ManifestReference::Tag("signed"))?
+        .expect("recovered manifest tag");
+    let referrers = store.referrers(REPOSITORY, subject, None, 1)?;
+
+    assert_eq!(manifest.digest, digest);
+    assert_eq!(referrers[0].digest, digest);
+
+    Ok(())
+}
+
+/// A kernel ENOSPC error remains distinguishable from an invalid part or digest.
+#[cfg(target_os = "linux")]
+#[test]
+fn write_part_reports_disk_full() -> TestResult {
+    let mut file = File::options().write(true).open("/dev/full")?;
+
+    let error = write_part(&mut file, 1, |buffer| {
+        buffer[0] = 1;
+        Ok(1)
+    })
+    .expect_err("a full filesystem cannot accept another byte");
+
+    assert!(matches!(error, Error::Io(error) if error.kind() == io::ErrorKind::StorageFull));
+
+    Ok(())
+}

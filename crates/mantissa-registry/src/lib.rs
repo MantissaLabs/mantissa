@@ -1,0 +1,66 @@
+//! Durable, repository-scoped OCI content on a single storage node.
+
+mod manifest;
+mod store;
+mod upload;
+
+pub use manifest::{
+    Descriptor, Digest, MAX_MANIFEST_BYTES, ManifestMetadata, ManifestReference, Referrer,
+};
+pub use store::{Blob, ContentStore, Limits, StoredManifest};
+pub use uuid::Uuid as UploadId;
+
+use std::io;
+
+use thiserror::Error;
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// Distinguishes retryable transfer limits, invalid writes, and unavailable local storage.
+#[derive(Debug, Error)]
+pub enum Error {
+    #[error("invalid registry repository name")]
+    Repository,
+    #[error("invalid manifest tag")]
+    Tag,
+    #[error("expected a lowercase SHA-256 digest")]
+    Digest,
+    #[error("uploaded bytes do not match the expected digest")]
+    DigestMismatch,
+    #[error("uploaded bytes do not match the expected size")]
+    SizeMismatch,
+    #[error("expected upload offset {expected}")]
+    Offset { expected: u64 },
+    #[error("upload session is unknown in this repository")]
+    UploadUnknown,
+    #[error("another request is using this upload")]
+    UploadBusy,
+    #[error("upload is committing its verified content")]
+    Finalizing,
+    #[error("registry transfer limit reached")]
+    TransferLimit,
+    #[error("registry repository quota exceeded")]
+    RepositoryQuota,
+    #[error("registry filesystem is below its free space limit")]
+    DiskHeadroom,
+    #[error("invalid registry store limits")]
+    Limits,
+    #[error("invalid manifest: {0}")]
+    Manifest(&'static str),
+    #[error("inconsistent registry state: {0}")]
+    State(&'static str),
+    #[error("registry disk operation failed: {0}")]
+    Io(#[from] io::Error),
+    #[error("registry database could not open: {0}")]
+    Database(#[from] redb::DatabaseError),
+    #[error("registry transaction failed: {0}")]
+    Transaction(#[from] redb::TransactionError),
+    #[error("registry table operation failed: {0}")]
+    Table(#[from] redb::TableError),
+    #[error("registry database storage failed: {0}")]
+    Storage(#[from] redb::StorageError),
+    #[error("registry commit failed: {0}")]
+    Commit(#[from] redb::CommitError),
+    #[error("registry metadata encoding failed: {0}")]
+    Metadata(#[from] serde_json::Error),
+}

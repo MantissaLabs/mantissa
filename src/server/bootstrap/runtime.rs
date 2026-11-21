@@ -238,6 +238,7 @@ fn build_server(
             session_store: stores.session_auth.clone(),
             noise_keys: ctx.noise_keys.clone(),
             replicated_volumes: components.replicated_volumes.clone(),
+            registry_store: ctx.registry_store.clone(),
         },
     )
 }

@@ -17,6 +17,7 @@ members = [
     "crates/mantissa-sandbox-policy",
     "crates/mantissa-sandbox",
     "crates/mantissa-store",
+    "crates/mantissa-registry",
     "crates/mantissa-protocol",
     "crates/mantissa-raft",
     "crates/mantissa-volume",
@@ -72,6 +73,7 @@ workspace = true
 # Workspace crates
 mantissa-protocol = { path = "crates/mantissa-protocol" }
 mantissa-store = { path = "crates/mantissa-store" }
+mantissa-registry = { path = "crates/mantissa-registry" }
 mantissa-net = { path = "crates/mantissa-net" }
 mantissa-client = { path = "crates/mantissa-client" }
 mantissa-health = { path = "crates/mantissa-health" }
