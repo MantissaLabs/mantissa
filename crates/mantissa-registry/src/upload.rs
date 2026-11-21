@@ -10,6 +10,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 
+use super::store::cleanup::{PENDING_PUBLICATIONS, record_blob_upload, record_manifest};
 use super::store::{
     COMPLETED_UPLOADS, COMPLETIONS_BY_EXPIRY, MANIFESTS, MEMBERS, REFERRERS, REPOSITORY_BYTES,
     TAG_ORDER, TAGS, UPLOADS, UPLOADS_BY_EXPIRY, file_digest, sync_directory,
@@ -246,11 +247,25 @@ impl ContentStore {
         bytes: &[u8],
     ) -> Result<Digest> {
         let metadata = ManifestMetadata::parse(media_type, bytes)?;
-        self.publish_manifest(repository, reference, bytes, metadata)
+        let _manifest = self.0.manifest_writes.read();
+        self.store_manifest(repository, reference, bytes, metadata)
     }
 
-    /// Publishes manifest bytes with the metadata already checked by the OCI handler.
+    /// Keeps the manifest's children available from validation through the durable publication.
     pub(crate) fn publish_manifest(
+        &self,
+        repository: &str,
+        reference: ManifestReference<'_>,
+        bytes: &[u8],
+        metadata: ManifestMetadata,
+    ) -> Result<Digest> {
+        let _manifest = self.0.manifest_writes.read();
+        self.verify_manifest_children(repository, &metadata)?;
+        self.store_manifest(repository, reference, bytes, metadata)
+    }
+
+    /// Saves the verified intent before installing manifest bytes and their repository indexes.
+    fn store_manifest(
         &self,
         repository: &str,
         reference: ManifestReference<'_>,
@@ -449,6 +464,9 @@ impl ContentStore {
             // Forget the rejected upload before unlinking its bytes so recovery can clean any orphan.
             change_repository_bytes(&write, &upload.repository, upload.offset, u64::checked_sub)?;
             write.open_table(UPLOADS)?.remove(id.as_bytes())?;
+            write
+                .open_table(PENDING_PUBLICATIONS)?
+                .remove(id.as_bytes())?;
             write.commit()?;
             remove_if_present(&staging)?;
             sync_directory(&self.0.staging)?;
@@ -494,9 +512,13 @@ impl ContentStore {
             };
             index_manifest(&write, key, manifest, &metadata)?;
         } else {
+            record_blob_upload(&write, key)?;
             save_completion(&write, id, key)?;
         }
         write.open_table(UPLOADS)?.remove(id.as_bytes())?;
+        write
+            .open_table(PENDING_PUBLICATIONS)?
+            .remove(id.as_bytes())?;
         write.commit()?;
 
         Ok(())
@@ -765,6 +787,12 @@ fn save_upload(
     write
         .open_table(UPLOADS)?
         .insert(id.as_bytes(), data.as_slice())?;
+    if let Some(pending) = &upload.pending {
+        let key = (upload.repository.as_str(), pending.digest);
+        write
+            .open_table(PENDING_PUBLICATIONS)?
+            .insert(id.as_bytes(), key)?;
+    }
     let expiry = upload.expiry();
     if expiry != previous_expiry {
         let mut index = write.open_table(UPLOADS_BY_EXPIRY)?;
@@ -806,7 +834,10 @@ fn index_manifest(
     metadata: &ManifestMetadata,
 ) -> Result<()> {
     let data = serde_json::to_vec(metadata)?;
-    write.open_table(MANIFESTS)?.insert(key, data.as_slice())?;
+    let mut manifests = write.open_table(MANIFESTS)?;
+    let new = manifests.insert(key, data.as_slice())?.is_none();
+    drop(manifests);
+    record_manifest(write, key, metadata, new)?;
     if let Some(subject) = &metadata.subject {
         let digest = subject.digest.parse::<Digest>()?;
         write
@@ -869,7 +900,7 @@ fn write_part(
 }
 
 /// Allows a resumed publication to reuse a file that was already moved or deduplicated.
-fn remove_if_present(path: &std::path::Path) -> io::Result<()> {
+pub(super) fn remove_if_present(path: &std::path::Path) -> io::Result<()> {
     match fs::remove_file(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         result => result,

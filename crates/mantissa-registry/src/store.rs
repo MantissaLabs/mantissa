@@ -8,7 +8,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use redb::{Database, ReadableDatabase, TableDefinition};
 use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncRead, AsyncSeek, ReadBuf};
@@ -20,6 +20,7 @@ use crate::{
     UploadId,
 };
 
+pub(super) mod cleanup;
 mod repair;
 mod repository;
 
@@ -75,6 +76,8 @@ pub(super) struct Store {
     pub(super) transfers: Arc<Semaphore>,
     pub(super) active_uploads: Mutex<HashSet<UploadId>>,
     pub(super) reservations: Mutex<Reservations>,
+    pub(super) manifest_writes: RwLock<()>,
+    readers: Arc<Mutex<HashMap<Digest, usize>>>,
 }
 
 #[derive(Default)]
@@ -88,6 +91,25 @@ pub struct Blob {
     pub size: u64,
     file: tokio::fs::File,
     _permit: OwnedSemaphorePermit,
+    _reader: BlobReader,
+}
+
+struct BlobReader {
+    readers: Arc<Mutex<HashMap<Digest, usize>>>,
+    digest: Digest,
+}
+
+impl Drop for BlobReader {
+    /// Allows cleanup to remove a blob after its last open response has finished.
+    fn drop(&mut self) {
+        let mut readers = self.readers.lock();
+        if let Some(count) = readers.get_mut(&self.digest) {
+            *count -= 1;
+            if *count == 0 {
+                readers.remove(&self.digest);
+            }
+        }
+    }
 }
 
 impl AsyncRead for Blob {
@@ -163,6 +185,7 @@ impl ContentStore {
         write.open_table(COMPLETIONS_BY_EXPIRY)?;
         write.open_table(REPOSITORY_BYTES)?;
         write.open_table(crate::grants::GRANTS)?;
+        cleanup::open_cleanup_indexes(&write)?;
         write.commit()?;
 
         sync_directory(&blobs_root)?;
@@ -179,6 +202,8 @@ impl ContentStore {
             transfers: Arc::new(Semaphore::new(limits.concurrent_transfers)),
             active_uploads: Mutex::default(),
             reservations: Mutex::default(),
+            manifest_writes: RwLock::default(),
+            readers: Arc::default(),
         }));
         store.recover_uploads()?;
 
@@ -251,8 +276,9 @@ impl ContentStore {
 
     /// Opens a present blob only if the named repository owns its digest.
     pub fn open_blob(&self, repository: &str, digest: Digest) -> Result<Option<Blob>> {
+        let mut readers = self.0.readers.lock();
         self.blob_size(repository, digest)?
-            .map(|size| self.open_file(digest, size))
+            .map(|size| self.open_file(digest, size, &mut readers))
             .transpose()
     }
 
@@ -262,6 +288,7 @@ impl ContentStore {
         repository: &str,
         reference: ManifestReference<'_>,
     ) -> Result<Option<StoredManifest>> {
+        let mut readers = self.0.readers.lock();
         let Some((digest, metadata, size)) = self.manifest_info(repository, reference)? else {
             return Ok(None);
         };
@@ -269,7 +296,7 @@ impl ContentStore {
         Ok(Some(StoredManifest {
             digest,
             metadata,
-            body: self.open_file(digest, size)?,
+            body: self.open_file(digest, size, &mut readers)?,
         }))
     }
 
@@ -402,7 +429,12 @@ impl ContentStore {
     }
 
     /// Opens the file after checking that published membership and physical size agree.
-    fn open_file(&self, digest: Digest, size: u64) -> Result<Blob> {
+    fn open_file(
+        &self,
+        digest: Digest,
+        size: u64,
+        readers: &mut HashMap<Digest, usize>,
+    ) -> Result<Blob> {
         let permit = self.transfer()?;
         let file = File::open(self.blob_path(digest))?;
         if file.metadata()?.len() != size {
@@ -411,10 +443,15 @@ impl ContentStore {
             ));
         }
 
+        *readers.entry(digest).or_default() += 1;
         Ok(Blob {
             size,
             file: tokio::fs::File::from_std(file),
             _permit: permit,
+            _reader: BlobReader {
+                readers: self.0.readers.clone(),
+                digest,
+            },
         })
     }
 }

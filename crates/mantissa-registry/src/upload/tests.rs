@@ -6,6 +6,71 @@ type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
 const REPOSITORY: &str = "tests/guest";
 const CONTENT: &[u8] = b"verified registry bytes";
 
+/// Keeps a completed blob while a saved manifest intent still needs to publish its reference.
+#[tokio::test]
+async fn completed_blob_cleanup_waits_for_manifest_recovery() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let limits = Limits::default();
+    let store = ContentStore::open(directory.path(), limits)?;
+    let digest = Digest::of(CONTENT);
+    let size = CONTENT.len() as u64;
+    let upload = store.begin_upload(REPOSITORY)?;
+    store
+        .append_upload(REPOSITORY, upload, 0, size, CONTENT)
+        .await?;
+    store.finish_upload(REPOSITORY, upload, size, digest)?;
+
+    let media_type = "application/vnd.oci.image.index.v1+json";
+    let manifest = serde_json::to_vec(&serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": media_type,
+        "manifests": [],
+        "subject": {
+            "mediaType": media_type,
+            "digest": digest.to_string(),
+            "size": size,
+        },
+    }))?;
+    let referrer = Digest::of(&manifest);
+    let pending = Upload {
+        repository: REPOSITORY.to_owned(),
+        offset: manifest.len() as u64,
+        last_activity: crate::grants::now(),
+        pending: Some(Publication {
+            digest: referrer.0,
+            manifest: Some(ManifestPublication {
+                media_type: media_type.to_owned(),
+                tag: None,
+            }),
+        }),
+    };
+    store.create_upload_record(&pending, &manifest)?;
+
+    let cutoff = SystemTime::now() + std::time::Duration::from_hours(25);
+    store.expire_unreferenced_blobs(cutoff, 16)?;
+    assert!(
+        store.verify_blob(REPOSITORY, digest)?,
+        "cleanup must wait for the pending manifest"
+    );
+    drop(store);
+
+    let store = ContentStore::open(directory.path(), limits)?;
+    store.expire_unreferenced_blobs(cutoff + std::time::Duration::from_mins(2), 16)?;
+
+    assert!(
+        store.verify_blob(REPOSITORY, digest)?,
+        "the recovered manifest keeps its subject"
+    );
+    assert!(
+        store
+            .manifest_info(REPOSITORY, ManifestReference::Digest(referrer))?
+            .is_some(),
+        "recovery completes the publication"
+    );
+
+    Ok(())
+}
+
 /// A saved part replaces the previous deadline so old index entries cannot delay cleanup.
 #[tokio::test]
 async fn a_saved_part_refreshes_the_upload_expiry() -> TestResult {

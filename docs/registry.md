@@ -47,6 +47,11 @@ Mantissa discards unfinished uploads after 24 hours of inactivity. Each
 successfully saved chunk restarts the timer. When an upload expires, Mantissa
 deletes its temporary file. The client then has to start a new upload.
 
+A completed blob can expire 24 hours after its last upload or mount.
+Mantissa checks for manifest references, open downloads, and pending
+publications before removing it. When another repository still owns the
+same bytes, Mantissa keeps the file for that repository.
+
 ## Removing an image tag
 
 An OCI registry client with `delete` permission can remove a tag. The name

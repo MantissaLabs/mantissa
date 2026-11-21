@@ -135,24 +135,26 @@ impl RegistryCluster {
         tokio::join!(
             self.complete_bootstrap(),
             self.scrub(),
-            self.expire_uploads()
+            self.clean_uploads()
         );
     }
 
-    /// Returns disk space from abandoned sessions even when nobody sends more uploads.
-    async fn expire_uploads(&self) {
+    /// Returns disk space from abandoned sessions and completed blobs without a manifest.
+    async fn clean_uploads(&self) {
         let mut timer = tokio::time::interval(UPLOAD_EXPIRY_INTERVAL);
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             timer.tick().await;
             let store = self.0.store.clone();
             let cleanup = tokio::task::spawn_blocking(move || {
-                store.expire_uploads(SystemTime::now(), UPLOAD_EXPIRY_BATCH)
+                let now = SystemTime::now();
+                store.expire_uploads(now, UPLOAD_EXPIRY_BATCH)?;
+                store.expire_unreferenced_blobs(now, UPLOAD_EXPIRY_BATCH)
             });
             match cleanup.await {
                 Ok(Ok(_)) => {}
                 Ok(Err(error)) => {
-                    tracing::warn!(%error, "expired registry uploads could not be removed")
+                    tracing::warn!(%error, "registry upload cleanup could not finish")
                 }
                 Err(error) => tracing::warn!(%error, "registry upload cleanup task failed"),
             }

@@ -163,7 +163,6 @@ impl Registry {
         let (digest, subject) = self
             .storage(move |store| {
                 let metadata = ManifestMetadata::parse(media_type.essence_str(), &body)?;
-                store.verify_manifest_children(&name, &metadata)?;
                 let subject = metadata
                     .subject
                     .as_ref()

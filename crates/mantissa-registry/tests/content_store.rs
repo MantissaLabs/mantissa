@@ -47,6 +47,132 @@ async fn staged(
     id
 }
 
+/// Finishes a blob transfer so cleanup sees the same records an OCI upload creates.
+async fn completed(store: &ContentStore, repository: &str, bytes: &'static [u8]) -> Digest {
+    let id = staged(store, repository, bytes).await;
+    let digest = Digest::of(bytes);
+    store
+        .finish_upload(repository, id, bytes.len() as u64, digest)
+        .expect("finish blob upload");
+
+    digest
+}
+
+/// Resolves the on-disk digest path to verify when bytes are actually reclaimed.
+fn blob_file(directory: &TempDir, digest: Digest) -> std::path::PathBuf {
+    let digest = digest.to_string();
+    let filename = digest
+        .strip_prefix("sha256:")
+        .expect("SHA-256 blob filename");
+    directory
+        .path()
+        .join("registry/blobs/sha256")
+        .join(filename)
+}
+
+/// Expiry removes one repository's link without deleting a layer used in another repository.
+#[tokio::test]
+async fn completed_blob_cleanup_preserves_shared_manifest_content() -> TestResult {
+    let (directory, store) = fixture(Limits::default());
+    let bytes = b"layer stored in two repositories";
+    let layer = completed(&store, REPOSITORY, bytes).await;
+    completed(&store, OTHER_REPOSITORY, bytes).await;
+    let config = completed(&store, OTHER_REPOSITORY, b"{}").await;
+    let manifest = serde_json::to_vec(&json!({
+        "schemaVersion": 2,
+        "mediaType": OCI_MANIFEST,
+        "config": {
+            "mediaType": "application/vnd.oci.image.config.v1+json",
+            "digest": config.to_string(),
+            "size": 2,
+        },
+        "layers": [{
+            "mediaType": "application/vnd.oci.image.layer.v1.tar",
+            "digest": layer.to_string(),
+            "size": bytes.len(),
+        }],
+    }))?;
+    let release = Digest::of(&manifest);
+    store.put_manifest(
+        OTHER_REPOSITORY,
+        ManifestReference::Digest(release),
+        OCI_MANIFEST,
+        &manifest,
+    )?;
+
+    let cutoff = SystemTime::now() + Duration::from_hours(25);
+    store.expire_unreferenced_blobs(cutoff, 16)?;
+
+    assert_eq!(
+        store.blob_size(REPOSITORY, layer)?,
+        None,
+        "the unused repository link expires"
+    );
+    assert_eq!(
+        store.repository_bytes(REPOSITORY)?,
+        0,
+        "cleanup returns the unused repository quota"
+    );
+    assert_eq!(
+        fs::read(blob_file(&directory, layer))?,
+        bytes,
+        "the other repository still owns the file"
+    );
+    assert!(
+        store.verify_blob(OTHER_REPOSITORY, config)?,
+        "the manifest keeps its config"
+    );
+    assert!(
+        store.verify_blob(OTHER_REPOSITORY, release)?,
+        "publication by digest keeps the manifest"
+    );
+
+    Ok(())
+}
+
+/// A completed blob keeps its grace period and an open download delays cleanup.
+#[tokio::test]
+async fn completed_blob_cleanup_waits_for_grace_and_open_downloads() -> TestResult {
+    let limits = Limits::default();
+    let (directory, store) = fixture(limits);
+    let digest = completed(&store, REPOSITORY, b"download that is still open").await;
+    let stored_file = blob_file(&directory, digest);
+    let reader = store
+        .open_blob(REPOSITORY, digest)?
+        .expect("open a download");
+    let now = SystemTime::now();
+
+    store.expire_unreferenced_blobs(now + Duration::from_hours(23), 16)?;
+    assert!(
+        stored_file.is_file(),
+        "completed bytes have a full day of grace"
+    );
+
+    let cutoff = now + Duration::from_hours(25);
+    store.expire_unreferenced_blobs(cutoff, 16)?;
+    assert!(
+        stored_file.is_file(),
+        "an open download still needs the file"
+    );
+    drop(reader);
+    drop(store);
+
+    let store = ContentStore::open(directory.path().join("registry"), limits)?;
+    store.expire_unreferenced_blobs(cutoff + Duration::from_mins(2), 16)?;
+
+    assert_eq!(
+        store.blob_size(REPOSITORY, digest)?,
+        None,
+        "expired membership is removed after the reader closes"
+    );
+    assert!(
+        !stored_file.exists(),
+        "cleanup returns disk space after the reader closes"
+    );
+
+    Ok(())
+}
+
 /// Each completed offset survives restart and only matching content can become visible.
 #[tokio::test]
 async fn registry_upload_resumes_and_rejects_wrong_digests() -> TestResult {

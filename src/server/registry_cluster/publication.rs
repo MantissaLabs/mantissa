@@ -362,6 +362,7 @@ impl RegistryCluster {
             (request.method(), &placement, &operation)
         {
             self.authorize_replica(view, source, &repository, &placement)?;
+            self.reserve_replica_blob(&repository, *digest).await?;
             let status = if self.verify_stored_blob(&repository, *digest).await? {
                 StatusCode::OK
             } else {
@@ -377,7 +378,9 @@ impl RegistryCluster {
             .map_err(|_| Error::Unavailable)?;
         self.authorize_replica(view, source, &repository, &placement)?;
         match operation {
-            Operation::Blob(_) if request.method() == Method::HEAD => {}
+            Operation::Blob(digest) if request.method() == Method::HEAD => {
+                self.reserve_replica_blob(&repository, digest).await?;
+            }
             Operation::Manifest(_) if matches!(*request.method(), Method::PUT | Method::HEAD) => {}
             Operation::Start {
                 digest: Some(digest),
@@ -408,6 +411,20 @@ impl RegistryCluster {
         self.require_view(view)?;
 
         Ok(response)
+    }
+
+    /// Keeps an unreferenced child available while the owner sends the parent manifest.
+    async fn reserve_replica_blob(
+        &self,
+        repository: &str,
+        digest: Digest,
+    ) -> mantissa_registry::Result<()> {
+        let store = self.0.store.clone();
+        let repository = repository.to_owned();
+
+        tokio::task::spawn_blocking(move || store.reserve_blob_for_replication(&repository, digest))
+            .await
+            .map_err(io::Error::other)?
     }
 
     /// Skips replicas that already hold the blob and streams the rest from the verified file.
