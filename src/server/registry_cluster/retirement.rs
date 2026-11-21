@@ -1,5 +1,6 @@
 use axum::body::Body;
 use axum::response::{IntoResponse, Response};
+use futures::future::try_join_all;
 use http::{Method, StatusCode};
 use mantissa_registry::{Digest, Error, ManifestReference, Result};
 use uuid::Uuid;
@@ -29,7 +30,7 @@ impl RegistryCluster {
         Ok(())
     }
 
-    /// Stops new admissions at every current image holder before acknowledging retirement.
+    /// Stops new admissions at the image holders and waits for their earlier submissions.
     pub(super) async fn retire_manifest(
         &self,
         view: ClusterViewId,
@@ -47,14 +48,73 @@ impl RegistryCluster {
         }
 
         self.record_retirement(view, repository, digest).await?;
+
         let replica = ReplicaPlacement::Current(placement.clone());
-        for holder in self.other_holders(placement) {
-            self.retire_on_holder(view, repository, &replica, holder, digest)
-                .await?;
-        }
+        let updates = self
+            .other_holders(placement)
+            .map(|holder| self.retire_on_holder(view, repository, &replica, holder, digest));
+        try_join_all(updates).await?;
+
+        // A submission can read from any image holder until all of them record retirement.
+        let waits = self
+            .other_holders(placement)
+            .map(|holder| self.wait_on_image_holder(view, repository, placement, holder, digest));
+        tokio::try_join!(
+            try_join_all(waits),
+            self.confirm_retirement_submissions(view, repository, digest),
+        )?;
         self.require_view(view)?;
 
         Ok(StatusCode::ACCEPTED.into_response())
+    }
+
+    /// Asks an image holder to wait for submissions after every image holder has recorded retirement.
+    async fn wait_on_image_holder(
+        &self,
+        view: ClusterViewId,
+        repository: &str,
+        placement: &RepositoryPlacement,
+        holder: Uuid,
+        digest: Digest,
+    ) -> Result<()> {
+        let operation = PeerOperation::WaitForRetirementSubmissions {
+            placement: placement.clone(),
+            repository: repository.to_owned(),
+            digest,
+        };
+        let response = self
+            .route(
+                holder,
+                view,
+                operation,
+                request(Method::POST, "/", Body::empty())?,
+            )
+            .await?;
+        if response.status() != StatusCode::NO_CONTENT {
+            return Err(Error::Unavailable);
+        }
+
+        Ok(())
+    }
+
+    /// Confirms the image holder recorded retirement before taking its submission snapshot.
+    pub(super) async fn confirm_retirement_submissions(
+        &self,
+        view: ClusterViewId,
+        repository: &str,
+        digest: Digest,
+    ) -> Result<()> {
+        let state = self
+            .0
+            .catalog
+            .publication_state(view, repository, digest)
+            .map_err(catalog_error)?;
+        if state != Some(PublicationState::Retiring) {
+            return Err(Error::Unavailable);
+        }
+
+        self.0.workload_submissions.wait_for_started().await;
+        self.require_view(view)
     }
 
     /// Carries the retirement record to a current or replacement image holder.

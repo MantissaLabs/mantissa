@@ -599,6 +599,14 @@ impl HeadlessNode {
         Ok(cluster.handler()(repository, operation, grant, request).await)
     }
 
+    /// Keeps a submission in progress while a test sends a request to retire its image.
+    #[cfg(feature = "testkit")]
+    pub fn hold_workload_submission_for_test(
+        &self,
+    ) -> tokio_util::task::task_tracker::TaskTrackerToken {
+        self.controllers.workloads.begin_workload_submission()
+    }
+
     /// Reports full blob downloads that reached this node's holder storage.
     #[cfg(feature = "testkit")]
     pub fn registry_holder_blob_reads_for_test(&self) -> usize {

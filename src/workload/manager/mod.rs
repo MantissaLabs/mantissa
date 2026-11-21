@@ -56,6 +56,7 @@ use tokio::sync::{
     mpsc::{Receiver as MpscReceiver, Sender as MpscSender, UnboundedSender},
 };
 use tokio::time::{Duration, Instant, sleep, timeout};
+use tokio_util::task::task_tracker::TaskTrackerToken;
 use tracing::{debug, warn};
 use uuid::Uuid;
 
@@ -68,6 +69,7 @@ mod restart;
 mod runtime;
 mod secrets;
 mod state;
+mod submissions;
 mod volumes;
 
 #[cfg(test)]
@@ -79,6 +81,7 @@ use self::reservation::{
     DEFAULT_PREPARED_LEASE_TTL_MS, ExecutionError, RemoteGroupReservation, RemoteReservation,
     ReservedResources,
 };
+pub(crate) use self::submissions::WorkloadSubmissions;
 
 #[cfg(test)]
 pub(crate) use crate::workload::model::should_accept_incoming_workload_value as should_accept_incoming_workload_value_for_tests;
@@ -515,6 +518,7 @@ struct WorkloadManagerLocalState {
     shutdown_started: Arc<AtomicBool>,
     // Drains the narrow mount/create/start window before replicated-volume cleanup begins.
     local_launch_barrier: Arc<RwLock<()>>,
+    workload_submissions: WorkloadSubmissions,
     // Best-effort mapping from workload id to the current backend-qualified runtime reference.
     local_instances: Arc<AsyncMutex<HashMap<Uuid, RuntimeInstanceRef>>>,
     // Per-workload decoded spec cache reused while the backing store stays unchanged.
@@ -848,6 +852,7 @@ impl WorkloadManager {
             local_state: WorkloadManagerLocalState {
                 shutdown_started: Arc::new(AtomicBool::new(false)),
                 local_launch_barrier: Arc::new(RwLock::new(())),
+                workload_submissions: WorkloadSubmissions::default(),
                 local_instances: Arc::new(AsyncMutex::new(HashMap::new())),
                 workload_spec_cache: Arc::new(Mutex::new(HashMap::new())),
                 workload_value_index: Arc::new(Mutex::new(None)),
@@ -896,6 +901,16 @@ impl WorkloadManager {
             .shutdown_started
             .store(true, Ordering::Release);
         let _launches_drained = self.local_state.local_launch_barrier.write().await;
+    }
+
+    /// Lets the registry wait for submissions that could have read a retiring image.
+    pub(crate) fn workload_submissions(&self) -> WorkloadSubmissions {
+        self.local_state.workload_submissions.clone()
+    }
+
+    /// Registers a submission before it starts resolving application and guest images.
+    pub(crate) fn begin_workload_submission(&self) -> TaskTrackerToken {
+        self.local_state.workload_submissions.begin()
     }
 
     /// Rejects new workload admission after this daemon has entered shutdown.
@@ -1089,7 +1104,7 @@ impl WorkloadManager {
         &self,
         mut requests: Vec<WorkloadStartRequest>,
     ) -> Result<Vec<WorkloadSpec>, anyhow::Error> {
-        self.resolve_new_workloads(&mut requests).await?;
+        let _submission = self.resolve_new_workloads(&mut requests).await?;
 
         self.start_workloads_batch_with_scheduling_retry_limit(requests, None)
             .await
@@ -1131,19 +1146,20 @@ impl WorkloadManager {
         Ok(())
     }
 
-    /// Public start requests always prove current repository access, including requests with supplied metadata.
+    /// Resolves public start requests and tracks them until their workload rows are saved.
     async fn resolve_new_workloads(
         &self,
         requests: &mut [WorkloadStartRequest],
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<TaskTrackerToken> {
         self.ensure_workload_admission_open()?;
 
+        let submission = self.begin_workload_submission();
         for request in requests {
             self.resolve_execution(&mut request.execution, request.execution_platform)
                 .await?;
         }
 
-        Ok(())
+        Ok(submission)
     }
 
     /// Rejects incomplete saved revisions rather than resolving a mutable tag during controller retry.
@@ -1218,7 +1234,7 @@ impl WorkloadManager {
         group_id: Uuid,
         mut requests: Vec<WorkloadStartRequest>,
     ) -> Result<Vec<WorkloadSpec>, anyhow::Error> {
-        self.resolve_new_workloads(&mut requests).await?;
+        let _submission = self.resolve_new_workloads(&mut requests).await?;
 
         self.start_accepted_workloads_with_admission_policy(admission_policy, group_id, requests)
             .await
@@ -1354,7 +1370,7 @@ impl WorkloadManager {
         scope_id: Uuid,
         mut requests: Vec<WorkloadStartRequest>,
     ) -> Result<Vec<WorkloadSpec>, anyhow::Error> {
-        self.resolve_new_workloads(&mut requests).await?;
+        let _submission = self.resolve_new_workloads(&mut requests).await?;
 
         self.start_accepted_workloads_gang(scope_id, requests).await
     }

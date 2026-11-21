@@ -131,6 +131,7 @@ impl JobController {
             .ensure_required_networks("job submission", &request.required_networks)
             .await?;
 
+        let submission = self.workload_manager.begin_workload_submission();
         self.workload_manager
             .resolve_execution(&mut request.execution, request.execution_platform)
             .await?;
@@ -147,6 +148,8 @@ impl JobController {
         spec.deployment_policy = request.deployment_policy;
         spec.admission_policy = request.admission_policy;
         self.apply_upsert(spec.clone()).await?;
+        drop(submission);
+
         self.broadcast(JobEvent::Upsert(Box::new(spec.clone())))
             .await?;
         self.maybe_spawn_reconcile_for_job(spec.id).await;

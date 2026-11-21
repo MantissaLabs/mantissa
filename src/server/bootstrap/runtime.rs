@@ -239,6 +239,7 @@ fn build_server(
                 catalog: components.replication.stores.catalog().clone(),
                 peers: stores.peers.clone(),
                 health: components.registries.peers.health_monitor(),
+                workload_submissions: components.controllers.workloads.workload_submissions(),
             },
         )
     });

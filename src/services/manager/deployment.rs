@@ -223,6 +223,7 @@ impl ServiceController {
             .await?;
         self.ensure_network_contracts(&service_name, task_templates.as_slice())?;
 
+        let submission = self.workload_manager.begin_workload_submission();
         for template in &mut task_templates {
             self.workload_manager
                 .resolve_execution(&mut template.execution, template.execution_platform)
@@ -319,6 +320,8 @@ impl ServiceController {
                 );
 
                 self.apply_upsert(pending_spec.clone()).await?;
+                drop(submission);
+
                 self.broadcast(ServiceEvent::Upsert(pending_spec)).await?;
                 self.maybe_spawn_generation_execution_for_service(service_id)
                     .await;
@@ -353,6 +356,8 @@ impl ServiceController {
             );
 
             self.apply_upsert(pending_spec.clone()).await?;
+            drop(submission);
+
             self.broadcast(ServiceEvent::Upsert(pending_spec)).await?;
             self.maybe_spawn_generation_execution_for_service(service_id)
                 .await;
@@ -382,6 +387,8 @@ impl ServiceController {
         pending_spec.previous_generation = None;
         pending_spec.set_status(ServiceStatus::Deploying);
         self.apply_upsert(pending_spec.clone()).await?;
+        drop(submission);
+
         self.broadcast(ServiceEvent::Upsert(pending_spec)).await?;
         self.maybe_spawn_generation_execution_for_service(service_id)
             .await;

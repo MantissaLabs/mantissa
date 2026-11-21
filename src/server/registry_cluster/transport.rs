@@ -83,6 +83,11 @@ pub(super) enum PeerOperation {
         repository: String,
         digest: Digest,
     },
+    WaitForRetirementSubmissions {
+        placement: RepositoryPlacement,
+        repository: String,
+        digest: Digest,
+    },
     Activate {
         replacement: HolderReplacement,
         repository: String,
@@ -332,6 +337,17 @@ impl RegistryCluster {
                 self.record_retirement(view, &repository, digest).await?;
 
                 Ok(StatusCode::ACCEPTED.into_response())
+            }
+            PeerOperation::WaitForRetirementSubmissions {
+                placement,
+                repository,
+                digest,
+            } => {
+                self.authorize_copy(view, source, &repository, &placement)?;
+                self.confirm_retirement_submissions(view, &repository, digest)
+                    .await?;
+
+                Ok(StatusCode::NO_CONTENT.into_response())
             }
             PeerOperation::Durability { replicas } => {
                 if !(1..=32).contains(&replicas) {

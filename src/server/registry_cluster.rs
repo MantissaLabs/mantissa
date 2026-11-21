@@ -34,6 +34,7 @@ use crate::cluster::{ClusterViewId, ClusterViewState};
 use crate::store::replicated::peers::PeersStore;
 use crate::store::replicated::registry_catalog::RegistryCatalog;
 use crate::topology::peers::PeerValue;
+use crate::workload::manager::WorkloadSubmissions;
 
 use self::transport::PeerOperation;
 
@@ -52,6 +53,7 @@ pub(super) struct RegistryClusterDependencies {
     pub catalog: RegistryCatalog,
     pub peers: PeersStore,
     pub health: Arc<mantissa_health::HealthMonitor>,
+    pub workload_submissions: WorkloadSubmissions,
 }
 
 struct Cluster {
@@ -62,6 +64,7 @@ struct Cluster {
     catalog: RegistryCatalog,
     peers: PeersStore,
     health: Arc<mantissa_health::HealthMonitor>,
+    workload_submissions: WorkloadSubmissions,
     store: ContentStore,
     local: Router,
     inbound: Arc<Semaphore>,
@@ -84,6 +87,7 @@ impl RegistryCluster {
             catalog: deps.catalog,
             peers: deps.peers,
             health: deps.health,
+            workload_submissions: deps.workload_submissions,
             local: mantissa_registry::local_router(store.clone()),
             store,
             inbound: Arc::new(Semaphore::new(64)),

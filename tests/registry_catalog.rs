@@ -238,9 +238,50 @@ local_test!(registry_replaces_a_failed_owner_and_preserves_retirement, {
     let retire = axum::extract::Request::delete(digest_path.as_str())
         .body(axum::body::Body::empty())
         .expect("build a retirement request");
-    let response = spare
-        .registry_request_for_test(grant, retire)
+    let backup = if initial.owner == first.id {
+        &second
+    } else {
+        &first
+    };
+    let submission = backup.hold_workload_submission_for_test();
+
+    let retirement = spare.registry_request_for_test(grant, retire);
+    tokio::pin!(retirement);
+    let marked = wait_until(
+        Duration::from_secs(10),
+        Duration::from_millis(25),
+        || async {
+            admission_check(backup, grant, &digest_path).await.status()
+                == http::StatusCode::CONFLICT
+        },
+    );
+    tokio::select! {
+        result = &mut retirement => {
+            panic!("retirement replied before the submission finished: {result:?}");
+        }
+        closed = marked => {
+            assert!(closed, "the backup image holder must refuse new uses while it waits");
+        }
+    }
+    assert!(
+        futures::poll!(&mut retirement).is_pending(),
+        "recording retirement must leave the request waiting for the submission"
+    );
+
+    let saved_pull = backup
+        .read_registry_for_test(grant, &digest_path)
         .await
+        .expect("pull by a digest saved before retirement");
+    assert_eq!(
+        saved_pull.status(),
+        http::StatusCode::OK,
+        "an accepted workload can still download the image while retirement waits"
+    );
+    drop(submission);
+
+    let response = tokio::time::timeout(Duration::from_secs(10), &mut retirement)
+        .await
+        .expect("retirement finishes when the submission is done")
         .expect("retire the release");
     assert_eq!(
         response.status(),

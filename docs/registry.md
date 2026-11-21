@@ -60,3 +60,7 @@ Send `DELETE /v2/<repository>/manifests/<digest>` with a grant that has
 `delete` permission. Mantissa marks the digest for retirement in that
 repository. New workloads cannot use it there. Workloads that already
 saved the digest can still download the image for a restart or retry.
+
+Once every image holder has saved the retirement request, each one waits
+for workload submissions already in progress on that node. Mantissa
+acknowledges retirement after those submissions finish.

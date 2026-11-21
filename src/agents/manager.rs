@@ -165,6 +165,7 @@ impl AgentController {
             .ensure_required_networks("agent session submission", &required_networks)
             .await?;
 
+        let submission = self.workload_manager.begin_workload_submission();
         self.workload_manager
             .resolve_execution(&mut execution, execution_platform)
             .await?;
@@ -185,6 +186,8 @@ impl AgentController {
         session.deployment_policy = deployment_policy;
         session.admission_policy = admission_policy;
         self.apply_session(session.clone()).await?;
+        drop(submission);
+
         self.broadcast(AgentEvent::UpsertSession(Box::new(session.clone())))
             .await?;
         self.maybe_spawn_reconcile_for_session(session.id).await;
