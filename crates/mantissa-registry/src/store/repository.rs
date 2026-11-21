@@ -2,7 +2,10 @@ use std::ops::Bound::{Excluded, Included};
 
 use redb::{ReadableDatabase, ReadableTable, ReadableTableMetadata, WriteTransaction};
 
-use super::cleanup::{change_manifest_references, forget_blob_owner, record_blob_upload};
+use super::cleanup::{
+    MANIFEST_REFERENCES, change_manifest_references, expire_detached_children, queue_unowned_blob,
+    record_blob_upload,
+};
 use super::{ContentStore, MANIFESTS, MEMBERS, REFERRERS, REPOSITORY_BYTES, TAG_ORDER, TAGS};
 use crate::manifest::validate_repository;
 use crate::upload::change_repository_bytes;
@@ -133,6 +136,51 @@ impl ContentStore {
         validate_repository(repository)?;
 
         let write = self.0.database.begin_write()?;
+        let removed = self.remove_digest(&write, repository, digest, manifest_only)?;
+        if removed {
+            write.commit()?;
+        }
+
+        Ok(removed)
+    }
+
+    /// Checks local parent manifests and attachments before a cluster deletion is recorded.
+    pub fn has_manifest_references(&self, repository: &str, digest: Digest) -> Result<bool> {
+        let read = self.0.database.begin_read()?;
+        let references = read.open_table(MANIFEST_REFERENCES)?;
+
+        Ok(references.get((repository, digest.0))?.is_some())
+    }
+
+    /// Replays a confirmed deletion without dropping a link that a local manifest still needs.
+    pub fn reclaim_deleted_digest(&self, repository: &str, digest: Digest) -> Result<()> {
+        validate_repository(repository)?;
+
+        let _manifest_writes = self.0.manifest_writes.write();
+        let write = self.0.database.begin_write()?;
+        if write
+            .open_table(MANIFEST_REFERENCES)?
+            .get((repository, digest.0))?
+            .is_some()
+        {
+            return Ok(());
+        }
+
+        if self.remove_digest(&write, repository, digest, false)? {
+            write.commit()?;
+        }
+
+        Ok(())
+    }
+
+    /// Removes repository links and durably queues the file for cleanup after readers finish.
+    fn remove_digest(
+        &self,
+        write: &WriteTransaction,
+        repository: &str,
+        digest: Digest,
+        manifest_only: bool,
+    ) -> Result<bool> {
         let key = (repository, digest.0);
         let mut manifests = write.open_table(MANIFESTS)?;
         let metadata = manifests
@@ -153,12 +201,12 @@ impl ContentStore {
         drop(manifests);
 
         if let Some(metadata) = metadata {
-            change_manifest_references(&write, repository, &metadata, u64::checked_sub)?;
-            self.unlink_manifest(&write, repository, digest, metadata)?;
+            change_manifest_references(write, repository, &metadata, u64::checked_sub)?;
+            expire_detached_children(write, repository, &metadata)?;
+            self.unlink_manifest(write, repository, digest, metadata)?;
         }
-        forget_blob_owner(&write, key)?;
-        change_repository_bytes(&write, repository, size, u64::checked_sub)?;
-        write.commit()?;
+        queue_unowned_blob(write, key)?;
+        change_repository_bytes(write, repository, size, u64::checked_sub)?;
 
         Ok(true)
     }

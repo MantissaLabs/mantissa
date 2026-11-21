@@ -78,6 +78,26 @@ References with the same repository name and digest count even when they
 use a different registry address.
 
 The command reports an incomplete check if a member is unavailable or
-still syncing with the cluster. A syncing member rejects new workload
-submissions and image checks for new workloads. Existing workloads can
-still pull their saved digests. The retirement report is read-only.
+still syncing with the cluster. A syncing image holder waits for the
+catalog before serving images. Existing workloads can pull their saved
+digests from other image holders that have finished syncing. The retirement
+report is read-only.
+
+Run `mantissa registry reclaim-retired <repository>@<digest>` to finalize
+deletion. Mantissa checks saved references again and requires the image
+holders to agree on the repository's placement. A parent index or an
+attachment can still keep a digest in use. For a Mantissa image signature,
+include the retiring image and its signature in the same batch. Mantissa
+checks whether the signed image is still in use before removing the signature.
+
+Once the image holders have saved the deletion, the digest can no longer
+be pulled or published in that repository. Image holders remove the files
+in the background after open downloads finish. Cleanup resumes after a
+restart. Image holders keep any bytes another repository still uses.
+The catalog keeps the deletion record so an older
+publication cannot restore access to the deleted image.
+
+If a batch is interrupted, run the same command again. A batch that removes
+an image and its signature may need a second run after the image holders
+remove the signature's reference. Mantissa keeps the deletion decisions it
+has already saved.

@@ -32,7 +32,7 @@ impl RegistryCluster {
         repository: &str,
     ) -> mantissa_registry::Result<Option<RepositoryPlacement>> {
         let placements = self
-            .0
+            .state
             .catalog
             .placements(view, repository)
             .map_err(catalog_error)?;
@@ -63,7 +63,7 @@ impl RegistryCluster {
         repository: &str,
     ) -> mantissa_registry::Result<Lookup> {
         let mut peers = self.active_peers(view)?;
-        peers.retain(|(node, _)| *node != self.0.node);
+        peers.retain(|(node, _)| *node != self.state.node);
         let mut uncertain = peers.len() > LOOKUP_PEERS;
         let mut selected: Option<RepositoryPlacement> = None;
         for (node, _) in peers.into_iter().take(LOOKUP_PEERS) {
@@ -90,7 +90,7 @@ impl RegistryCluster {
             let Some(placement) = result else {
                 continue;
             };
-            self.0
+            self.state
                 .catalog
                 .check_placement(&placement)
                 .map_err(catalog_error)?;
@@ -131,11 +131,11 @@ impl RegistryCluster {
         view: ClusterViewId,
     ) -> mantissa_registry::Result<Vec<StorageCandidate>> {
         let capacity = self
-            .0
+            .state
             .catalog
             .storage_capacity(view)
             .map_err(catalog_error)?;
-        let health = self.0.health.snapshot();
+        let health = self.state.health.snapshot();
         let mut candidates = Vec::new();
         for (node, peer) in self.active_peers(view)? {
             let Some(available_bytes) = capacity.get(&node).copied() else {
@@ -171,14 +171,14 @@ impl RegistryCluster {
     ) -> mantissa_registry::Result<Vec<(Uuid, PeerValue)>> {
         self.require_view(view)?;
         let (rows, _) = self
-            .0
+            .state
             .peers
             .load_all_regs()
             .map_err(std::io::Error::other)?;
         let mut peers = Vec::new();
         for (key, register) in rows {
             let node = key.to_uuid();
-            if !self.0.view.includes_node(&node) {
+            if !self.state.view.includes_node(&node) {
                 continue;
             }
             if let Some(peer) = PeerValue::select_reg(&register).filter(PeerValue::is_active) {
@@ -197,7 +197,7 @@ impl RegistryCluster {
         headers: &HeaderMap,
     ) -> mantissa_registry::Result<RepositoryPlacement> {
         let candidates = self.candidates(view)?;
-        let target = self.0.catalog.replica_target();
+        let target = self.state.catalog.replica_target();
         let required = self.write_count(view, target, candidates.len()).await?;
         let needed_bytes = headers
             .get(http::header::CONTENT_LENGTH)
@@ -206,11 +206,11 @@ impl RegistryCluster {
             .unwrap_or_default();
 
         let placement = self
-            .0
+            .state
             .catalog
             .choose_holders(repository, target, required, needed_bytes, &candidates)
             .map_err(catalog_error)?;
-        self.0
+        self.state
             .catalog
             .install_placement(view, repository, placement.clone())
             .await
@@ -227,7 +227,7 @@ impl RegistryCluster {
         eligible: usize,
     ) -> mantissa_registry::Result<u16> {
         if eligible >= usize::from(target) {
-            self.0
+            self.state
                 .catalog
                 .require_full_replication(view, target)
                 .await
@@ -235,7 +235,7 @@ impl RegistryCluster {
             return Ok(target);
         }
         if self
-            .0
+            .state
             .catalog
             .requires_full_replication(view, target)
             .map_err(catalog_error)?
@@ -253,7 +253,7 @@ impl RegistryCluster {
         repository: &str,
         placement: &RepositoryPlacement,
     ) -> mantissa_registry::Result<RepositoryPlacement> {
-        if placement.owner != self.0.node {
+        if placement.owner != self.state.node {
             return Err(Error::Unavailable);
         }
         self.require_writable(view, repository, placement)?;
@@ -277,7 +277,7 @@ impl RegistryCluster {
             .collect();
         let extra = u16::try_from(extra).map_err(|_| Error::Unavailable)?;
         let added = self
-            .0
+            .state
             .catalog
             .choose_holders(repository, extra, extra, 1, &spares)
             .map_err(catalog_error)?;
@@ -290,7 +290,7 @@ impl RegistryCluster {
         }
 
         self.install_on_holders(view, repository, &expanded).await?;
-        self.0
+        self.state
             .catalog
             .install_placement(view, repository, expanded.clone())
             .await
@@ -337,7 +337,7 @@ impl RegistryCluster {
             return Ok(());
         }
 
-        self.0
+        self.state
             .catalog
             .require_full_replication(view, placement.required_replicas)
             .await
@@ -368,7 +368,7 @@ impl RegistryCluster {
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             interval.tick().await;
-            let view = self.0.view.active_view();
+            let view = self.state.view.active_view();
             if let Err(error) = self.bootstrap_pass(view).await {
                 tracing::debug!(%error, "registry bootstrap will retry");
             }
@@ -377,9 +377,9 @@ impl RegistryCluster {
 
     /// Walks the local holder index and skips repositories at their configured durability.
     async fn bootstrap_pass(&self, view: ClusterViewId) -> mantissa_registry::Result<()> {
-        let target = self.0.catalog.replica_target();
+        let target = self.state.catalog.replica_target();
         if !self
-            .0
+            .state
             .catalog
             .requires_full_replication(view, target)
             .map_err(catalog_error)?
@@ -389,9 +389,9 @@ impl RegistryCluster {
         }
 
         let repositories = self
-            .0
+            .state
             .catalog
-            .repositories_for_holder(view, self.0.node)
+            .repositories_for_holder(view, self.state.node)
             .map_err(catalog_error)?;
         for repository in repositories {
             let Some(placement) = self.local_placement(view, &repository)? else {
@@ -408,7 +408,7 @@ impl RegistryCluster {
                     continue;
                 }
             }
-            if placement.owner != self.0.node
+            if placement.owner != self.state.node
                 || placement.holders.len() == usize::from(placement.required_replicas)
             {
                 continue;
@@ -491,11 +491,11 @@ impl RegistryCluster {
     ) -> mantissa_registry::Result<Response> {
         let mut definitive = None;
         let mut unavailable = false;
-        let local = placement.holders.get(&self.0.node);
+        let local = placement.holders.get(&self.state.node);
         let remote = placement
             .holders
             .iter()
-            .filter(|node| **node != self.0.node);
+            .filter(|node| **node != self.state.node);
         for node in local.into_iter().chain(remote) {
             let mut forwarded = super::request(method.clone(), path, Body::empty())?;
             *forwarded.headers_mut() = headers.clone();
@@ -536,9 +536,11 @@ impl RegistryCluster {
         let Some(current) = self.local_placement(view, &repository)? else {
             return Err(Error::Unavailable);
         };
-        if !current.holders.contains(&self.0.node) {
+        if !current.holders.contains(&self.state.node) {
             return Err(Error::Unavailable);
         }
+        self.require_registry_ready(view)?;
+
         if current.revision != placement.revision {
             return Err(Error::Unavailable);
         }
@@ -549,7 +551,7 @@ impl RegistryCluster {
         }
 
         if matches!(operation, Operation::Tags) {
-            let catalog = self.0.catalog.clone();
+            let catalog = self.state.catalog.clone();
             request.extensions_mut().clear();
             mantissa_registry::filter_tag_list(&mut request, move |tag| {
                 let targets = catalog
@@ -579,6 +581,24 @@ impl RegistryCluster {
                 return Ok(registry_error(error));
             }
         }
+        if let Operation::Blob(digest) = operation
+            && self.digest_deleted(view, &repository, digest)?
+        {
+            return Ok(registry_error(Error::BlobUnknown));
+        }
+        if let Operation::Referrers(subject) = operation {
+            if self.digest_deleted(view, &repository, subject)? {
+                return Ok(registry_error(Error::ManifestUnknown));
+            }
+
+            let cluster = self.clone();
+            request.extensions_mut().clear();
+            mantissa_registry::filter_referrer_list(&mut request, move |digest| {
+                Ok(!cluster.digest_deleted(view, &repository, digest)?)
+            });
+
+            return Ok(self.local_request(request).await);
+        }
 
         #[cfg(feature = "testkit")]
         let full_blob_read =
@@ -586,7 +606,7 @@ impl RegistryCluster {
         let response = self.local(request).await;
         #[cfg(feature = "testkit")]
         if full_blob_read && response.status() == StatusCode::OK {
-            self.0
+            self.state
                 .holder_blob_reads
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
@@ -602,18 +622,11 @@ impl RegistryCluster {
         reference: &str,
         admission: bool,
     ) -> mantissa_registry::Result<()> {
-        if admission {
-            let holder = self.active_member(view, self.0.node)?;
-            if !holder.readiness.is_ready() {
-                return Err(Error::MemberSyncing(self.0.node));
-            }
-        }
-
         let (digest, tag) = match reference.parse() {
             Ok(digest) => (digest, None),
             Err(_) => {
                 let digest = self
-                    .0
+                    .state
                     .catalog
                     .tag_digest(view, repository, reference)
                     .map_err(catalog_error)?
@@ -622,12 +635,12 @@ impl RegistryCluster {
             }
         };
         let state = self
-            .0
+            .state
             .catalog
             .publication_state(view, repository, digest)
             .map_err(catalog_error)?;
         match state {
-            None => return Err(Error::ManifestUnknown),
+            None | Some(PublicationState::Deleted) => return Err(Error::ManifestUnknown),
             Some(PublicationState::Retiring) if admission => return Err(Error::Retiring),
             Some(PublicationState::Retiring) if tag.is_some() => {
                 return Err(Error::ManifestUnknown);
@@ -637,7 +650,7 @@ impl RegistryCluster {
 
         if let Some(tag) = tag {
             let local = self
-                .0
+                .state
                 .store
                 .manifest_info(repository, ManifestReference::Tag(tag))?;
             if local.map(|(digest, _, _)| digest) != Some(digest) {
@@ -653,7 +666,7 @@ impl RegistryCluster {
         &self,
         placement: &'a RepositoryPlacement,
     ) -> impl Iterator<Item = Uuid> + 'a {
-        let local = self.0.node;
+        let local = self.state.node;
         placement
             .holders
             .iter()

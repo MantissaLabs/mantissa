@@ -41,7 +41,7 @@ async fn wait_for_grant(
         loop {
             tick.tick().await;
             if registry
-                .0
+                .state
                 .catalog
                 .grant(&view.to_string(), grant)?
                 .is_some()
@@ -62,13 +62,13 @@ async fn registry_pull_survives_owner_loss_before_gossip() -> Result<(), Box<dyn
     tokio::task::LocalSet::new()
         .run_until(async {
             let (mut owner, registry) = HeadlessNode::registry_fixture(51).await?;
-            let view = registry.0.view.active_view();
+            let view = registry.state.view.active_view();
             let spec = GrantSpec {
                 repositories: [REPOSITORY.to_owned()].into(),
                 actions: [Action::Push, Action::Pull].into(),
                 expires_at: u64::MAX,
             };
-            let (grant, _) = registry.0.catalog.create_grant(spec).await?;
+            let (grant, _) = registry.state.catalog.create_grant(spec).await?;
 
             let (replica, backup) = HeadlessNode::registry_fixture(52).await?;
             let (mut reader, cold) = HeadlessNode::registry_fixture(53).await?;
@@ -89,7 +89,7 @@ async fn registry_pull_survives_owner_loss_before_gossip() -> Result<(), Box<dyn
                 holders: [owner.id, replica.id].into(),
             };
             registry
-                .0
+                .state
                 .catalog
                 .install_placement(view, REPOSITORY, placement)
                 .await?;
@@ -145,11 +145,14 @@ async fn registry_pull_survives_owner_loss_before_gossip() -> Result<(), Box<dyn
                 "the signature is published before the owner stops"
             );
             assert!(
-                backup.0.catalog.is_published(view, REPOSITORY, digest)?,
+                backup
+                    .state
+                    .catalog
+                    .is_published(view, REPOSITORY, digest)?,
                 "the surviving holder has the publication before success reaches the client"
             );
             assert!(
-                !cold.0.catalog.is_published(view, REPOSITORY, digest)?,
+                !cold.state.catalog.is_published(view, REPOSITORY, digest)?,
                 "the reader missed ordinary catalog gossip"
             );
 
@@ -198,7 +201,7 @@ async fn registry_pull_survives_owner_loss_before_gossip() -> Result<(), Box<dyn
                 "the live holder sends the original signature bytes"
             );
             assert!(
-                cold.0.store.blob_size(REPOSITORY, digest)?.is_none(),
+                cold.state.store.blob_size(REPOSITORY, digest)?.is_none(),
                 "the reader does not store content locally"
             );
 

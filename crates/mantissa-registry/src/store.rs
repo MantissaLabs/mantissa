@@ -274,6 +274,30 @@ impl ContentStore {
             .collect()
     }
 
+    /// Pages through local content even when this node no longer holds its repository.
+    pub fn local_members(
+        &self,
+        after: Option<(&str, Digest)>,
+        limit: usize,
+    ) -> Result<Vec<(String, Digest)>> {
+        let read = self.0.database.begin_read()?;
+        let members = read.open_table(MEMBERS)?;
+        let start = after.map_or(Included(("", [0; 32])), |(repository, digest)| {
+            Excluded((repository, digest.0))
+        });
+
+        members
+            .range((start, std::ops::Bound::Unbounded))?
+            .take(limit)
+            .map(|entry| {
+                let (key, _) = entry?;
+                let (repository, digest) = key.value();
+
+                Ok((repository.to_owned(), Digest(digest)))
+            })
+            .collect()
+    }
+
     /// Opens a present blob only if the named repository owns its digest.
     pub fn open_blob(&self, repository: &str, digest: Digest) -> Result<Option<Blob>> {
         let mut readers = self.0.readers.lock();
@@ -349,6 +373,21 @@ impl ContentStore {
         artifact_type: Option<&str>,
         limit: usize,
     ) -> Result<ReferrerPage> {
+        self.visible_referrers(repository, subject, after, artifact_type, limit, |_| {
+            Ok(true)
+        })
+    }
+
+    /// Counts only visible attachments toward the page limit and its next digest cursor.
+    pub(crate) fn visible_referrers(
+        &self,
+        repository: &str,
+        subject: Digest,
+        after: Option<Digest>,
+        artifact_type: Option<&str>,
+        limit: usize,
+        visible: impl Fn(Digest) -> Result<bool>,
+    ) -> Result<ReferrerPage> {
         validate_repository(repository)?;
 
         let read = self.0.database.begin_read()?;
@@ -365,6 +404,10 @@ impl ContentStore {
         for entry in links.range((start, end))? {
             let (key, _) = entry?;
             let (_, _, digest) = key.value();
+            if !visible(Digest(digest))? {
+                continue;
+            }
+
             let metadata = manifests
                 .get((repository, digest))?
                 .ok_or(Error::State("referrer has no manifest metadata"))?;

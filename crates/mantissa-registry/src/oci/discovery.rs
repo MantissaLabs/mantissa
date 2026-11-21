@@ -14,6 +14,16 @@ const REFERRER_PAGE: usize = 100;
 const FILTERS_APPLIED: &str = "oci-filters-applied";
 
 type TagFilter = dyn Fn(&str) -> crate::Result<bool> + Send + Sync;
+type ReferrerFilter = dyn Fn(Digest) -> crate::Result<bool> + Send + Sync;
+
+/// Lets the registry catalog hide deleted attachments while their files await cleanup.
+pub fn filter_referrer_list(
+    request: &mut Request,
+    visible: impl Fn(Digest) -> crate::Result<bool> + Send + Sync + 'static,
+) {
+    let filter: Arc<ReferrerFilter> = Arc::new(visible);
+    request.extensions_mut().insert(filter);
+}
 
 /// Applies the cluster catalog's visibility rules to a holder's local tag list.
 pub fn filter_tag_list(
@@ -128,11 +138,22 @@ impl Registry {
             .map(str::parse::<Digest>)
             .transpose()?;
         let filter = parameters.artifact_type.clone();
+        let visible = request.extensions().get::<Arc<ReferrerFilter>>().cloned();
         let name = repository.to_owned();
 
         let page = self
             .storage(move |store| {
-                store.referrers(&name, digest, after, filter.as_deref(), REFERRER_PAGE)
+                store.visible_referrers(
+                    &name,
+                    digest,
+                    after,
+                    filter.as_deref(),
+                    REFERRER_PAGE,
+                    |digest| match &visible {
+                        Some(visible) => visible(digest),
+                        None => Ok(true),
+                    },
+                )
             })
             .await?;
         let next = if page.more {

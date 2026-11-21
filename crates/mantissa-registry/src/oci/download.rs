@@ -14,6 +14,17 @@ use super::error::{ApiError, ApiResult};
 use super::{Action, CONTENT_DIGEST, OCI_SUBJECT, OCTET_STREAM, Registry, created, set_header};
 use crate::{CachedLayer, Digest, Error, MAX_MANIFEST_BYTES, ManifestMetadata, ManifestReference};
 
+type ManifestCheck = dyn Fn(Digest, &ManifestMetadata) -> crate::Result<()> + Send + Sync;
+
+/// Lets a cluster image holder check a manifest and its descriptors before indexing them.
+pub fn check_manifest_write(
+    request: &mut Request,
+    check: impl Fn(Digest, &ManifestMetadata) -> crate::Result<()> + Send + Sync + 'static,
+) {
+    let check: Arc<ManifestCheck> = Arc::new(check);
+    request.extensions_mut().insert(check);
+}
+
 impl Registry {
     /// Serves digest-addressed blobs, including resumable reads, within one repository.
     pub(super) async fn blob(
@@ -154,6 +165,7 @@ impl Registry {
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.parse::<mime::Mime>().ok())
             .ok_or(Error::Manifest("missing or invalid manifest content type"))?;
+        let check = request.extensions().get::<Arc<ManifestCheck>>().cloned();
         let body = to_bytes(request.into_body(), MAX_MANIFEST_BYTES)
             .await
             .map_err(|_| ApiError::manifest_too_large())?;
@@ -163,6 +175,9 @@ impl Registry {
         let (digest, subject) = self
             .storage(move |store| {
                 let metadata = ManifestMetadata::parse(media_type.essence_str(), &body)?;
+                if let Some(check) = check {
+                    check(Digest::of(&body), &metadata)?;
+                }
                 let subject = metadata
                     .subject
                     .as_ref()

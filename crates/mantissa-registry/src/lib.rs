@@ -14,8 +14,8 @@ pub use manifest::{
 };
 pub use oci::auth::RegistryAuth;
 pub use oci::cluster::{ClusterHandler, Operation, local_router, registry_error};
-pub use oci::discovery::filter_tag_list;
-pub use oci::download::cached_layer_response;
+pub use oci::discovery::{filter_referrer_list, filter_tag_list};
+pub use oci::download::{cached_layer_response, check_manifest_write};
 pub use oci::{Action, serve_loopback};
 pub use store::{Blob, CachedLayer, ContentStore, Limits, ReferrerPage, StoredManifest};
 pub use tls::{BoundRegistry, ListenerConfig};
@@ -44,6 +44,8 @@ pub enum Error {
     Tag,
     #[error("unknown registry manifest")]
     ManifestUnknown,
+    #[error("unknown registry blob")]
+    BlobUnknown,
     #[error("image digest is being retired")]
     Retiring,
     #[error("registry tag is already bound to a different manifest")]
@@ -72,6 +74,10 @@ pub enum Error {
     RepositoryQuota,
     #[error("manifest references a missing blob or manifest")]
     ManifestBlobUnknown,
+    #[error("another manifest still refers to this digest")]
+    ManifestReferenced,
+    #[error("include the signature's retiring subject in the same deletion batch")]
+    SignatureSubjectRequired,
     #[error("registry filesystem is below its free space limit")]
     DiskHeadroom,
     #[error("invalid registry store limits")]

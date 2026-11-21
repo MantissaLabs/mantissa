@@ -16,8 +16,9 @@ use serde::{Deserialize, Serialize};
 use tokio::net::TcpStream;
 use uuid::Uuid;
 
-use super::RegistryCluster;
+use super::deletion::DeletionPhase;
 use super::retirement_check::RetirementCheckPhase;
+use super::{RegistryCluster, RetiredImage};
 use crate::cluster::ClusterViewId;
 use crate::store::replicated::registry_catalog::{HolderReplacement, RepositoryPlacement};
 
@@ -93,6 +94,20 @@ pub(super) enum PeerOperation {
         fingerprint: [u8; 32],
         phase: RetirementCheckPhase,
     },
+    FinalizeRetirement {
+        image: RetiredImage,
+        fingerprint: [u8; 32],
+    },
+    RecordDeletion {
+        image: RetiredImage,
+        placement: RepositoryPlacement,
+        phase: DeletionPhase,
+    },
+    CopyDeletion {
+        image: RetiredImage,
+        placement: ReplicaPlacement,
+        replicated: bool,
+    },
     Activate {
         replacement: HolderReplacement,
         repository: String,
@@ -107,7 +122,7 @@ impl RegistryCluster {
     pub(in crate::server) fn peer_listener(&self) -> RegistryStreamHandler {
         let cluster = self.clone();
         std::sync::Arc::new(move |key, stream| {
-            let Ok(permit) = cluster.0.inbound.clone().try_acquire_owned() else {
+            let Ok(permit) = cluster.state.inbound.clone().try_acquire_owned() else {
                 return;
             };
             let cluster = cluster.clone();
@@ -186,12 +201,12 @@ impl RegistryCluster {
         mut request: Request,
     ) -> mantissa_registry::Result<Response> {
         self.require_view(view)?;
-        if node == self.0.node {
+        if node == self.state.node {
             return Box::pin(self.peer_operation(view, node, operation, request)).await;
         }
 
         let permit = self
-            .0
+            .state
             .outbound
             .clone()
             .try_acquire_owned()
@@ -199,7 +214,7 @@ impl RegistryCluster {
         let peer = self.member(view, node)?;
         let stream = tokio::time::timeout(CONNECT_TIMEOUT, async {
             let tcp = TcpStream::connect(&peer.address).await?;
-            client_handshake_registry(tcp, &self.0.noise_keys, &peer.noise_static_pub).await
+            client_handshake_registry(tcp, &self.state.noise_keys, &peer.noise_static_pub).await
         })
         .await
         .map_err(transfer_error)?
@@ -213,7 +228,7 @@ impl RegistryCluster {
         });
 
         let context = serde_json::to_vec(&Context {
-            source: self.0.node,
+            source: self.state.node,
             view,
             operation,
         })?;
@@ -285,7 +300,7 @@ impl RegistryCluster {
                     .try_lock()
                     .map_err(|_| Error::Unavailable)?;
                 self.authorize_copy(view, source, &repository, &placement)?;
-                self.0
+                self.state
                     .catalog
                     .install_placement(view, &repository, placement)
                     .await
@@ -301,7 +316,7 @@ impl RegistryCluster {
                     .try_lock()
                     .map_err(|_| Error::Unavailable)?;
                 self.authorize_replacement(view, source, &repository, &replacement)?;
-                self.0
+                self.state
                     .catalog
                     .replace_placement(view, &repository, &replacement)
                     .await
@@ -358,12 +373,45 @@ impl RegistryCluster {
                 self.serve_retirement_check(view, fingerprint, phase, request.into_body())
                     .await
             }
+            PeerOperation::FinalizeRetirement { image, fingerprint } => {
+                self.finalize_retirement(view, image, fingerprint, request.into_body())
+                    .await
+            }
+            PeerOperation::RecordDeletion {
+                image,
+                placement,
+                phase,
+            } => {
+                self.record_deletion_on_holder(
+                    view,
+                    source,
+                    image,
+                    placement,
+                    phase,
+                    request.into_body(),
+                )
+                .await
+            }
+            PeerOperation::CopyDeletion {
+                image,
+                placement,
+                replicated,
+            } => {
+                let _writer = self
+                    .writer(&image.repository)
+                    .try_lock()
+                    .map_err(|_| Error::Unavailable)?;
+                self.authorize_replica(view, source, &image.repository, &placement)?;
+                self.save_deletion(view, &image, replicated).await?;
+
+                Ok(StatusCode::NO_CONTENT.into_response())
+            }
             PeerOperation::Durability { replicas } => {
                 if !(1..=32).contains(&replicas) {
                     return Err(Error::Unavailable);
                 }
 
-                self.0
+                self.state
                     .catalog
                     .require_full_replication(view, replicas)
                     .await

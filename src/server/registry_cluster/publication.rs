@@ -11,7 +11,7 @@ use tokio_util::io::{ReaderStream, StreamReader};
 use uuid::Uuid;
 
 use super::transport::{PeerOperation, ReplicaPlacement};
-use super::{RegistryCluster, catalog_error, request};
+use super::{RegistryCluster, RetiredImage, catalog_error, request};
 use crate::cluster::ClusterViewId;
 use crate::store::replicated::registry_catalog::PublicationState;
 use crate::store::replicated::registry_catalog::RepositoryPlacement;
@@ -31,9 +31,10 @@ impl RegistryCluster {
     ) -> mantissa_registry::Result<Response> {
         let (repository, operation) = Operation::parse(&request)?;
         self.verify_grant(view, &repository, &operation, request.method(), grant)?;
-        if placement.owner != self.0.node {
+        if placement.owner != self.state.node {
             return Err(Error::Unavailable);
         }
+        self.require_registry_ready(view)?;
 
         let method = request.method().clone();
         match &operation {
@@ -50,7 +51,7 @@ impl RegistryCluster {
             if current.revision != placement.revision {
                 return Err(Error::Unavailable);
             }
-            if current.owner != self.0.node {
+            if current.owner != self.state.node {
                 return Err(Error::Unavailable);
             }
             if current.required_replicas != placement.required_replicas {
@@ -62,7 +63,7 @@ impl RegistryCluster {
 
             placement = current;
         } else {
-            self.0
+            self.state
                 .catalog
                 .install_placement(view, &repository, placement.clone())
                 .await
@@ -103,9 +104,6 @@ impl RegistryCluster {
                 .and_then(|header| header.to_str().ok())
                 .ok_or(Error::State("stored content has no digest"))?
                 .parse()?;
-            if matches!(operation, Operation::Manifest(_)) {
-                self.check_publication_open(view, &repository, digest)?;
-            }
             self.finish_replication(view, &repository, &operation, &placement, digest)
                 .await?;
         }
@@ -164,7 +162,7 @@ impl RegistryCluster {
         let operation = Operation::DeleteTag(tag.to_owned());
         self.verify_grant(view, repository, &operation, &Method::DELETE, grant)?;
 
-        self.0
+        self.state
             .catalog
             .unlink_tag(view, repository, tag)
             .await
@@ -178,15 +176,16 @@ impl RegistryCluster {
         repository: &str,
         operation: &Operation,
         grant: Uuid,
-        request: Request,
+        mut request: Request,
     ) -> mantissa_registry::Result<Response> {
         match operation {
             Operation::Upload {
                 id,
                 digest: Some(digest),
             } => {
+                self.check_blob_write(view, repository, *digest)?;
                 let id = id.parse().map_err(|_| Error::UploadUnknown)?;
-                if let Some(completed) = self.0.store.completed_upload(repository, id)? {
+                if let Some(completed) = self.state.store.completed_upload(repository, id)? {
                     if completed != *digest {
                         return Err(Error::DigestMismatch);
                     }
@@ -195,8 +194,22 @@ impl RegistryCluster {
             }
             Operation::Start {
                 mount: Some((source, digest)),
-                ..
+                digest: upload_digest,
             } => {
+                self.check_blob_write(view, repository, *digest)?;
+                if self.digest_deleted(view, source, *digest)? {
+                    // The local source file can outlive deletion while a reader still has it open.
+                    let path = request.uri().path();
+                    let upload = match upload_digest {
+                        Some(digest) => format!("{path}?digest={digest}"),
+                        None => path.to_owned(),
+                    };
+                    *request.uri_mut() = upload.parse().map_err(io::Error::other)?;
+
+                    return self
+                        .store_request(view, repository, operation, request, false)
+                        .await;
+                }
                 if let Some(mounted) = self
                     .mount_from_holder(view, source, repository, *digest, grant)
                     .await?
@@ -207,7 +220,8 @@ impl RegistryCluster {
             _ => {}
         }
 
-        Ok(self.local(request).await)
+        self.store_request(view, repository, operation, request, false)
+            .await
     }
 
     /// Streams an authorized source blob when the owner cannot mount it locally.
@@ -219,7 +233,7 @@ impl RegistryCluster {
         digest: Digest,
         grant: Uuid,
     ) -> mantissa_registry::Result<Option<Response>> {
-        if self.0.store.blob_size(source, digest)?.is_some() {
+        if self.state.store.blob_size(source, digest)?.is_some() {
             return Ok(None);
         }
 
@@ -310,7 +324,7 @@ impl RegistryCluster {
         }
         self.commit_publication(view, repository, reference, digest)
             .await?;
-        self.0.catalog.announce(view);
+        self.state.catalog.announce(view);
 
         Ok(())
     }
@@ -325,11 +339,11 @@ impl RegistryCluster {
     ) -> mantissa_registry::Result<()> {
         validate_repository(repository)?;
         self.require_view(view)?;
-        self.0
+        self.state
             .catalog
             .check_placement(placement)
             .map_err(catalog_error)?;
-        if source != placement.owner || !placement.holders.contains(&self.0.node) {
+        if source != placement.owner || !placement.holders.contains(&self.state.node) {
             return Err(Error::Unavailable);
         }
         if let Some(previous) = self.local_placement(view, repository)? {
@@ -362,7 +376,8 @@ impl RegistryCluster {
             (request.method(), &placement, &operation)
         {
             self.authorize_replica(view, source, &repository, &placement)?;
-            self.reserve_replica_blob(&repository, *digest).await?;
+            self.reserve_replica_blob(view, &repository, *digest)
+                .await?;
             let status = if self.verify_stored_blob(&repository, *digest).await? {
                 StatusCode::OK
             } else {
@@ -377,27 +392,29 @@ impl RegistryCluster {
             .try_lock()
             .map_err(|_| Error::Unavailable)?;
         self.authorize_replica(view, source, &repository, &placement)?;
-        match operation {
+        match &operation {
             Operation::Blob(digest) if request.method() == Method::HEAD => {
-                self.reserve_replica_blob(&repository, digest).await?;
+                self.reserve_replica_blob(view, &repository, *digest)
+                    .await?;
             }
             Operation::Manifest(_) if matches!(*request.method(), Method::PUT | Method::HEAD) => {}
             Operation::Start {
                 digest: Some(digest),
                 mount: None,
             } if matches!(placement, ReplicaPlacement::Replacement(_)) => {
-                if self.0.store.blob_size(&repository, digest)?.is_some() {
+                self.check_blob_write(view, &repository, *digest)?;
+                if self.state.store.blob_size(&repository, *digest)?.is_some() {
                     let stream = request
                         .into_body()
                         .into_data_stream()
                         .map_err(io::Error::other);
-                    self.0
+                    self.state
                         .store
-                        .restore_blob(&repository, digest, StreamReader::new(stream))
+                        .restore_blob(&repository, *digest, StreamReader::new(stream))
                         .await?;
                     self.require_view(view)?;
 
-                    return created_blob(&repository, digest);
+                    return created_blob(&repository, *digest);
                 }
             }
             Operation::Start {
@@ -407,19 +424,79 @@ impl RegistryCluster {
             _ => return Err(Error::Unavailable),
         }
 
-        let response = self.local(request).await;
+        let response = self
+            .store_request(view, &repository, &operation, request, true)
+            .await?;
         self.require_view(view)?;
 
         Ok(response)
     }
 
-    /// Keeps an unreferenced child available while the owner sends the parent manifest.
-    async fn reserve_replica_blob(
+    /// Checks deletion before local storage can create a new link or manifest reference.
+    async fn store_request(
         &self,
+        view: ClusterViewId,
+        repository: &str,
+        operation: &Operation,
+        mut request: Request,
+        copying: bool,
+    ) -> mantissa_registry::Result<Response> {
+        match operation {
+            Operation::Start {
+                digest: Some(digest),
+                ..
+            } => {
+                self.check_blob_write(view, repository, *digest)?;
+            }
+            Operation::Manifest(_) if request.method() == Method::PUT => {
+                let cluster = self.clone();
+                let repository = repository.to_owned();
+                request.extensions_mut().clear();
+                mantissa_registry::check_manifest_write(&mut request, move |digest, metadata| {
+                    if copying {
+                        cluster.check_blob_write(view, &repository, digest)?;
+                    } else {
+                        cluster.check_publication_open(view, &repository, digest)?;
+                    }
+                    for descriptor in metadata.descriptors() {
+                        cluster.check_blob_write(view, &repository, descriptor.digest.parse()?)?;
+                    }
+
+                    Ok(())
+                });
+
+                return Ok(self.local_request(request).await);
+            }
+            _ => {}
+        }
+
+        Ok(self.local(request).await)
+    }
+
+    /// Prevents a new blob link or descriptor from using a deleted digest in this repository.
+    fn check_blob_write(
+        &self,
+        view: ClusterViewId,
         repository: &str,
         digest: Digest,
     ) -> mantissa_registry::Result<()> {
-        let store = self.0.store.clone();
+        if self.digest_deleted(view, repository, digest)? {
+            return Err(Error::Retiring);
+        }
+
+        Ok(())
+    }
+
+    /// Keeps an unreferenced child available while the owner sends the parent manifest.
+    async fn reserve_replica_blob(
+        &self,
+        view: ClusterViewId,
+        repository: &str,
+        digest: Digest,
+    ) -> mantissa_registry::Result<()> {
+        self.check_blob_write(view, repository, digest)?;
+
+        let store = self.state.store.clone();
         let repository = repository.to_owned();
 
         tokio::task::spawn_blocking(move || store.reserve_blob_for_replication(&repository, digest))
@@ -436,6 +513,8 @@ impl RegistryCluster {
         holder: Uuid,
         digest: Digest,
     ) -> mantissa_registry::Result<()> {
+        self.check_blob_write(view, repository, digest)?;
+
         let operation = PeerOperation::Replica {
             placement: placement.clone(),
         };
@@ -453,7 +532,7 @@ impl RegistryCluster {
         }
 
         let blob = self
-            .0
+            .state
             .store
             .open_blob(repository, digest)?
             .ok_or(Error::Unavailable)?;
@@ -482,6 +561,7 @@ impl RegistryCluster {
         digest: Digest,
     ) -> BoxFuture<'a, mantissa_registry::Result<()>> {
         Box::pin(async move {
+            self.check_blob_write(view, repository, digest)?;
             let path = format!("/v2/{repository}/manifests/{reference}");
             let head = request(Method::HEAD, &path, Body::empty())?;
             let operation = PeerOperation::Replica {
@@ -505,7 +585,7 @@ impl RegistryCluster {
 
             let source = ManifestReference::Digest(digest);
             let (_, metadata, _) = self
-                .0
+                .state
                 .store
                 .manifest_info(repository, source)?
                 .ok_or(Error::ManifestBlobUnknown)?;
@@ -532,7 +612,7 @@ impl RegistryCluster {
             }
 
             let manifest = self
-                .0
+                .state
                 .store
                 .open_manifest(repository, source)?
                 .ok_or(Error::ManifestBlobUnknown)?;
@@ -601,7 +681,7 @@ impl RegistryCluster {
         };
         let reference = tag.map_or(ManifestReference::Digest(digest), ManifestReference::Tag);
         let (actual, _, _) = self
-            .0
+            .state
             .store
             .manifest_info(repository, reference)?
             .ok_or(Error::ManifestBlobUnknown)?;
@@ -609,7 +689,7 @@ impl RegistryCluster {
             return Err(Error::DigestMismatch);
         }
 
-        self.0
+        self.state
             .catalog
             .stage_publication(view, repository, tag, digest)
             .await
@@ -626,42 +706,54 @@ impl RegistryCluster {
         placement: &ReplicaPlacement,
         holder: Uuid,
     ) -> mantissa_registry::Result<()> {
+        let catalog = &self.state.catalog;
+        let deletions = catalog
+            .repository_deletions(view, repository)
+            .map_err(catalog_error)?;
+        for (digest, replicated) in deletions {
+            let image = RetiredImage {
+                repository: repository.to_owned(),
+                digest,
+            };
+            self.copy_deletion(view, image, placement, holder, replicated)
+                .await?;
+        }
+
         let mut cursor = None;
         loop {
-            let members = self
-                .0
-                .store
-                .repository_members(repository, cursor, INVENTORY_PAGE)?;
+            let members =
+                self.state
+                    .store
+                    .repository_members(repository, cursor, INVENTORY_PAGE)?;
             if members.is_empty() {
                 break;
             }
             cursor = members.last().copied();
             for digest in members {
                 self.require_view(view)?;
-                let publication = self
-                    .0
-                    .catalog
+                let publication = catalog
                     .publication_state(view, repository, digest)
                     .map_err(catalog_error)?;
-                let Some(publication) = publication else {
-                    self.copy_blob(view, repository, placement, holder, digest)
-                        .await?;
-                    continue;
+                let retiring = match publication {
+                    Some(PublicationState::Published) => false,
+                    Some(PublicationState::Retiring) => true,
+                    Some(PublicationState::Deleted) => continue,
+                    None => {
+                        self.copy_blob(view, repository, placement, holder, digest)
+                            .await?;
+                        continue;
+                    }
                 };
+
                 let reference = digest.to_string();
                 self.copy_manifest_tree(view, repository, placement, holder, &reference, digest)
                     .await?;
-                match publication {
-                    PublicationState::Published => {
-                        self.commit_on_holder(
-                            view, repository, placement, holder, &reference, digest,
-                        )
+                if retiring {
+                    self.retire_on_holder(view, repository, placement, holder, digest)
                         .await?;
-                    }
-                    PublicationState::Retiring => {
-                        self.retire_on_holder(view, repository, placement, holder, digest)
-                            .await?;
-                    }
+                } else {
+                    self.commit_on_holder(view, repository, placement, holder, &reference, digest)
+                        .await?;
                 }
             }
         }
@@ -679,10 +771,10 @@ impl RegistryCluster {
     ) -> mantissa_registry::Result<()> {
         let mut cursor: Option<String> = None;
         loop {
-            let Some(tags) = self
-                .0
-                .store
-                .tags(repository, cursor.as_deref(), INVENTORY_PAGE)?
+            let Some(tags) =
+                self.state
+                    .store
+                    .tags(repository, cursor.as_deref(), INVENTORY_PAGE)?
             else {
                 return Ok(());
             };
@@ -693,7 +785,7 @@ impl RegistryCluster {
             cursor = tags.last().cloned();
             for tag in tags {
                 let digest = self
-                    .0
+                    .state
                     .catalog
                     .resolve_tag(view, repository, &tag)
                     .map_err(catalog_error)?;

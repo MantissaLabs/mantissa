@@ -54,6 +54,23 @@ async fn check_retirement(node: &HeadlessNode, images: &[String]) -> capnp::Resu
         .collect()
 }
 
+/// Uses the local admin operation to record deletion after checking all saved references.
+async fn reclaim_retired(node: &HeadlessNode, images: &[String]) -> capnp::Result<()> {
+    let mut request = node
+        .clients
+        .cluster
+        .registry_admin
+        .reclaim_retired_request();
+    let mut input = request.get().init_images(images.len() as u32);
+    for (index, image) in (0..).zip(images) {
+        input.set(index, image.as_str());
+    }
+
+    request.send().promise.await?;
+
+    Ok(())
+}
+
 /// Saves the retiring image only in the previous service generation used for rollback.
 async fn save_service_rollback(node: &HeadlessNode, reference: String) {
     let mut previous_template: TaskTemplateSpecValue = serde_json::from_value(serde_json::json!({
@@ -185,11 +202,11 @@ local_test!(registry_syncing_member_cannot_accept_new_workloads, {
     let download = node
         .read_registry_for_test(grant, &path)
         .await
-        .expect("pull the accepted digest");
+        .expect("receive a response while the image holder syncs");
     assert_eq!(
         download.status(),
-        http::StatusCode::OK,
-        "an existing workload can still download its saved digest"
+        http::StatusCode::SERVICE_UNAVAILABLE,
+        "a syncing image holder must wait for deletion decisions before serving its files"
     );
 
     catalog
@@ -227,6 +244,172 @@ local_test!(registry_syncing_member_cannot_accept_new_workloads, {
         "the refused submission saved no reference"
     );
 });
+
+// Verifies that joining with an old local file cannot restore a deleted release.
+local_test!(
+    registry_deleted_image_stays_hidden_when_a_node_joins_with_old_files,
+    {
+        const MEDIA_TYPE: &str = "application/vnd.oci.image.index.v1+json";
+
+        let original_directory = tempfile::tempdir().expect("original registry directory");
+        let returning_directory = tempfile::tempdir().expect("registry directory with old files");
+        let original_store = ContentStore::open(original_directory.path(), Limits::default())
+            .expect("original content store");
+        let returning_store = ContentStore::open(returning_directory.path(), Limits::default())
+            .expect("content store with old files");
+        let manifest = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": MEDIA_TYPE,
+            "manifests": [],
+        }))
+        .expect("encode the old manifest");
+        let digest = returning_store
+            .put_manifest(
+                REPOSITORY,
+                ManifestReference::Tag("v1"),
+                MEDIA_TYPE,
+                &manifest,
+            )
+            .expect("save an old copy before the node joins");
+        let source = HeadlessNode::new_tcp_with_registry(original_store)
+            .await
+            .expect("start the original registry");
+        let catalog = source.controllers.topology.registry_catalog();
+        let (grant, _) = catalog
+            .create_grant(GrantSpec {
+                repositories: [REPOSITORY.to_owned()].into(),
+                actions: [Action::Pull, Action::Push, Action::Delete].into(),
+                expires_at: u64::MAX,
+            })
+            .await
+            .expect("grant access to the repository");
+
+        let tag = format!("/v2/{REPOSITORY}/manifests/v1");
+        let digest_path = format!("/v2/{REPOSITORY}/manifests/{digest}");
+        assert!(
+            wait_until(
+                Duration::from_secs(5),
+                Duration::from_millis(25),
+                || async {
+                    let publish = axum::extract::Request::put(tag.as_str())
+                        .header(http::header::CONTENT_TYPE, MEDIA_TYPE)
+                        .body(axum::body::Body::from(manifest.clone()))
+                        .expect("build the manifest publication");
+                    source
+                        .registry_request_for_test(grant, publish)
+                        .await
+                        .is_ok_and(|response| response.status() == http::StatusCode::CREATED)
+                }
+            )
+            .await,
+            "publish the release once the source advertises registry capacity"
+        );
+        let signature = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": MEDIA_TYPE,
+            "artifactType": "application/vnd.dev.sigstore.bundle.v0.3+json",
+            "subject": {
+                "mediaType": MEDIA_TYPE,
+                "digest": digest.to_string(),
+                "size": manifest.len(),
+            },
+            "manifests": [],
+        }))
+        .expect("encode the signature attachment metadata");
+        let signature_digest = Digest::of(&signature);
+        let signature_path = format!("/v2/{REPOSITORY}/manifests/{signature_digest}");
+        let publish_signature = axum::extract::Request::put(signature_path.as_str())
+            .header(http::header::CONTENT_TYPE, MEDIA_TYPE)
+            .body(axum::body::Body::from(signature))
+            .expect("build the signature publication");
+        let published = source
+            .registry_request_for_test(grant, publish_signature)
+            .await
+            .expect("publish the signature");
+        assert_eq!(published.status(), http::StatusCode::CREATED);
+
+        for path in [&signature_path, &digest_path] {
+            let retire = axum::extract::Request::delete(path.as_str())
+                .body(axum::body::Body::empty())
+                .expect("build a retirement request");
+            let retired = source
+                .registry_request_for_test(grant, retire)
+                .await
+                .expect("retire the manifest");
+            assert_eq!(
+                retired.status(),
+                http::StatusCode::ACCEPTED,
+                "retire {path}"
+            );
+        }
+        let signature = format!("{REPOSITORY}@{signature_digest}");
+        let error = reclaim_retired(&source, std::slice::from_ref(&signature))
+            .await
+            .expect_err("an attachment cannot be deleted before checking its signed image");
+        assert!(
+            error
+                .to_string()
+                .contains("include the signature's retiring subject"),
+            "the error explains which reference to include: {error}"
+        );
+
+        let batch = [format!("{REPOSITORY}@{digest}"), signature];
+        assert!(
+            wait_until(
+                Duration::from_secs(8),
+                Duration::from_millis(25),
+                || async { reclaim_retired(&source, &batch).await.is_ok() }
+            )
+            .await,
+            "the signature and signed image can be reclaimed after checking both"
+        );
+
+        let returning = HeadlessNode::new_tcp_with_registry(returning_store.clone())
+            .await
+            .expect("start the node with the old copy");
+        let token = source
+            .current_join_token()
+            .await
+            .expect("cluster join token");
+        returning
+            .join_anchor_addr(&source.client_addr(), &token)
+            .await
+            .expect("join the original cluster");
+
+        assert!(
+            wait_until(
+                Duration::from_secs(10),
+                Duration::from_millis(25),
+                || async {
+                    let ready = returning
+                        .registries
+                        .peers
+                        .peer_readiness(returning.id)
+                        .is_some_and(|readiness| readiness.is_ready());
+                    let removed = returning_store
+                        .blob_size(REPOSITORY, digest)
+                        .is_ok_and(|size| size.is_none());
+
+                    ready && removed
+                }
+            )
+            .await,
+            "the joining node must apply the saved deletion to its old copy"
+        );
+
+        for path in [&tag, &digest_path] {
+            let result = returning
+                .read_registry_for_test(grant, path)
+                .await
+                .expect("pull through the joining node");
+            assert_eq!(
+                result.status(),
+                http::StatusCode::NOT_FOUND,
+                "the old copy must stay hidden at {path}"
+            );
+        }
+    }
+);
 
 // Verifies that equal catalog roots do not hide a damaged holder file.
 local_test!(registry_repairs_corrupt_file_with_equal_catalog_roots, {
@@ -537,7 +720,7 @@ local_test!(registry_replaces_a_failed_owner_and_preserves_retirement, {
 
     let rollback = format!("{REPOSITORY}@{digest}");
     let shared_image = format!("{OTHER_REPOSITORY}@{digest}");
-    let images = [rollback.clone(), shared_image];
+    let images = [rollback.clone(), shared_image.clone()];
     assert!(
         wait_until(
             Duration::from_secs(10),
@@ -558,9 +741,98 @@ local_test!(registry_replaces_a_failed_owner_and_preserves_retirement, {
         .expect("check the rollback references across every member");
     assert_eq!(
         in_use,
-        [rollback],
+        [rollback.clone()],
         "the check finds the rollback on a node without the image and reports the repository it uses"
     );
+
+    let error = reclaim_retired(&first, &images)
+        .await
+        .expect_err("the rollback must prevent deletion of the batch");
+    assert!(
+        error.to_string().contains(&rollback),
+        "the error names the image still in use"
+    );
+
+    let parent = serde_json::to_vec(&serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": MEDIA_TYPE,
+        "manifests": [{
+            "mediaType": MEDIA_TYPE,
+            "digest": digest.to_string(),
+            "size": manifest.len(),
+        }],
+    }))
+    .expect("encode a parent that needs the retired digest");
+    let parent_digest = first_store
+        .put_manifest(
+            OTHER_REPOSITORY,
+            ManifestReference::Tag("parent"),
+            MEDIA_TYPE,
+            &parent,
+        )
+        .expect("save the parent only on the first image holder");
+
+    let error = reclaim_retired(&spare, std::slice::from_ref(&shared_image))
+        .await
+        .expect_err("a parent on any image holder must delay deletion");
+    assert!(
+        error
+            .to_string()
+            .contains("another manifest still refers to this digest"),
+        "report the manifest reference: {error}"
+    );
+    first_store
+        .reclaim_deleted_digest(OTHER_REPOSITORY, parent_digest)
+        .expect("remove the test parent");
+
+    spare_store
+        .put_manifest(
+            OTHER_REPOSITORY,
+            ManifestReference::Tag("v1"),
+            MEDIA_TYPE,
+            &manifest,
+        )
+        .expect("leave an old copy on a node outside this placement");
+    reclaim_retired(&spare, &[shared_image])
+        .await
+        .expect("record deletion on both image holders");
+
+    for node in [&first, &second] {
+        let deleted = node
+            .read_registry_for_test(grant, &other_digest)
+            .await
+            .expect("read the deleted digest");
+        assert_eq!(
+            deleted.status(),
+            http::StatusCode::NOT_FOUND,
+            "each image holder must hide the deleted digest immediately"
+        );
+    }
+    assert!(
+        wait_until(
+            Duration::from_secs(8),
+            Duration::from_millis(25),
+            || async {
+                [&first_store, &second_store, &spare_store]
+                    .iter()
+                    .all(|store| {
+                        store
+                            .blob_size(OTHER_REPOSITORY, digest)
+                            .is_ok_and(|size| size.is_none())
+                    })
+            }
+        )
+        .await,
+        "each local copy must lose its deleted repository link"
+    );
+    for store in [&first_store, &second_store] {
+        assert!(
+            store
+                .verify_blob(REPOSITORY, digest)
+                .expect("check shared bytes"),
+            "the repository used by the rollback must keep its copy"
+        );
+    }
 
     let (mut owner, survivor) = if initial.owner == first.id {
         (first, second)
@@ -572,6 +844,10 @@ local_test!(registry_replaces_a_failed_owner_and_preserves_retirement, {
     assert!(
         check_retirement(&survivor, &images).await.is_err(),
         "a missing member must make the check incomplete"
+    );
+    assert!(
+        reclaim_retired(&survivor, &images).await.is_err(),
+        "a missing member must prevent deletion"
     );
     let health = survivor.registries.peers.health_monitor();
     health.handle_down_event(owner.id, u64::MAX);

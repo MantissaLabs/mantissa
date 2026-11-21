@@ -15,7 +15,7 @@ const NO_DEADLINE: u64 = 0;
 const BLOB_OWNERS: TableDefinition<(DigestKey, &str), u64> = TableDefinition::new("blob_owners");
 const BLOB_DEADLINES: TableDefinition<(u64, &str, DigestKey), ()> =
     TableDefinition::new("blob_deadlines");
-const MANIFEST_REFERENCES: TableDefinition<(&str, DigestKey), u64> =
+pub(super) const MANIFEST_REFERENCES: TableDefinition<(&str, DigestKey), u64> =
     TableDefinition::new("manifest_references");
 pub(crate) const PENDING_PUBLICATIONS: TableDefinition<&[u8; 16], (&str, DigestKey)> =
     TableDefinition::new("pending_publications");
@@ -208,6 +208,34 @@ pub(super) fn forget_blob_owner(write: &WriteTransaction, key: (&str, DigestKey)
     Ok(())
 }
 
+/// Keeps a removed repository link on the file cleanup queue across a restart.
+pub(super) fn queue_unowned_blob(write: &WriteTransaction, key: (&str, DigestKey)) -> Result<()> {
+    forget_blob_owner(write, key)?;
+    write
+        .open_table(BLOB_DEADLINES)?
+        .insert((crate::grants::now(), key.0, key.1), ())?;
+
+    Ok(())
+}
+
+/// Restarts the grace period for children that lost their last manifest reference.
+pub(super) fn expire_detached_children(
+    write: &WriteTransaction,
+    repository: &str,
+    metadata: &ManifestMetadata,
+) -> Result<()> {
+    let members = write.open_table(MEMBERS)?;
+    for child in metadata.descriptors() {
+        let digest = child.digest.parse::<Digest>()?;
+        let key = (repository, digest.0);
+        if members.get(key)?.is_some() && !manifest_uses_blob(write, key)? {
+            record_blob_upload(write, key)?;
+        }
+    }
+
+    Ok(())
+}
+
 /// Finds any earlier publication that can still need this repository or its shared file.
 fn pending_publication(write: &WriteTransaction, key: (&str, DigestKey)) -> Result<bool> {
     let pending = write.open_table(PENDING_PUBLICATIONS)?;
@@ -260,13 +288,7 @@ pub(super) fn change_manifest_references(
     change: fn(u64, u64) -> Option<u64>,
 ) -> Result<()> {
     let mut references = write.open_table(MANIFEST_REFERENCES)?;
-    let children = metadata
-        .config
-        .iter()
-        .chain(&metadata.layers)
-        .chain(&metadata.manifests)
-        .chain(&metadata.subject);
-    for child in children {
+    for child in metadata.descriptors() {
         let digest = child.digest.parse::<Digest>()?;
         let key = (repository, digest.0);
         let count = references.get(key)?.map_or(0, |entry| entry.value());
@@ -316,7 +338,56 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::Limits;
+    use crate::{Limits, ManifestReference};
+
+    /// Restarts after deletion removed the repository link while an open reader protected the file.
+    #[tokio::test]
+    async fn deleted_manifest_file_is_reclaimed_after_restart() -> Result<()> {
+        const MEDIA_TYPE: &str = "application/vnd.oci.image.index.v1+json";
+
+        let directory = tempfile::tempdir()?;
+        let store = ContentStore::open(directory.path(), Limits::default())?;
+        let repository = "examples/retired";
+        let manifest = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": MEDIA_TYPE,
+            "manifests": [],
+        }))?;
+        let digest = store.put_manifest(
+            repository,
+            ManifestReference::Tag("v1"),
+            MEDIA_TYPE,
+            &manifest,
+        )?;
+        let path = store.blob_path(digest);
+        let reader = store
+            .open_blob(repository, digest)?
+            .expect("open the manifest before cleanup");
+
+        store.reclaim_deleted_digest(repository, digest)?;
+        store.expire_unreferenced_blobs(SystemTime::now(), 16)?;
+
+        assert!(
+            store.open_blob(repository, digest)?.is_none(),
+            "new readers cannot open the unlinked digest"
+        );
+        assert!(
+            path.is_file(),
+            "the file must stay until the open reader finishes"
+        );
+        drop(reader);
+        drop(store);
+
+        let store = ContentStore::open(directory.path(), Limits::default())?;
+        store.expire_unreferenced_blobs(SystemTime::now() + Duration::from_mins(2), 16)?;
+
+        assert!(
+            !path.exists(),
+            "the reopened store must finish file cleanup"
+        );
+
+        Ok(())
+    }
 
     /// Restarts after the membership commit and verifies that the queued file is still reclaimed.
     #[tokio::test]

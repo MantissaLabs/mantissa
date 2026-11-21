@@ -101,24 +101,7 @@ impl registry_admin::Server for RegistryAdmin {
         params: registry_admin::CheckRetirementParams,
         mut results: registry_admin::CheckRetirementResults,
     ) -> Result<(), Error> {
-        let inputs = params.get()?.get_images()?;
-        if inputs.is_empty() || inputs.len() as usize > MAX_RETIREMENT_CHECK_IMAGES {
-            return Err(Error::failed(format!(
-                "check retirement for between 1 and {MAX_RETIREMENT_CHECK_IMAGES} images"
-            )));
-        }
-        let mut images = BTreeSet::new();
-        for input in inputs {
-            let source = input?.to_str()?;
-            let (repository, digest) = source.split_once('@').ok_or_else(|| {
-                Error::failed("expected a registry reference in repository@digest form".into())
-            })?;
-            mantissa_registry::validate_repository(repository).map_err(rpc_error)?;
-            images.insert(RetiredImage {
-                repository: repository.to_owned(),
-                digest: digest.parse().map_err(rpc_error)?,
-            });
-        }
+        let images = read_retirement_images(params.get()?.get_images()?)?;
 
         let cluster = self.cluster.as_ref().ok_or_else(|| {
             Error::failed("registry peer service is unavailable on this node".into())
@@ -138,6 +121,49 @@ impl registry_admin::Server for RegistryAdmin {
 
         Ok(())
     }
+
+    /// Records deletion only after all members and image holders confirm it is safe.
+    async fn reclaim_retired(
+        self: Rc<Self>,
+        params: registry_admin::ReclaimRetiredParams,
+        _results: registry_admin::ReclaimRetiredResults,
+    ) -> Result<(), Error> {
+        let images = read_retirement_images(params.get()?.get_images()?)?;
+        let cluster = self.cluster.as_ref().ok_or_else(|| {
+            Error::failed("registry peer service is unavailable on this node".into())
+        })?;
+
+        cluster
+            .reclaim_retired_images(images)
+            .await
+            .map_err(|error| Error::failed(format!("image deletion did not complete: {error:#}")))
+    }
+}
+
+/// Reads a bounded batch of exact digests so deletion cannot act on a tag or name alone.
+fn read_retirement_images(
+    inputs: capnp::text_list::Reader<'_>,
+) -> Result<BTreeSet<RetiredImage>, Error> {
+    if inputs.is_empty() || inputs.len() as usize > MAX_RETIREMENT_CHECK_IMAGES {
+        return Err(Error::failed(format!(
+            "expected between 1 and {MAX_RETIREMENT_CHECK_IMAGES} images"
+        )));
+    }
+
+    let mut images = BTreeSet::new();
+    for input in inputs {
+        let source = input?.to_str()?;
+        let (repository, digest) = source.split_once('@').ok_or_else(|| {
+            Error::failed("expected a registry reference in repository@digest form".into())
+        })?;
+        mantissa_registry::validate_repository(repository).map_err(rpc_error)?;
+        images.insert(RetiredImage {
+            repository: repository.to_owned(),
+            digest: digest.parse().map_err(rpc_error)?,
+        });
+    }
+
+    Ok(images)
 }
 
 /// Exports the saved scopes without exposing the grant's login verifier.

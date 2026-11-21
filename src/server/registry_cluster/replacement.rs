@@ -7,7 +7,7 @@ use mantissa_registry::{Digest, Error, Result};
 use uuid::Uuid;
 
 use super::transport::{PeerOperation, ReplicaPlacement};
-use super::{RegistryCluster, catalog_error, request};
+use super::{RegistryCluster, RetiredImage, catalog_error, request};
 use crate::cluster::ClusterViewId;
 use crate::store::replicated::registry_catalog::{
     HolderReplacement, PublicationState, RepositoryPlacement,
@@ -19,6 +19,7 @@ const MAX_REPLAY_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Eq, Ord, PartialEq, PartialOrd)]
 enum InventoryItem {
+    Deletion(Digest, bool),
     Blob(Digest),
     Manifest(Digest),
     RetiringManifest(Digest),
@@ -34,7 +35,7 @@ impl RegistryCluster {
         placement: &RepositoryPlacement,
     ) -> Result<()> {
         let replacements = self
-            .0
+            .state
             .catalog
             .replacements(view, repository, placement.revision)
             .map_err(catalog_error)?;
@@ -77,7 +78,7 @@ impl RegistryCluster {
         if source != replacement.next.owner {
             return Err(Error::Denied);
         }
-        if !replacement.next.holders.contains(&self.0.node) {
+        if !replacement.next.holders.contains(&self.state.node) {
             return Err(Error::Denied);
         }
         let current = self.local_placement(view, repository)?;
@@ -88,7 +89,7 @@ impl RegistryCluster {
         }
 
         let plans = self
-            .0
+            .state
             .catalog
             .replacements(view, repository, replacement.previous.revision)
             .map_err(catalog_error)?;
@@ -114,7 +115,7 @@ impl RegistryCluster {
         placement: &RepositoryPlacement,
     ) -> Result<bool> {
         if let Some(replacement) = self.unfinished_replacement(view, repository, placement)? {
-            if replacement.next.owner == self.0.node {
+            if replacement.next.owner == self.state.node {
                 self.finish_holder_replacement(view, repository, &replacement)
                     .await?;
             }
@@ -161,7 +162,7 @@ impl RegistryCluster {
         revision: u64,
     ) -> Result<Option<(HolderReplacement, bool)>> {
         let replacements = self
-            .0
+            .state
             .catalog
             .replacements(view, repository, revision)
             .map_err(catalog_error)?;
@@ -181,7 +182,7 @@ impl RegistryCluster {
     ) -> Result<Option<HolderReplacement>> {
         let mut retained = BTreeSet::new();
         for holder in &placement.holders {
-            if self.0.health.status(*holder) == HealthStatus::Down {
+            if self.state.health.status(*holder) == HealthStatus::Down {
                 continue;
             }
             let Ok(member) = self.member(view, *holder) else {
@@ -200,7 +201,7 @@ impl RegistryCluster {
         } else {
             retained.first().copied()
         };
-        if owner != Some(self.0.node) {
+        if owner != Some(self.state.node) {
             return Ok(None);
         }
 
@@ -211,9 +212,9 @@ impl RegistryCluster {
             .into_iter()
             .filter(|candidate| !placement.holders.contains(&candidate.node))
             .collect();
-        let bytes = self.0.store.repository_bytes(repository)?;
+        let bytes = self.state.store.repository_bytes(repository)?;
         let selected = self
-            .0
+            .state
             .catalog
             .choose_holders(repository, missing, missing, bytes, &spares)
             .map_err(catalog_error)?;
@@ -224,7 +225,7 @@ impl RegistryCluster {
                 .checked_add(1)
                 .ok_or(Error::Unavailable)?,
             required_replicas: placement.required_replicas,
-            owner: self.0.node,
+            owner: self.state.node,
             holders: retained,
         };
 
@@ -282,7 +283,7 @@ impl RegistryCluster {
             }
         }
 
-        self.0
+        self.state
             .catalog
             .pause_placement(view, repository, replacement)
             .await
@@ -327,7 +328,7 @@ impl RegistryCluster {
         for item in added {
             if let InventoryItem::Blob(digest) = item {
                 let size = self
-                    .0
+                    .state
                     .store
                     .blob_size(repository, *digest)?
                     .ok_or(Error::ManifestBlobUnknown)?;
@@ -365,12 +366,12 @@ impl RegistryCluster {
             }
         }
 
-        self.0
+        self.state
             .catalog
             .replace_placement(view, repository, replacement)
             .await
             .map_err(catalog_error)?;
-        self.0
+        self.state
             .catalog
             .finish_replacement(view, repository, replacement)
             .await
@@ -383,22 +384,25 @@ impl RegistryCluster {
         view: ClusterViewId,
         repository: &str,
     ) -> Result<BTreeSet<InventoryItem>> {
-        let mut inventory = BTreeSet::new();
+        let catalog = &self.state.catalog;
+        let deletions = catalog
+            .repository_deletions(view, repository)
+            .map_err(catalog_error)?;
+        let mut inventory: BTreeSet<_> = deletions
+            .into_iter()
+            .map(|(digest, replicated)| InventoryItem::Deletion(digest, replicated))
+            .collect();
+
+        let store = &self.state.store;
         let mut cursor = None;
         loop {
-            let members = self
-                .0
-                .store
-                .repository_members(repository, cursor, INVENTORY_PAGE)?;
+            let members = store.repository_members(repository, cursor, INVENTORY_PAGE)?;
             if members.is_empty() {
                 break;
             }
             cursor = members.last().copied();
             for digest in members {
-                inventory.insert(InventoryItem::Blob(digest));
-                let publication = self
-                    .0
-                    .catalog
+                let publication = catalog
                     .publication_state(view, repository, digest)
                     .map_err(catalog_error)?;
                 match publication {
@@ -408,25 +412,21 @@ impl RegistryCluster {
                     Some(PublicationState::Retiring) => {
                         inventory.insert(InventoryItem::RetiringManifest(digest));
                     }
+                    Some(PublicationState::Deleted) => continue,
                     None => {}
                 }
+                inventory.insert(InventoryItem::Blob(digest));
             }
         }
 
         let mut cursor = None;
-        while let Some(tags) = self
-            .0
-            .store
-            .tags(repository, cursor.as_deref(), INVENTORY_PAGE)?
-        {
+        while let Some(tags) = store.tags(repository, cursor.as_deref(), INVENTORY_PAGE)? {
             if tags.is_empty() {
                 break;
             }
             cursor = tags.last().cloned();
             for tag in tags {
-                if let Some(digest) = self
-                    .0
-                    .catalog
+                if let Some(digest) = catalog
                     .resolve_tag(view, repository, &tag)
                     .map_err(catalog_error)?
                 {
@@ -448,6 +448,15 @@ impl RegistryCluster {
         item: &InventoryItem,
     ) -> Result<()> {
         let (reference, digest) = match item {
+            InventoryItem::Deletion(digest, replicated) => {
+                let image = RetiredImage {
+                    repository: repository.to_owned(),
+                    digest: *digest,
+                };
+                return self
+                    .copy_deletion(view, image, replica, holder, *replicated)
+                    .await;
+            }
             InventoryItem::Blob(digest) => {
                 return self
                     .copy_blob(view, repository, replica, holder, *digest)

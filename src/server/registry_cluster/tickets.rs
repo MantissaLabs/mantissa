@@ -36,21 +36,21 @@ impl RegistryCluster {
             .as_secs()
             .saturating_add(UPLOAD_LIFETIME_SECS);
         let ticket = UploadTicket {
-            owner: self.0.node,
+            owner: self.state.node,
             session,
             repository: repository.to_owned(),
             view,
             exp: expires,
         };
         let key = self
-            .0
+            .state
             .signing_key
             .to_pkcs8_der()
             .map_err(io::Error::other)?;
         let key = EncodingKey::from_ed_der(key.as_bytes());
         let mut header = Header::new(Algorithm::EdDSA);
         header.typ = Some(UPLOAD_TYPE.into());
-        header.kid = Some(self.0.node.to_string());
+        header.kid = Some(self.state.node.to_string());
 
         Ok(jsonwebtoken::encode(&header, &ticket, &key).map_err(io::Error::other)?)
     }
@@ -75,8 +75,8 @@ impl RegistryCluster {
             .kid
             .and_then(|value| value.parse::<Uuid>().ok())
             .ok_or(Error::UploadUnknown)?;
-        let key = if owner == self.0.node {
-            self.0.signing_key.verifying_key().to_bytes()
+        let key = if owner == self.state.node {
+            self.state.signing_key.verifying_key().to_bytes()
         } else {
             self.member(view, owner)
                 .map_err(|_| Error::UploadUnknown)?

@@ -153,6 +153,17 @@ impl From<Error> for ApiError {
             Error::RepositoryUnknown => Self::missing("NAME_UNKNOWN", "unknown repository"),
             Error::Denied => Self::denied(),
             Error::ManifestUnknown => Self::missing("MANIFEST_UNKNOWN", "unknown manifest"),
+            Error::BlobUnknown => Self::missing("BLOB_UNKNOWN", "unknown blob"),
+            Error::ManifestReferenced => Self::new(
+                StatusCode::CONFLICT,
+                "DENIED",
+                "another manifest still refers to this digest",
+            ),
+            Error::SignatureSubjectRequired => Self::new(
+                StatusCode::PRECONDITION_FAILED,
+                "DENIED",
+                "include the signature's retiring subject in the same deletion batch",
+            ),
             Error::Retiring => {
                 let mut error = Self::new(
                     StatusCode::CONFLICT,

@@ -19,11 +19,14 @@ impl RegistryCluster {
         digest: Digest,
     ) -> Result<()> {
         let state = self
-            .0
+            .state
             .catalog
             .publication_state(view, repository, digest)
             .map_err(catalog_error)?;
-        if state == Some(PublicationState::Retiring) {
+        if matches!(
+            state,
+            Some(PublicationState::Retiring | PublicationState::Deleted)
+        ) {
             return Err(Error::Retiring);
         }
 
@@ -39,12 +42,15 @@ impl RegistryCluster {
         digest: Digest,
     ) -> Result<Response> {
         let publication = self
-            .0
+            .state
             .catalog
             .publication_state(view, repository, digest)
             .map_err(catalog_error)?;
         if publication.is_none() {
             return Err(Error::ManifestUnknown);
+        }
+        if publication == Some(PublicationState::Deleted) {
+            return Ok(StatusCode::ACCEPTED.into_response());
         }
 
         self.record_retirement(view, repository, digest).await?;
@@ -105,7 +111,7 @@ impl RegistryCluster {
         digest: Digest,
     ) -> Result<()> {
         let state = self
-            .0
+            .state
             .catalog
             .publication_state(view, repository, digest)
             .map_err(catalog_error)?;
@@ -113,7 +119,7 @@ impl RegistryCluster {
             return Err(Error::Unavailable);
         }
 
-        self.0.workload_submissions.wait_for_started().await;
+        self.state.workload_submissions.wait_for_started().await;
         self.require_view(view)
     }
 
@@ -155,14 +161,14 @@ impl RegistryCluster {
     ) -> Result<()> {
         self.require_view(view)?;
         let local = self
-            .0
+            .state
             .store
             .manifest_info(repository, ManifestReference::Digest(digest))?;
         if local.is_none() {
             return Err(Error::ManifestUnknown);
         }
 
-        self.0
+        self.state
             .catalog
             .retire(view, repository, digest)
             .await

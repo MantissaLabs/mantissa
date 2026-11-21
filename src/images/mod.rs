@@ -23,6 +23,7 @@ pub use error::{ImageError, ImageResult};
 pub use leases::ImageOwner;
 pub use preparation::{ImageProcess, run_worker_if_requested};
 pub use service::ImageService;
+pub(crate) use signatures::BUNDLE_MEDIA_TYPE as SIGNATURE_BUNDLE_MEDIA_TYPE;
 
 #[cfg(test)]
 mod tests;

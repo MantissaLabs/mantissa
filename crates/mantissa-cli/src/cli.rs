@@ -541,6 +541,12 @@ pub enum RegistryCommand {
         #[arg(required = true)]
         images: Vec<String>,
     },
+    /// Permanently delete retired image digests after checking saved references
+    ReclaimRetired {
+        /// Retiring images in repository@digest form
+        #[arg(required = true)]
+        images: Vec<String>,
+    },
 }
 
 #[derive(clap::Subcommand, Debug)]

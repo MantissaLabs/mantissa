@@ -18,7 +18,7 @@ use crate::cluster::ClusterViewId;
 use crate::store::replicated::registry_catalog::PublicationState;
 
 pub(in crate::server) const MAX_RETIREMENT_CHECK_IMAGES: usize = 16;
-const MAX_CHECK_BYTES: usize = 8192;
+pub(super) const MAX_CHECK_BYTES: usize = 8192;
 const CONCURRENT_MEMBERS: usize = 16;
 const MEMBER_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -28,9 +28,10 @@ pub(super) enum RetirementCheckPhase {
     ReadReferences,
 }
 
-struct RetirementCheckView {
+pub(super) struct RetirementCheckView {
     members: BTreeMap<Uuid, u64>,
-    fingerprint: [u8; 32],
+    pub(super) fingerprint: [u8; 32],
+    pub(super) owners: BTreeMap<RetiredImage, Uuid>,
 }
 
 impl RegistryCluster {
@@ -39,24 +40,30 @@ impl RegistryCluster {
         &self,
         images: BTreeSet<RetiredImage>,
     ) -> anyhow::Result<BTreeSet<RetiredImage>> {
-        let view = self.0.view.active_view();
+        let view = self.state.view.active_view();
         let check = self.retirement_check_view(view, &images)?;
+
+        self.check_retirement_batch(view, &images, &check).await
+    }
+
+    /// Drains earlier submissions everywhere before any member reads its saved references.
+    pub(super) async fn check_retirement_batch(
+        &self,
+        view: ClusterViewId,
+        images: &BTreeSet<RetiredImage>,
+        check: &RetirementCheckView,
+    ) -> anyhow::Result<BTreeSet<RetiredImage>> {
         let body = Bytes::from(serde_json::to_vec(&images)?);
 
         // A submission on one node can save its task on another. Wait everywhere first.
-        self.check_members(
-            view,
-            &check,
-            &body,
-            RetirementCheckPhase::WaitForSubmissions,
-        )
-        .await?;
+        self.check_members(view, check, &body, RetirementCheckPhase::WaitForSubmissions)
+            .await?;
         let in_use = self
-            .check_members(view, &check, &body, RetirementCheckPhase::ReadReferences)
+            .check_members(view, check, &body, RetirementCheckPhase::ReadReferences)
             .await?;
 
-        self.verify_retirement_check_view(view, &images, check.fingerprint)?;
-        if !in_use.is_subset(&images) {
+        self.verify_retirement_check_view(view, images, check.fingerprint)?;
+        if !in_use.is_subset(images) {
             anyhow::bail!("a member returned an image outside the retirement batch");
         }
 
@@ -136,14 +143,14 @@ impl RegistryCluster {
 
         let response = match phase {
             RetirementCheckPhase::WaitForSubmissions => {
-                self.0.workload_submissions.wait_for_started().await;
+                self.state.workload_submissions.wait_for_started().await;
                 StatusCode::NO_CONTENT.into_response()
             }
             RetirementCheckPhase::ReadReferences => {
-                let references = self.0.retirement_references.clone();
+                let references = self.state.retirement_references.clone();
                 let candidates = images.clone();
                 let permit = self
-                    .0
+                    .state
                     .retirement_scan
                     .clone()
                     .try_acquire_owned()
@@ -164,7 +171,7 @@ impl RegistryCluster {
     }
 
     /// Rejects a check if a split, membership change, or image holder change alters its inputs.
-    fn verify_retirement_check_view(
+    pub(super) fn verify_retirement_check_view(
         &self,
         view: ClusterViewId,
         images: &BTreeSet<RetiredImage>,
@@ -178,7 +185,7 @@ impl RegistryCluster {
     }
 
     /// Identifies the active membership and placements each member must see for this batch.
-    fn retirement_check_view(
+    pub(super) fn retirement_check_view(
         &self,
         view: ClusterViewId,
         images: &BTreeSet<RetiredImage>,
@@ -194,7 +201,7 @@ impl RegistryCluster {
 
             members.insert(node, peer.membership.incarnation);
         }
-        if !members.contains_key(&self.0.node) {
+        if !members.contains_key(&self.state.node) {
             return Err(Error::Unavailable);
         }
 
@@ -204,19 +211,24 @@ impl RegistryCluster {
             fingerprint.update(node.as_bytes());
             fingerprint.update(&incarnation.to_be_bytes());
         }
+        let mut owners = BTreeMap::new();
         for image in images {
             validate_repository(&image.repository)?;
             let state = self
-                .0
+                .state
                 .catalog
                 .publication_state(view, &image.repository, image.digest)
                 .map_err(catalog_error)?;
-            if state != Some(PublicationState::Retiring) {
+            if !matches!(
+                state,
+                Some(PublicationState::Retiring | PublicationState::Deleted)
+            ) {
                 return Err(Error::State("image digest is not marked for retirement"));
             }
             let placement = self
                 .local_placement(view, &image.repository)?
                 .ok_or(Error::Unavailable)?;
+            owners.insert(image.clone(), placement.owner);
 
             fingerprint.update(&serde_json::to_vec(&(image, placement))?);
         }
@@ -225,6 +237,7 @@ impl RegistryCluster {
         Ok(RetirementCheckView {
             members,
             fingerprint: *fingerprint.finalize().as_bytes(),
+            owners,
         })
     }
 }

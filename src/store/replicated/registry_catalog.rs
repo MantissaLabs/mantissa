@@ -64,6 +64,7 @@ type Result<T> = std::result::Result<T, CatalogError>;
 pub(crate) enum PublicationState {
     Published,
     Retiring,
+    Deleted,
 }
 type CatalogStore =
     CrdtMstStore<StoreMvRegAdapterSorted<UuidKey, Row, Uuid>, XXHash128, CatalogTables>;
@@ -138,6 +139,11 @@ enum Row {
         replacement: HolderReplacement,
         complete: bool,
     },
+    Deletion {
+        repository: String,
+        digest: Digest,
+        replicated: bool,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -149,6 +155,7 @@ enum RowType {
     Storage = 5,
     Durability = 6,
     Replacement = 7,
+    Deletion = 8,
 }
 
 impl RegistryCatalog {
@@ -779,6 +786,10 @@ impl RegistryCatalog {
     ) -> Result<bool> {
         mantissa_registry::validate_repository(repository)?;
         let partition = self.partition(view)?;
+        if partition.deletion(repository, digest)?.is_some() {
+            return Err(CatalogError::Retired);
+        }
+
         let publication = Row::Publication {
             repository: repository.to_owned(),
             digest,
@@ -937,7 +948,7 @@ impl RegistryCatalog {
         Ok(self.publication_state(view, repository, digest)? == Some(PublicationState::Published))
     }
 
-    /// Keeps a retiring manifest visible to digest pulls and replica repair.
+    /// Gives deletion precedence over every publication and retirement for the same digest.
     pub(crate) fn publication_state(
         &self,
         view: ClusterViewId,
@@ -945,6 +956,10 @@ impl RegistryCatalog {
         digest: Digest,
     ) -> Result<Option<PublicationState>> {
         let partition = self.partition(view)?;
+        if partition.deletion(repository, digest)?.is_some() {
+            return Ok(Some(PublicationState::Deleted));
+        }
+
         let key = RowType::Publication.key(&[repository.as_bytes(), digest.to_string().as_bytes()]);
         let rows = partition.values(&key)?;
         let mut state = None;
@@ -968,6 +983,98 @@ impl RegistryCatalog {
         }
 
         Ok(state)
+    }
+
+    /// Checks whether the decision reached the image holders before allowing file cleanup.
+    pub(crate) fn deletion_replicated(
+        &self,
+        view: ClusterViewId,
+        repository: &str,
+        digest: Digest,
+    ) -> Result<bool> {
+        Ok(self.partition(view)?.deletion(repository, digest)? == Some(true))
+    }
+
+    /// Reads the permanent decision without looking up ordinary publication state.
+    pub(crate) fn digest_deleted(
+        &self,
+        view: ClusterViewId,
+        repository: &str,
+        digest: Digest,
+    ) -> Result<bool> {
+        Ok(self
+            .partition(view)?
+            .deletion(repository, digest)?
+            .is_some())
+    }
+
+    /// Includes deletion decisions in holder changes even when their files are already gone.
+    pub(crate) fn repository_deletions(
+        &self,
+        view: ClusterViewId,
+        repository: &str,
+    ) -> Result<BTreeMap<Digest, bool>> {
+        let mut decisions = BTreeMap::new();
+        for (key, register) in self.partition(view)?.rows(RowType::Deletion)? {
+            for row in register.read_values() {
+                let Row::Deletion {
+                    repository: name,
+                    digest,
+                    replicated,
+                } = &row
+                else {
+                    continue;
+                };
+                if name == repository && row.key() == key {
+                    *decisions.entry(*digest).or_insert(false) |= replicated;
+                }
+            }
+        }
+
+        Ok(decisions)
+    }
+
+    /// Saves deletion under its own key so a stale publication cannot bring the image back.
+    pub(crate) async fn record_deletion(
+        &self,
+        view: ClusterViewId,
+        repository: &str,
+        digest: Digest,
+        replicated: bool,
+    ) -> Result<()> {
+        let partition = self.partition(view)?;
+        let row = Row::Deletion {
+            repository: repository.to_owned(),
+            digest,
+            replicated,
+        };
+        let changed = partition
+            .store
+            .update_value(&row.key(), |current| {
+                if let Some(current) = current {
+                    for existing in current.as_slice() {
+                        if existing == &row
+                            || matches!(
+                                existing,
+                                Row::Deletion {
+                                    replicated: true,
+                                    ..
+                                }
+                            )
+                        {
+                            return None;
+                        }
+                    }
+                }
+
+                Some(row)
+            })
+            .await?;
+        if changed {
+            self.announce(view);
+        }
+
+        Ok(())
     }
 
     /// Stores the retirement decision after a writer has verified the manifest.
@@ -1021,6 +1128,27 @@ impl GrantReader for RegistryCatalog {
 }
 
 impl Partition {
+    /// Reads deletion independently of the publication register and its tombstones.
+    fn deletion(&self, repository: &str, digest: Digest) -> Result<Option<bool>> {
+        let key = RowType::Deletion.key(&[repository.as_bytes(), digest.to_string().as_bytes()]);
+        let mut replicated = None;
+        for row in self.values(&key)? {
+            let Row::Deletion {
+                repository: name,
+                digest: target,
+                replicated: confirmed,
+            } = row
+            else {
+                continue;
+            };
+            if name == repository && target == digest {
+                replicated = Some(confirmed || replicated.unwrap_or(false));
+            }
+        }
+
+        Ok(replicated)
+    }
+
     /// Reads a single logical record and preserves concurrent values for the catalog policy.
     fn values(&self, key: &UuidKey) -> Result<Vec<Row>> {
         let register = self.store.get_reg(key)?;
@@ -1106,6 +1234,9 @@ impl Row {
             Self::Publication {
                 repository, digest, ..
             } => RowType::Publication.key(&[repository.as_bytes(), digest.to_string().as_bytes()]),
+            Self::Deletion {
+                repository, digest, ..
+            } => RowType::Deletion.key(&[repository.as_bytes(), digest.to_string().as_bytes()]),
             Self::Grant { id, .. } => RowType::Grant.key(&[id.as_bytes()]),
             Self::Storage { node, .. } => RowType::Storage.key(&[node.as_bytes()]),
             Self::Durability { replicas } => RowType::Durability.key(&[&replicas.to_be_bytes()]),
@@ -1137,7 +1268,7 @@ impl Row {
                 mantissa_registry::validate_repository(repository)?;
                 ManifestReference::Tag(tag).validate()?;
             }
-            Self::Publication { repository, .. } => {
+            Self::Publication { repository, .. } | Self::Deletion { repository, .. } => {
                 mantissa_registry::validate_repository(repository)?
             }
             Self::Grant { record, .. } => record.spec.validate_scope()?,
@@ -1243,6 +1374,110 @@ fn codec_error(error: impl std::fmt::Display) -> Box<StoreError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mantissa_store::gc::{GcBarrier, StoreGcPolicy};
+
+    /// Replays a publication from an older peer after the ordinary tombstone has been pruned.
+    #[tokio::test]
+    async fn registry_deletion_outlives_publication_tombstone_and_restart() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let database =
+            Database::create(directory.path().join("state.redb")).map_err(io::Error::other)?;
+        let old_database =
+            Database::create(directory.path().join("old.redb")).map_err(io::Error::other)?;
+        let view = ClusterViewId::legacy_default();
+        let policy = RegistryStorageConfig::default();
+        let node = Uuid::from_u128(1);
+        let catalog =
+            RegistryCatalog::new(&database, ClusterViewState::new(view), node, policy.clone())?;
+        let old_catalog = RegistryCatalog::new(
+            &old_database,
+            ClusterViewState::new(view),
+            Uuid::from_u128(2),
+            policy.clone(),
+        )?;
+        let repository = "examples/retired";
+        let shared_repository = "examples/shared";
+        let digest = Digest::of(b"the same manifest in both repositories");
+        old_catalog
+            .record_publication(view, repository, Some("v1"), digest)
+            .await?;
+        catalog
+            .record_publication(view, repository, Some("v1"), digest)
+            .await?;
+        catalog
+            .record_publication(view, shared_repository, Some("v1"), digest)
+            .await?;
+        catalog.retire(view, repository, digest).await?;
+        catalog
+            .record_deletion(view, repository, digest, true)
+            .await?;
+
+        let partition = catalog.partition(view)?;
+        let key = RowType::Publication.key(&[repository.as_bytes(), digest.to_string().as_bytes()]);
+        let old_publication = old_catalog
+            .partition(view)?
+            .store
+            .get_reg(&key)?
+            .expect("old publication register");
+        partition.store.remove(&key).await?;
+        let report = partition
+            .store
+            .garbage_collect_tombstones(
+                &StoreGcPolicy {
+                    tombstone_batch_limit: 16,
+                    ..StoreGcPolicy::default()
+                },
+                GcBarrier {
+                    safe_observed_before_unix_ms: u64::MAX,
+                    active_peer_count: 1,
+                    root_schema_version: 1,
+                },
+                u64::MAX,
+            )
+            .await?;
+        assert_eq!(
+            report.tombstones_pruned, 1,
+            "the normal publication tombstone is gone"
+        );
+        drop(partition);
+        drop(catalog);
+
+        let catalog = RegistryCatalog::new(&database, ClusterViewState::new(view), node, policy)?;
+        let partition = catalog.partition(view)?;
+        partition
+            .store
+            .apply_delta_chunk_update_mst(vec![(key, old_publication)], Vec::new())
+            .await?;
+        catalog
+            .record_deletion(view, repository, digest, false)
+            .await?;
+
+        assert!(
+            partition.store.get_reg(&key)?.is_some(),
+            "the stale publication was replayed"
+        );
+        assert!(
+            catalog.deletion_replicated(view, repository, digest)?,
+            "retry must preserve permission to reclaim files"
+        );
+        assert_eq!(
+            catalog.publication_state(view, repository, digest)?,
+            Some(PublicationState::Deleted)
+        );
+        assert_eq!(catalog.resolve_tag(view, repository, "v1")?, None);
+        assert!(matches!(
+            catalog
+                .record_publication(view, repository, None, digest)
+                .await,
+            Err(CatalogError::Retired)
+        ));
+        assert_eq!(
+            catalog.resolve_tag(view, shared_repository, "v1")?,
+            Some(digest)
+        );
+
+        Ok(())
+    }
 
     /// Builds deterministic capacity input so placement tests can compare retries and restarts.
     fn candidates() -> Vec<StorageCandidate> {

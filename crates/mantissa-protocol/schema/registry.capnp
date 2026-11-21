@@ -21,7 +21,7 @@ struct RegistryGrant {
 }
 
 interface RegistryAdmin {
-  # Manages grants and checks image retirement through the local admin socket.
+  # Manages grants and image retirement through the local admin socket.
 
   create @0 (spec :RegistryGrantSpec) -> (id :Data, secret :Text);
   # Returns the login secret once, after its verifier is durable.
@@ -35,4 +35,7 @@ interface RegistryAdmin {
   checkRetirement @3 (images :List(Text)) -> (inUse :List(Text));
   # Checks retired repository@digest references across the active view.
   # Returns a read-only report once every active member has confirmed the batch.
+
+  reclaimRetired @4 (images :List(Text)) -> ();
+  # Confirms deletion of retired repository@digest references before local file cleanup.
 }

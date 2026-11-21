@@ -287,6 +287,11 @@ pub async fn run_cli_with_args(args: MantissaCli) -> Result<()> {
                     .run_until(crate::registry::check_retirement(&cfg, &images))
                     .await?;
             }
+            RegistryCommand::ReclaimRetired { images } => {
+                local
+                    .run_until(crate::registry::reclaim_retired(&cfg, &images))
+                    .await?;
+            }
         },
 
         Command::Tasks { cmd } => match cmd {

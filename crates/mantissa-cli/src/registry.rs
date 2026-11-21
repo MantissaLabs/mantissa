@@ -21,6 +21,16 @@ pub(crate) async fn check_retirement(config: &ClientConfig, images: &[String]) -
     Ok(())
 }
 
+/// Confirms that deletion is durable so operators know when image holders can reclaim files.
+pub(crate) async fn reclaim_retired(config: &ClientConfig, images: &[String]) -> Result<()> {
+    registry::reclaim_retired(config, images).await?;
+    for image in images {
+        println!("{image}\tdeletion confirmed");
+    }
+
+    Ok(())
+}
+
 /// Manages external OCI publisher and puller credentials through the local admin socket.
 pub(crate) async fn token(config: &ClientConfig, command: RegistryTokenCommand) -> Result<()> {
     match command {

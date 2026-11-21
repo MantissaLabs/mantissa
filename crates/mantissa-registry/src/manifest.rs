@@ -148,6 +148,15 @@ struct ManifestDocument {
 }
 
 impl ManifestMetadata {
+    /// Visits every descriptor that keeps repository content available to this manifest.
+    pub fn descriptors(&self) -> impl Iterator<Item = &Descriptor> {
+        self.config
+            .iter()
+            .chain(&self.layers)
+            .chain(&self.manifests)
+            .chain(&self.subject)
+    }
+
     /// Extracts a bounded graph while preserving blob and artifact media types verbatim.
     pub(crate) fn parse(media_type: &str, bytes: &[u8]) -> Result<Self> {
         if bytes.len() > MAX_MANIFEST_BYTES {

@@ -6,7 +6,7 @@ mod boot;
 
 pub(super) use boot::BootTrust;
 
-const BUNDLE_MEDIA_TYPE: &str = "application/vnd.dev.sigstore.bundle.v0.3+json";
+pub(crate) const BUNDLE_MEDIA_TYPE: &str = "application/vnd.dev.sigstore.bundle.v0.3+json";
 
 enum Verifier<'a> {
     Application(&'a SignaturePolicy),

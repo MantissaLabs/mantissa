@@ -176,12 +176,12 @@ impl RegistryCluster {
         uri: &Uri,
         headers: &HeaderMap,
     ) -> Option<Response> {
-        if self.0.cache.quota == 0 || placement.holders.contains(&self.0.node) {
+        if self.state.cache.quota == 0 || placement.holders.contains(&self.state.node) {
             return None;
         }
         let peers = self.cache_members(view).ok()?;
-        let node = select_cache_peer(&peers, placement, self.0.node, digest)?;
-        if self.0.health.status(node) == HealthStatus::Down {
+        let node = select_cache_peer(&peers, placement, self.state.node, digest)?;
+        if self.state.health.status(node) == HealthStatus::Down {
             return None;
         }
         let path = uri.path_and_query()?.as_str();
@@ -208,7 +208,7 @@ impl RegistryCluster {
         grant: Uuid,
         request: Request,
     ) -> Result<Response> {
-        if request.method() != Method::GET || self.0.cache.quota == 0 {
+        if request.method() != Method::GET || self.state.cache.quota == 0 {
             return Err(Error::Unavailable);
         }
         let (repository, operation) = Operation::parse(&request)?;
@@ -218,7 +218,7 @@ impl RegistryCluster {
         self.verify_grant(view, &repository, &operation, request.method(), grant)?;
 
         let permit = self
-            .0
+            .state
             .cache
             .readers
             .clone()
@@ -260,7 +260,7 @@ impl RegistryCluster {
         digest: Digest,
         size: u64,
     ) -> Result<Arc<CachedLayer>> {
-        let cache = &self.0.cache;
+        let cache = &self.state.cache;
         let lock = cache.fill_lock(digest)?;
         let _fill = lock.lock().await;
         if let Some(layer) = cache.get(digest, size) {
@@ -280,7 +280,7 @@ impl RegistryCluster {
             .into_data_stream()
             .map_err(io::Error::other);
         let layer = self
-            .0
+            .state
             .store
             .cache_layer(size, digest, StreamReader::new(stream))
             .await?;
@@ -291,7 +291,7 @@ impl RegistryCluster {
 
     /// Refreshes the small routing snapshot independently of each request's authorization check.
     fn cache_members(&self, view: ClusterViewId) -> Result<Arc<[Uuid]>> {
-        let mut cached = self.0.cache.peers.lock();
+        let mut cached = self.state.cache.peers.lock();
         if let Some(membership) = cached.as_ref().filter(|entry| entry.view == view) {
             let fresh = membership.checked_at.elapsed() < MEMBERSHIP_AGE;
             if fresh {

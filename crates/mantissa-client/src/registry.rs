@@ -101,6 +101,21 @@ pub async fn check_retirement(config: &ClientConfig, images: &[String]) -> Resul
         .collect()
 }
 
+/// Confirms deletion of retired images before image holders reclaim files in the background.
+pub async fn reclaim_retired(config: &ClientConfig, images: &[String]) -> Result<()> {
+    let admin = local_admin(config).await?;
+    let mut request = admin.reclaim_retired_request();
+    let count = u32::try_from(images.len())?;
+    let mut input = request.get().init_images(count);
+    for (index, image) in (0..count).zip(images) {
+        input.set(index, image.as_str());
+    }
+
+    request.send().promise.await?;
+
+    Ok(())
+}
+
 /// Obtains the registry administration capability from the daemon's local Unix socket.
 async fn local_admin(config: &ClientConfig) -> Result<registry_admin::Client> {
     let session = connection::get_local_session(config).await?;

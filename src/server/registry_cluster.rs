@@ -1,6 +1,7 @@
 //! Routes OCI requests to the holders named in the active registry catalog.
 
 mod cache;
+mod deletion;
 mod placement;
 mod publication;
 mod references;
@@ -47,7 +48,9 @@ const UPLOAD_EXPIRY_INTERVAL: Duration = Duration::from_secs(30);
 const UPLOAD_EXPIRY_BATCH: usize = 64;
 
 #[derive(Clone)]
-pub(super) struct RegistryCluster(Arc<Cluster>);
+pub(super) struct RegistryCluster {
+    state: Arc<RegistryClusterState>,
+}
 
 pub(super) struct RegistryClusterDependencies {
     pub node: Uuid,
@@ -61,7 +64,7 @@ pub(super) struct RegistryClusterDependencies {
     pub retirement_references: RetirementReferences,
 }
 
-struct Cluster {
+struct RegistryClusterState {
     node: Uuid,
     signing_key: SigningKey,
     noise_keys: Arc<NoiseKeys>,
@@ -86,7 +89,7 @@ impl RegistryCluster {
     /// Holds one content store and the membership state used by both OCI and peer transfers.
     pub(super) fn new(store: ContentStore, deps: RegistryClusterDependencies) -> Self {
         let cache = cache::LayerCache::new(deps.catalog.read_cache_bytes());
-        Self(Arc::new(Cluster {
+        let state = Arc::new(RegistryClusterState {
             node: deps.node,
             signing_key: deps.signing_key,
             noise_keys: deps.noise_keys,
@@ -105,7 +108,9 @@ impl RegistryCluster {
             cache,
             #[cfg(feature = "testkit")]
             holder_blob_reads: std::sync::atomic::AtomicUsize::new(0),
-        }))
+        });
+
+        Self { state }
     }
 
     /// Delegates validated OCI operations after the public listener has checked their grant.
@@ -125,7 +130,7 @@ impl RegistryCluster {
     /// Counts full blob reads at this holder for the distributed cache regression test.
     #[cfg(feature = "testkit")]
     pub(super) fn holder_blob_reads(&self) -> usize {
-        self.0
+        self.state
             .holder_blob_reads
             .load(std::sync::atomic::Ordering::Relaxed)
     }
@@ -135,7 +140,8 @@ impl RegistryCluster {
         tokio::join!(
             self.complete_bootstrap(),
             self.scrub(),
-            self.clean_uploads()
+            self.clean_uploads(),
+            self.reclaim_deleted_files(),
         );
     }
 
@@ -145,7 +151,7 @@ impl RegistryCluster {
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             timer.tick().await;
-            let store = self.0.store.clone();
+            let store = self.state.store.clone();
             let cleanup = tokio::task::spawn_blocking(move || {
                 let now = SystemTime::now();
                 store.expire_uploads(now, UPLOAD_EXPIRY_BATCH)?;
@@ -169,7 +175,7 @@ impl RegistryCluster {
         grant: Uuid,
         mut request: Request,
     ) -> mantissa_registry::Result<Response> {
-        let view = self.0.view.active_view();
+        let view = self.state.view.active_view();
         let method = request.method().clone();
         let is_write = match &operation {
             Operation::Start { .. }
@@ -248,12 +254,12 @@ impl RegistryCluster {
         node: Uuid,
     ) -> mantissa_registry::Result<PeerValue> {
         self.require_view(view)?;
-        if !self.0.view.includes_node(&node) {
+        if !self.state.view.includes_node(&node) {
             return Err(Error::Unavailable);
         }
 
         let register = self
-            .0
+            .state
             .peers
             .get_reg(&UuidKey::from(node))
             .map_err(io::Error::other)?;
@@ -268,9 +274,19 @@ impl RegistryCluster {
         Ok(peer)
     }
 
+    /// Keeps a rejoining image holder from serving its catalog before full sync.
+    fn require_registry_ready(&self, view: ClusterViewId) -> mantissa_registry::Result<()> {
+        let holder = self.active_member(view, self.state.node)?;
+        if !holder.readiness.is_ready() {
+            return Err(Error::MemberSyncing(self.state.node));
+        }
+
+        Ok(())
+    }
+
     /// Rejects a request that crossed a split or merge while a transfer was running.
     fn require_view(&self, view: ClusterViewId) -> mantissa_registry::Result<()> {
-        if self.0.view.active_view() != view {
+        if self.state.view.active_view() != view {
             return Err(Error::Unavailable);
         }
 
@@ -287,7 +303,7 @@ impl RegistryCluster {
         grant: Uuid,
     ) -> mantissa_registry::Result<()> {
         let record = self
-            .0
+            .state
             .catalog
             .grant(&view.to_string(), grant)?
             .ok_or(Error::Unavailable)?;
@@ -309,7 +325,7 @@ impl RegistryCluster {
 
     /// Runs the image holder's local OCI router after its caller has rebuilt any request scope.
     async fn local_request(&self, request: Request) -> Response {
-        match self.0.local.clone().oneshot(request).await {
+        match self.state.local.clone().oneshot(request).await {
             Ok(response) => response,
             Err(never) => match never {},
         }
@@ -318,7 +334,7 @@ impl RegistryCluster {
     /// Serializes publication and holder expansion for the same repository.
     fn writer(&self, repository: &str) -> &Mutex<()> {
         let hash = blake3::hash(repository.as_bytes());
-        &self.0.writers[usize::from(hash.as_bytes()[0]) % REPOSITORY_LOCKS]
+        &self.state.writers[usize::from(hash.as_bytes()[0]) % REPOSITORY_LOCKS]
     }
 }
 

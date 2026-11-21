@@ -29,12 +29,12 @@ impl RegistryCluster {
     pub(super) async fn scrub(&self) {
         let mut timer = tokio::time::interval(SCAN_INTERVAL);
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut previous_view = self.0.view.active_view();
+        let mut previous_view = self.state.view.active_view();
         let mut position = ScanPosition::default();
 
         loop {
             timer.tick().await;
-            let view = self.0.view.active_view();
+            let view = self.state.view.active_view();
             if view != previous_view {
                 previous_view = view;
                 position = ScanPosition::default();
@@ -50,9 +50,9 @@ impl RegistryCluster {
     async fn scrub_batch(&self, view: ClusterViewId, position: &mut ScanPosition) -> Result<()> {
         if position.after_digest.is_none() {
             let next = self
-                .0
+                .state
                 .catalog
-                .next_repository_for_holder(view, self.0.node, &position.repository)
+                .next_repository_for_holder(view, self.state.node, &position.repository)
                 .map_err(catalog_error)?;
             let Some(repository) = next else {
                 position.repository.clear();
@@ -63,7 +63,7 @@ impl RegistryCluster {
         }
         let repository = &position.repository;
         let members =
-            self.0
+            self.state
                 .store
                 .repository_members(repository, position.after_digest, SCAN_BATCH)?;
         position.after_digest = members
@@ -74,12 +74,15 @@ impl RegistryCluster {
         let Some(placement) = self.local_placement(view, repository)? else {
             return Ok(());
         };
-        if !placement.holders.contains(&self.0.node) {
+        if !placement.holders.contains(&self.state.node) {
             return Ok(());
         }
 
         for digest in members {
             self.require_view(view)?;
+            if self.digest_deleted(view, repository, digest)? {
+                continue;
+            }
             let verified = self.verify_stored_blob(repository, digest).await?;
             if verified {
                 continue;
@@ -102,7 +105,7 @@ impl RegistryCluster {
         repository: &str,
         digest: Digest,
     ) -> Result<bool> {
-        let store = self.0.store.clone();
+        let store = self.state.store.clone();
         let repository = repository.to_owned();
         tokio::task::spawn_blocking(move || store.verify_blob(&repository, digest))
             .await
@@ -155,7 +158,7 @@ impl RegistryCluster {
             .into_body()
             .into_data_stream()
             .map_err(io::Error::other);
-        self.0
+        self.state
             .store
             .restore_blob(repository, digest, StreamReader::new(stream))
             .await
@@ -173,17 +176,21 @@ impl RegistryCluster {
             return Err(Error::Denied);
         }
         let (repository, operation) = Operation::parse(&request)?;
-        if !matches!(operation, Operation::Blob(_)) {
+        let Operation::Blob(digest) = operation else {
             return Err(Error::Denied);
-        }
+        };
         if !placement.holders.contains(&source) {
             return Err(Error::Denied);
         }
-        if !placement.holders.contains(&self.0.node) {
+        if !placement.holders.contains(&self.state.node) {
             return Err(Error::Denied);
         }
         if self.local_placement(view, &repository)?.as_ref() != Some(&placement) {
             return Err(Error::Unavailable);
+        }
+        self.require_registry_ready(view)?;
+        if self.digest_deleted(view, &repository, digest)? {
+            return Err(Error::BlobUnknown);
         }
 
         Ok(self.local(request).await)

@@ -1,4 +1,5 @@
 use arc_swap::ArcSwap;
+use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fmt;
@@ -127,6 +128,7 @@ struct CurrentClusterView {
 #[derive(Clone)]
 pub struct ClusterViewState {
     current: Arc<ArcSwap<CurrentClusterView>>,
+    install_lock: Arc<RwLock<()>>,
 }
 
 impl ClusterViewState {
@@ -145,6 +147,7 @@ impl ClusterViewState {
                 active_view,
                 out_of_view_node_ids: Arc::new(out_of_view_node_ids),
             })),
+            install_lock: Arc::new(RwLock::new(())),
         }
     }
 
@@ -173,12 +176,27 @@ impl ClusterViewState {
         self.current.load().out_of_view_node_ids.clone()
     }
 
+    /// Pins a short local mutation to the view that authorized it.
+    pub(crate) fn while_current<T>(
+        &self,
+        view: ClusterViewId,
+        operation: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let _guard = self.install_lock.read();
+        if self.active_view() != view {
+            return None;
+        }
+
+        Some(operation())
+    }
+
     /// Installs one view and its node boundary atomically, returning the prior view.
     pub fn install(
         &self,
         active_view: ClusterViewId,
         out_of_view_node_ids: HashSet<Uuid>,
     ) -> ClusterViewId {
+        let _guard = self.install_lock.write();
         self.current
             .swap(Arc::new(CurrentClusterView {
                 active_view,
