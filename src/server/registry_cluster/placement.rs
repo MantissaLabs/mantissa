@@ -377,6 +377,15 @@ impl RegistryCluster {
 
     /// Walks the local holder index and skips repositories at their configured durability.
     async fn bootstrap_pass(&self, view: ClusterViewId) -> mantissa_registry::Result<()> {
+        if self.state.catalog.recovery_pending() {
+            return Ok(());
+        }
+        self.state
+            .catalog
+            .release_finished_transitions(view, &self.state.operations)
+            .await
+            .map_err(catalog_error)?;
+        let _mutation = self.registry_mutation(view)?;
         let target = self.state.catalog.replica_target();
         if !self
             .state

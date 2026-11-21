@@ -128,6 +128,9 @@ pub async fn run_cli_with_args(args: MantissaCli) -> Result<()> {
             } else {
                 Some(crate::daemon::record_foreground_start(&state_dir, &listen)?)
             };
+            if init.restore_registry {
+                mantissa::recovery::mark_registry_restore(&state_dir)?;
+            }
             let master_key_passphrase = resolve_master_key_passphrase(&init)?;
             let rest_server = crate::rest::start_embedded(&init).await?;
             let rest_token_enabled = rest_server.is_some();

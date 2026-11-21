@@ -134,6 +134,7 @@ mod tests {
             daemon_child: false,
             advertise: None,
             reset_identity: false,
+            restore_registry: false,
             state_dir: None,
             log_file: None,
             detach_timeout: Duration::from_secs(10),

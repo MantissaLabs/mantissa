@@ -95,6 +95,7 @@ impl RuntimeBuilder<'_> {
             self.ctx.self_id,
             config::global_config().registry_storage,
         )?;
+        catalog.remember_restore_peers(&self.stores.peers)?;
         if let Some(content) = &self.ctx.registry_store {
             catalog.import_grants(content).await?;
         }

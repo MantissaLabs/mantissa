@@ -81,6 +81,12 @@ interface Topology {
     actorNodeId :Node.NodeId
   ) -> ();
   # Replicates one cluster-name update payload to this node.
+
+  prepareRegistryMerge @18 (operation :Data, view :ClusterViewId) -> (snapshot :Data);
+  # Pauses registry writes and returns this member's verified catalog for the merge.
+
+  stageRegistryMerge @19 (operation :Data, view :ClusterViewId, snapshot :Data) -> ();
+  # Saves the merged catalog locally before the operation can switch views.
 }
 
 enum NodeDrainState {

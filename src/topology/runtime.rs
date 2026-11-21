@@ -714,6 +714,10 @@ mod tests {
 /// Groups mutable runtime state used by background topology loops.
 #[derive(Clone)]
 pub(super) struct TopologyRuntime {
+    /// The registry uses the same active view as topology when preparing image copies.
+    pub(super) registry_cluster:
+        Rc<std::cell::OnceCell<crate::server::registry_cluster::RegistryCluster>>,
+
     /// Gossip channels and dedupe bookkeeping for topology messages.
     pub(super) gossip: GossipState,
 

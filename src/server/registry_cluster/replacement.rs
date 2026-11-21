@@ -61,6 +61,16 @@ impl RegistryCluster {
             ReplicaPlacement::Replacement(replacement) => {
                 self.authorize_replacement(view, source, repository, replacement)
             }
+            ReplicaPlacement::Split {
+                operation,
+                target,
+                placement,
+            } => {
+                self.authorize_split_copy(view, source, repository, *operation, *target, placement)
+            }
+            ReplicaPlacement::Restore(placement) => {
+                self.authorize_restore_copy(view, source, repository, placement)
+            }
         }
     }
 

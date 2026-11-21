@@ -19,7 +19,7 @@ pub mod config;
 pub mod credential;
 pub mod headless;
 mod registry_admin;
-mod registry_cluster;
+pub(crate) mod registry_cluster;
 mod service;
 pub mod session;
 pub(crate) mod session_bootstrap;

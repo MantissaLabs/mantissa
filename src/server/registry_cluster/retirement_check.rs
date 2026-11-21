@@ -190,6 +190,9 @@ impl RegistryCluster {
         view: ClusterViewId,
         images: &BTreeSet<RetiredImage>,
     ) -> Result<RetirementCheckView> {
+        if self.state.catalog.recovery_pending() {
+            return Err(Error::Unavailable);
+        }
         if images.is_empty() || images.len() > MAX_RETIREMENT_CHECK_IMAGES {
             return Err(Error::Limits);
         }

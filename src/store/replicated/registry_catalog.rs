@@ -1,9 +1,17 @@
 //! Replicated registry metadata. The content store owns image bytes and upload sessions.
 
+mod merge;
 mod placement;
+mod restore;
+mod split;
 
+pub(crate) use merge::{MAX_REGISTRY_SNAPSHOT_BYTES, RegistryCatalogSnapshot};
 pub(crate) use placement::HolderReplacement;
 pub use placement::{RegistryStorageConfig, RepositoryPlacement, StorageCandidate};
+pub use restore::mark_registry_restore;
+#[cfg(feature = "testkit")]
+pub(crate) use restore::save_restore_peers;
+pub(crate) use split::RegistryRepository;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -49,6 +57,10 @@ pub enum CatalogError {
     Retired,
     #[error("registry catalog request is outside the active view")]
     View,
+    #[error("registry changes are paused for cluster operation {0}")]
+    Transition(Uuid),
+    #[error("registry recovery is waiting for current catalog records")]
+    Recovering,
     #[error(transparent)]
     Registry(#[from] mantissa_registry::Error),
     #[error(transparent)]
@@ -80,9 +92,11 @@ impl TableSet for CatalogTables {
 
 /// Keeps each view in a separate MST so a root or range cannot include another view's grants.
 #[derive(Clone)]
-pub struct RegistryCatalog(Arc<Catalog>);
+pub struct RegistryCatalog {
+    state: Arc<CatalogState>,
+}
 
-struct Catalog {
+struct CatalogState {
     path: PathBuf,
     _temporary: Option<tempfile::TempDir>,
     view: ClusterViewState,
@@ -91,6 +105,8 @@ struct Catalog {
     changed: Arc<tokio::sync::Notify>,
     files: Mutex<BTreeMap<ClusterViewId, std::sync::Weak<CatalogStore>>>,
     active: Mutex<Option<(ClusterViewId, Arc<Partition>)>>,
+    recovery_pending: std::sync::atomic::AtomicBool,
+    backed_up_peers: std::sync::OnceLock<BTreeSet<Uuid>>,
 }
 
 struct Partition {
@@ -144,6 +160,20 @@ enum Row {
         digest: Digest,
         replicated: bool,
     },
+    TransitionFreeze {
+        operation: Uuid,
+        released: bool,
+    },
+    SplitPlacement {
+        operation: Uuid,
+        target: ClusterViewId,
+        repository: String,
+        placement: RepositoryPlacement,
+    },
+    SplitPrepared {
+        operation: Uuid,
+        release_digest: [u8; 32],
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -156,17 +186,20 @@ enum RowType {
     Durability = 6,
     Replacement = 7,
     Deletion = 8,
+    TransitionFreeze = 9,
+    SplitPlacement = 10,
+    SplitPrepared = 11,
 }
 
 impl RegistryCatalog {
     /// Returns the configured target used for new repository placements.
     pub(crate) fn replica_target(&self) -> u16 {
-        self.0.policy.replicas
+        self.state.policy.replicas
     }
 
     /// Bounds temporary layer storage separately from the repository's durable replicas.
     pub(crate) fn read_cache_bytes(&self) -> u64 {
-        self.0.policy.read_cache_bytes
+        self.state.policy.read_cache_bytes
     }
 
     /// Returns whether writes have crossed the one-way transition to the target replica count.
@@ -426,8 +459,9 @@ impl RegistryCatalog {
             }
         };
         create_catalog_directory(&path)?;
+        let recovery_pending = restore::has_restore_marker(&path)?;
 
-        Ok(Self(Arc::new(Catalog {
+        let state = Arc::new(CatalogState {
             path,
             _temporary: temporary,
             view,
@@ -436,7 +470,11 @@ impl RegistryCatalog {
             changed: Arc::new(tokio::sync::Notify::new()),
             files: Mutex::new(BTreeMap::new()),
             active: Mutex::new(None),
-        })))
+            recovery_pending: std::sync::atomic::AtomicBool::new(recovery_pending),
+            backed_up_peers: std::sync::OnceLock::new(),
+        });
+
+        Ok(Self { state })
     }
 
     /// Pins sync to the catalog for the requested view across roots, ranges, and delta application.
@@ -450,8 +488,8 @@ impl RegistryCatalog {
 
     /// Opens the current view once while allowing an in-flight sync to finish on its own tree.
     fn partition(&self, view: ClusterViewId) -> Result<Arc<Partition>> {
-        let mut active = self.0.active.lock();
-        if self.0.view.active_view() != view {
+        let mut active = self.state.active.lock();
+        if self.state.view.active_view() != view {
             return Err(CatalogError::View);
         }
 
@@ -461,14 +499,14 @@ impl RegistryCatalog {
             return Ok(partition.clone());
         }
 
-        let mut files = self.0.files.lock();
+        let mut files = self.state.files.lock();
         files.retain(|_, handle| handle.strong_count() > 0);
         let store = if let Some(existing) = files.get(&view).and_then(std::sync::Weak::upgrade) {
             existing
         } else {
-            let file = self.0.path.join(format!("{view}.redb"));
+            let file = self.state.path.join(format!("{view}.redb"));
             let database = Arc::new(Database::create(file).map_err(io::Error::other)?);
-            let store = Arc::new(CatalogStore::open(database, self.0.node)?);
+            let store = Arc::new(CatalogStore::open(database, self.state.node)?);
             files.insert(view, Arc::downgrade(&store));
             store
         };
@@ -484,19 +522,22 @@ impl RegistryCatalog {
 
     /// Wakes the gossip task after a change in the active catalog.
     pub(crate) fn announce(&self, view: ClusterViewId) {
-        if self.0.view.active_view() == view {
-            self.0.changed.notify_one();
+        if self.state.view.active_view() == view {
+            self.state.changed.notify_one();
         }
     }
 
     /// Lets the local gossip task coalesce catalog changes into repair hints.
     pub(crate) fn changes(&self) -> Arc<tokio::sync::Notify> {
-        self.0.changed.clone()
+        self.state.changed.clone()
     }
 
     /// Imports the verifiers once before exposing registry credentials through the catalog.
     pub(crate) async fn import_grants(&self, content: &ContentStore) -> Result<()> {
-        let view = self.0.view.active_view();
+        if self.recovery_pending() {
+            return Ok(());
+        }
+        let view = self.state.view.active_view();
         let previous = content.grant_records(&view.to_string())?;
         if previous.is_empty() {
             return Ok(());
@@ -524,9 +565,12 @@ impl RegistryCatalog {
     /// Advertises available registry bytes to peers that may allocate a new repository.
     pub(crate) async fn refresh_storage(&self, content: &ContentStore) -> Result<()> {
         const CAPACITY_STEP: u64 = 64 * 1024 * 1024;
-        let view = self.0.view.active_view();
+        if self.recovery_pending() {
+            return Ok(());
+        }
+        let view = self.state.view.active_view();
         let partition = self.partition(view)?;
-        let available_bytes = if self.0.policy.enabled {
+        let available_bytes = if self.state.policy.enabled {
             let bytes = content.placement_headroom()?;
             // Round down to avoid advertising every small change in disk usage.
             Some(bytes / CAPACITY_STEP * CAPACITY_STEP)
@@ -534,7 +578,7 @@ impl RegistryCatalog {
             None
         };
         let row = Row::Storage {
-            node: self.0.node,
+            node: self.state.node,
             available_bytes,
         };
         let changed = partition
@@ -580,7 +624,10 @@ impl RegistryCatalog {
         &self,
         spec: mantissa_registry::GrantSpec,
     ) -> Result<(Uuid, zeroize::Zeroizing<String>)> {
-        let view = self.0.view.active_view();
+        if self.recovery_pending() {
+            return Err(CatalogError::Recovering);
+        }
+        let view = self.state.view.active_view();
         let partition = self.partition(view)?;
         let (id, record, secret) = GrantRecord::issue(spec)?;
         let row = Row::Grant { id, record };
@@ -592,7 +639,7 @@ impl RegistryCatalog {
 
     /// Lists the current view's grant metadata using the grant-only Redb key range.
     pub fn list_grants(&self) -> Result<Vec<Grant>> {
-        let partition = self.partition(self.0.view.active_view())?;
+        let partition = self.partition(self.state.view.active_view())?;
         let rows = partition.rows(RowType::Grant)?;
         let mut grants = Vec::with_capacity(rows.len());
         for (key, register) in rows {
@@ -610,7 +657,10 @@ impl RegistryCatalog {
 
     /// Makes revocation dominate all concurrent observations of the same login grant.
     pub async fn revoke_grant(&self, id: Uuid) -> Result<bool> {
-        let view = self.0.view.active_view();
+        if self.recovery_pending() {
+            return Err(CatalogError::Recovering);
+        }
+        let view = self.state.view.active_view();
         let partition = self.partition(view)?;
         let key = RowType::Grant.key(&[id.as_bytes()]);
         let mut found = false;
@@ -662,7 +712,7 @@ impl RegistryCatalog {
 
         let placement = RepositoryPlacement::select(
             repository,
-            self.0.policy.replicas,
+            self.state.policy.replicas,
             needed_bytes,
             candidates,
         )?;
@@ -1112,7 +1162,7 @@ impl RegistryCatalog {
 impl GrantReader for RegistryCatalog {
     /// Finds a live grant in the active view without reading unrelated catalog rows.
     fn grant(&self, view: &str, id: Uuid) -> mantissa_registry::Result<Option<GrantRecord>> {
-        let active = self.0.view.active_view();
+        let active = self.state.view.active_view();
         if view != active.to_string() {
             return Ok(None);
         }
@@ -1248,6 +1298,22 @@ impl Row {
                 repository.as_bytes(),
                 &replacement.previous.revision.to_be_bytes(),
             ]),
+            Self::TransitionFreeze { operation, .. } => {
+                RowType::TransitionFreeze.key(&[operation.as_bytes()])
+            }
+            Self::SplitPlacement {
+                operation,
+                target,
+                repository,
+                ..
+            } => RowType::SplitPlacement.key(&[
+                operation.as_bytes(),
+                target.to_string().as_bytes(),
+                repository.as_bytes(),
+            ]),
+            Self::SplitPrepared { operation, .. } => {
+                RowType::SplitPrepared.key(&[operation.as_bytes()])
+            }
         }
     }
 
@@ -1257,6 +1323,11 @@ impl Row {
             Self::Placement {
                 repository,
                 placement,
+            }
+            | Self::SplitPlacement {
+                repository,
+                placement,
+                ..
             } => {
                 mantissa_registry::validate_repository(repository)?;
                 placement.validate()?;
@@ -1272,7 +1343,7 @@ impl Row {
                 mantissa_registry::validate_repository(repository)?
             }
             Self::Grant { record, .. } => record.spec.validate_scope()?,
-            Self::Storage { .. } => {}
+            Self::Storage { .. } | Self::TransitionFreeze { .. } | Self::SplitPrepared { .. } => {}
             Self::Durability { replicas } => {
                 if !(1..=placement::MAX_REPLICAS).contains(replicas) {
                     return Err(CatalogError::ReplicaCount);

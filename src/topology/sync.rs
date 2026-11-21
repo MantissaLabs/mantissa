@@ -467,6 +467,9 @@ impl Topology {
         if self.active_cluster_view() != synced_view {
             return;
         }
+        if let Err(error) = self.finish_registry_restore_after_sync(synced_view).await {
+            tracing::debug!(%error, "registry recovery will retry");
+        }
         if self.current_readiness_state().state != NodeReadinessState::Syncing {
             return;
         }

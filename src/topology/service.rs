@@ -1380,6 +1380,50 @@ impl topology::Server for Topology {
         Ok(())
     }
 
+    /// Freezes the member's registry at the merge's publication boundary and verifies its files.
+    async fn prepare_registry_merge(
+        self: Rc<Self>,
+        params: topology::PrepareRegistryMergeParams,
+        mut results: topology::PrepareRegistryMergeResults,
+    ) -> Result<(), capnp::Error> {
+        let input = params.get()?;
+        let operation = Uuid::from_slice(input.get_operation()?)
+            .map_err(|error| capnp::Error::failed(error.to_string()))?;
+        let view = ClusterViewId::from_capnp(input.get_view()?).map_err(capnp::Error::failed)?;
+        if let Some(snapshot) = self
+            .local_registry_merge_snapshot(view, operation)
+            .await
+            .map_err(|error| capnp::Error::failed(format!("{error:#}")))?
+        {
+            let bytes = serde_json::to_vec(&snapshot)
+                .map_err(|error| capnp::Error::failed(error.to_string()))?;
+            if bytes.len() > crate::store::replicated::registry_catalog::MAX_REGISTRY_SNAPSHOT_BYTES
+            {
+                return Err(capnp::Error::failed(
+                    "registry snapshot exceeds the transfer limit".to_owned(),
+                ));
+            }
+            results.get().set_snapshot(&bytes);
+        }
+
+        Ok(())
+    }
+
+    /// Saves the catalog that will be installed if the prepared merge commits.
+    async fn stage_registry_merge(
+        self: Rc<Self>,
+        params: topology::StageRegistryMergeParams,
+        _results: topology::StageRegistryMergeResults,
+    ) -> Result<(), capnp::Error> {
+        let input = params.get()?;
+        let operation = Uuid::from_slice(input.get_operation()?)
+            .map_err(|error| capnp::Error::failed(error.to_string()))?;
+        let view = ClusterViewId::from_capnp(input.get_view()?).map_err(capnp::Error::failed)?;
+        self.stage_local_registry_merge(view, operation, input.get_snapshot()?)
+            .await
+            .map_err(|error| capnp::Error::failed(format!("{error:#}")))
+    }
+
     /// Registers a split operation intent and stores derived target views durably.
     async fn split_cluster(
         self: Rc<Self>,
@@ -1426,6 +1470,9 @@ impl topology::Server for Topology {
         });
         if source_view == self.active_cluster_view() {
             self.split_source_node_ids(&operation)?;
+            if operation.dry_run {
+                self.describe_split_registry(&mut operation)?;
+            }
             self.deps
                 .replicated_volume_split_validator
                 .check_before_submit(&operation)

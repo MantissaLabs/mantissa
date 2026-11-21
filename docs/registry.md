@@ -101,3 +101,30 @@ If a batch is interrupted, run the same command again. A batch that removes
 an image and its signature may need a second run after the image holders
 remove the signature's reference. Mantissa keeps the deletion decisions it
 has already saved.
+
+## Split and merge
+
+A split preview lists the repositories each child inherits. During a split,
+Mantissa pauses registry writes and keeps existing digests available for
+pulls. It verifies the copies required by each child's repository placement
+before switching views. If a child cannot store enough verified copies, the
+split stops and names the affected repository. Release and deletion records
+go to every child. Create new external registry grants after the split.
+
+Before merging two views, Mantissa checks the catalogs and repository files
+in both views. It reports conflicting tags, conflicting Firecracker guest
+selections, and images deleted in one view that are still available in the
+other. A repository published independently on both sides needs a verified
+image holder set that can already serve all its releases and tags. The merge
+stops if neither side has that complete set.
+
+The merge also stops if either view's registry snapshot or the combined
+catalog exceeds the 4 MiB transfer limit.
+
+## Recovering a registry
+
+Back up the entire state directory using the offline or atomic snapshot
+procedure. Restore with `mantissa init --restore-registry` so the node learns
+current deletion records before it serves images. Mantissa verifies its
+local image copies and rebuilds missing repository indexes from surviving
+image holders. [Backup and disaster recovery](disaster-recovery.md)

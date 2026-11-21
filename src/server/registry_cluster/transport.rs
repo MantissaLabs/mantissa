@@ -39,6 +39,12 @@ struct Context {
 pub(super) enum ReplicaPlacement {
     Current(RepositoryPlacement),
     Replacement(HolderReplacement),
+    Split {
+        operation: Uuid,
+        target: ClusterViewId,
+        placement: RepositoryPlacement,
+    },
+    Restore(RepositoryPlacement),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -107,6 +113,22 @@ pub(super) enum PeerOperation {
         image: RetiredImage,
         placement: ReplicaPlacement,
         replicated: bool,
+    },
+    FreezeSplit {
+        operation: Uuid,
+    },
+    StageSplitRepository {
+        operation: Uuid,
+        target: ClusterViewId,
+        repository: String,
+        placement: RepositoryPlacement,
+    },
+    StageSplitCatalog {
+        operation: Uuid,
+    },
+    RestoreRepository {
+        repository: String,
+        placement: RepositoryPlacement,
     },
     Activate {
         replacement: HolderReplacement,
@@ -254,6 +276,12 @@ impl RegistryCluster {
         request: Request,
     ) -> mantissa_registry::Result<Response> {
         self.require_view(view)?;
+        let _mutation = if operation.changes_repository() {
+            Some(self.registry_mutation(view)?)
+        } else {
+            None
+        };
+
         match operation {
             PeerOperation::Lookup { repository } => {
                 validate_repository(&repository)?;
@@ -406,6 +434,27 @@ impl RegistryCluster {
 
                 Ok(StatusCode::NO_CONTENT.into_response())
             }
+            PeerOperation::FreezeSplit { operation } => {
+                self.freeze_split(view, operation).await?;
+
+                Ok(StatusCode::NO_CONTENT.into_response())
+            }
+            PeerOperation::StageSplitRepository {
+                operation,
+                target,
+                repository,
+                placement,
+            } => {
+                self.stage_split_repository(view, operation, target, &repository, placement)
+                    .await?;
+
+                Ok(StatusCode::NO_CONTENT.into_response())
+            }
+            PeerOperation::StageSplitCatalog { operation } => {
+                self.stage_local_split_catalog(view, operation).await?;
+
+                Ok(StatusCode::NO_CONTENT.into_response())
+            }
             PeerOperation::Durability { replicas } => {
                 if !(1..=32).contains(&replicas) {
                     return Err(Error::Unavailable);
@@ -418,6 +467,38 @@ impl RegistryCluster {
                     .map_err(super::catalog_error)?;
                 Ok(StatusCode::NO_CONTENT.into_response())
             }
+            PeerOperation::RestoreRepository {
+                repository,
+                placement,
+            } => {
+                self.serve_repository_restore(view, source, &repository, placement)
+                    .await?;
+
+                Ok(StatusCode::NO_CONTENT.into_response())
+            }
+        }
+    }
+}
+
+impl PeerOperation {
+    /// Takes the publication pause before an ordinary write can change split inputs.
+    fn changes_repository(&self) -> bool {
+        match self {
+            Self::Coordinate { .. }
+            | Self::Commit { .. }
+            | Self::Install { .. }
+            | Self::Activate { .. }
+            | Self::UnlinkTag { .. }
+            | Self::RetireManifest { .. }
+            | Self::FinalizeRetirement { .. }
+            | Self::RecordDeletion { .. }
+            | Self::CopyDeletion { .. }
+            | Self::Durability { .. } => true,
+            Self::Replica { placement } => matches!(
+                placement,
+                ReplicaPlacement::Current(_) | ReplicaPlacement::Replacement(_)
+            ),
+            _ => false,
         }
     }
 }

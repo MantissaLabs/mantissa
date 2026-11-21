@@ -543,7 +543,33 @@ impl HeadlessNode {
     pub async fn new_tcp_with_registry(
         content: mantissa_registry::ContentStore,
     ) -> io::Result<Box<Self>> {
+        Self::new_tcp_registry_fixture(content, None).await
+    }
+
+    /// Starts a registry with the durable restore pause set before its listeners open.
+    #[cfg(feature = "testkit")]
+    pub async fn new_tcp_with_restored_registry(
+        content: mantissa_registry::ContentStore,
+        original_peer: Uuid,
+    ) -> io::Result<Box<Self>> {
+        Self::new_tcp_registry_fixture(content, Some(original_peer)).await
+    }
+
+    /// Shares the production startup path between regular and restoring registry fixtures.
+    #[cfg(feature = "testkit")]
+    async fn new_tcp_registry_fixture(
+        content: mantissa_registry::ContentStore,
+        original_peer: Option<Uuid>,
+    ) -> io::Result<Box<Self>> {
         let state = create_headless_state()?;
+        if let Some(peer) = original_peer {
+            let catalog = state.temporary_directory.join("state.registry-catalog");
+            std::fs::create_dir(&catalog)?;
+            crate::store::replicated::registry_catalog::save_restore_peers(
+                &catalog,
+                &std::collections::BTreeSet::from([peer]),
+            )?;
+        }
         let config = HeadlessConfig {
             transport: HeadlessTransport::Tcp {
                 addr: "127.0.0.1:0".into(),

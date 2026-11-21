@@ -13,8 +13,9 @@ use uuid::Uuid;
 use super::transport::{PeerOperation, ReplicaPlacement};
 use super::{RegistryCluster, RetiredImage, catalog_error, request};
 use crate::cluster::ClusterViewId;
-use crate::store::replicated::registry_catalog::PublicationState;
-use crate::store::replicated::registry_catalog::RepositoryPlacement;
+use crate::store::replicated::registry_catalog::{
+    PublicationState, RegistryRepository, RepositoryPlacement,
+};
 
 const UPLOAD_UUID: &str = "docker-upload-uuid";
 const CONTENT_DIGEST: &str = "docker-content-digest";
@@ -372,8 +373,14 @@ impl RegistryCluster {
         request: Request,
     ) -> mantissa_registry::Result<Response> {
         let (repository, operation) = Operation::parse(&request)?;
-        if let (&Method::HEAD, ReplicaPlacement::Replacement(_), Operation::Blob(digest)) =
-            (request.method(), &placement, &operation)
+        let verify_copy = matches!(
+            placement,
+            ReplicaPlacement::Replacement(_)
+                | ReplicaPlacement::Split { .. }
+                | ReplicaPlacement::Restore(_)
+        );
+        if let (&Method::HEAD, Operation::Blob(digest)) = (request.method(), &operation)
+            && verify_copy
         {
             self.authorize_replica(view, source, &repository, &placement)?;
             self.reserve_replica_blob(view, &repository, *digest)
@@ -401,7 +408,7 @@ impl RegistryCluster {
             Operation::Start {
                 digest: Some(digest),
                 mount: None,
-            } if matches!(placement, ReplicaPlacement::Replacement(_)) => {
+            } if verify_copy => {
                 self.check_blob_write(view, &repository, *digest)?;
                 if self.state.store.blob_size(&repository, *digest)?.is_some() {
                     let stream = request
@@ -550,6 +557,34 @@ impl RegistryCluster {
         require_created(response)
     }
 
+    /// Transfers only catalog releases and rebuilds their tag and manifest indexes on the target.
+    pub(super) async fn copy_retained_releases(
+        &self,
+        view: ClusterViewId,
+        release: &RegistryRepository,
+        replica: &ReplicaPlacement,
+        holder: Uuid,
+    ) -> mantissa_registry::Result<()> {
+        let repository = &release.name;
+        for digest in &release.manifests {
+            self.copy_manifest_tree(
+                view,
+                repository,
+                replica,
+                holder,
+                &digest.to_string(),
+                *digest,
+            )
+            .await?;
+        }
+        for (tag, digest) in &release.tags {
+            self.copy_manifest_tree(view, repository, replica, holder, tag, *digest)
+                .await?;
+        }
+
+        Ok(())
+    }
+
     /// Copies missing manifest children before sending their parent with its original bytes.
     pub(super) fn copy_manifest_tree<'a>(
         &'a self,
@@ -562,24 +597,35 @@ impl RegistryCluster {
     ) -> BoxFuture<'a, mantissa_registry::Result<()>> {
         Box::pin(async move {
             self.check_blob_write(view, repository, digest)?;
+            let verify_copy = matches!(
+                placement,
+                ReplicaPlacement::Split { .. } | ReplicaPlacement::Restore(_)
+            );
+            if verify_copy {
+                self.copy_blob(view, repository, placement, holder, digest)
+                    .await?;
+            }
+
             let path = format!("/v2/{repository}/manifests/{reference}");
             let head = request(Method::HEAD, &path, Body::empty())?;
             let operation = PeerOperation::Replica {
                 placement: placement.clone(),
             };
             let response = self.route(holder, view, operation, head).await?;
-            if response.status().is_success() {
+            let manifest_present = response.status().is_success();
+            if manifest_present {
                 let existing = response
                     .headers()
                     .get(CONTENT_DIGEST)
                     .and_then(|header| header.to_str().ok())
                     .and_then(|value| value.parse().ok());
-                if existing == Some(digest) {
+                if existing != Some(digest) {
+                    return Err(Error::ImmutableTag);
+                }
+                if !verify_copy {
                     return Ok(());
                 }
-                return Err(Error::ImmutableTag);
-            }
-            if response.status() != StatusCode::NOT_FOUND {
+            } else if response.status() != StatusCode::NOT_FOUND {
                 return Err(Error::Unavailable);
             }
 
@@ -609,6 +655,9 @@ impl RegistryCluster {
                     child.digest.parse()?,
                 )
                 .await?;
+            }
+            if manifest_present {
+                return Ok(());
             }
 
             let manifest = self

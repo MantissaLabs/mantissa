@@ -2,13 +2,16 @@
 
 mod cache;
 mod deletion;
+mod merge;
 mod placement;
 mod publication;
 mod references;
 mod replacement;
+mod restore;
 mod retirement;
 mod retirement_check;
 mod scrub;
+mod split;
 #[cfg(test)]
 mod tests;
 mod tickets;
@@ -34,12 +37,14 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 use crate::cluster::{ClusterViewId, ClusterViewState};
+use crate::store::replicated::cluster_operations::ClusterOperationStore;
 use crate::store::replicated::peers::PeersStore;
 use crate::store::replicated::registry_catalog::RegistryCatalog;
 use crate::topology::peers::PeerValue;
 use crate::workload::manager::WorkloadSubmissions;
 
 use self::transport::PeerOperation;
+pub(crate) use merge::RegistryMergeMember;
 pub(super) use references::{RetiredImage, RetirementReferences};
 pub(super) use retirement_check::MAX_RETIREMENT_CHECK_IMAGES;
 
@@ -48,7 +53,7 @@ const UPLOAD_EXPIRY_INTERVAL: Duration = Duration::from_secs(30);
 const UPLOAD_EXPIRY_BATCH: usize = 64;
 
 #[derive(Clone)]
-pub(super) struct RegistryCluster {
+pub(crate) struct RegistryCluster {
     state: Arc<RegistryClusterState>,
 }
 
@@ -59,6 +64,7 @@ pub(super) struct RegistryClusterDependencies {
     pub view: ClusterViewState,
     pub catalog: RegistryCatalog,
     pub peers: PeersStore,
+    pub operations: ClusterOperationStore,
     pub health: Arc<mantissa_health::HealthMonitor>,
     pub workload_submissions: WorkloadSubmissions,
     pub retirement_references: RetirementReferences,
@@ -71,6 +77,8 @@ struct RegistryClusterState {
     view: ClusterViewState,
     catalog: RegistryCatalog,
     peers: PeersStore,
+    operations: ClusterOperationStore,
+    mutations: tokio::sync::RwLock<()>,
     health: Arc<mantissa_health::HealthMonitor>,
     workload_submissions: WorkloadSubmissions,
     retirement_references: RetirementReferences,
@@ -96,6 +104,8 @@ impl RegistryCluster {
             view: deps.view,
             catalog: deps.catalog,
             peers: deps.peers,
+            operations: deps.operations,
+            mutations: tokio::sync::RwLock::new(()),
             health: deps.health,
             workload_submissions: deps.workload_submissions,
             retirement_references: deps.retirement_references,
@@ -175,6 +185,9 @@ impl RegistryCluster {
         grant: Uuid,
         mut request: Request,
     ) -> mantissa_registry::Result<Response> {
+        if self.state.catalog.recovery_pending() {
+            return Err(Error::Unavailable);
+        }
         let view = self.state.view.active_view();
         let method = request.method().clone();
         let is_write = match &operation {
@@ -276,6 +289,9 @@ impl RegistryCluster {
 
     /// Keeps a rejoining image holder from serving its catalog before full sync.
     fn require_registry_ready(&self, view: ClusterViewId) -> mantissa_registry::Result<()> {
+        if self.state.catalog.recovery_pending() {
+            return Err(Error::Unavailable);
+        }
         let holder = self.active_member(view, self.state.node)?;
         if !holder.readiness.is_ready() {
             return Err(Error::MemberSyncing(self.state.node));

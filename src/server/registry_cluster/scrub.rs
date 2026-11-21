@@ -1,19 +1,21 @@
+use std::collections::BTreeSet;
 use std::io;
 use std::time::Duration;
 
+use anyhow::Context;
 use axum::body::Body;
 use axum::extract::Request;
 use axum::response::Response;
 use futures::TryStreamExt;
 use http::{Method, StatusCode};
-use mantissa_registry::{Digest, Error, Operation, Result};
+use mantissa_registry::{ContentStore, Digest, Error, ManifestReference, Operation, Result};
 use tokio_util::io::StreamReader;
 use uuid::Uuid;
 
 use super::transport::PeerOperation;
 use super::{RegistryCluster, catalog_error, request};
 use crate::cluster::ClusterViewId;
-use crate::store::replicated::registry_catalog::RepositoryPlacement;
+use crate::store::replicated::registry_catalog::{RegistryRepository, RepositoryPlacement};
 
 const SCAN_INTERVAL: Duration = Duration::from_secs(2);
 const SCAN_BATCH: usize = 4;
@@ -195,4 +197,50 @@ impl RegistryCluster {
 
         Ok(self.local(request).await)
     }
+}
+
+/// Verifies each manifest, layer, config, and active tag on its actual image holder.
+pub(super) fn verify_repository(
+    store: &ContentStore,
+    repository: &RegistryRepository,
+) -> anyhow::Result<()> {
+    let mut pending: Vec<_> = repository.manifests.iter().copied().collect();
+    let mut manifests = BTreeSet::new();
+    let mut verified = BTreeSet::<Digest>::new();
+    while let Some(digest) = pending.pop() {
+        if !manifests.insert(digest) {
+            continue;
+        }
+
+        let (_, metadata, _) = store
+            .manifest_info(&repository.name, ManifestReference::Digest(digest))?
+            .with_context(|| format!("manifest {digest} is missing"))?;
+        if verified.insert(digest) {
+            anyhow::ensure!(
+                store.verify_blob(&repository.name, digest)?,
+                "manifest {digest} is damaged"
+            );
+        }
+        for blob in metadata.config.iter().chain(&metadata.layers) {
+            let digest = blob.digest.parse()?;
+            if verified.insert(digest) {
+                anyhow::ensure!(
+                    store.verify_blob(&repository.name, digest)?,
+                    "blob {digest} is missing or damaged"
+                );
+            }
+        }
+        for child in metadata.manifests {
+            pending.push(child.digest.parse()?);
+        }
+    }
+    for (tag, digest) in &repository.tags {
+        let local = store.manifest_info(&repository.name, ManifestReference::Tag(tag))?;
+        anyhow::ensure!(
+            local.is_some_and(|(found, _, _)| found == *digest),
+            "tag {tag} does not refer to {digest}"
+        );
+    }
+
+    Ok(())
 }

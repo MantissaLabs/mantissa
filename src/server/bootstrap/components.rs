@@ -82,6 +82,9 @@ pub(super) async fn build_runtime_components(
         channels.workloads,
     );
     let registry_cluster = builder.build_registry_cluster(&cluster, &workloads);
+    if let Some(registry) = &registry_cluster {
+        cluster.topology.set_registry_cluster(registry.clone());
+    }
     let clients = builder.build_rpc_clients(RpcBuildInputs {
         cluster: &cluster,
         secrets: &secrets,
@@ -155,6 +158,7 @@ impl RuntimeBuilder<'_> {
                 view: cluster.replication.cluster_view.clone(),
                 catalog: cluster.replication.stores.catalog().clone(),
                 peers: self.stores.peers.clone(),
+                operations: self.stores.cluster_operations.clone(),
                 health: cluster.registries.peers.health_monitor(),
                 workload_submissions: workloads.manager.workload_submissions(),
                 retirement_references,

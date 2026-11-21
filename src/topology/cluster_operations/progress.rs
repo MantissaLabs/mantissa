@@ -733,6 +733,12 @@ impl Topology {
                 operation.id, operation.stage
             )));
         }
+        if self.runtime.registry_cluster.get().is_some() {
+            return Err(capnp::Error::failed(format!(
+                "cannot register peer while merge operation {} ({:?}) is in progress",
+                operation.id, operation.stage,
+            )));
+        }
 
         Ok(())
     }
@@ -1045,9 +1051,39 @@ impl Topology {
 
         let transition = self.transition_for_operation(operation)?;
         let out_of_view_node_ids = self.out_of_view_node_ids_for_transition(&transition)?;
+        if transition.is_split() && self.active_cluster_view() != transition.local_target_view {
+            self.registry_catalog()
+                .activate_split_catalog(
+                    self.active_cluster_view(),
+                    operation.id,
+                    transition.local_target_view,
+                    self.runtime.registry_cluster.get().is_some(),
+                )
+                .map_err(|error| {
+                    capnp::Error::failed(format!(
+                        "install registry for split child {}: {error}",
+                        transition.local_target_view
+                    ))
+                })?;
+        }
         let reports = self
             .run_cluster_transition_participants(&transition)
             .await?;
+        if transition.is_merge() && self.runtime.registry_cluster.get().is_some() {
+            self.registry_catalog()
+                .install_merge_catalog(
+                    operation.id,
+                    self.active_cluster_view(),
+                    transition.local_target_view,
+                )
+                .await
+                .map_err(|error| {
+                    capnp::Error::failed(format!(
+                        "install registry for merge {}: {error}",
+                        operation.id
+                    ))
+                })?;
+        }
         self.persist_cluster_transition_view(operation, &transition, &out_of_view_node_ids)?;
         // Install the exact in-memory view before another await can admit
         // traffic from a node that the durable transition just removed.
@@ -1126,6 +1162,17 @@ impl Topology {
             .cluster_operations
             .mark_commit_side_effects_applied(operation.id)
             .map_err(|err| capnp::Error::failed(err.to_string()))?;
+        let cleanup = match transition.kind {
+            ClusterOperationKind::Merge => {
+                self.registry_catalog().discard_merge_catalog(operation.id)
+            }
+            ClusterOperationKind::Split => self
+                .registry_catalog()
+                .discard_split_catalog(operation.id, transition.local_target_view),
+        };
+        if let Err(error) = cleanup {
+            warn!(%error, operation_id = %operation.id, kind = ?transition.kind, "could not remove the staged registry data");
+        }
         info!(
             target: "cluster_view",
             operation_id = %transition.operation_id,
@@ -1558,6 +1605,33 @@ impl Topology {
                                     "aborted unsafe cluster split: {error}"
                                 );
                             }
+                            return Ok(());
+                        }
+                    }
+                    if let Err(error) = self.prepare_registry_for_split(&operation).await {
+                        let detail = format!("aborted registry_split_safety: {error}");
+                        self.update_cluster_operation_stage(
+                            &mut operation,
+                            ClusterOperationStage::Aborted,
+                            &detail,
+                        )
+                        .await?;
+
+                        return Ok(());
+                    }
+                } else {
+                    match self.prepare_registry_for_merge(&operation).await {
+                        Ok(true) => {}
+                        Ok(false) => return Ok(()),
+                        Err(error) => {
+                            let detail = format!("aborted registry_merge_safety: {error:#}");
+                            self.update_cluster_operation_stage(
+                                &mut operation,
+                                ClusterOperationStage::Aborted,
+                                &detail,
+                            )
+                            .await?;
+
                             return Ok(());
                         }
                     }

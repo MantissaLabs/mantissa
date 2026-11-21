@@ -2,6 +2,7 @@ mod assignment;
 mod commit;
 mod membership;
 mod progress;
+mod registry_merge;
 mod request;
 mod split_validation;
 

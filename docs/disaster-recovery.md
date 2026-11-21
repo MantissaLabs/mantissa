@@ -9,6 +9,10 @@ default. It contains both replicated cluster data and node-local identity:
 - `ed25519.key`: signing identity used for renewable cluster credentials.
 - `wireguard.key` and `wireguard.port`: local WireGuard underlay identity and
   port selection when WireGuard is enabled.
+- `state.registry-catalog/`: view-scoped release records, grants, and permanent
+  deletion records.
+- `registry/`: verified image and signature bytes, repository indexes, and
+  upload state.
 
 Copying `/var/lib/mantissa` directly onto another machine and starting it
 unchanged creates an identity collision. The restored daemon would claim the
@@ -20,6 +24,11 @@ known by the cluster or may later come back.
 Take backups from a stopped daemon or from a filesystem snapshot that gives a
 consistent view of the state directory. Avoid copying `state.redb` while the
 daemon is actively writing unless the copy is provided by an atomic snapshot.
+
+For registry recovery, capture `state.redb`, `state.registry-catalog/`, and
+`registry/` together. The first file holds saved workload and rollback
+references. Keep the daemon's Firecracker guest configuration and verification
+keys with the backup when the daemon uses a signed guest.
 
 For a root daemon, the default state directory is:
 
@@ -55,6 +64,13 @@ replacement, and only when the old copy of that node will never run again.
 
 This preserves the node id and keys, so peers recognize it as the same member.
 It is unsafe if the original node can still reappear.
+
+When the backup contains registry data, use `mantissa init --restore-registry`
+in step 3. The restored node waits for the current members to confirm its
+catalog before serving registry requests. At least one confirming peer must
+appear in the backup's membership. The restored node checks the files for
+its assigned repositories and fetches missing content from surviving image
+holders.
 
 ### Clone as a New Node
 
@@ -116,6 +132,11 @@ mantissa secrets rotate-master-key
 Bring additional replacement nodes back with the clone-as-new-node workflow and
 join them to the restored seed node. Do not start multiple copies of the same
 backup unchanged.
+
+Use `--restore-registry` when recovering registry data from a backup. A
+restored copy alone cannot establish which deletions happened after the
+snapshot. Its registry stays unavailable while there is no surviving
+authoritative peer to confirm the deletion history.
 
 ## Stale Removed Nodes
 

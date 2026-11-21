@@ -66,6 +66,9 @@ impl SyncService {
         if self.cluster_view.active_view() != view {
             return false;
         }
+        if self.stores.catalog().recovery_pending() {
+            return false;
+        }
 
         self.catalog_authorized
             .as_ref()

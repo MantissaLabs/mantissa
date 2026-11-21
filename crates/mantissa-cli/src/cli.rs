@@ -260,6 +260,10 @@ pub struct InitArgs {
     #[arg(long = "reset-identity", action = ArgAction::SetTrue)]
     pub reset_identity: bool,
 
+    /// Wait for current registry deletion records when starting from a state backup
+    #[arg(long, action = ArgAction::SetTrue)]
+    pub restore_registry: bool,
+
     /// State directory to initialize, defaults to Mantissa's root/user state directory
     #[arg(long = "state-dir", value_name = "DIR")]
     pub state_dir: Option<PathBuf>,

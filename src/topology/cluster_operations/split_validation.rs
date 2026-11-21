@@ -101,6 +101,90 @@ fn ensure_split_source_node_count(
 }
 
 impl Topology {
+    /// Reports source repositories in each non-empty child without staging any files.
+    pub(in crate::topology) fn describe_split_registry(
+        &self,
+        operation: &mut ClusterOperationRecord,
+    ) -> Result<(), capnp::Error> {
+        let repositories = self
+            .registry_catalog()
+            .transition_repositories(self.active_cluster_view())
+            .map_err(|error| capnp::Error::failed(error.to_string()))?;
+        if repositories.is_empty() {
+            return Ok(());
+        }
+
+        let repositories = repositories.into_iter().collect::<Vec<_>>().join(", ");
+        for (index, name) in operation.target_cluster_names.iter().enumerate() {
+            if operation
+                .split_assignments
+                .iter()
+                .any(|assignment| assignment.target_index == index)
+            {
+                operation.details.push_str(&format!(
+                    "\n{name} inherits registry repositories {repositories}"
+                ));
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Freezes all source writers and converges catalog records before and after staging verified copies.
+    pub(in crate::topology) async fn prepare_registry_for_split(
+        &self,
+        operation: &ClusterOperationRecord,
+    ) -> Result<(), capnp::Error> {
+        let view = self.active_cluster_view();
+        let Some(registry) = self.runtime.registry_cluster.get() else {
+            let repositories = self
+                .registry_catalog()
+                .transition_repositories(view)
+                .map_err(|error| capnp::Error::failed(error.to_string()))?;
+            if repositories.is_empty() {
+                return Ok(());
+            }
+
+            let repositories = repositories.into_iter().collect::<Vec<_>>().join(", ");
+            return Err(capnp::Error::failed(format!(
+                "registry storage is unavailable for {repositories}"
+            )));
+        };
+        let source_nodes = self.split_source_node_ids(operation)?;
+        self.converge_split_domains(
+            &source_nodes,
+            &SPLIT_FREEZE_DOMAINS,
+            split_registry_deadline(),
+        )
+        .await?;
+        self.ensure_converged_split_source_node_count(view, source_nodes.len())?;
+        registry
+            .freeze_split_members(view, operation)
+            .await
+            .map_err(|error| capnp::Error::failed(format!("{error:#}")))?;
+        self.converge_split_domains(
+            &source_nodes,
+            &[Domain::RegistryCatalog],
+            split_registry_deadline(),
+        )
+        .await?;
+
+        registry
+            .prepare_split_registry(view, operation)
+            .await
+            .map_err(|error| capnp::Error::failed(format!("{error:#}")))?;
+        self.converge_split_domains(
+            &source_nodes,
+            &[Domain::RegistryCatalog],
+            split_registry_deadline(),
+        )
+        .await?;
+        registry
+            .stage_split_catalogs(view, operation)
+            .await
+            .map_err(|error| capnp::Error::failed(format!("{error:#}")))
+    }
+
     /// Returns every active source node after checking the immutable assignments.
     pub(in crate::topology) fn split_source_node_ids(
         &self,
@@ -245,9 +329,7 @@ impl Topology {
             )
             .await
             .map_err(|_| {
-                capnp::Error::failed(
-                    "replicated-volume split metadata validation timed out".to_string(),
-                )
+                capnp::Error::failed("split metadata validation timed out".to_string())
             })??;
             if result.roots_not_equal.is_empty() && result.unavailable.is_empty() {
                 return Ok(());
@@ -316,11 +398,8 @@ impl Topology {
                     Some(root) => root,
                     None => {
                         let root = self
-                            .deps
-                            .sync
-                            .root_digest(domain, peer.root_schema_version)
-                            .await
-                            .map_err(|error| capnp::Error::failed(error.to_string()))?;
+                            .split_domain_root(active_view, domain, peer.root_schema_version)
+                            .await?;
                         roots_by_schema_and_domain.insert(key, root);
                         root
                     }
@@ -349,6 +428,32 @@ impl Topology {
             roots_not_equal,
             unavailable,
         })
+    }
+
+    /// Reads the active registry tree through its view-scoped store entry.
+    async fn split_domain_root(
+        &self,
+        view: ClusterViewId,
+        domain: Domain,
+        schema: u32,
+    ) -> Result<[u8; 16], capnp::Error> {
+        if domain == Domain::RegistryCatalog {
+            let entry = self
+                .registry_catalog()
+                .sync_entry(view)
+                .map_err(|error| capnp::Error::failed(error.to_string()))?;
+            return entry
+                .store
+                .root_digest_at_version(schema)
+                .await
+                .map_err(|error| capnp::Error::failed(error.to_string()));
+        }
+
+        self.deps
+            .sync
+            .root_digest(domain, schema)
+            .await
+            .map_err(|error| capnp::Error::failed(error.to_string()))
     }
 
     /// Pulls selected split-proof domains from one exact source-view peer.
@@ -409,11 +514,16 @@ impl Topology {
     }
 }
 
+/// Gives bounded metadata rounds time to converge while source registry writes are paused.
+fn split_registry_deadline() -> tokio::time::Instant {
+    tokio::time::Instant::now() + std::time::Duration::from_secs(30)
+}
+
 /// Builds one stable convergence error from a completed metadata pass.
 fn split_metadata_not_converged(mut result: SplitDomainSyncResult) -> capnp::Error {
     result.roots_not_equal.append(&mut result.unavailable);
     capnp::Error::failed(format!(
-        "volume metadata did not converge before the validation deadline: {}",
+        "split metadata did not converge before the validation deadline: {}",
         result.roots_not_equal.join(", ")
     ))
 }

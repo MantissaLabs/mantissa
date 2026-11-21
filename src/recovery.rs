@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use uuid::Uuid;
 
+pub use crate::store::replicated::registry_catalog::mark_registry_restore;
+
 const STATE_DB_FILE: &str = "state.redb";
 const LOCAL_NODE_ID_KEY: &str = "node_id";
 const ROOT_SCHEMA_GENERATION_KEY: &str = "root_schema_generation";
