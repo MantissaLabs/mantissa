@@ -114,6 +114,13 @@ impl SyncRunner {
         self.gc_progress.clone()
     }
 
+    /// Shares the same catalog used by sync with local placement decisions.
+    pub(crate) fn registry_catalog(
+        &self,
+    ) -> &crate::store::replicated::registry_catalog::RegistryCatalog {
+        self.stores.catalog()
+    }
+
     /// Reads one local semantic root for a caller that must prove exact convergence.
     pub async fn root_digest(
         &self,
@@ -381,6 +388,12 @@ async fn run_selected_domain_sync(
     context: &SyncClientContext,
 ) -> Result<(), capnp::Error> {
     let scope = SyncAttemptScope::new(cluster_view, root_schema_version);
+    let catalog_stores = if requested_domains.contains(&Domain::RegistryCatalog) {
+        Some(stores.with_catalog_view(cluster_view).map_err(to_capnp)?)
+    } else {
+        None
+    };
+    let stores = catalog_stores.as_ref().unwrap_or(stores);
 
     // Phase 1: compare roots. Matching roots are already converged for this peer and schema.
     // Mismatches move to the range phase.

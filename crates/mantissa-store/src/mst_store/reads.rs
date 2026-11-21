@@ -1,6 +1,8 @@
 //! Durable register and tombstone reads for component lookups and maintenance scans.
 
-use super::{CrdtMstStore, Entry, RegistersAndTombs, SnapshotsAndTombs, into_store_error};
+use super::{
+    CrdtMstStore, Entry, Registers, RegistersAndTombs, SnapshotsAndTombs, into_store_error,
+};
 use crate::adapter::RegAdapter;
 use crate::codec::TombstoneRecord;
 use crate::table_set::TableSet;
@@ -55,6 +57,30 @@ where
         let mut tombs = Vec::new();
         self.load_all_regs_into(&mut actives, &mut tombs)?;
         Ok((actives, tombs))
+    }
+
+    /// Reads an indexed range of full registers for domains with separate row types.
+    pub fn load_regs_in_range(
+        &self,
+        start: &C::Key,
+        end: &C::Key,
+    ) -> crate::Result<Registers<C::Key, C::Reg>> {
+        let start = Self::encode_key(start);
+        let end = Self::encode_key(end);
+        let read = self.begin_read()?;
+        let values = read.open_table(T::values()).map_err(into_store_error)?;
+        let rows = values
+            .range(start.as_slice()..=end.as_slice())
+            .map_err(into_store_error)?;
+
+        rows.map(|row| {
+            let (key, register) = row.map_err(into_store_error)?;
+            Ok((
+                Self::decode_key(key.value())?,
+                Self::decode_reg(register.value())?,
+            ))
+        })
+        .collect()
     }
 
     /// Loads durable snapshots and tombstones into reusable buffers for store scans.

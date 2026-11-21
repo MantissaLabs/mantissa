@@ -7,9 +7,10 @@ mod store;
 mod tls;
 mod upload;
 
-pub use grants::{Grant, GrantSpec};
+pub use grants::{Grant, GrantReader, GrantRecord, GrantSpec};
 pub use manifest::{
     Descriptor, Digest, MAX_MANIFEST_BYTES, ManifestMetadata, ManifestReference, Referrer,
+    validate_repository,
 };
 pub use oci::auth::RegistryAuth;
 pub use oci::{Action, serve_loopback};
@@ -30,6 +31,8 @@ pub enum Error {
     Repository,
     #[error("invalid manifest tag")]
     Tag,
+    #[error("registry tag is already bound to a different manifest")]
+    ImmutableTag,
     #[error("expected a lowercase SHA-256 digest")]
     Digest,
     #[error("uploaded bytes do not match the expected digest")]

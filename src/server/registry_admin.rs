@@ -2,35 +2,20 @@ use std::rc::Rc;
 
 use capnp::Error;
 use mantissa_protocol::registry_capnp::{RegistryAction, registry_admin, registry_grant_spec};
-use mantissa_registry::{Action, ContentStore, GrantSpec};
+use mantissa_registry::{Action, GrantSpec};
 use uuid::Uuid;
 
-use crate::cluster::ClusterViewState;
+use crate::store::replicated::registry_catalog::RegistryCatalog;
 
 /// Manages external registry permissions for the active view on the local admin socket.
 pub(super) struct RegistryAdmin {
-    store: ContentStore,
-    view: ClusterViewState,
+    catalog: RegistryCatalog,
 }
 
 impl RegistryAdmin {
     /// Shares the grant store with the TLS listener so revocations take effect immediately.
-    pub(super) fn new(store: ContentStore, view: ClusterViewState) -> Self {
-        Self { store, view }
-    }
-
-    /// Runs a grant operation away from the local RPC executor.
-    async fn storage<T: Send + 'static>(
-        &self,
-        operation: impl FnOnce(ContentStore, String) -> mantissa_registry::Result<T> + Send + 'static,
-    ) -> Result<T, Error> {
-        let store = self.store.clone();
-        let view = self.view.active_view().to_string();
-
-        tokio::task::spawn_blocking(move || operation(store, view))
-            .await
-            .map_err(rpc_error)?
-            .map_err(rpc_error)
+    pub(super) fn new(catalog: RegistryCatalog) -> Self {
+        Self { catalog }
     }
 }
 
@@ -61,9 +46,7 @@ impl registry_admin::Server for RegistryAdmin {
                 .collect::<Result<_, _>>()?,
             expires_at: input.get_expires_at(),
         };
-        let (id, secret) = self
-            .storage(move |store, view| store.create_grant(&view, spec))
-            .await?;
+        let (id, secret) = self.catalog.create_grant(spec).await.map_err(rpc_error)?;
 
         let mut output = results.get();
         output.set_id(id.as_bytes());
@@ -78,7 +61,11 @@ impl registry_admin::Server for RegistryAdmin {
         _params: registry_admin::ListParams,
         mut results: registry_admin::ListResults,
     ) -> Result<(), Error> {
-        let grants = self.storage(|store, view| store.list_grants(&view)).await?;
+        let catalog = self.catalog.clone();
+        let grants = tokio::task::spawn_blocking(move || catalog.list_grants())
+            .await
+            .map_err(rpc_error)?
+            .map_err(rpc_error)?;
         let count = u32::try_from(grants.len()).map_err(rpc_error)?;
         let mut output = results.get().init_grants(count);
         for (index, grant) in (0..count).zip(grants) {
@@ -98,9 +85,7 @@ impl registry_admin::Server for RegistryAdmin {
         mut results: registry_admin::RevokeResults,
     ) -> Result<(), Error> {
         let id = Uuid::from_slice(params.get()?.get_id()?).map_err(rpc_error)?;
-        let found = self
-            .storage(move |store, view| store.revoke_grant(&view, id))
-            .await?;
+        let found = self.catalog.revoke_grant(id).await.map_err(rpc_error)?;
 
         results.get().set_found(found);
 

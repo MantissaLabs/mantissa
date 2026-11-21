@@ -462,3 +462,49 @@ async fn oci_preserves_multi_platform_indexes_and_referrers() -> TestResult {
 
     Ok(())
 }
+
+/// Keeps a version bound to its original digest when a publisher retries with different bytes.
+#[tokio::test]
+async fn oci_rejects_changing_an_existing_version() -> TestResult {
+    let registry = Registry::start(|_, _, _| true).await?;
+    let first = serde_json::to_vec(&json!({
+        "schemaVersion": 2,
+        "mediaType": OCI_INDEX,
+        "manifests": [],
+    }))?;
+    let revised = serde_json::to_vec(&json!({
+        "schemaVersion": 2,
+        "mediaType": OCI_INDEX,
+        "manifests": [],
+        "annotations": {
+            "org.opencontainers.image.description": "different bytes",
+        },
+    }))?;
+
+    for _ in 0..2 {
+        let response = registry.put_manifest("v1", OCI_INDEX, &first).await?;
+        assert_eq!(
+            response.status(),
+            StatusCode::CREATED,
+            "first publication and identical retry succeed"
+        );
+    }
+    let conflict = registry.put_manifest("v1", OCI_INDEX, &revised).await?;
+    assert_eq!(
+        conflict.status(),
+        StatusCode::CONFLICT,
+        "a different digest cannot reuse v1"
+    );
+
+    let response = registry
+        .request(Method::GET, &format!("/v2/{REPOSITORY}/manifests/v1"))
+        .send()
+        .await?;
+    assert_eq!(
+        response.bytes().await?,
+        first,
+        "the original release remains readable"
+    );
+
+    Ok(())
+}

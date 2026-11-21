@@ -11,6 +11,7 @@ pub mod networks;
 mod open;
 pub mod peers;
 pub mod registry;
+pub mod registry_catalog;
 pub mod scheduler;
 pub mod scheduler_digests;
 pub mod secret_key_sync;

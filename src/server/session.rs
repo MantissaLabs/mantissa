@@ -17,6 +17,7 @@ use uuid::Uuid;
 pub struct ClusterSessionServices {
     pub topology: topology::Client,
     pub sync: sync::Client,
+    pub(crate) sync_service: crate::sync::SyncService,
     pub gossip: gossip::Client,
     pub node: node::Client,
     pub task: task::Client,
@@ -30,7 +31,7 @@ pub struct ClusterSessionServices {
     pub ingress: ingress::Client,
     pub volumes: volumes::Client,
     pub rest_admin: rest_admin::Client,
-    pub registry_admin: Option<registry_admin::Client>,
+    pub registry_admin: registry_admin::Client,
 }
 
 /// Factory for cluster session capabilities served to peers and local clients.
@@ -184,6 +185,24 @@ impl ClusterSessionImpl {
         }
         Ok(())
     }
+
+    /// Gives each peer a sync capability that checks its view when reading registry metadata.
+    fn sync_capability(self: &Rc<Self>) -> sync::Client {
+        let Some(scope) = &self.peer_scope else {
+            return self.services.sync.clone();
+        };
+        let peer = scope.peer_id;
+        let session = self.clone();
+        let service = self.services.sync_service.for_peer(move || {
+            if session.ensure_online().is_err() {
+                return false;
+            }
+
+            session.topology.includes_in_active_view(&peer)
+        });
+
+        capnp_rpc::new_client(service)
+    }
 }
 
 impl cluster_session::Server for ClusterSessionImpl {
@@ -211,7 +230,7 @@ impl cluster_session::Server for ClusterSessionImpl {
 
         caps.set_gossip(self.services.gossip.clone());
         caps.set_topology(self.services.topology.clone());
-        caps.set_sync(self.services.sync.clone());
+        caps.set_sync(self.sync_capability());
         caps.set_health(self.health.clone());
         caps.set_task(self.services.task.clone());
         caps.set_workload(self.services.workload.clone());
@@ -251,7 +270,7 @@ impl cluster_session::Server for ClusterSessionImpl {
     ) -> Result<(), capnp::Error> {
         self.ensure_online()?;
 
-        results.get().set_sync(self.services.sync.clone());
+        results.get().set_sync(self.sync_capability());
         Ok(())
     }
 
@@ -444,11 +463,9 @@ impl cluster_session::Server for ClusterSessionImpl {
         mut results: cluster_session::GetRegistryAdminResults,
     ) -> Result<(), capnp::Error> {
         self.ensure_local_admin("registry admin")?;
-        let admin = self.services.registry_admin.as_ref().ok_or_else(|| {
-            capnp::Error::failed("local registry store is unavailable".to_string())
-        })?;
-
-        results.get().set_registry_admin(admin.clone());
+        results
+            .get()
+            .set_registry_admin(self.services.registry_admin.clone());
 
         Ok(())
     }

@@ -309,6 +309,7 @@ impl Topology {
                 Ok(Message::Workload { .. })
                 | Ok(Message::Service { .. })
                 | Ok(Message::Network { .. })
+                | Ok(Message::RegistryCatalogChanged { .. })
                 | Ok(Message::Secret { .. }) => {}
                 Err(async_channel::RecvError) => {
                     debug!("topology channel closed!");

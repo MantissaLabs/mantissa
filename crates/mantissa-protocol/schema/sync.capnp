@@ -84,6 +84,9 @@ enum Domain {
 
   volumeCapacityRequests @18;
   # Latest desired capacity for replicated volume generations.
+
+  registryCatalog @19;
+  # Registry metadata and grants scoped to the active cluster view.
 }
 
 struct PageRange {

@@ -42,13 +42,18 @@ impl RuntimeBuilder<'_> {
             gossip,
         } = inputs;
 
+        let sync_service = SyncService::new(
+            cluster.replication.cluster_view.clone(),
+            cluster.replication.root_schema,
+            cluster.replication.stores.clone(),
+        );
+        let topology = cluster.topology.clone();
+        let gossip = gossip.with_catalog_changed(move || topology.sync_once_now());
+
         ClusterSessionServices {
             topology: capnp_rpc::new_client(cluster.topology.clone()),
-            sync: capnp_rpc::new_client(SyncService::new(
-                cluster.replication.cluster_view.clone(),
-                cluster.replication.root_schema,
-                cluster.replication.stores.clone(),
-            )),
+            sync: capnp_rpc::new_client(sync_service.clone()),
+            sync_service,
             gossip: capnp_rpc::new_client(gossip),
             node: self.ctx.node_client.clone(),
             task: capnp_rpc::new_client(TaskService::new(
@@ -109,12 +114,11 @@ impl RuntimeBuilder<'_> {
             rest_admin: capnp_rpc::new_client(crate::rest::RestAdmin::new(
                 self.stores.rest_token_store.clone(),
             )),
-            registry_admin: self.ctx.registry_store.as_ref().map(|store| {
-                capnp_rpc::new_client(crate::server::registry_admin::RegistryAdmin::new(
-                    store.clone(),
-                    cluster.replication.cluster_view.clone(),
-                ))
-            }),
+            registry_admin: capnp_rpc::new_client(
+                crate::server::registry_admin::RegistryAdmin::new(
+                    cluster.replication.stores.catalog().clone(),
+                ),
+            ),
         }
     }
 }

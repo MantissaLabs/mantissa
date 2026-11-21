@@ -1541,6 +1541,7 @@ fn domain_label(domain: Domain) -> &'static str {
         Domain::SchedulerDigests => "scheduler_digests",
         Domain::IngressPools => "ingress_pools",
         Domain::ClusterOperations => "cluster_operations",
+        Domain::RegistryCatalog => "registry_catalog",
     }
 }
 

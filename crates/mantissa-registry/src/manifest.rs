@@ -15,7 +15,7 @@ const DOCKER_MANIFEST: &str = "application/vnd.docker.distribution.manifest.v2+j
 const DOCKER_INDEX: &str = "application/vnd.docker.distribution.manifest.list.v2+json";
 
 /// A digest verified or expected by the registry. Only SHA-256 names enter file paths.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Digest(pub(crate) [u8; 32]);
 
 impl Digest {
@@ -63,6 +63,14 @@ impl Serialize for Digest {
     }
 }
 
+impl<'de> Deserialize<'de> for Digest {
+    /// Decodes the same canonical digest accepted at the registry boundary.
+    fn deserialize<D: serde::Deserializer<'de>>(input: D) -> std::result::Result<Self, D::Error> {
+        let value = String::deserialize(input)?;
+        value.parse().map_err(serde::de::Error::custom)
+    }
+}
+
 /// A repository-local manifest lookup or publication name.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ManifestReference<'a> {
@@ -72,7 +80,7 @@ pub enum ManifestReference<'a> {
 
 impl ManifestReference<'_> {
     /// Checks tags before they can enter a durable repository index.
-    pub(crate) fn validate(self) -> Result<()> {
+    pub fn validate(self) -> Result<()> {
         if let Self::Tag(tag) = self {
             let mut bytes = tag.bytes();
             let first = bytes
@@ -216,7 +224,7 @@ pub struct Referrer {
 }
 
 /// Enforces the OCI repository grammar before any metadata or quota lookup.
-pub(crate) fn validate_repository(repository: &str) -> Result<()> {
+pub fn validate_repository(repository: &str) -> Result<()> {
     if repository.len() > 255 || !repository.split('/').all(valid_component) {
         return Err(Error::Repository);
     }

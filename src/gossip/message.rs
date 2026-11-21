@@ -55,6 +55,9 @@ pub enum Message {
         id: Uuid,
         record: SecretMasterKeySyncRecord,
     },
+    RegistryCatalogChanged {
+        id: Uuid,
+    },
 }
 
 impl Message {
@@ -71,7 +74,8 @@ impl Message {
             | Message::Secret { id, .. }
             | Message::Volume { id, .. }
             | Message::SchedulerDigest { id, .. }
-            | Message::SecretMasterKey { id, .. } => *id,
+            | Message::SecretMasterKey { id, .. }
+            | Message::RegistryCatalogChanged { id } => *id,
         }
     }
 }

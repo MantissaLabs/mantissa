@@ -5,6 +5,8 @@
 //! the domain-to-store mapping so those callers can iterate or look up a store
 //! without repeating large `Domain` match blocks.
 
+use super::registry_catalog::{CatalogError, RegistryCatalog};
+use crate::cluster::ClusterViewId;
 use crate::store::replicated::agents::AgentStore;
 use crate::store::replicated::cluster_operations::ClusterOperationDomainStore;
 use crate::store::replicated::cluster_views::ClusterViewDomainStore;
@@ -60,7 +62,7 @@ type DecodedRegisters<C> = Registers<UuidKey, <C as RegAdapter>::Reg>;
 type DecodedDelta<C> = (DecodedRegisters<C>, Tombstones<UuidKey>);
 
 /// Canonical full-sync domain set shared by all replicated-store callers.
-pub const REPLICATED_DOMAINS: [Domain; 19] = [
+pub const REPLICATED_DOMAINS: [Domain; 20] = [
     Domain::Peers,
     Domain::Workloads,
     Domain::Services,
@@ -80,6 +82,7 @@ pub const REPLICATED_DOMAINS: [Domain; 19] = [
     Domain::SecretMasterKeys,
     Domain::IngressPools,
     Domain::ClusterOperations,
+    Domain::RegistryCatalog,
 ];
 
 /// Returns the debug label associated with one replicated sync domain.
@@ -104,6 +107,7 @@ pub fn domain_label(domain: Domain) -> &'static str {
         Domain::VolumeCapacityRequests => "volume capacity requests",
         Domain::SchedulerDigests => "scheduler digests",
         Domain::IngressPools => "ingress pools",
+        Domain::RegistryCatalog => "registry catalog",
     }
 }
 
@@ -129,6 +133,7 @@ pub fn domain_key(domain: Domain) -> u16 {
         Domain::SecretMasterKeys => 15,
         Domain::IngressPools => 16,
         Domain::ClusterOperations => 17,
+        Domain::RegistryCatalog => 19,
     }
 }
 
@@ -377,11 +382,15 @@ impl ReplicatedStoreEntry {
 #[derive(Clone)]
 pub struct ReplicatedStoreRegistry {
     entries: Arc<[ReplicatedStoreEntry]>,
+    catalog: RegistryCatalog,
 }
 
 impl ReplicatedStoreRegistry {
     /// Builds a replicated-store registry in canonical domain order.
-    pub fn new(entries: impl IntoIterator<Item = ReplicatedStoreEntry>) -> Self {
+    fn new(
+        entries: impl IntoIterator<Item = ReplicatedStoreEntry>,
+        catalog: RegistryCatalog,
+    ) -> Self {
         let entries = entries.into_iter().collect::<Vec<_>>();
         debug_assert_eq!(
             entries
@@ -389,12 +398,29 @@ impl ReplicatedStoreRegistry {
                 .map(|entry| entry.domain)
                 .collect::<Vec<_>>()
                 .as_slice(),
-            REPLICATED_DOMAINS.as_slice(),
+            &REPLICATED_DOMAINS[..REPLICATED_DOMAINS.len() - 1],
             "replicated store registry should be built in canonical domain order"
         );
         Self {
             entries: entries.into(),
+            catalog,
         }
+    }
+
+    /// Returns the catalog for local registry administration and workload resolution.
+    pub fn catalog(&self) -> &RegistryCatalog {
+        &self.catalog
+    }
+
+    /// Adds the tree for this view to a sync attempt and pins it for that attempt's lifetime.
+    pub(crate) fn with_catalog_view(&self, view: ClusterViewId) -> Result<Self, CatalogError> {
+        let mut entries = self.entries.to_vec();
+        entries.push(self.catalog.sync_entry(view)?);
+
+        Ok(Self {
+            entries: entries.into(),
+            catalog: self.catalog.clone(),
+        })
     }
 
     /// Returns every replicated store entry in canonical sync order.
@@ -481,31 +507,37 @@ impl ReplicatedStoreRegistry {
 }
 
 /// Builds the replicated store registry from the concrete stores opened at bootstrap.
-pub fn replicated_store_registry(stores: ReplicatedStoreHandles) -> ReplicatedStoreRegistry {
-    ReplicatedStoreRegistry::new([
-        ReplicatedStoreEntry::new(Domain::Peers, stores.peers),
-        ReplicatedStoreEntry::new(Domain::Workloads, stores.workloads),
-        ReplicatedStoreEntry::new(Domain::Services, stores.services),
-        ReplicatedStoreEntry::new(Domain::Jobs, stores.jobs),
-        ReplicatedStoreEntry::new(Domain::Agents, stores.agents),
-        ReplicatedStoreEntry::new(Domain::Secrets, stores.secrets),
-        ReplicatedStoreEntry::new(Domain::Networks, stores.networks),
-        ReplicatedStoreEntry::new(Domain::NetworkPeers, stores.network_peers),
-        ReplicatedStoreEntry::new(Domain::NetworkAttachments, stores.network_attachments),
-        ReplicatedStoreEntry::new(Domain::ClusterViews, stores.cluster_views),
-        ReplicatedStoreEntry::new(Domain::Volumes, stores.volumes),
-        ReplicatedStoreEntry::new(Domain::VolumeNodes, stores.volume_nodes),
-        ReplicatedStoreEntry::new(Domain::VolumePlans, stores.volume_plans),
-        ReplicatedStoreEntry::new(Domain::VolumeGroupStatuses, stores.volume_group_statuses),
-        ReplicatedStoreEntry::new(
-            Domain::VolumeCapacityRequests,
-            stores.volume_capacity_requests,
-        ),
-        ReplicatedStoreEntry::new(Domain::SchedulerDigests, stores.scheduler_digests),
-        ReplicatedStoreEntry::new(Domain::SecretMasterKeys, stores.secret_master_keys),
-        ReplicatedStoreEntry::new(Domain::IngressPools, stores.ingress_pools),
-        ReplicatedStoreEntry::new(Domain::ClusterOperations, stores.cluster_operations),
-    ])
+pub fn replicated_store_registry(
+    stores: ReplicatedStoreHandles,
+    catalog: RegistryCatalog,
+) -> ReplicatedStoreRegistry {
+    ReplicatedStoreRegistry::new(
+        [
+            ReplicatedStoreEntry::new(Domain::Peers, stores.peers),
+            ReplicatedStoreEntry::new(Domain::Workloads, stores.workloads),
+            ReplicatedStoreEntry::new(Domain::Services, stores.services),
+            ReplicatedStoreEntry::new(Domain::Jobs, stores.jobs),
+            ReplicatedStoreEntry::new(Domain::Agents, stores.agents),
+            ReplicatedStoreEntry::new(Domain::Secrets, stores.secrets),
+            ReplicatedStoreEntry::new(Domain::Networks, stores.networks),
+            ReplicatedStoreEntry::new(Domain::NetworkPeers, stores.network_peers),
+            ReplicatedStoreEntry::new(Domain::NetworkAttachments, stores.network_attachments),
+            ReplicatedStoreEntry::new(Domain::ClusterViews, stores.cluster_views),
+            ReplicatedStoreEntry::new(Domain::Volumes, stores.volumes),
+            ReplicatedStoreEntry::new(Domain::VolumeNodes, stores.volume_nodes),
+            ReplicatedStoreEntry::new(Domain::VolumePlans, stores.volume_plans),
+            ReplicatedStoreEntry::new(Domain::VolumeGroupStatuses, stores.volume_group_statuses),
+            ReplicatedStoreEntry::new(
+                Domain::VolumeCapacityRequests,
+                stores.volume_capacity_requests,
+            ),
+            ReplicatedStoreEntry::new(Domain::SchedulerDigests, stores.scheduler_digests),
+            ReplicatedStoreEntry::new(Domain::SecretMasterKeys, stores.secret_master_keys),
+            ReplicatedStoreEntry::new(Domain::IngressPools, stores.ingress_pools),
+            ReplicatedStoreEntry::new(Domain::ClusterOperations, stores.cluster_operations),
+        ],
+        catalog,
+    )
 }
 
 /// Concrete replicated store handles needed to build a registry.

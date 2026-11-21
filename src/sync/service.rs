@@ -5,8 +5,7 @@
 //! service flow visible.
 
 use super::{
-    ALL_DOMAINS, SyncStores, VIEW_SCOPED_DOMAIN_COUNT, delta_chunk_max, delta_chunk_target_bytes,
-    encoding, to_capnp,
+    ALL_DOMAINS, SyncStores, delta_chunk_max, delta_chunk_target_bytes, encoding, to_capnp,
 };
 use crate::cluster::{ClusterViewId, ClusterViewState, RootSchemaState};
 use crate::store::replicated::registry::{
@@ -26,6 +25,7 @@ pub struct SyncService {
     cluster_view: ClusterViewState,
     root_schema: RootSchemaState,
     stores: SyncStores,
+    catalog_authorized: Option<Rc<dyn Fn() -> bool>>,
 }
 
 /// View and schema information accepted for one sync RPC.
@@ -50,7 +50,44 @@ impl SyncService {
             cluster_view,
             root_schema,
             stores,
+            catalog_authorized: None,
         }
+    }
+
+    /// Binds a peer capability to a live membership check for registry catalog requests.
+    pub(crate) fn for_peer(&self, authorize_catalog: impl Fn() -> bool + 'static) -> Self {
+        let mut peer = self.clone();
+        peer.catalog_authorized = Some(Rc::new(authorize_catalog));
+        peer
+    }
+
+    /// Checks the caller and view again while serving sensitive catalog ranges and rows.
+    fn can_read_catalog(&self, view: ClusterViewId) -> bool {
+        if self.cluster_view.active_view() != view {
+            return false;
+        }
+
+        self.catalog_authorized
+            .as_ref()
+            .is_none_or(|authorize| authorize())
+    }
+
+    /// Selects the catalog pinned to this request's view or a regular replicated domain.
+    fn request_store(
+        &self,
+        domain: Domain,
+        view: ClusterViewId,
+    ) -> Result<ReplicatedStoreEntry, capnp::Error> {
+        if domain != Domain::RegistryCatalog {
+            return self.stores.require(domain).cloned().map_err(to_capnp);
+        }
+        if !self.can_read_catalog(view) {
+            return Err(capnp::Error::failed(
+                "registry catalog requires active view membership".into(),
+            ));
+        }
+
+        self.stores.catalog().sync_entry(view).map_err(to_capnp)
     }
 
     /// Validates that the requested view matches this node's active control-plane view.
@@ -106,13 +143,13 @@ impl SyncService {
         scope: ValidatedSyncScope,
         sink: &delta_sink::Client,
     ) -> Result<bool, capnp::Error> {
-        let store = self.stores.require(domain_want.domain).map_err(to_capnp)?;
+        let store = self.request_store(domain_want.domain, scope.active_view)?;
         debug!(
             target: "delta",
             "open_delta_for_view: received ({})",
             store.label
         );
-        debug_dump_domain_state(store, "server.before.open_delta").await;
+        debug_dump_domain_state(&store, "server.before.open_delta").await;
 
         let (encoded_registers, encoded_tombstones) = store
             .store
@@ -130,6 +167,7 @@ impl SyncService {
             scope.active_view,
             scope.root_schema_version,
             sink,
+            || store.domain != Domain::RegistryCatalog || self.can_read_catalog(scope.active_view),
         )
         .await
     }
@@ -160,8 +198,20 @@ impl sync::Server for SyncService {
 
         // Keep registry order stable. The client still matches entries by domain, but stable
         // ordering makes traces and tests easier to reason about.
-        let mut root_entries = results.get().init_roots(VIEW_SCOPED_DOMAIN_COUNT as u32);
-        for (index, store) in self.stores.entries().iter().enumerate() {
+        let catalog = if self.can_read_catalog(scope.active_view) {
+            Some(self.request_store(Domain::RegistryCatalog, scope.active_view)?)
+        } else {
+            None
+        };
+        let count = self.stores.entries().len() + usize::from(catalog.is_some());
+        let mut root_entries = results.get().init_roots(count as u32);
+        for (index, store) in self
+            .stores
+            .entries()
+            .iter()
+            .chain(catalog.iter())
+            .enumerate()
+        {
             let root_digest = store
                 .store
                 .root_digest_at_version(scope.root_schema_version)
@@ -206,16 +256,19 @@ impl sync::Server for SyncService {
         );
 
         // An empty domain list means "all domains". Non-empty lists are answered in caller order.
-        let domains_to_summarize =
+        let mut domains_to_summarize =
             encoding::decode_requested_domains(request_reader, &ALL_DOMAINS)?;
+        if request_reader.get_domains()?.is_empty() && !self.can_read_catalog(scope.active_view) {
+            domains_to_summarize.retain(|domain| *domain != Domain::RegistryCatalog);
+        }
         let mut range_entries = results.get().init_ranges(domains_to_summarize.len() as u32);
 
         // Dump before reading the summary so a debug trace shows the local state that produced
         // the response.
         for (index, domain) in domains_to_summarize.iter().copied().enumerate() {
-            let store = self.stores.require(domain).map_err(to_capnp)?;
+            let store = self.request_store(domain, scope.active_view)?;
             debug!("getRangesForView: received ({})", store.label);
-            debug_dump_domain_state(store, "server.before.get_ranges").await;
+            debug_dump_domain_state(&store, "server.before.get_ranges").await;
             let page_ranges = store
                 .store
                 .page_range_summary_at_version(scope.root_schema_version)
@@ -441,6 +494,7 @@ async fn send_chunks(
     cluster_view: ClusterViewId,
     root_schema_version: u32,
     sink: &delta_sink::Client,
+    authorized: impl Fn() -> bool,
 ) -> Result<bool, capnp::Error> {
     // Read the knobs once per domain. That keeps all chunks from one export using the same limits.
     let chunk_max = delta_chunk_max();
@@ -454,6 +508,11 @@ async fn send_chunks(
     let mut remaining_tombstones = encoded_tombstones.as_slice();
 
     while !remaining_registers.is_empty() || !remaining_tombstones.is_empty() {
+        if !authorized() {
+            return Err(capnp::Error::failed(
+                "registry catalog requires active view membership".into(),
+            ));
+        }
         let plan = plan_delta_chunk_prefix(
             remaining_registers,
             remaining_tombstones,

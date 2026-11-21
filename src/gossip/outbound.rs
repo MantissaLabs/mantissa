@@ -611,6 +611,9 @@ where
                 let master_key_builder = builder.init_secret_master_key();
                 write_secret_master_key_sync_record(master_key_builder, record);
             }
+            Message::RegistryCatalogChanged { .. } => {
+                builder.init_registry_catalog_changed();
+            }
         }
     }
 
@@ -679,6 +682,7 @@ fn message_targets_peer(message: &Message, peer_id: Uuid) -> bool {
         Message::Volume { .. } => false,
         Message::SchedulerDigest { event, .. } => scheduler_digest_event_node_id(event) == peer_id,
         Message::SecretMasterKey { .. } => false,
+        Message::RegistryCatalogChanged { .. } => false,
     }
 }
 

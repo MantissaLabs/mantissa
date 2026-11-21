@@ -28,6 +28,7 @@ use mantissa::store::replicated::secret_key_sync::{
 use mantissa::sync::VIEW_SCOPED_DOMAIN_COUNT;
 use mantissa::topology::peers::{PeerMembership, PeerSchedulingState, PeerValue};
 use mantissa_net::noise::NoiseKeys;
+use mantissa_protocol::sync::Domain;
 use mantissa_protocol::topology::{ClusterOperationKind, ClusterOperationStage, NodeDrainState};
 use mantissa_store::uuid_key::UuidKey;
 use std::sync::Arc;
@@ -2722,6 +2723,25 @@ local_test!(cluster_view_name_updates_cross_view_via_sync_domain, {
         .assert_cluster_size(3, "cluster size after joins")
         .await;
 
+    let session = joiner_a
+        .node
+        .registries
+        .peers
+        .session_for_peer(anchor.id())
+        .await
+        .expect("peer session before the split");
+    let sync_response = session
+        .get_sync_request()
+        .send()
+        .promise
+        .await
+        .expect("get sync before the split");
+    let cached_sync = sync_response
+        .get()
+        .expect("read sync response")
+        .get_sync()
+        .expect("read peer sync capability");
+
     let source_view = current_cluster_view(&anchor.topology()).await;
     let mut split_req = anchor.topology().split_cluster_request();
     {
@@ -2771,6 +2791,39 @@ local_test!(cluster_view_name_updates_cross_view_via_sync_domain, {
     wait_for_cluster_view(&joiner_b.topology(), remote_view, Duration::from_secs(15)).await;
 
     let anchor_view = current_cluster_view(&anchor.topology()).await;
+    let mut roots = cached_sync.get_roots_for_view_request();
+    anchor_view.write_capnp(roots.get().init_req().init_view());
+    let roots = roots
+        .send()
+        .promise
+        .await
+        .expect("nested sync still serves global metadata");
+    let roots = roots
+        .get()
+        .expect("read roots response")
+        .get_roots()
+        .expect("read roots");
+    assert!(
+        roots
+            .iter()
+            .all(|root| !matches!(root.get_domain(), Ok(Domain::RegistryCatalog))),
+        "a cached sync capability hides the registry catalog root after the peer changes views"
+    );
+
+    let mut ranges = cached_sync.get_ranges_for_view_request();
+    let mut request = ranges.get().init_req();
+    anchor_view.write_capnp(request.reborrow().init_view());
+    request.init_domains(1).set(0, Domain::RegistryCatalog);
+    let Err(error) = ranges.send().promise.await else {
+        panic!("a cached sync capability must not serve registry ranges outside the active view");
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("registry catalog requires active view membership"),
+        "unexpected registry catalog denial: {error}"
+    );
+
     let lineage_id = anchor_view.cluster_id.to_uuid();
 
     let mut submit_req = anchor.topology().submit_cluster_name_request();

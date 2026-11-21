@@ -14,7 +14,11 @@ use zeroize::Zeroizing;
 
 use super::error::{ApiError, ApiResult};
 use super::{Access, Registry};
-use crate::{Action, ContentStore, GrantSpec, grants::now, manifest::validate_repository};
+use crate::{
+    Action, GrantReader, GrantSpec,
+    grants::{active_grant, authenticate_grant, now},
+    manifest::validate_repository,
+};
 
 const TOKEN_LIFETIME: u64 = 300;
 const TOKEN_TYPE: &str = "mantissa-registry+jwt";
@@ -30,7 +34,7 @@ type IssuerKey = dyn Fn(Uuid) -> Option<[u8; 32]> + Send + Sync;
 pub struct RegistryAuth(Arc<Authority>);
 
 struct Authority {
-    store: ContentStore,
+    store: Box<dyn GrantReader>,
     audience: String,
     issuer: Uuid,
     signer: EncodingKey,
@@ -73,7 +77,7 @@ struct TokenResponse {
 impl RegistryAuth {
     /// Binds token signing to the local member key and verification to the active member directory.
     pub fn new(
-        store: ContentStore,
+        store: impl GrantReader + 'static,
         audience: String,
         issuer: Uuid,
         signing_key: &SigningKey,
@@ -83,7 +87,7 @@ impl RegistryAuth {
         let private_key = signing_key.to_pkcs8_der().map_err(io::Error::other)?;
 
         Ok(Self(Arc::new(Authority {
-            store,
+            store: Box::new(store),
             audience,
             issuer,
             signer: EncodingKey::from_ed_der(private_key.as_bytes()),
@@ -139,7 +143,7 @@ impl RegistryAuth {
         let Some(claims) = self.claims(token) else {
             return Ok(None);
         };
-        let Some(grant) = self.0.store.active_grant(&claims.view, claims.sub)? else {
+        let Some(grant) = active_grant(self.0.store.as_ref(), &claims.view, claims.sub)? else {
             return Ok(None);
         };
         if claims.exp > grant.expires_at {
@@ -187,10 +191,7 @@ impl RegistryAuth {
         }
 
         let view = (self.0.view)();
-        let (id, grant) = self
-            .0
-            .store
-            .authenticate_grant(&view, password)?
+        let (id, grant) = authenticate_grant(self.0.store.as_ref(), &view, password)?
             .ok_or_else(ApiError::login_required)?;
         let access = query
             .scopes

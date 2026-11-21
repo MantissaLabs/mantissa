@@ -256,7 +256,10 @@ impl ContentStore {
         drop(read);
 
         for (id, upload) in pending {
-            self.publish(id, &upload, None)?;
+            match self.publish(id, &upload, None) {
+                Ok(()) | Err(Error::ImmutableTag) => {}
+                Err(error) => return Err(error),
+            }
         }
 
         let read = self.0.database.begin_read()?;
@@ -388,6 +391,17 @@ impl ContentStore {
 
         // Holding the write transaction also serializes deduplication of the same digest.
         let write = self.0.database.begin_write()?;
+        if tag_is_already_bound(&write, upload, publication)? {
+            // Forget the rejected upload before unlinking its bytes so recovery can clean any orphan.
+            change_repository_bytes(&write, &upload.repository, upload.offset, u64::checked_sub)?;
+            write.open_table(UPLOADS)?.remove(id.as_bytes())?;
+            write.commit()?;
+            remove_if_present(&staging)?;
+            sync_directory(&self.0.staging)?;
+
+            return Err(Error::ImmutableTag);
+        }
+
         match fs::metadata(&target) {
             Ok(metadata) if metadata.len() == upload.offset => remove_if_present(&staging)?,
             Ok(_) => {
@@ -470,8 +484,7 @@ impl ContentStore {
             return Err(Error::RepositoryQuota);
         }
 
-        let space = rustix::fs::statvfs(&self.0.staging).map_err(io::Error::from)?;
-        let available = space.f_bavail.saturating_mul(space.f_frsize);
+        let available = self.filesystem_available_bytes()?;
         let disk_remaining = available
             .saturating_sub(self.0.limits.disk_headroom_bytes)
             .saturating_sub(state.bytes);
@@ -486,6 +499,23 @@ impl ContentStore {
             .or_default() += bytes;
 
         Ok(())
+    }
+
+    /// Reports the remaining disk space available to placement after local reservations.
+    pub fn placement_headroom(&self) -> Result<u64> {
+        let state = self.0.reservations.lock();
+        let available = self.filesystem_available_bytes()?;
+
+        Ok(available
+            .saturating_sub(self.0.limits.disk_headroom_bytes)
+            .saturating_sub(state.bytes)
+            .min(self.0.limits.repository_bytes))
+    }
+
+    /// Measures the filesystem shared by verified blobs and staged writes.
+    fn filesystem_available_bytes(&self) -> Result<u64> {
+        let space = rustix::fs::statvfs(&self.0.staging).map_err(io::Error::from)?;
+        Ok(space.f_bavail.saturating_mul(space.f_frsize))
     }
 
     /// Loads the durable session only for its owning repository.
@@ -527,6 +557,25 @@ impl ContentStore {
 
         Ok(file)
     }
+}
+
+/// Checks the tag under the same transaction that installs the manifest.
+fn tag_is_already_bound(
+    write: &redb::WriteTransaction,
+    upload: &Upload,
+    publication: &Publication,
+) -> Result<bool> {
+    let Some(tag) = publication
+        .manifest
+        .as_ref()
+        .and_then(|manifest| manifest.tag.as_deref())
+    else {
+        return Ok(false);
+    };
+    let tags = write.open_table(TAGS)?;
+    let existing = tags.get((upload.repository.as_str(), tag))?;
+
+    Ok(existing.is_some_and(|digest| digest.value() != publication.digest))
 }
 
 impl Upload {

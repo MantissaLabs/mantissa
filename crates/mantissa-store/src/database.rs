@@ -23,6 +23,7 @@ const MAX_RECOVERY_RETRY_DELAY: Duration = Duration::from_secs(5);
 /// Keeps every state-store user attached to the same recoverable database owner.
 /// Transactions borrow this owner so recovery cannot reopen a file still in use.
 pub struct Database {
+    file_path: Option<std::path::PathBuf>,
     state: Arc<RwLock<DatabaseState>>,
     recovery: Arc<RecoveryState>,
     open_handle: Arc<DatabaseHandleOpener>,
@@ -77,14 +78,26 @@ impl Database {
     /// Recreates file backends with the same database owner after Redb invalidates a handle.
     fn open_file(path: &Path, allow_empty: bool) -> Result<Self, DatabaseError> {
         let path = std::fs::canonicalize(path)?;
-        Self::open_with_backend(
+        let backend_path = path.clone();
+        let mut database = Self::open_with_backend(
             move || {
-                let file = OpenOptions::new().read(true).write(true).open(&path)?;
+                let file = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&backend_path)?;
                 redb::backends::FileBackend::new(file)
             },
             None,
             allow_empty,
-        )
+        )?;
+        database.file_path = Some(path);
+
+        Ok(database)
+    }
+
+    /// Identifies file-backed stores so bootstrap can place related state alongside the database.
+    pub fn file_path(&self) -> Option<&Path> {
+        self.file_path.as_deref()
     }
 
     /// Opens a repeatable backend factory for embedded stores and storage-failure tests.
@@ -136,6 +149,7 @@ impl Database {
         let database = open_handle(allow_empty)?;
 
         Ok(Self {
+            file_path: None,
             state: Arc::new(RwLock::new(DatabaseState {
                 handle: Some(database),
                 handle_generation: 2,

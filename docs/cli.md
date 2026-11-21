@@ -93,5 +93,6 @@ docker push 127.0.0.1:6581/apps/demo:1
 The create command prints the login secret once on stdout and its grant ID on stderr. Use
 `mantissa registry token list` to find the ID later and `mantissa registry token revoke <id>` to
 invalidate the login and its access tokens. To rotate credentials, create a replacement grant,
-update the publisher login, and revoke the old ID. Grants currently apply to the node where
-they were created. Deleting repository content requires a separate `delete` action.
+update the publisher login, and revoke the old ID. Grants replicate within the active cluster
+view. A member stops accepting a revoked grant when it receives the catalog update.
+Deleting repository content requires a separate `delete` action.

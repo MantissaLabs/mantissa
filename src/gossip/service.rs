@@ -29,6 +29,7 @@ pub struct Gossip {
     pub chans: Channels,
     pub cluster_view: ClusterViewState,
     dedupe_state: DedupeStateHandle,
+    catalog_changed: Option<Rc<dyn Fn()>>,
 }
 
 /// Sender routes used to fan inbound gossip into domain-specific actors.
@@ -55,7 +56,14 @@ impl Gossip {
             chans,
             cluster_view,
             dedupe_state: Arc::new(AsyncMutex::new(GossipDedupeState::new(active_view))),
+            catalog_changed: None,
         }
+    }
+
+    /// Schedules MST repair after an authenticated view advertises a catalog update.
+    pub(crate) fn with_catalog_changed(mut self, callback: impl Fn() + 'static) -> Self {
+        self.catalog_changed = Some(Rc::new(callback));
+        self
     }
 
     /// Returns the dedupe state handle so the outbound loop can pre-register local ids.
@@ -173,6 +181,7 @@ impl gossip::Server for Gossip {
                 Network(_) => "network",
                 Secret(_) => "secret",
                 SecretMasterKey(_) => "secret_master_key",
+                RegistryCatalogChanged(_) => "registry_catalog",
                 Volume(_) => "volume",
                 SchedulerDigest(_) => "scheduler_digest",
             };
@@ -186,6 +195,18 @@ impl gossip::Server for Gossip {
             );
 
             match which {
+                RegistryCatalogChanged(_) => {
+                    let message = Message::RegistryCatalogChanged { id };
+                    if should_relay_inbound_message(relay_inbound, &message) {
+                        forward_inbound_message(
+                            &self.chans.outbound_events,
+                            message_for_forwarding(&message),
+                        );
+                    }
+                    if let Some(callback) = &self.catalog_changed {
+                        callback();
+                    }
+                }
                 Void(_) => {
                     let message = Message::Void { id };
                     if should_relay_inbound_message(relay_inbound, &message) {

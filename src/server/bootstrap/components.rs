@@ -53,7 +53,7 @@ pub(super) async fn build_runtime_components(
         ctx,
         stores,
         options,
-        gossip_sender: channels.outbound,
+        gossip_sender: channels.outbound.clone(),
         local_node_name: resolve_local_node_name(ctx),
     };
     let gossip_dedupe = channels.gossip.dedupe_state_handle();
@@ -111,12 +111,14 @@ pub(super) async fn build_runtime_components(
         scheduler_digest_replicator,
         network_gossiper: network.gossiper,
         gossip: OutboundGossip {
+            sender: channels.outbound,
             receiver: channels.outbound_receiver,
             dedupe: gossip_dedupe,
             fanout: options.gossip_fanout,
         },
         store_gc: builder.build_store_gc(&components),
         signing_key: ctx.signing_key.clone(),
+        registry_content: ctx.registry_store.clone(),
     };
 
     Ok(BuiltRuntime { components, actors })

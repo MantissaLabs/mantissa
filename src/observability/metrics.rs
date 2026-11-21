@@ -561,6 +561,13 @@ impl MetricsSampler {
         let cluster_view = self.inputs.cluster_view.active_view();
         let root_schema_version = self.inputs.root_schema.supported_version();
         let now_unix_ms = now_unix_ms();
+        let stores = match self.inputs.stores.with_catalog_view(cluster_view) {
+            Ok(stores) => stores,
+            Err(error) => {
+                warn!(target: "metrics", "failed to sample the active registry catalog: {error}");
+                return;
+            }
+        };
         let active_remote_peers = match self.inputs.registry.known_peers() {
             Ok(peers) => peers,
             Err(error) => {
@@ -571,9 +578,7 @@ impl MetricsSampler {
 
         for domain in REPLICATED_DOMAINS {
             let label = metrics_domain_label(domain);
-            let root_digest = match self
-                .inputs
-                .stores
+            let root_digest = match stores
                 .root_digest_at_version(domain, root_schema_version)
                 .await
             {
@@ -1107,6 +1112,7 @@ fn metrics_domain_label(domain: Domain) -> &'static str {
         Domain::NetworkPeers => "network_peers",
         Domain::NetworkAttachments => "network_attachments",
         Domain::ClusterViews => "cluster_views",
+        Domain::RegistryCatalog => "registry_catalog",
         Domain::VolumeNodes => "volume_nodes",
         Domain::VolumePlans => "volume_plans",
         Domain::VolumeGroupStatuses => "volume_group_statuses",

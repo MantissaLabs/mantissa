@@ -69,6 +69,7 @@ mod peer_cache;
 mod peer_handle;
 pub mod peer_provider;
 pub mod peers;
+mod registry_placement;
 mod runtime;
 mod service;
 mod swim;
@@ -311,5 +312,10 @@ impl Topology {
     /// Returns nodes assigned outside the current active cluster view.
     pub fn out_of_view_node_ids(&self) -> HashSet<Uuid> {
         self.local.cluster_view.out_of_view_node_ids()
+    }
+
+    /// Checks membership in the active view without copying the excluded node set.
+    pub(crate) fn includes_in_active_view(&self, peer: &Uuid) -> bool {
+        self.local.cluster_view.includes_node(peer)
     }
 }

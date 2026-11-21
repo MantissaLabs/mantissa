@@ -155,6 +155,11 @@ impl From<Error> for ApiError {
                 "MANIFEST_INVALID",
                 "invalid manifest or tag",
             ),
+            Error::ImmutableTag => Self::new(
+                StatusCode::CONFLICT,
+                "DENIED",
+                "registry tag is already bound to a different manifest",
+            ),
             Error::ManifestBlobUnknown => Self::new(
                 StatusCode::BAD_REQUEST,
                 "MANIFEST_BLOB_UNKNOWN",

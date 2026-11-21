@@ -69,6 +69,7 @@ impl RuntimeTaskHandles {
 
 /// Outbound gossip shares deduplication state with the ingress RPC capability.
 pub(super) struct OutboundGossip {
+    pub sender: async_channel::Sender<gossip::Message>,
     pub receiver: Receiver<Message>,
     pub dedupe: DedupeStateHandle,
     pub fanout: usize,
@@ -83,6 +84,7 @@ pub(super) struct RuntimeActors {
     pub gossip: OutboundGossip,
     pub store_gc: StoreGcRunner,
     pub signing_key: SigningKey,
+    pub registry_content: Option<mantissa_registry::ContentStore>,
 }
 
 /// Starts the prepared actors and retains their handles for daemon and headless shutdown.
@@ -98,6 +100,27 @@ pub(super) async fn spawn_runtime_tasks(
     } = actors.volumes;
     let (gossip_control, gossip_controls) = async_channel::bounded(1);
     let mut tasks = Vec::new();
+
+    let catalog_changes = components.replication.stores.catalog().changes();
+    let gossip = actors.gossip.sender.clone();
+    tasks.push(spawn_local(async move {
+        let mut batch = tokio::time::interval(Duration::from_millis(200));
+        batch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            catalog_changes.notified().await;
+            batch.tick().await;
+            let hint = gossip::Message::RegistryCatalogChanged {
+                id: uuid::Uuid::new_v4(),
+            };
+            if gossip.send(hint).await.is_err() {
+                return;
+            }
+        }
+    }));
+    if let Some(content) = actors.registry_content {
+        let catalog = components.replication.stores.catalog().clone();
+        tasks.push(spawn_local(refresh_registry_capacity(catalog, content)));
+    }
 
     tasks.extend(spawn_metrics(components));
     tasks.push(spawn_local(run_runtime_health(
@@ -153,6 +176,21 @@ pub(super) async fn spawn_runtime_tasks(
     RuntimeTaskHandles {
         tasks,
         gossip_control,
+    }
+}
+
+/// Refreshes registry capacity on the current view as disk usage and membership change.
+async fn refresh_registry_capacity(
+    catalog: crate::store::replicated::registry_catalog::RegistryCatalog,
+    content: mantissa_registry::ContentStore,
+) {
+    let mut interval = tokio::time::interval(Duration::from_secs(30));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        interval.tick().await;
+        if let Err(error) = catalog.refresh_storage(&content).await {
+            tracing::warn!(%error, "could not refresh registry storage capacity");
+        }
     }
 }
 

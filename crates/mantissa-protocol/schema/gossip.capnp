@@ -69,6 +69,9 @@ struct GossipMessage {
 
     secretMasterKey @12 :SecretMasterKeySyncRecord;
     # Secret master-key descriptor/grant/current row.
+
+    registryCatalogChanged @13 :Void;
+    # Wakes catalog repair within the sender's view.
   }
 }
 

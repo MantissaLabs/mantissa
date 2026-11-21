@@ -46,6 +46,8 @@ pub struct Config {
     #[serde(default)]
     pub registry: Option<mantissa_registry::ListenerConfig>,
     #[serde(default)]
+    pub registry_storage: crate::store::replicated::registry_catalog::RegistryStorageConfig,
+    #[serde(default)]
     pub gpu: GpuConfig,
     #[serde(default)]
     pub scheduler: SchedulerConfig,
@@ -2276,6 +2278,7 @@ impl Config {
     ///
     /// Validate configuration values so runtime components receive sane inputs.
     pub fn validate(&self) -> Result<()> {
+        self.registry_storage.validate()?;
         if let Some(registry) = &self.registry {
             registry
                 .validate()
@@ -2704,6 +2707,9 @@ fn restart_required_changes(old: &Config, new: &Config) -> Vec<String> {
     }
     if old.registry != new.registry {
         changes.push("registry".into());
+    }
+    if old.registry_storage != new.registry_storage {
+        changes.push("registry_storage".into());
     }
 
     if old.runtimes.oci.enabled != new.runtimes.oci.enabled {

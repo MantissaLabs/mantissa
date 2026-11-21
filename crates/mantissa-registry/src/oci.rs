@@ -29,7 +29,7 @@ const OCI_INDEX: &str = "application/vnd.oci.image.index.v1+json";
 const OCTET_STREAM: &str = "application/octet-stream";
 
 /// The permission checked before an OCI operation looks up repository data.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Action {
     Pull,

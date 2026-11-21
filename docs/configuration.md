@@ -53,6 +53,24 @@ For clients on other hosts, provide a certificate for the advertised address and
 The advertised URL is used for token challenges and upload locations. Restart the daemon when
 changing the listener settings. See [registry credentials](cli.md#registry-credentials) for login.
 
+Registry storage is enabled by default on each daemon, independently of its OCI listener.
+To choose three durable holders for newly allocated repositories, set this policy on each member.
+
+```ron
+(
+    registry_storage: (
+        enabled: true,
+        replicas: 3,
+    ),
+)
+```
+
+The default is two replicas. The accepted count is 1 through 32. The catalog records the
+required count with each repository, so a configuration change applies to future allocations.
+Set `registry_storage.enabled` to `false` to exclude a node from new placements. Use the node
+label `registry.failure-domain` to identify machines that share a rack or zone. Mantissa prefers
+distinct labeled domains when selecting holders with enough disk space.
+
 ## Example
 
 ```ron

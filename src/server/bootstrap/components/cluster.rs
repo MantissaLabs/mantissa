@@ -89,7 +89,17 @@ impl RuntimeBuilder<'_> {
         let topology_stores =
             build_topology_stores(self.stores, secret_master_key_publisher.clone());
 
-        let sync_stores = build_sync_stores(self.stores);
+        let catalog = crate::store::replicated::registry_catalog::RegistryCatalog::new(
+            &self.ctx.db,
+            volumes.cluster_view.clone(),
+            self.ctx.self_id,
+            config::global_config().registry_storage,
+        )?;
+        if let Some(content) = &self.ctx.registry_store {
+            catalog.import_grants(content).await?;
+        }
+
+        let sync_stores = build_sync_stores(self.stores, catalog);
         sync_stores
             .rebuild_msts_for_root_schema_version(root_schema.supported_version())
             .await
@@ -358,28 +368,34 @@ fn build_topology_stores(
 }
 
 /// Gives sync every replicated domain so recovery and RPC reads use the same stores.
-fn build_sync_stores(stores: &BootstrapStores) -> SyncStores {
-    replicated_store_registry(ReplicatedStoreHandles {
-        peers: stores.peers.clone(),
-        workloads: stores.workloads.clone(),
-        services: stores.services.clone(),
-        jobs: stores.jobs.clone(),
-        agents: stores.agents.clone(),
-        secrets: stores.secrets.clone(),
-        secret_master_keys: stores.secret_master_keys.clone(),
-        networks: stores.networks.clone(),
-        network_peers: stores.network_peers.clone(),
-        network_attachments: stores.network_attachments.clone(),
-        cluster_views: stores.cluster_view.cluster_view_domain_store(),
-        cluster_operations: stores.cluster_operations.domain_store(),
-        volumes: stores.volumes.clone(),
-        volume_nodes: stores.volume_nodes.clone(),
-        volume_plans: stores.volume_plans.clone(),
-        volume_group_statuses: stores.volume_group_statuses.clone(),
-        volume_capacity_requests: stores.volume_capacity_requests.clone(),
-        scheduler_digests: stores.scheduler_digests.clone(),
-        ingress_pools: stores.ingress_pools.clone(),
-    })
+fn build_sync_stores(
+    stores: &BootstrapStores,
+    catalog: crate::store::replicated::registry_catalog::RegistryCatalog,
+) -> SyncStores {
+    replicated_store_registry(
+        ReplicatedStoreHandles {
+            peers: stores.peers.clone(),
+            workloads: stores.workloads.clone(),
+            services: stores.services.clone(),
+            jobs: stores.jobs.clone(),
+            agents: stores.agents.clone(),
+            secrets: stores.secrets.clone(),
+            secret_master_keys: stores.secret_master_keys.clone(),
+            networks: stores.networks.clone(),
+            network_peers: stores.network_peers.clone(),
+            network_attachments: stores.network_attachments.clone(),
+            cluster_views: stores.cluster_view.cluster_view_domain_store(),
+            cluster_operations: stores.cluster_operations.domain_store(),
+            volumes: stores.volumes.clone(),
+            volume_nodes: stores.volume_nodes.clone(),
+            volume_plans: stores.volume_plans.clone(),
+            volume_group_statuses: stores.volume_group_statuses.clone(),
+            volume_capacity_requests: stores.volume_capacity_requests.clone(),
+            scheduler_digests: stores.scheduler_digests.clone(),
+            ingress_pools: stores.ingress_pools.clone(),
+        },
+        catalog,
+    )
 }
 
 /// Replays durable cluster operations before controllers act on the recovered cluster view.

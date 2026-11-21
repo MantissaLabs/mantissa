@@ -36,7 +36,7 @@ pub(super) async fn start_daemon_transports(
     let peers = runtime.stores.peers.clone();
 
     let auth = RegistryAuth::new(
-        store.clone(),
+        runtime.components.replication.stores.catalog().clone(),
         listener.origin().into(),
         issuer,
         signing_key,
