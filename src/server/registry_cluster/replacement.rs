@@ -9,7 +9,9 @@ use uuid::Uuid;
 use super::transport::{PeerOperation, ReplicaPlacement};
 use super::{RegistryCluster, catalog_error, request};
 use crate::cluster::ClusterViewId;
-use crate::store::replicated::registry_catalog::{HolderReplacement, RepositoryPlacement};
+use crate::store::replicated::registry_catalog::{
+    HolderReplacement, PublicationState, RepositoryPlacement,
+};
 
 const INVENTORY_PAGE: usize = 128;
 const MAX_REPLAY_ITEMS: usize = 16;
@@ -19,6 +21,7 @@ const MAX_REPLAY_BYTES: u64 = 64 * 1024 * 1024;
 enum InventoryItem {
     Blob(Digest),
     Manifest(Digest),
+    RetiringManifest(Digest),
     Tag(String, Digest),
 }
 
@@ -393,13 +396,19 @@ impl RegistryCluster {
             cursor = members.last().copied();
             for digest in members {
                 inventory.insert(InventoryItem::Blob(digest));
-                if self
+                let publication = self
                     .0
                     .catalog
-                    .is_published(view, repository, digest)
-                    .map_err(catalog_error)?
-                {
-                    inventory.insert(InventoryItem::Manifest(digest));
+                    .publication_state(view, repository, digest)
+                    .map_err(catalog_error)?;
+                match publication {
+                    Some(PublicationState::Published) => {
+                        inventory.insert(InventoryItem::Manifest(digest));
+                    }
+                    Some(PublicationState::Retiring) => {
+                        inventory.insert(InventoryItem::RetiringManifest(digest));
+                    }
+                    None => {}
                 }
             }
         }
@@ -444,11 +453,19 @@ impl RegistryCluster {
                     .copy_blob(view, repository, replica, holder, *digest)
                     .await;
             }
-            InventoryItem::Manifest(digest) => (digest.to_string(), *digest),
+            InventoryItem::Manifest(digest) | InventoryItem::RetiringManifest(digest) => {
+                (digest.to_string(), *digest)
+            }
             InventoryItem::Tag(tag, digest) => (tag.clone(), *digest),
         };
         self.copy_manifest_tree(view, repository, replica, holder, &reference, digest)
             .await?;
+        if matches!(item, InventoryItem::RetiringManifest(_)) {
+            return self
+                .retire_on_holder(view, repository, replica, holder, digest)
+                .await;
+        }
+
         self.commit_on_holder(view, repository, replica, holder, &reference, digest)
             .await
     }

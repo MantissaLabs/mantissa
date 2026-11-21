@@ -13,6 +13,7 @@ use uuid::Uuid;
 use super::transport::{PeerOperation, ReplicaPlacement};
 use super::{RegistryCluster, catalog_error, request};
 use crate::cluster::ClusterViewId;
+use crate::store::replicated::registry_catalog::PublicationState;
 use crate::store::replicated::registry_catalog::RepositoryPlacement;
 
 const UPLOAD_UUID: &str = "docker-upload-uuid";
@@ -36,7 +37,10 @@ impl RegistryCluster {
 
         let method = request.method().clone();
         match &operation {
-            Operation::Start { .. } | Operation::Upload { .. } | Operation::DeleteTag(_) => {}
+            Operation::Start { .. }
+            | Operation::Upload { .. }
+            | Operation::DeleteTag(_)
+            | Operation::RetireManifest(_) => {}
             Operation::Manifest(_) if method == Method::PUT => {}
             _ => return Err(Error::Unavailable),
         }
@@ -71,6 +75,11 @@ impl RegistryCluster {
                 .unlink_tag(view, &repository, &tag, &placement, grant)
                 .await;
         }
+        if let Operation::RetireManifest(digest) = operation {
+            return self
+                .retire_manifest(view, &repository, &placement, digest)
+                .await;
+        }
 
         let finalizes = match &operation {
             Operation::Manifest(_) | Operation::Start { .. } => true,
@@ -94,6 +103,9 @@ impl RegistryCluster {
                 .and_then(|header| header.to_str().ok())
                 .ok_or(Error::State("stored content has no digest"))?
                 .parse()?;
+            if matches!(operation, Operation::Manifest(_)) {
+                self.check_publication_open(view, &repository, digest)?;
+            }
             self.finish_replication(view, &repository, &operation, &placement, digest)
                 .await?;
         }
@@ -609,22 +621,30 @@ impl RegistryCluster {
             cursor = members.last().copied();
             for digest in members {
                 self.require_view(view)?;
-                let published = self
+                let publication = self
                     .0
                     .catalog
-                    .is_published(view, repository, digest)
+                    .publication_state(view, repository, digest)
                     .map_err(catalog_error)?;
-                if published {
-                    let reference = digest.to_string();
-                    self.copy_manifest_tree(
-                        view, repository, placement, holder, &reference, digest,
-                    )
-                    .await?;
-                    self.commit_on_holder(view, repository, placement, holder, &reference, digest)
-                        .await?;
-                } else {
+                let Some(publication) = publication else {
                     self.copy_blob(view, repository, placement, holder, digest)
                         .await?;
+                    continue;
+                };
+                let reference = digest.to_string();
+                self.copy_manifest_tree(view, repository, placement, holder, &reference, digest)
+                    .await?;
+                match publication {
+                    PublicationState::Published => {
+                        self.commit_on_holder(
+                            view, repository, placement, holder, &reference, digest,
+                        )
+                        .await?;
+                    }
+                    PublicationState::Retiring => {
+                        self.retire_on_holder(view, repository, placement, holder, digest)
+                            .await?;
+                    }
                 }
             }
         }

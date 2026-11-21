@@ -78,6 +78,11 @@ pub(super) enum PeerOperation {
         tag: String,
         grant: Uuid,
     },
+    RetireManifest {
+        placement: ReplicaPlacement,
+        repository: String,
+        digest: Digest,
+    },
     Activate {
         replacement: HolderReplacement,
         repository: String,
@@ -311,6 +316,20 @@ impl RegistryCluster {
                 {
                     return Err(Error::ManifestUnknown);
                 }
+
+                Ok(StatusCode::ACCEPTED.into_response())
+            }
+            PeerOperation::RetireManifest {
+                placement,
+                repository,
+                digest,
+            } => {
+                let _writer = self
+                    .writer(&repository)
+                    .try_lock()
+                    .map_err(|_| Error::Unavailable)?;
+                self.authorize_replica(view, source, &repository, &placement)?;
+                self.record_retirement(view, &repository, digest).await?;
 
                 Ok(StatusCode::ACCEPTED.into_response())
             }

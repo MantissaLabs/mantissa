@@ -16,7 +16,7 @@ use crate::workload::types::ExecutionSpec;
 
 use super::cache::DiskCache;
 use super::config::ImagesConfig;
-use super::registry::RegistrySession;
+use super::registry::{RegistrySession, RegistryUse};
 use super::signatures::BootTrust;
 use super::{ImageError, ImageOwner, ImageResult};
 
@@ -112,16 +112,24 @@ impl ImageService {
             let mut attempts = 0u32;
 
             loop {
-                let session = RegistrySession::new(
+                let session = RegistrySession::open(
                     &execution.image,
                     credentials.as_ref(),
                     self.configuration.clone(),
                     self.transfers.clone(),
+                    RegistryUse::Admission,
                 )
                 .await?;
 
                 match session.resolve().await {
-                    Ok(result) => return Ok(result),
+                    Ok((digest, images, _)) => {
+                        let source = oci_client::Reference::with_digest(
+                            session.reference.registry().to_ascii_lowercase(),
+                            session.reference.repository().to_owned(),
+                            digest.clone(),
+                        );
+                        return Ok((source.whole(), digest, images));
+                    }
                     Err(error) if error.retryable() && attempts < 2 => {
                         attempts += 1;
                         tokio::time::sleep(Duration::from_millis(100 * (1 << attempts))).await;
@@ -131,7 +139,7 @@ impl ImageService {
             }
         };
 
-        let (digest, images, _) = tokio::time::timeout(
+        let (source_reference, digest, images) = tokio::time::timeout(
             Duration::from_secs(self.configuration.deadline_secs),
             resolution,
         )
@@ -179,7 +187,7 @@ impl ImageService {
             .collect();
 
         if let Some(source) = &boot_reference {
-            let session = self.boot_session(source).await?;
+            let session = self.boot_session(source, RegistryUse::Admission).await?;
             tokio::time::timeout(
                 Duration::from_secs(self.configuration.deadline_secs),
                 super::boot::resolve_platforms(
@@ -193,7 +201,7 @@ impl ImageService {
         }
 
         let resolved = ResolvedExecution {
-            source_reference: execution.image.clone(),
+            source_reference,
             image_digest: digest,
             boot_bundle_reference: boot_reference,
             preparation_format: if platform == ExecutionPlatform::MicroVm {
@@ -343,7 +351,7 @@ impl ImageService {
 
                 loop {
                     let result = async {
-                        let session = self.boot_session(source).await?;
+                        let session = self.boot_session(source, RegistryUse::Pull).await?;
                         cache.prepare(session, manifest_digest, &trust).await
                     }
                     .await;
@@ -443,7 +451,7 @@ impl ImageService {
     }
 
     /// Uses operator boot credentials independently of the workload's application login.
-    async fn boot_session(&self, source: &str) -> ImageResult<RegistrySession> {
+    async fn boot_session(&self, source: &str, usage: RegistryUse) -> ImageResult<RegistrySession> {
         let default_path = super::credentials::config_path();
         let path = self
             .runtime
@@ -454,11 +462,12 @@ impl ImageService {
             .await
             .map_err(|_| ImageError::Authorization("node boot credential lookup failed".into()))?;
 
-        RegistrySession::new(
+        RegistrySession::open(
             source,
             credentials.as_ref(),
             self.configuration.clone(),
             self.transfers.clone(),
+            usage,
         )
         .await
     }

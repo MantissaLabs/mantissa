@@ -4,6 +4,7 @@ mod cache;
 mod placement;
 mod publication;
 mod replacement;
+mod retirement;
 mod scrub;
 #[cfg(test)]
 mod tests;
@@ -156,7 +157,10 @@ impl RegistryCluster {
         let view = self.0.view.active_view();
         let method = request.method().clone();
         let is_write = match &operation {
-            Operation::Start { .. } | Operation::Upload { .. } | Operation::DeleteTag(_) => true,
+            Operation::Start { .. }
+            | Operation::Upload { .. }
+            | Operation::DeleteTag(_)
+            | Operation::RetireManifest(_) => true,
             Operation::Manifest(_) => method == Method::PUT,
             _ => false,
         };
@@ -169,14 +173,18 @@ impl RegistryCluster {
             Operation::Upload { id, .. } => Some(self.open_upload_ticket(id, view, &repository)?),
             _ => None,
         };
+        let requires_repository = matches!(
+            operation,
+            Operation::DeleteTag(_) | Operation::RetireManifest(_)
+        );
         let placement = match self.find_placement(view, &repository).await? {
             placement::Lookup::Found(placement) => placement,
             placement::Lookup::Absent if ticket.is_some() => return Err(Error::UploadUnknown),
             placement::Lookup::Uncertain if ticket.is_some() => return Err(Error::Unavailable),
-            placement::Lookup::Absent if matches!(operation, Operation::DeleteTag(_)) => {
+            placement::Lookup::Absent if requires_repository => {
                 return Err(Error::RepositoryUnknown);
             }
-            placement::Lookup::Uncertain if matches!(operation, Operation::DeleteTag(_)) => {
+            placement::Lookup::Uncertain if requires_repository => {
                 return Err(Error::Unavailable);
             }
             _ => self.allocate(view, &repository, request.headers()).await?,
@@ -303,6 +311,7 @@ fn catalog_error(error: crate::store::replicated::registry_catalog::CatalogError
     use crate::store::replicated::registry_catalog::CatalogError;
     match error {
         CatalogError::ImmutableTag | CatalogError::TagConflict => Error::ImmutableTag,
+        CatalogError::Retired => Error::Retiring,
         CatalogError::Registry(error) => error,
         error => {
             tracing::debug!(%error, "registry catalog could not route request");

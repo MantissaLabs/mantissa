@@ -92,7 +92,7 @@ impl ResolvedExecution {
             })
     }
 
-    /// Uses saved immutable digests for launch while retaining the submitted reference for display.
+    /// Builds the runtime pull from the saved repository and platform digest.
     pub(crate) fn runtime_image(&self, assignment: Option<&ExecutionAssignment>) -> String {
         let digest = assignment
             .and_then(|assignment| assignment.platform.as_ref())

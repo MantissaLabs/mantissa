@@ -58,6 +58,13 @@ pub enum CatalogError {
 }
 
 type Result<T> = std::result::Result<T, CatalogError>;
+
+/// Tells readers whether new workloads can use a published manifest.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) enum PublicationState {
+    Published,
+    Retiring,
+}
 type CatalogStore =
     CrdtMstStore<StoreMvRegAdapterSorted<UuidKey, Row, Uuid>, XXHash128, CatalogTables>;
 
@@ -895,12 +902,7 @@ impl RegistryCatalog {
         repository: &str,
         tag: &str,
     ) -> Result<Option<Digest>> {
-        let targets = self.tag_targets(view, repository, tag)?;
-        if targets.len() > 1 {
-            return Err(CatalogError::TagConflict);
-        }
-
-        let Some(digest) = targets.first().copied() else {
+        let Some(digest) = self.tag_digest(view, repository, tag)? else {
             return Ok(None);
         };
         if self.is_published(view, repository, digest)? {
@@ -910,6 +912,21 @@ impl RegistryCatalog {
         Ok(None)
     }
 
+    /// Finds the tag's immutable digest before applying retirement rules for the caller.
+    pub(crate) fn tag_digest(
+        &self,
+        view: ClusterViewId,
+        repository: &str,
+        tag: &str,
+    ) -> Result<Option<Digest>> {
+        let targets = self.tag_targets(view, repository, tag)?;
+        if targets.len() > 1 {
+            return Err(CatalogError::TagConflict);
+        }
+
+        Ok(targets.into_iter().next())
+    }
+
     /// Checks whether an exact digest is available for a new submission.
     pub fn is_published(
         &self,
@@ -917,20 +934,43 @@ impl RegistryCatalog {
         repository: &str,
         digest: Digest,
     ) -> Result<bool> {
+        Ok(self.publication_state(view, repository, digest)? == Some(PublicationState::Published))
+    }
+
+    /// Keeps a retiring manifest visible to digest pulls and replica repair.
+    pub(crate) fn publication_state(
+        &self,
+        view: ClusterViewId,
+        repository: &str,
+        digest: Digest,
+    ) -> Result<Option<PublicationState>> {
         let partition = self.partition(view)?;
         let key = RowType::Publication.key(&[repository.as_bytes(), digest.to_string().as_bytes()]);
         let rows = partition.values(&key)?;
-        if rows
-            .iter()
-            .any(|row| matches!(row, Row::Publication { retired: true, .. }))
-        {
-            return Ok(false);
+        let mut state = None;
+        for row in rows {
+            let Row::Publication {
+                repository: name,
+                digest: target,
+                retired,
+            } = row
+            else {
+                continue;
+            };
+            if name != repository || target != digest {
+                continue;
+            }
+            if retired {
+                return Ok(Some(PublicationState::Retiring));
+            }
+
+            state = Some(PublicationState::Published);
         }
 
-        Ok(rows.iter().any(|row| matches!(row, Row::Publication { repository: name, digest: target, .. } if name == repository && *target == digest)))
+        Ok(state)
     }
 
-    /// Fences new uses of a digest while the later retention checks protect existing workloads.
+    /// Stores the retirement decision after a writer has verified the manifest.
     pub async fn retire(
         &self,
         view: ClusterViewId,
@@ -947,8 +987,7 @@ impl RegistryCatalog {
         let changed = partition
             .store
             .update_value(&row.key(), |current| {
-                let values = current?.as_slice();
-                if values.contains(&row) {
+                if current.is_some_and(|values| values.as_slice().contains(&row)) {
                     return None;
                 }
 

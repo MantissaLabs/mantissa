@@ -153,6 +153,18 @@ impl From<Error> for ApiError {
             Error::RepositoryUnknown => Self::missing("NAME_UNKNOWN", "unknown repository"),
             Error::Denied => Self::denied(),
             Error::ManifestUnknown => Self::missing("MANIFEST_UNKNOWN", "unknown manifest"),
+            Error::Retiring => {
+                let mut error = Self::new(
+                    StatusCode::CONFLICT,
+                    "DENIED",
+                    "image digest is being retired",
+                );
+                error.header = Some((
+                    header::HeaderName::from_static(crate::IMAGE_RETIRING_HEADER),
+                    HeaderValue::from_static("1"),
+                ));
+                error
+            }
             Error::Tag | Error::Manifest(_) => Self::new(
                 StatusCode::BAD_REQUEST,
                 "MANIFEST_INVALID",

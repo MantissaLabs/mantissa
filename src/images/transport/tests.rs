@@ -144,6 +144,39 @@ fn http_response(status: &str, headers: &[(&str, &str)], body: &str) -> String {
     response
 }
 
+/// Explains retirement to new submissions while ordinary downloads use the regular OCI response.
+#[tokio::test]
+async fn image_admission_reports_retirement_from_the_registry() {
+    let reply = http_response(
+        "409 Conflict",
+        &[(IMAGE_RETIRING_HEADER, "1"), ("Content-Length", "0")],
+        "",
+    );
+    let registry = Https::start(reply).await;
+    let downloads = registry.transport(&[&registry], 1024).await;
+    let admission = downloads.clone().for_admission();
+
+    let error = admission
+        .send(request(&registry))
+        .await
+        .err()
+        .expect("retirement blocks admission");
+    assert!(matches!(
+        error.downcast_ref::<ImageError>(),
+        Some(ImageError::Authorization(reason)) if reason == "image digest is being retired"
+    ));
+    let response = downloads
+        .send(request(&registry))
+        .await
+        .expect("ordinary OCI response");
+
+    assert_eq!(response.status(), http::StatusCode::CONFLICT);
+    let requests = registry.received.lock();
+    let admission_header = format!("{IMAGE_ADMISSION_HEADER}: 1");
+    assert!(requests[0].contains(&admission_header));
+    assert!(!requests[1].contains(IMAGE_ADMISSION_HEADER));
+}
+
 /// Preserves Docker Hub short names while limiting their token exchange to the official service.
 #[tokio::test]
 async fn image_transport_accepts_docker_hub_token_service_for_short_names() {

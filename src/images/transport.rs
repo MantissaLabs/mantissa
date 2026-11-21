@@ -3,8 +3,11 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use futures::TryStreamExt;
-use http::header::{AUTHORIZATION, CONTENT_LENGTH, COOKIE, LOCATION, PROXY_AUTHORIZATION};
+use http::header::{
+    AUTHORIZATION, CONTENT_LENGTH, COOKIE, HeaderValue, LOCATION, PROXY_AUTHORIZATION,
+};
 use http_body_util::{BodyExt, StreamBody};
+use mantissa_registry::{IMAGE_ADMISSION_HEADER, IMAGE_RETIRING_HEADER};
 use oci_client::transport::{self, Body, EffectiveUrl};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
@@ -19,6 +22,7 @@ pub(super) struct RegistryTransport {
     authentication_hosts: Vec<String>,
     limits: Arc<ImagesConfig>,
     transfers: Arc<Semaphore>,
+    admission: bool,
 }
 
 impl RegistryTransport {
@@ -66,7 +70,14 @@ impl RegistryTransport {
             authentication_hosts: configuration.authentication_hosts.clone(),
             limits,
             transfers,
+            admission: false,
         })
+    }
+
+    /// Asks a Mantissa registry to check retirement while a workload is being accepted.
+    pub(super) fn for_admission(mut self) -> Self {
+        self.admission = true;
+        self
     }
 
     /// Limits OCI credentials to the registry origin and its approved HTTPS token services.
@@ -130,6 +141,14 @@ impl RegistryTransport {
 
         let permit = self.transfers.clone().acquire_owned().await?;
         let mut headers = parts.headers;
+        let same_origin = url.origin() == self.origin.origin();
+        let collection = url
+            .path()
+            .strip_prefix("/v2/")
+            .and_then(|path| path.rsplit('/').nth(1));
+        if self.admission && same_origin && collection == Some("manifests") {
+            headers.insert(IMAGE_ADMISSION_HEADER, HeaderValue::from_static("1"));
+        }
 
         for redirects in 0..=self.limits.max_redirects {
             let response = self
@@ -172,6 +191,7 @@ impl RegistryTransport {
                     headers.remove(AUTHORIZATION);
                     headers.remove(PROXY_AUTHORIZATION);
                     headers.remove(COOKIE);
+                    headers.remove(IMAGE_ADMISSION_HEADER);
                 }
                 if !body.is_empty() && !self.credential_destination(&next) {
                     return Err(Box::new(ImageError::Authorization(
@@ -181,6 +201,19 @@ impl RegistryTransport {
 
                 url = next;
                 continue;
+            }
+
+            let retiring = response
+                .headers()
+                .get(IMAGE_RETIRING_HEADER)
+                .is_some_and(|value| value == "1");
+            if retiring
+                && headers.contains_key(IMAGE_ADMISSION_HEADER)
+                && response.status() == http::StatusCode::CONFLICT
+            {
+                return Err(Box::new(ImageError::Authorization(
+                    "image digest is being retired".into(),
+                )));
             }
 
             let limit = if response.status().is_success() {

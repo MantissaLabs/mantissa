@@ -11,7 +11,9 @@ use uuid::Uuid;
 use super::transport::{PeerOperation, ReplicaPlacement};
 use super::{RegistryCluster, catalog_error, request};
 use crate::cluster::ClusterViewId;
-use crate::store::replicated::registry_catalog::{RepositoryPlacement, StorageCandidate};
+use crate::store::replicated::registry_catalog::{
+    PublicationState, RepositoryPlacement, StorageCandidate,
+};
 use crate::topology::peers::PeerValue;
 
 const LOOKUP_PEERS: usize = 8;
@@ -553,38 +555,28 @@ impl RegistryCluster {
                 let targets = catalog
                     .tag_targets(view, &repository, tag)
                     .map_err(catalog_error)?;
-                Ok(!targets.is_empty())
+                for digest in targets {
+                    if catalog
+                        .is_published(view, &repository, digest)
+                        .map_err(catalog_error)?
+                    {
+                        return Ok(true);
+                    }
+                }
+
+                Ok(false)
             });
 
             return Ok(self.local_request(request).await);
         }
 
         if let Operation::Manifest(reference) = &operation {
-            if let Ok(digest) = reference.parse() {
-                let published = self
-                    .0
-                    .catalog
-                    .is_published(view, &repository, digest)
-                    .map_err(catalog_error)?;
-                if !published {
-                    return Ok(registry_error(Error::ManifestUnknown));
-                }
-            } else {
-                let target = self
-                    .0
-                    .catalog
-                    .resolve_tag(view, &repository, reference)
-                    .map_err(catalog_error)?;
-                let Some(expected) = target else {
-                    return Ok(registry_error(Error::ManifestUnknown));
-                };
-                let local = self
-                    .0
-                    .store
-                    .manifest_info(&repository, ManifestReference::Tag(reference))?;
-                if local.map(|(digest, _, _)| digest) != Some(expected) {
-                    return Err(Error::Unavailable);
-                }
+            let admission = request
+                .headers()
+                .contains_key(mantissa_registry::IMAGE_ADMISSION_HEADER);
+            let authorized = self.check_manifest_read(view, &repository, reference, admission);
+            if let Err(error) = authorized {
+                return Ok(registry_error(error));
             }
         }
 
@@ -600,6 +592,53 @@ impl RegistryCluster {
         }
 
         Ok(response)
+    }
+
+    /// Serves saved digest references while keeping a retiring manifest out of new workloads.
+    fn check_manifest_read(
+        &self,
+        view: ClusterViewId,
+        repository: &str,
+        reference: &str,
+        admission: bool,
+    ) -> mantissa_registry::Result<()> {
+        let (digest, tag) = match reference.parse() {
+            Ok(digest) => (digest, None),
+            Err(_) => {
+                let digest = self
+                    .0
+                    .catalog
+                    .tag_digest(view, repository, reference)
+                    .map_err(catalog_error)?
+                    .ok_or(Error::ManifestUnknown)?;
+                (digest, Some(reference))
+            }
+        };
+        let state = self
+            .0
+            .catalog
+            .publication_state(view, repository, digest)
+            .map_err(catalog_error)?;
+        match state {
+            None => return Err(Error::ManifestUnknown),
+            Some(PublicationState::Retiring) if admission => return Err(Error::Retiring),
+            Some(PublicationState::Retiring) if tag.is_some() => {
+                return Err(Error::ManifestUnknown);
+            }
+            _ => {}
+        }
+
+        if let Some(tag) = tag {
+            let local = self
+                .0
+                .store
+                .manifest_info(repository, ManifestReference::Tag(tag))?;
+            if local.map(|(digest, _, _)| digest) != Some(digest) {
+                return Err(Error::Unavailable);
+            }
+        }
+
+        Ok(())
     }
 
     /// Returns the remote holders when the owner is coordinating a replicated write.

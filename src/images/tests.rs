@@ -78,6 +78,18 @@ async fn image_admission_reauthorizes_and_tracks_changed_tags() {
     let accepted = request.resolved_execution.clone().unwrap();
 
     assert_eq!(accepted.image_digest, first.digest);
+    let source = registry.image();
+    let original: oci_client::Reference = source.parse().expect("valid image reference");
+    let pinned = oci_client::Reference::with_digest(
+        original.registry().to_owned(),
+        original.repository().to_owned(),
+        first.digest.clone(),
+    );
+    assert_eq!(
+        accepted.source_reference,
+        pinned.whole(),
+        "the saved revision identifies the exact repository and manifest"
+    );
     assert_eq!(accepted.image_platforms[0].architecture, "aarch64");
 
     let second = Artifact::new(

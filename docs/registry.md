@@ -53,3 +53,10 @@ An OCI registry client with `delete` permission can remove a tag. The name
 disappears from pulls and tag listings. Clients that saved the image digest
 can still pull the image by that digest. The removed tag stays reserved,
 so future pushes to that tag return a conflict.
+
+## Retiring an image digest
+
+Send `DELETE /v2/<repository>/manifests/<digest>` with a grant that has
+`delete` permission. Mantissa marks the digest for retirement in that
+repository. New workloads cannot use it there. Workloads that already
+saved the digest can still download the image for a restart or retry.

@@ -81,13 +81,30 @@ pub(super) struct RegistrySession {
     pub verification_limiter: Arc<Semaphore>,
 }
 
+/// Distinguishes a new workload's image check from a download for an accepted workload.
+pub(super) enum RegistryUse {
+    Admission,
+    Pull,
+}
+
 impl RegistrySession {
-    /// Delegates registry authentication and OCI operations to the pinned upstream client.
+    /// Opens a registry session to download content an existing workload already accepted.
     pub(super) async fn new(
         source: &str,
         credentials: Option<&RegistryAuth>,
         limits: Arc<ImagesConfig>,
         transfers: Arc<Semaphore>,
+    ) -> ImageResult<Self> {
+        Self::open(source, credentials, limits, transfers, RegistryUse::Pull).await
+    }
+
+    /// Delegates OCI requests to the pinned client and marks manifest checks for new workloads.
+    pub(super) async fn open(
+        source: &str,
+        credentials: Option<&RegistryAuth>,
+        limits: Arc<ImagesConfig>,
+        transfers: Arc<Semaphore>,
+        usage: RegistryUse,
     ) -> ImageResult<Self> {
         let reference: Reference = source
             .parse()
@@ -118,6 +135,10 @@ impl RegistrySession {
             transfers.clone(),
         )
         .await?;
+        let transport = match usage {
+            RegistryUse::Admission => transport.for_admission(),
+            RegistryUse::Pull => transport,
+        };
 
         let client_configuration = ClientConfig {
             protocol: if configuration.allow_http {

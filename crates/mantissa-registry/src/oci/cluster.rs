@@ -22,6 +22,7 @@ pub enum Operation {
     Blob(Digest),
     Manifest(String),
     DeleteTag(String),
+    RetireManifest(Digest),
     Start {
         digest: Option<Digest>,
         mount: Option<(String, Digest)>,
@@ -59,10 +60,11 @@ impl Operation {
             }
             Route::Manifest(reference) if request.method() == Method::DELETE => {
                 if reference.starts_with("sha256:") {
-                    return Err(ApiError::method("GET, HEAD, PUT"));
+                    Self::RetireManifest(reference.parse()?)
+                } else {
+                    ManifestReference::Tag(reference).validate()?;
+                    Self::DeleteTag(reference.to_owned())
                 }
-                ManifestReference::Tag(reference).validate()?;
-                Self::DeleteTag(reference.to_owned())
             }
             Route::Manifest(reference)
                 if matches!(*request.method(), Method::GET | Method::HEAD | Method::PUT) =>
@@ -134,7 +136,7 @@ impl Operation {
             }
             Self::Start { .. } | Self::Upload { .. } => vec![(repository, Action::Push)],
             Self::Manifest(_) if method == Method::PUT => vec![(repository, Action::Push)],
-            Self::DeleteTag(_) => vec![(repository, Action::Delete)],
+            Self::DeleteTag(_) | Self::RetireManifest(_) => vec![(repository, Action::Delete)],
             _ => vec![(repository, Action::Pull)],
         }
     }

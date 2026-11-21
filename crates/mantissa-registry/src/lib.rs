@@ -22,6 +22,9 @@ pub use tls::{BoundRegistry, ListenerConfig};
 pub use upload::UPLOAD_LIFETIME_SECS;
 pub use uuid::Uuid as UploadId;
 
+pub const IMAGE_ADMISSION_HEADER: &str = "mantissa-image-admission";
+pub const IMAGE_RETIRING_HEADER: &str = "mantissa-image-retiring";
+
 use std::io;
 
 use thiserror::Error;
@@ -41,6 +44,8 @@ pub enum Error {
     Tag,
     #[error("unknown registry manifest")]
     ManifestUnknown,
+    #[error("image digest is being retired")]
+    Retiring,
     #[error("registry tag is already bound to a different manifest")]
     ImmutableTag,
     #[error("the required registry holders are unavailable")]

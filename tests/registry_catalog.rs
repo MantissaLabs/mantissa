@@ -130,9 +130,10 @@ local_test!(registry_repairs_corrupt_file_with_equal_catalog_roots, {
     );
 });
 
-// Restores the full copy count after losing the owner and keeps the old files available for recovery.
-local_test!(registry_replaces_a_failed_owner, {
+// Replaces a failed owner while keeping retiring images available to accepted workloads.
+local_test!(registry_replaces_a_failed_owner_and_preserves_retirement, {
     const MEDIA_TYPE: &str = "application/vnd.oci.image.index.v1+json";
+    const OTHER_REPOSITORY: &str = "examples/shared";
 
     let first_directory = tempfile::tempdir().expect("first registry directory");
     let second_directory = tempfile::tempdir().expect("second registry directory");
@@ -173,6 +174,10 @@ local_test!(registry_replaces_a_failed_owner, {
         .plan_placement(view, REPOSITORY, 1, &candidates)
         .await
         .expect("place the release on the initial holders");
+    catalog
+        .plan_placement(view, OTHER_REPOSITORY, 1, &candidates)
+        .await
+        .expect("place the shared image on the same image holders");
     let manifest = serde_json::to_vec(&serde_json::json!({
         "schemaVersion": 2,
         "mediaType": MEDIA_TYPE,
@@ -189,11 +194,31 @@ local_test!(registry_replaces_a_failed_owner, {
                 &manifest,
             )
             .expect("save the release to the initial holders");
+        store
+            .put_manifest(
+                OTHER_REPOSITORY,
+                ManifestReference::Tag("v1"),
+                MEDIA_TYPE,
+                &manifest,
+            )
+            .expect("save the same manifest in a separate repository");
     }
     catalog
         .record_publication(view, REPOSITORY, Some("v1"), digest)
         .await
         .expect("publish the release in the catalog");
+    catalog
+        .record_publication(view, OTHER_REPOSITORY, Some("v1"), digest)
+        .await
+        .expect("publish the release in the other repository");
+    let (grant, _) = catalog
+        .create_grant(GrantSpec {
+            repositories: [REPOSITORY.to_owned(), OTHER_REPOSITORY.to_owned()].into(),
+            actions: [Action::Pull, Action::Delete].into(),
+            expires_at: u64::MAX,
+        })
+        .await
+        .expect("grant pull and retirement access");
     assert!(
         wait_until(
             Duration::from_secs(12),
@@ -207,6 +232,39 @@ local_test!(registry_replaces_a_failed_owner, {
         )
         .await,
         "all members must know the initial placement before the owner stops"
+    );
+
+    let digest_path = format!("/v2/{REPOSITORY}/manifests/{digest}");
+    let retire = axum::extract::Request::delete(digest_path.as_str())
+        .body(axum::body::Body::empty())
+        .expect("build a retirement request");
+    let response = spare
+        .registry_request_for_test(grant, retire)
+        .await
+        .expect("retire the release");
+    assert_eq!(
+        response.status(),
+        http::StatusCode::ACCEPTED,
+        "retirement is acknowledged after each image holder records it"
+    );
+
+    let tag_path = format!("/v2/{REPOSITORY}/manifests/v1");
+    for node in [&first, &second] {
+        for path in [&digest_path, &tag_path] {
+            let response = admission_check(node, grant, path).await;
+            assert_eq!(
+                response.status(),
+                http::StatusCode::CONFLICT,
+                "a new workload cannot use the retiring image through {path}"
+            );
+        }
+    }
+    let other_digest = format!("/v2/{OTHER_REPOSITORY}/manifests/{digest}");
+    let response = admission_check(&first, grant, &other_digest).await;
+    assert_eq!(
+        response.status(),
+        http::StatusCode::OK,
+        "a separate repository can still accept workloads using the same bytes"
     );
 
     let (mut owner, survivor) = if initial.owner == first.id {
@@ -268,7 +326,46 @@ local_test!(registry_replaces_a_failed_owner, {
             .expect("verify the second copy"),
         "replacing a holder never removes its files"
     );
+
+    let retry = spare
+        .read_registry_for_test(grant, &digest_path)
+        .await
+        .expect("download the digest from the replacement");
+    assert_eq!(
+        retry.status(),
+        http::StatusCode::OK,
+        "existing workloads can retry"
+    );
+    let body = axum::body::to_bytes(retry.into_body(), manifest.len())
+        .await
+        .expect("read the retained manifest");
+    assert_eq!(
+        body.as_ref(),
+        manifest,
+        "the saved digest still points to the original bytes"
+    );
+    let response = admission_check(&spare, grant, &digest_path).await;
+    assert_eq!(
+        response.status(),
+        http::StatusCode::CONFLICT,
+        "replacement preserves the retirement decision"
+    );
 });
+
+/// Makes the same manifest request that a new workload uses to check retirement.
+async fn admission_check(
+    node: &HeadlessNode,
+    grant: uuid::Uuid,
+    path: &str,
+) -> axum::response::Response {
+    let request = axum::extract::Request::get(path)
+        .header(mantissa_registry::IMAGE_ADMISSION_HEADER, "1")
+        .body(axum::body::Body::empty())
+        .expect("build an admission request");
+    node.registry_request_for_test(grant, request)
+        .await
+        .expect("check image admission")
+}
 
 // Sends one cold burst through real registry peers and counts the full reads at the holders.
 local_test!(registry_cold_reads_share_at_most_eight_holder_transfers, {
