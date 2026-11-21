@@ -53,6 +53,16 @@ impl fmt::Display for Digest {
     }
 }
 
+impl Serialize for Digest {
+    /// Encodes the canonical digest string in OCI descriptors.
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
 /// A repository-local manifest lookup or publication name.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ManifestReference<'a> {
@@ -194,11 +204,13 @@ impl ManifestMetadata {
 }
 
 /// One attached artifact in its subject's repository.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Referrer {
     pub digest: Digest,
     pub size: u64,
     pub media_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub artifact_type: Option<String>,
     pub annotations: BTreeMap<String, String>,
 }

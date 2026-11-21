@@ -327,7 +327,7 @@ async fn registry_indexes_early_referrers_without_rewriting_the_signed_index() -
             .open_manifest(REPOSITORY, ManifestReference::Digest(digest))?
             .is_none()
     );
-    let early = store.referrers(REPOSITORY, digest, None, 1)?;
+    let early = store.referrers(REPOSITORY, digest, None, None, 1)?.entries;
     assert_eq!(early.len(), 1);
     assert_eq!(early[0].digest, attached);
     assert_eq!(early[0].artifact_type.as_deref(), Some(SIGNATURE));
@@ -363,15 +363,20 @@ async fn registry_indexes_early_referrers_without_rewriting_the_signed_index() -
     );
     assert_eq!(stored.metadata.manifests[0].digest, amd64.to_string());
     assert_eq!(stored.metadata.manifests[1].digest, arm64.to_string());
-    assert_eq!(store.referrers(REPOSITORY, digest, None, 1)?, early);
+    assert_eq!(
+        store.referrers(REPOSITORY, digest, None, None, 1)?.entries,
+        early
+    );
     assert!(
         store
-            .referrers(REPOSITORY, digest, Some(attached), 1)?
+            .referrers(REPOSITORY, digest, Some(attached), None, 1)?
+            .entries
             .is_empty()
     );
     assert!(
         store
-            .referrers(OTHER_REPOSITORY, digest, None, 1)?
+            .referrers(OTHER_REPOSITORY, digest, None, None, 1)?
+            .entries
             .is_empty()
     );
     assert!(store.open_manifest(OTHER_REPOSITORY, tag)?.is_none());

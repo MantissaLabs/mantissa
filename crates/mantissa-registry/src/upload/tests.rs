@@ -137,7 +137,7 @@ fn recovery_commits_pending_manifest_indexes() -> TestResult {
     let manifest = store
         .open_manifest(REPOSITORY, ManifestReference::Tag("signed"))?
         .expect("recovered manifest tag");
-    let referrers = store.referrers(REPOSITORY, subject, None, 1)?;
+    let referrers = store.referrers(REPOSITORY, subject, None, None, 1)?.entries;
 
     assert_eq!(manifest.digest, digest);
     assert_eq!(referrers[0].digest, digest);
@@ -151,10 +151,15 @@ fn recovery_commits_pending_manifest_indexes() -> TestResult {
 fn write_part_reports_disk_full() -> TestResult {
     let mut file = File::options().write(true).open("/dev/full")?;
 
-    let error = write_part(&mut file, 1, |buffer| {
-        buffer[0] = 1;
-        Ok(1)
-    })
+    let error = write_part(
+        &mut file,
+        Some(1),
+        |buffer| {
+            buffer[0] = 1;
+            Ok(1)
+        },
+        |_| Ok(()),
+    )
     .expect_err("a full filesystem cannot accept another byte");
 
     assert!(matches!(error, Error::Io(error) if error.kind() == io::ErrorKind::StorageFull));

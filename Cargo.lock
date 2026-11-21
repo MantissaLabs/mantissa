@@ -3591,16 +3591,23 @@ dependencies = [
 name = "mantissa-registry"
 version = "0.6.0"
 dependencies = [
+ "axum",
+ "futures-util",
  "hex",
+ "mime",
  "parking_lot",
  "redb",
+ "reqwest",
  "rustix 1.1.6",
  "serde",
  "serde_json",
+ "serde_urlencoded",
  "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
+ "tokio-util",
+ "tracing",
  "uuid",
 ]
 

@@ -11,7 +11,7 @@ use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 
 use super::store::{
-    MANIFESTS, MEMBERS, REFERRERS, REPOSITORY_BYTES, TAGS, UPLOADS, sync_directory,
+    MANIFESTS, MEMBERS, REFERRERS, REPOSITORY_BYTES, TAG_ORDER, TAGS, UPLOADS, sync_directory,
 };
 use crate::manifest::validate_repository;
 use crate::{
@@ -51,6 +51,12 @@ struct Reservation<'a> {
     bytes: u64,
 }
 
+/// Request bounds for a blob upload part. HTTP bodies may carry neither bound.
+pub(crate) struct UploadPart {
+    pub offset: Option<u64>,
+    pub length: Option<u64>,
+}
+
 impl ContentStore {
     /// Creates a durable empty upload so any later request can look up its offset.
     pub fn begin_upload(&self, repository: &str) -> Result<UploadId> {
@@ -80,6 +86,25 @@ impl ContentStore {
         id: UploadId,
         offset: u64,
         length: u64,
+        reader: R,
+    ) -> Result<u64>
+    where
+        R: AsyncRead + Send + Unpin + 'static,
+    {
+        let part = UploadPart {
+            offset: Some(offset),
+            length: Some(length),
+        };
+        self.write_upload(repository, id, part, None, reader).await
+    }
+
+    /// Holds the session through an HTTP part and its optional final digest check.
+    pub(crate) async fn write_upload<R>(
+        &self,
+        repository: &str,
+        id: UploadId,
+        part: UploadPart,
+        digest: Option<Digest>,
         mut reader: R,
     ) -> Result<u64>
     where
@@ -94,7 +119,7 @@ impl ContentStore {
 
         // The blocking worker owns the claim through cleanup even if the request is dropped.
         tokio::task::spawn_blocking(move || {
-            let outcome = store.append_part(&repository, id, offset, length, |buffer| {
+            let outcome = store.write_upload_part(&repository, id, part, digest, |buffer| {
                 runtime.block_on(async {
                     tokio::select! {
                         biased;
@@ -132,15 +157,8 @@ impl ContentStore {
                 return Err(Error::Finalizing);
             }
         } else {
-            let file = self.staging_file(id, size)?;
-            if file_digest(file)? != digest {
-                return Err(Error::DigestMismatch);
-            }
-
-            upload.pending = Some(Publication {
-                digest: digest.0,
-                manifest: None,
-            });
+            let mut file = self.staging_file(id, size)?;
+            upload.verify_blob(&mut file, digest)?;
             let write = self.0.database.begin_write()?;
             save_upload(&write, id, &upload)?;
             write.commit()?;
@@ -177,10 +195,21 @@ impl ContentStore {
         media_type: &str,
         bytes: &[u8],
     ) -> Result<Digest> {
+        let metadata = ManifestMetadata::parse(media_type, bytes)?;
+        self.publish_manifest(repository, reference, bytes, metadata)
+    }
+
+    /// Publishes manifest bytes with the metadata already checked by the OCI handler.
+    pub(crate) fn publish_manifest(
+        &self,
+        repository: &str,
+        reference: ManifestReference<'_>,
+        bytes: &[u8],
+        metadata: ManifestMetadata,
+    ) -> Result<Digest> {
         validate_repository(repository)?;
         reference.validate()?;
         let _transfer = self.transfer()?;
-        let metadata = ManifestMetadata::parse(media_type, bytes)?;
         let digest = Digest::of(bytes);
 
         let tag = match reference {
@@ -196,7 +225,7 @@ impl ContentStore {
             pending: Some(Publication {
                 digest: digest.0,
                 manifest: Some(ManifestPublication {
-                    media_type: media_type.to_owned(),
+                    media_type: metadata.media_type.clone(),
                     tag,
                 }),
             }),
@@ -277,40 +306,67 @@ impl ContentStore {
         Ok(id)
     }
 
-    /// Reserves quota for a request and advances the durable offset only after a complete part.
-    fn append_part(
+    /// Advances the durable offset only after a complete part and any final digest check.
+    fn write_upload_part(
         &self,
         repository: &str,
         id: UploadId,
-        offset: u64,
-        length: u64,
-        read: impl FnMut(&mut [u8]) -> io::Result<usize>,
+        part: UploadPart,
+        digest: Option<Digest>,
+        mut read: impl FnMut(&mut [u8]) -> io::Result<usize>,
     ) -> Result<u64> {
         let _claim = self.claim(id)?;
         let mut upload = self.upload(repository, id)?;
-        if upload.pending.is_some() {
-            return Err(Error::Finalizing);
-        }
-        if upload.offset != offset {
-            return Err(Error::Offset {
-                expected: upload.offset,
-            });
+        if let Some(pending) = &upload.pending {
+            if pending.manifest.is_some() || digest != Some(Digest(pending.digest)) {
+                return Err(Error::Finalizing);
+            }
+            if part.length.unwrap_or(0) != 0 || read(&mut [0])? != 0 {
+                return Err(Error::Finalizing);
+            }
+
+            self.publish(id, &upload, None)?;
+            return Ok(upload.offset);
         }
 
-        let _reservation = self.reserve(repository, length)?;
-        let mut file = self.staging_file(id, upload.offset)?;
-        if let Err(error) = write_part(&mut file, length, read) {
-            file.set_len(upload.offset)?;
-            file.sync_all()?;
-            return Err(error);
+        let offset = upload.offset;
+        if let Some(expected) = part.offset
+            && expected != offset
+        {
+            return Err(Error::Offset { expected: offset });
         }
+
+        let mut reservation = self.reserve(repository, part.length.unwrap_or(0))?;
+        let mut file = self.staging_file(id, offset)?;
+        let result = write_part(&mut file, part.length, &mut read, |bytes| {
+            reservation.grow(bytes)
+        })
+        .and_then(|length| {
+            upload.offset = offset.checked_add(length).ok_or(Error::RepositoryQuota)?;
+            if let Some(digest) = digest {
+                upload.verify_blob(&mut file, digest)?;
+            }
+
+            Ok(length)
+        });
+        let length = match result {
+            Ok(length) => length,
+            Err(error) => {
+                file.set_len(offset)?;
+                file.sync_all()?;
+                return Err(error);
+            }
+        };
 
         // An error during commit can be ambiguous. Leave the synced bytes for offset recovery.
-        upload.offset = offset.checked_add(length).ok_or(Error::RepositoryQuota)?;
         let write = self.0.database.begin_write()?;
         save_upload(&write, id, &upload)?;
         change_repository_bytes(&write, repository, length, u64::checked_add)?;
         write.commit()?;
+
+        if upload.pending.is_some() {
+            self.publish(id, &upload, None)?;
+        }
 
         Ok(upload.offset)
     }
@@ -387,6 +443,18 @@ impl ContentStore {
 
     /// Accounts for all concurrent reservations before a request can grow a staging file.
     fn reserve<'a>(&'a self, repository: &'a str, bytes: u64) -> Result<Reservation<'a>> {
+        let mut reservation = Reservation {
+            store: self,
+            repository,
+            bytes: 0,
+        };
+        reservation.grow(bytes)?;
+
+        Ok(reservation)
+    }
+
+    /// Checks a new reservation against repository quota and filesystem headroom.
+    fn reserve_bytes(&self, repository: &str, bytes: u64) -> Result<()> {
         let mut state = self.0.reservations.lock();
         let read = self.0.database.begin_read()?;
         let table = read.open_table(REPOSITORY_BYTES)?;
@@ -417,11 +485,7 @@ impl ContentStore {
             .entry(repository.to_owned())
             .or_default() += bytes;
 
-        Ok(Reservation {
-            store: self,
-            repository,
-            bytes,
-        })
+        Ok(())
     }
 
     /// Loads the durable session only for its owning repository.
@@ -465,6 +529,32 @@ impl ContentStore {
     }
 }
 
+impl Upload {
+    /// Records a finalization intent only after checking the entire staging file.
+    fn verify_blob(&mut self, file: &mut File, expected: Digest) -> Result<()> {
+        if file_digest(file)? != expected {
+            return Err(Error::DigestMismatch);
+        }
+
+        self.pending = Some(Publication {
+            digest: expected.0,
+            manifest: None,
+        });
+
+        Ok(())
+    }
+}
+
+impl Reservation<'_> {
+    /// Admits another buffer of a chunked HTTP body before writing it to disk.
+    fn grow(&mut self, bytes: u64) -> Result<()> {
+        self.store.reserve_bytes(self.repository, bytes)?;
+        self.bytes += bytes;
+
+        Ok(())
+    }
+}
+
 impl Drop for UploadClaim<'_> {
     /// Unblocks retries after the previous request has stopped writing to the staging file.
     fn drop(&mut self) {
@@ -497,7 +587,7 @@ fn save_upload(write: &WriteTransaction, id: UploadId, upload: &Upload) -> Resul
 }
 
 /// Tracks staged and published logical bytes without scanning a repository's membership.
-fn change_repository_bytes(
+pub(crate) fn change_repository_bytes(
     write: &WriteTransaction,
     repository: &str,
     bytes: u64,
@@ -534,42 +624,62 @@ fn index_manifest(
         write
             .open_table(TAGS)?
             .insert((key.0, tag.as_str()), key.1)?;
+        write
+            .open_table(TAG_ORDER)?
+            .insert((key.0, tag.to_ascii_lowercase().as_str(), tag.as_str()), ())?;
     }
 
     Ok(())
 }
 
-/// Streams an exact part with a fixed buffer and syncs bytes before the offset can advance.
+/// Streams a part with a fixed buffer and syncs bytes before the offset can advance.
 fn write_part(
     file: &mut File,
-    mut remaining: u64,
+    length: Option<u64>,
     mut read: impl FnMut(&mut [u8]) -> io::Result<usize>,
-) -> Result<()> {
+    mut reserve: impl FnMut(u64) -> Result<()>,
+) -> Result<u64> {
     let mut buffer = [0; BUFFER_BYTES];
-    while remaining > 0 {
-        let limit = remaining.min(BUFFER_BYTES as u64) as usize;
+    let mut written = 0;
+    loop {
+        let limit = match length {
+            Some(length) => (length - written).clamp(1, BUFFER_BYTES as u64) as usize,
+            None => BUFFER_BYTES,
+        };
         let count = read(&mut buffer[..limit])?;
         if count == 0 {
-            return Err(Error::SizeMismatch);
+            break;
+        }
+
+        let count_bytes = count as u64;
+        let next = written
+            .checked_add(count_bytes)
+            .ok_or(Error::RepositoryQuota)?;
+        if let Some(length) = length {
+            if next > length {
+                return Err(Error::SizeMismatch);
+            }
+        } else {
+            reserve(count_bytes)?;
         }
 
         file.write_all(&buffer[..count])?;
-        remaining -= count as u64;
+        written = next;
     }
-    if read(&mut buffer[..1])? != 0 {
+    if length.is_some_and(|length| length != written) {
         return Err(Error::SizeMismatch);
     }
 
     file.sync_all()?;
 
-    Ok(())
+    Ok(written)
 }
 
 /// Hashes the entire acknowledged file with constant memory after the final part.
-fn file_digest(mut file: File) -> Result<Digest> {
+fn file_digest(file: &mut File) -> Result<Digest> {
     file.rewind()?;
     let mut hash = Sha256::new();
-    io::copy(&mut file, &mut hash)?;
+    io::copy(file, &mut hash)?;
 
     Ok(Digest(hash.finalize().into()))
 }

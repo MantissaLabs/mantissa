@@ -14,13 +14,20 @@ use tokio::io::{AsyncRead, AsyncSeek, ReadBuf};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::manifest::validate_repository;
-use crate::{Digest, Error, ManifestMetadata, ManifestReference, Referrer, Result, UploadId};
+use crate::{
+    Digest, Error, MAX_MANIFEST_BYTES, ManifestMetadata, ManifestReference, Referrer, Result,
+    UploadId,
+};
+
+mod repository;
 
 pub(super) type DigestKey = [u8; 32];
 pub(super) const MEMBERS: TableDefinition<(&str, DigestKey), u64> = TableDefinition::new("members");
 pub(super) const MANIFESTS: TableDefinition<(&str, DigestKey), &[u8]> =
     TableDefinition::new("manifests");
 pub(super) const TAGS: TableDefinition<(&str, &str), DigestKey> = TableDefinition::new("tags");
+pub(super) const TAG_ORDER: TableDefinition<(&str, &str, &str), ()> =
+    TableDefinition::new("tag_order");
 pub(super) const REFERRERS: TableDefinition<(&str, DigestKey, DigestKey), ()> =
     TableDefinition::new("referrers");
 pub(super) const UPLOADS: TableDefinition<&[u8; 16], &[u8]> = TableDefinition::new("uploads");
@@ -103,6 +110,13 @@ pub struct StoredManifest {
     pub body: Blob,
 }
 
+/// Returns a bounded referrer page and indicates whether another matching descriptor exists.
+#[derive(Debug, Eq, PartialEq)]
+pub struct ReferrerPage {
+    pub entries: Vec<Referrer>,
+    pub more: bool,
+}
+
 impl ContentStore {
     /// Opens a private store beneath an existing data directory and repairs interrupted uploads.
     /// Call this on a blocking thread before starting registry requests.
@@ -131,7 +145,7 @@ impl ContentStore {
         let write = database.begin_write()?;
         write.open_table(MEMBERS)?;
         write.open_table(MANIFESTS)?;
-        write.open_table(TAGS)?;
+        repository::open_tag_index(&write)?;
         write.open_table(REFERRERS)?;
         write.open_table(UPLOADS)?;
         write.open_table(REPOSITORY_BYTES)?;
@@ -181,6 +195,23 @@ impl ContentStore {
         repository: &str,
         reference: ManifestReference<'_>,
     ) -> Result<Option<StoredManifest>> {
+        let Some((digest, metadata, size)) = self.manifest_info(repository, reference)? else {
+            return Ok(None);
+        };
+
+        Ok(Some(StoredManifest {
+            digest,
+            metadata,
+            body: self.open_file(digest, size)?,
+        }))
+    }
+
+    /// Gives manifest HEAD the same identity as GET without taking a body transfer slot.
+    pub(crate) fn manifest_info(
+        &self,
+        repository: &str,
+        reference: ManifestReference<'_>,
+    ) -> Result<Option<(Digest, ManifestMetadata, u64)>> {
         validate_repository(repository)?;
         reference.validate()?;
 
@@ -208,11 +239,11 @@ impl ContentStore {
             .ok_or(Error::State("manifest has no repository membership"))?
             .value();
 
-        Ok(Some(StoredManifest {
+        Ok(Some((
             digest,
-            metadata: serde_json::from_slice(metadata.value())?,
-            body: self.open_file(digest, size)?,
-        }))
+            serde_json::from_slice(metadata.value())?,
+            size,
+        )))
     }
 
     /// Pages through this repository's subject links in digest order, including early attachments.
@@ -221,8 +252,9 @@ impl ContentStore {
         repository: &str,
         subject: Digest,
         after: Option<Digest>,
+        artifact_type: Option<&str>,
         limit: usize,
-    ) -> Result<Vec<Referrer>> {
+    ) -> Result<ReferrerPage> {
         validate_repository(repository)?;
 
         let read = self.0.database.begin_read()?;
@@ -234,32 +266,58 @@ impl ContentStore {
         });
         let end = Included((repository, subject.0, [u8::MAX; 32]));
 
-        let mut result = Vec::new();
-        for entry in links.range((start, end))?.take(limit) {
+        let mut entries = Vec::new();
+        let mut remaining = MAX_MANIFEST_BYTES - 128;
+        for entry in links.range((start, end))? {
             let (key, _) = entry?;
             let (_, _, digest) = key.value();
             let metadata = manifests
                 .get((repository, digest))?
                 .ok_or(Error::State("referrer has no manifest metadata"))?;
             let metadata: ManifestMetadata = serde_json::from_slice(metadata.value())?;
+            let kind = metadata
+                .artifact_type
+                .filter(|kind| !kind.is_empty())
+                .or_else(|| metadata.config.map(|config| config.media_type));
+            if let Some(filter) = artifact_type
+                && kind.as_deref() != Some(filter)
+            {
+                continue;
+            }
+            if entries.len() == limit {
+                return Ok(ReferrerPage {
+                    entries,
+                    more: true,
+                });
+            }
+
             let size = members
                 .get((repository, digest))?
                 .ok_or(Error::State("referrer has no repository membership"))?
                 .value();
-            let artifact_type = metadata
-                .artifact_type
-                .or_else(|| metadata.config.map(|config| config.media_type));
-
-            result.push(Referrer {
+            let referrer = Referrer {
                 digest: Digest(digest),
                 size,
                 media_type: metadata.media_type,
-                artifact_type,
+                artifact_type: kind,
                 annotations: metadata.annotations,
-            });
+            };
+            let encoded = serde_json::to_vec(&referrer)?.len() + 1;
+            if encoded > remaining && !entries.is_empty() {
+                return Ok(ReferrerPage {
+                    entries,
+                    more: true,
+                });
+            }
+
+            remaining = remaining.saturating_sub(encoded);
+            entries.push(referrer);
         }
 
-        Ok(result)
+        Ok(ReferrerPage {
+            entries,
+            more: false,
+        })
     }
 
     /// Reserves a bounded transfer slot before opening a body or accepting a request stream.

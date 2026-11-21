@@ -1,13 +1,15 @@
 //! Durable, repository-scoped OCI content on a single storage node.
 
 mod manifest;
+mod oci;
 mod store;
 mod upload;
 
 pub use manifest::{
     Descriptor, Digest, MAX_MANIFEST_BYTES, ManifestMetadata, ManifestReference, Referrer,
 };
-pub use store::{Blob, ContentStore, Limits, StoredManifest};
+pub use oci::{Action, serve_loopback};
+pub use store::{Blob, ContentStore, Limits, ReferrerPage, StoredManifest};
 pub use uuid::Uuid as UploadId;
 
 use std::io;
@@ -41,6 +43,8 @@ pub enum Error {
     TransferLimit,
     #[error("registry repository quota exceeded")]
     RepositoryQuota,
+    #[error("manifest references a missing blob or manifest")]
+    ManifestBlobUnknown,
     #[error("registry filesystem is below its free space limit")]
     DiskHeadroom,
     #[error("invalid registry store limits")]
