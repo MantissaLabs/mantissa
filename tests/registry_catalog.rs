@@ -4,6 +4,9 @@ use common::convergence::wait_until;
 use common::testkit::TestNode;
 use mantissa::cluster::ClusterViewId;
 use mantissa::server::headless::HeadlessNode;
+use mantissa::services::types::{
+    ServicePreviousGeneration, ServiceSpecValue, TaskTemplateSpecValue,
+};
 use mantissa::store::replicated::registry_catalog::{CatalogError, StorageCandidate};
 use mantissa_protocol::sync::Domain;
 use mantissa_registry::{
@@ -25,6 +28,65 @@ async fn catalog_root(node: &HeadlessNode, view: ClusterViewId) -> capnp::Result
     }
 
     Ok(None)
+}
+
+/// Uses the local admin capability that serves the CLI retirement check.
+async fn check_retirement(node: &HeadlessNode, images: &[String]) -> capnp::Result<Vec<String>> {
+    let mut request = node
+        .clients
+        .cluster
+        .registry_admin
+        .check_retirement_request();
+    let count = images.len() as u32;
+    let mut input = request.get().init_images(count);
+    for (index, image) in (0..count).zip(images) {
+        input.set(index, image.as_str());
+    }
+
+    let response = request.send().promise.await?;
+    response
+        .get()?
+        .get_in_use()?
+        .iter()
+        .map(|image| Ok(image?.to_string()?))
+        .collect()
+}
+
+/// Saves the retiring image only in the previous service generation used for rollback.
+async fn save_service_rollback(node: &HeadlessNode, reference: String) {
+    let mut previous_template: TaskTemplateSpecValue = serde_json::from_value(serde_json::json!({
+        "name": "web",
+        "replicas": 1,
+        "execution": {
+            "image": reference,
+            "cpu_millis": 100,
+            "memory_bytes": 67_108_864,
+        },
+    }))
+    .expect("build the previous service template");
+    let previous = ServiceSpecValue::new(
+        uuid::Uuid::new_v4(),
+        "release",
+        "retirement-rollback",
+        vec![previous_template.clone()],
+        Vec::new(),
+    );
+    let snapshot = ServicePreviousGeneration::from_service(&previous);
+
+    previous_template.execution.image = "alpine:stable".to_owned();
+    let mut current = ServiceSpecValue::new(
+        uuid::Uuid::new_v4(),
+        "release",
+        "retirement-rollback",
+        vec![previous_template],
+        Vec::new(),
+    );
+    current.previous_generation = Some(snapshot);
+    node.registries
+        .services
+        .upsert(current)
+        .await
+        .expect("save the service rollback on a node without the image");
 }
 
 // Verifies that equal catalog roots do not hide a damaged holder file.
@@ -308,6 +370,42 @@ local_test!(registry_replaces_a_failed_owner_and_preserves_retirement, {
         "a separate repository can still accept workloads using the same bytes"
     );
 
+    let retire_other = axum::extract::Request::delete(other_digest.as_str())
+        .body(axum::body::Body::empty())
+        .expect("build a retirement request for the other repository");
+    let response = spare
+        .registry_request_for_test(grant, retire_other)
+        .await
+        .expect("retire the other repository's digest");
+    assert_eq!(response.status(), http::StatusCode::ACCEPTED);
+
+    let rollback = format!("{REPOSITORY}@{digest}");
+    let shared_image = format!("{OTHER_REPOSITORY}@{digest}");
+    let images = [rollback.clone(), shared_image];
+    assert!(
+        wait_until(
+            Duration::from_secs(10),
+            Duration::from_millis(25),
+            || async {
+                check_retirement(&first, &images)
+                    .await
+                    .is_ok_and(|found| found.is_empty())
+            }
+        )
+        .await,
+        "all members learn about both retirements before a rollback reference is saved"
+    );
+
+    save_service_rollback(&spare, format!("127.0.0.1:6581/{rollback}")).await;
+    let in_use = check_retirement(&first, &images)
+        .await
+        .expect("check the rollback references across every member");
+    assert_eq!(
+        in_use,
+        [rollback],
+        "the check finds the rollback on a node without the image and reports the repository it uses"
+    );
+
     let (mut owner, survivor) = if initial.owner == first.id {
         (first, second)
     } else {
@@ -315,6 +413,10 @@ local_test!(registry_replaces_a_failed_owner_and_preserves_retirement, {
     };
     owner.stop_runtime_background_tasks_for_test().await;
     owner.stop().await.expect("stop the owner");
+    assert!(
+        check_retirement(&survivor, &images).await.is_err(),
+        "a missing member must make the check incomplete"
+    );
     let health = survivor.registries.peers.health_monitor();
     health.handle_down_event(owner.id, u64::MAX);
 

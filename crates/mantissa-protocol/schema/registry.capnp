@@ -21,7 +21,7 @@ struct RegistryGrant {
 }
 
 interface RegistryAdmin {
-  # Manages grants for the OCI listener through the local admin socket.
+  # Manages grants and checks image retirement through the local admin socket.
 
   create @0 (spec :RegistryGrantSpec) -> (id :Data, secret :Text);
   # Returns the login secret once, after its verifier is durable.
@@ -31,4 +31,8 @@ interface RegistryAdmin {
 
   revoke @2 (id :Data) -> (found :Bool);
   # Invalidates the grant and any short-lived access tokens it issued.
+
+  checkRetirement @3 (images :List(Text)) -> (inUse :List(Text));
+  # Checks retired repository@digest references across the active view.
+  # Returns a read-only report once every active member has confirmed the batch.
 }

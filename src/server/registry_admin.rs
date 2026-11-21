@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use capnp::Error;
@@ -5,17 +6,19 @@ use mantissa_protocol::registry_capnp::{RegistryAction, registry_admin, registry
 use mantissa_registry::{Action, GrantSpec};
 use uuid::Uuid;
 
+use super::registry_cluster::{MAX_RETIREMENT_CHECK_IMAGES, RegistryCluster, RetiredImage};
 use crate::store::replicated::registry_catalog::RegistryCatalog;
 
-/// Manages external registry permissions for the active view on the local admin socket.
+/// Manages registry grants and retirement checks for the active view on the local admin socket.
 pub(super) struct RegistryAdmin {
     catalog: RegistryCatalog,
+    cluster: Option<RegistryCluster>,
 }
 
 impl RegistryAdmin {
-    /// Shares the grant store with the TLS listener so revocations take effect immediately.
-    pub(super) fn new(catalog: RegistryCatalog) -> Self {
-        Self { catalog }
+    /// Shares registry state with the OCI listener and the authenticated peer listener.
+    pub(super) fn new(catalog: RegistryCatalog, cluster: Option<RegistryCluster>) -> Self {
+        Self { catalog, cluster }
     }
 }
 
@@ -88,6 +91,50 @@ impl registry_admin::Server for RegistryAdmin {
         let found = self.catalog.revoke_grant(id).await.map_err(rpc_error)?;
 
         results.get().set_found(found);
+
+        Ok(())
+    }
+
+    /// Checks a batch across the active view so one member cannot overlook another member's work.
+    async fn check_retirement(
+        self: Rc<Self>,
+        params: registry_admin::CheckRetirementParams,
+        mut results: registry_admin::CheckRetirementResults,
+    ) -> Result<(), Error> {
+        let inputs = params.get()?.get_images()?;
+        if inputs.is_empty() || inputs.len() as usize > MAX_RETIREMENT_CHECK_IMAGES {
+            return Err(Error::failed(format!(
+                "check retirement for between 1 and {MAX_RETIREMENT_CHECK_IMAGES} images"
+            )));
+        }
+        let mut images = BTreeSet::new();
+        for input in inputs {
+            let source = input?.to_str()?;
+            let (repository, digest) = source.split_once('@').ok_or_else(|| {
+                Error::failed("expected a registry reference in repository@digest form".into())
+            })?;
+            mantissa_registry::validate_repository(repository).map_err(rpc_error)?;
+            images.insert(RetiredImage {
+                repository: repository.to_owned(),
+                digest: digest.parse().map_err(rpc_error)?,
+            });
+        }
+
+        let cluster = self.cluster.as_ref().ok_or_else(|| {
+            Error::failed("registry peer service is unavailable on this node".into())
+        })?;
+        let in_use = cluster
+            .check_retirement_references(images)
+            .await
+            .map_err(|error| {
+                Error::failed(format!("image retirement check did not complete: {error}"))
+            })?;
+
+        let mut output = results.get().init_in_use(in_use.len() as u32);
+        for (index, image) in (0..).zip(in_use) {
+            let reference = format!("{}@{}", image.repository, image.digest);
+            output.set(index, reference.as_str());
+        }
 
         Ok(())
     }

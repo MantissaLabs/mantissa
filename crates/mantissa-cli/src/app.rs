@@ -278,9 +278,16 @@ pub async fn run_cli_with_args(args: MantissaCli) -> Result<()> {
             },
         },
 
-        Command::Registry {
-            cmd: RegistryCommand::Token { cmd },
-        } => local.run_until(crate::registry::token(&cfg, cmd)).await?,
+        Command::Registry { cmd } => match cmd {
+            RegistryCommand::Token { cmd } => {
+                local.run_until(crate::registry::token(&cfg, cmd)).await?
+            }
+            RegistryCommand::CheckRetirement { images } => {
+                local
+                    .run_until(crate::registry::check_retirement(&cfg, &images))
+                    .await?;
+            }
+        },
 
         Command::Tasks { cmd } => match cmd {
             TasksCommand::List(args) => {

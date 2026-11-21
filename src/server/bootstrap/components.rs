@@ -13,6 +13,9 @@ use super::tasks::{OutboundGossip, RuntimeActors};
 use super::{BootstrapContext, BootstrapResult};
 use crate::config;
 use crate::gossip::Message;
+use crate::server::registry_cluster::{
+    RegistryCluster, RegistryClusterDependencies, RetirementReferences,
+};
 use crate::store::replicated::gc::{StoreGcRunner, StoreGcRunnerInputs};
 use async_channel::Sender;
 use clients::RpcBuildInputs;
@@ -78,12 +81,14 @@ pub(super) async fn build_runtime_components(
         },
         channels.workloads,
     );
+    let registry_cluster = builder.build_registry_cluster(&cluster, &workloads);
     let clients = builder.build_rpc_clients(RpcBuildInputs {
         cluster: &cluster,
         secrets: &secrets,
         volumes: &volumes,
         network: &network,
         workloads: &workloads,
+        registry_cluster: registry_cluster.clone(),
         replicated_volumes: replicated_volumes.runtime.as_ref(),
         gossip: channels.gossip,
     });
@@ -92,6 +97,7 @@ pub(super) async fn build_runtime_components(
         runtime_set: cluster.runtime_set.clone(),
         runtime_db: ctx.db.clone(),
         clients,
+        registry_cluster,
         controllers: RuntimeControllers {
             topology: cluster.topology,
             scheduler: cluster.scheduler,
@@ -125,6 +131,39 @@ pub(super) async fn build_runtime_components(
 }
 
 impl RuntimeBuilder<'_> {
+    /// Shares the registry and retirement checks between the peer listener and local administration.
+    fn build_registry_cluster(
+        &self,
+        cluster: &cluster::ClusterComponents,
+        workloads: &workloads::WorkloadComponents,
+    ) -> Option<RegistryCluster> {
+        let content = self.ctx.registry_store.as_ref()?;
+        let retirement_references = RetirementReferences {
+            database: self.ctx.db.clone(),
+            workloads: self.stores.workloads.clone(),
+            services: self.stores.services.clone(),
+            jobs: self.stores.jobs.clone(),
+            agents: self.stores.agents.clone(),
+            approved_guest: cluster.images.approved_boot_bundle().map(str::to_owned),
+        };
+        let registry = RegistryCluster::new(
+            content.clone(),
+            RegistryClusterDependencies {
+                node: self.ctx.self_id,
+                signing_key: self.ctx.signing_key.clone(),
+                noise_keys: self.ctx.noise_keys.clone(),
+                view: cluster.replication.cluster_view.clone(),
+                catalog: cluster.replication.stores.catalog().clone(),
+                peers: self.stores.peers.clone(),
+                health: cluster.registries.peers.health_monitor(),
+                workload_submissions: workloads.manager.workload_submissions(),
+                retirement_references,
+            },
+        );
+
+        Some(registry)
+    }
+
     /// Prepares store garbage collection against the same sync progress and view as topology.
     fn build_store_gc(&self, components: &RuntimeComponents) -> StoreGcRunner {
         StoreGcRunner::new(StoreGcRunnerInputs {

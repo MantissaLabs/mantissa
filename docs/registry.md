@@ -64,3 +64,13 @@ saved the digest can still download the image for a restart or retry.
 Once every image holder has saved the retirement request, each one waits
 for workload submissions already in progress on that node. Mantissa
 acknowledges retirement after those submissions finish.
+
+Run `mantissa registry check-retirement <repository>@<digest>` to check
+saved references to a retiring image. Pass up to 16 images to check them
+together. Each member checks tasks, services and their rollback templates,
+jobs, agent sessions and runs, and its configured Firecracker guest.
+References with the same repository name and digest count even when they
+use a different registry address.
+
+The command reports an incomplete check if a member is unavailable or
+still catching up with the registry catalog. The report is read-only.

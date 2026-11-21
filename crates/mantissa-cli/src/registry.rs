@@ -6,6 +6,21 @@ use mantissa_protocol::registry_capnp::RegistryAction;
 
 use crate::cli::{RegistryTokenAction, RegistryTokenCommand};
 
+/// Prints the cluster's saved reference check for each requested retiring image.
+pub(crate) async fn check_retirement(config: &ClientConfig, images: &[String]) -> Result<()> {
+    let in_use = registry::check_retirement(config, images).await?;
+    for image in images {
+        let status = if in_use.contains(image) {
+            "in use"
+        } else {
+            "no saved reference found"
+        };
+        println!("{image}\t{status}");
+    }
+
+    Ok(())
+}
+
 /// Manages external OCI publisher and puller credentials through the local admin socket.
 pub(crate) async fn token(config: &ClientConfig, command: RegistryTokenCommand) -> Result<()> {
     match command {

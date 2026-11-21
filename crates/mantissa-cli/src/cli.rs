@@ -535,6 +535,12 @@ pub enum RegistryCommand {
         #[command(subcommand)]
         cmd: RegistryTokenCommand,
     },
+    /// Check which retiring image digests are still needed by saved workloads or guests
+    CheckRetirement {
+        /// Retiring images in repository@digest form
+        #[arg(required = true)]
+        images: Vec<String>,
+    },
 }
 
 #[derive(clap::Subcommand, Debug)]

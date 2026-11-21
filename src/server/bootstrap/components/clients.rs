@@ -9,6 +9,7 @@ use crate::jobs::JobsRpc;
 use crate::network::service::NetworksRpc;
 use crate::scheduler::service::SchedulerService;
 use crate::secrets::service::{SecretsService, SecretsServiceConfig};
+use crate::server::registry_cluster::RegistryCluster;
 use crate::server::session::ClusterSessionServices;
 use crate::services::ServicesRPC;
 use crate::sync::SyncService;
@@ -25,6 +26,7 @@ pub(super) struct RpcBuildInputs<'a> {
     pub volumes: &'a VolumeComponents,
     pub network: &'a NetworkComponents,
     pub workloads: &'a WorkloadComponents,
+    pub registry_cluster: Option<RegistryCluster>,
     pub replicated_volumes: Option<&'a Arc<ReplicatedVolumeRuntime>>,
     pub gossip: gossip::Gossip,
 }
@@ -38,6 +40,7 @@ impl RuntimeBuilder<'_> {
             volumes,
             network,
             workloads,
+            registry_cluster,
             replicated_volumes,
             gossip,
         } = inputs;
@@ -117,6 +120,7 @@ impl RuntimeBuilder<'_> {
             registry_admin: capnp_rpc::new_client(
                 crate::server::registry_admin::RegistryAdmin::new(
                     cluster.replication.stores.catalog().clone(),
+                    registry_cluster,
                 ),
             ),
         }

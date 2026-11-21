@@ -17,6 +17,7 @@ use tokio::net::TcpStream;
 use uuid::Uuid;
 
 use super::RegistryCluster;
+use super::retirement_check::RetirementCheckPhase;
 use crate::cluster::ClusterViewId;
 use crate::store::replicated::registry_catalog::{HolderReplacement, RepositoryPlacement};
 
@@ -87,6 +88,10 @@ pub(super) enum PeerOperation {
         placement: RepositoryPlacement,
         repository: String,
         digest: Digest,
+    },
+    CheckRetirementReferences {
+        fingerprint: [u8; 32],
+        phase: RetirementCheckPhase,
     },
     Activate {
         replacement: HolderReplacement,
@@ -348,6 +353,10 @@ impl RegistryCluster {
                     .await?;
 
                 Ok(StatusCode::NO_CONTENT.into_response())
+            }
+            PeerOperation::CheckRetirementReferences { fingerprint, phase } => {
+                self.serve_retirement_check(view, fingerprint, phase, request.into_body())
+                    .await
             }
             PeerOperation::Durability { replicas } => {
                 if !(1..=32).contains(&replicas) {

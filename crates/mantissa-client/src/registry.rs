@@ -82,7 +82,26 @@ pub async fn revoke_grant(config: &ClientConfig, id: Uuid) -> Result<bool> {
     Ok(response.get()?.get_found())
 }
 
-/// Obtains the grant capability from the daemon's local Unix socket.
+/// Checks which retiring repository and digest pairs are still named by saved records.
+pub async fn check_retirement(config: &ClientConfig, images: &[String]) -> Result<Vec<String>> {
+    let admin = local_admin(config).await?;
+    let mut request = admin.check_retirement_request();
+    let count = u32::try_from(images.len())?;
+    let mut input = request.get().init_images(count);
+    for (index, image) in (0..count).zip(images) {
+        input.set(index, image.as_str());
+    }
+
+    let response = request.send().promise.await?;
+    response
+        .get()?
+        .get_in_use()?
+        .iter()
+        .map(|image| Ok(image?.to_string()?))
+        .collect()
+}
+
+/// Obtains the registry administration capability from the daemon's local Unix socket.
 async fn local_admin(config: &ClientConfig) -> Result<registry_admin::Client> {
     let session = connection::get_local_session(config).await?;
     let request = session.get_registry_admin_request();

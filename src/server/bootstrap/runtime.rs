@@ -17,7 +17,7 @@ use crate::runtime::set::RuntimeSet;
 use crate::scheduler::Scheduler;
 use crate::secrets::master_key::envelope::{PassphraseKdfParams, SecretPassphrase};
 use crate::server::config::Config;
-use crate::server::registry_cluster::{RegistryCluster, RegistryClusterDependencies};
+use crate::server::registry_cluster::RegistryCluster;
 use crate::server::session::ClusterSessionServices;
 use crate::server::{Server, ServerDependencies};
 use crate::services::{ServiceController, ServiceControllerTiming, ServiceRegistry};
@@ -133,6 +133,7 @@ pub(crate) struct RuntimeComponents {
     pub runtime_set: RuntimeSet,
     pub runtime_db: Arc<mantissa_store::database::Database>,
     pub clients: ClusterSessionServices,
+    pub(super) registry_cluster: Option<RegistryCluster>,
     pub controllers: RuntimeControllers,
     pub registries: RuntimeRegistries,
     pub replication: RuntimeReplication,
@@ -228,21 +229,6 @@ fn build_server(
     stores: &BootstrapStores,
     components: &RuntimeComponents,
 ) -> Server {
-    let registry_cluster = ctx.registry_store.as_ref().map(|store| {
-        RegistryCluster::new(
-            store.clone(),
-            RegistryClusterDependencies {
-                node: ctx.self_id,
-                signing_key: ctx.signing_key.clone(),
-                noise_keys: ctx.noise_keys.clone(),
-                view: components.replication.cluster_view.clone(),
-                catalog: components.replication.stores.catalog().clone(),
-                peers: stores.peers.clone(),
-                health: components.registries.peers.health_monitor(),
-                workload_submissions: components.controllers.workloads.workload_submissions(),
-            },
-        )
-    });
     Server::new(
         ctx.self_id,
         ctx.signing_key.clone(),
@@ -255,7 +241,7 @@ fn build_server(
             noise_keys: ctx.noise_keys.clone(),
             replicated_volumes: components.replicated_volumes.clone(),
             registry_store: ctx.registry_store.clone(),
-            registry_cluster,
+            registry_cluster: components.registry_cluster.clone(),
         },
     )
 }

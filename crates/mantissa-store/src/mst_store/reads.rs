@@ -166,11 +166,23 @@ where
     /// Visits durable snapshots without allocating a collection for maintenance callers.
     ///
     /// A read error stops the scan and is returned after any earlier callbacks have run.
-    pub fn for_each_snapshot<F>(&self, mut f: F) -> crate::Result<()>
+    pub fn for_each_snapshot<F>(&self, f: F) -> crate::Result<()>
     where
         F: FnMut(C::Key, C::Snapshot),
     {
         let r = self.begin_read()?;
+        self.for_each_snapshot_in(&r, f)
+    }
+
+    /// Reads this store from a shared database snapshot for checks that span several stores.
+    pub fn for_each_snapshot_in<F>(
+        &self,
+        r: &crate::database::ReadTransaction<'_>,
+        mut f: F,
+    ) -> crate::Result<()>
+    where
+        F: FnMut(C::Key, C::Snapshot),
+    {
         let values = r.open_table(T::values()).map_err(into_store_error)?;
         for row in values.iter().map_err(into_store_error)? {
             let (k, v) = row.map_err(into_store_error)?;

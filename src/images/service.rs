@@ -78,6 +78,11 @@ impl ImageService {
         true
     }
 
+    /// Exposes the configured guest to retirement checks before it has any workload references.
+    pub(crate) fn approved_boot_bundle(&self) -> Option<&str> {
+        self.runtime.boot_bundle.as_deref()
+    }
+
     /// Authorizes each new execution revision even when another execution has already cached it.
     pub(crate) async fn resolve_new<N>(
         &self,

@@ -3,8 +3,10 @@
 mod cache;
 mod placement;
 mod publication;
+mod references;
 mod replacement;
 mod retirement;
+mod retirement_check;
 mod scrub;
 #[cfg(test)]
 mod tests;
@@ -37,6 +39,8 @@ use crate::topology::peers::PeerValue;
 use crate::workload::manager::WorkloadSubmissions;
 
 use self::transport::PeerOperation;
+pub(super) use references::{RetiredImage, RetirementReferences};
+pub(super) use retirement_check::MAX_RETIREMENT_CHECK_IMAGES;
 
 const REPOSITORY_LOCKS: usize = 64;
 const UPLOAD_EXPIRY_INTERVAL: Duration = Duration::from_secs(30);
@@ -54,6 +58,7 @@ pub(super) struct RegistryClusterDependencies {
     pub peers: PeersStore,
     pub health: Arc<mantissa_health::HealthMonitor>,
     pub workload_submissions: WorkloadSubmissions,
+    pub retirement_references: RetirementReferences,
 }
 
 struct Cluster {
@@ -65,6 +70,8 @@ struct Cluster {
     peers: PeersStore,
     health: Arc<mantissa_health::HealthMonitor>,
     workload_submissions: WorkloadSubmissions,
+    retirement_references: RetirementReferences,
+    retirement_scan: Arc<Semaphore>,
     store: ContentStore,
     local: Router,
     inbound: Arc<Semaphore>,
@@ -88,6 +95,8 @@ impl RegistryCluster {
             peers: deps.peers,
             health: deps.health,
             workload_submissions: deps.workload_submissions,
+            retirement_references: deps.retirement_references,
+            retirement_scan: Arc::new(Semaphore::new(1)),
             local: mantissa_registry::local_router(store.clone()),
             store,
             inbound: Arc::new(Semaphore::new(64)),
