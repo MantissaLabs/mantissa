@@ -1,6 +1,7 @@
 mod channels;
 mod components;
 mod context;
+mod registry;
 mod replicated_volumes;
 mod runtime;
 mod stores;
@@ -45,9 +46,9 @@ pub async fn start(
         ),
     )
     .await?;
+    let mut handles = registry::start_daemon_transports(&runtime, enable_unix_socket).await?;
     match mode {
         server::RunMode::Blocking => {
-            let mut handles = runtime.server.start_nonblocking(enable_unix_socket).await?;
             handles.wait_ready().await;
             tokio::select! {
                 _ = handles.wait() => {
@@ -171,12 +172,7 @@ pub async fn start(
             })?;
             Ok(None)
         }
-        server::RunMode::NonBlocking => runtime
-            .server
-            .start_nonblocking(enable_unix_socket)
-            .await
-            .map(Some)
-            .map_err(|error| -> Box<dyn std::error::Error> { Box::new(error) }),
+        server::RunMode::NonBlocking => Ok(Some(handles)),
     }
 }
 

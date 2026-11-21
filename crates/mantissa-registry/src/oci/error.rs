@@ -50,6 +50,35 @@ impl ApiError {
         Self::new(StatusCode::FORBIDDEN, "DENIED", "repository access denied")
     }
 
+    /// Requests a new scoped Bearer token for an absent or insufficient access token.
+    pub(super) fn unauthorized(challenge: &str) -> Self {
+        let mut error = Self::new(
+            StatusCode::UNAUTHORIZED,
+            "UNAUTHORIZED",
+            "registry access token required",
+        );
+        if let Ok(value) = challenge.parse() {
+            error.header = Some((header::WWW_AUTHENTICATE, value));
+        }
+
+        error
+    }
+
+    /// Challenges for the registry login password at the TLS token endpoint.
+    pub(super) fn login_required() -> Self {
+        let mut error = Self::new(
+            StatusCode::UNAUTHORIZED,
+            "UNAUTHORIZED",
+            "invalid or expired registry login credential",
+        );
+        error.header = Some((
+            header::WWW_AUTHENTICATE,
+            HeaderValue::from_static("Basic realm=\"Mantissa registry\""),
+        ));
+
+        error
+    }
+
     /// Reports an unknown repository, blob, manifest, or upload in its own OCI terms.
     pub(super) fn missing(code: &'static str, message: &'static str) -> Self {
         Self::new(StatusCode::NOT_FOUND, code, message)

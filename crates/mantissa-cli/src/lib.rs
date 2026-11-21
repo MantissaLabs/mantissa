@@ -15,6 +15,7 @@ mod jobs;
 mod networks;
 mod nodes;
 mod output;
+mod registry;
 mod resources;
 mod rest;
 mod scheduler;

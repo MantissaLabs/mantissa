@@ -24,7 +24,8 @@ impl Registry {
             Method::DELETE => Action::Delete,
             _ => return Err(ApiError::method("GET, HEAD, DELETE")),
         };
-        self.require(request.headers(), action, repository)?;
+        self.require(request.headers(), &[(repository, action)])
+            .await?;
         let digest: Digest = digest.parse()?;
         let repository = repository.to_owned();
 
@@ -73,7 +74,8 @@ impl Registry {
             Method::DELETE => Action::Delete,
             _ => return Err(ApiError::method("GET, HEAD, PUT, DELETE")),
         };
-        self.require(request.headers(), action, repository)?;
+        self.require(request.headers(), &[(repository, action)])
+            .await?;
 
         if action == Action::Push {
             return self.write_manifest(repository, reference, request).await;

@@ -37,21 +37,25 @@ impl Registry {
         if request.method() != Method::POST {
             return Err(ApiError::method("POST"));
         }
-        self.require(request.headers(), Action::Push, repository)?;
         let parameters: StartQuery = query(&request)?;
+        if let (Some(mount), Some(source)) = (&parameters.mount, parameters.from) {
+            validate_repository(&source)?;
+            let permissions = [(repository, Action::Push), (source.as_str(), Action::Pull)];
+            self.require(request.headers(), &permissions).await?;
 
-        if let Some(mount) = parameters.mount {
             let digest = mount.parse::<Digest>()?;
-            if let Some(source) = parameters.from {
-                validate_repository(&source)?;
-                self.require(request.headers(), Action::Pull, &source)?;
-                let target = repository.to_owned();
-                let mounted = self
-                    .storage(move |store| store.mount_blob(&source, &target, digest))
-                    .await?;
-                if mounted {
-                    return blob_created(repository, digest);
-                }
+            let target = repository.to_owned();
+            let mounted = self
+                .storage(move |store| store.mount_blob(&source, &target, digest))
+                .await?;
+            if mounted {
+                return blob_created(repository, digest);
+            }
+        } else {
+            self.require(request.headers(), &[(repository, Action::Push)])
+                .await?;
+            if let Some(mount) = parameters.mount {
+                mount.parse::<Digest>()?;
             }
         }
 
@@ -88,7 +92,8 @@ impl Registry {
             Method::GET | Method::PATCH | Method::PUT | Method::DELETE => {}
             _ => return Err(ApiError::method("GET, PATCH, PUT, DELETE")),
         }
-        self.require(request.headers(), Action::Push, repository)?;
+        self.require(request.headers(), &[(repository, Action::Push)])
+            .await?;
         let id: UploadId = id.parse().map_err(|_| Error::UploadUnknown)?;
         let name = repository.to_owned();
 

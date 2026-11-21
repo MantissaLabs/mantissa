@@ -18,6 +18,7 @@ using import "network.capnp".Networks;
 using import "ingress.capnp".Ingress;
 using import "volumes.capnp".Volumes;
 using import "rest.capnp".RestAdmin;
+using import "registry.capnp".RegistryAdmin;
 using import "topology.capnp".ClusterViewId;
 
 interface Server {
@@ -217,6 +218,9 @@ interface ClusterSession {
   # Tell this node that the authenticated peer has workload rows available.
   # The receiver prioritizes pulling the workload domain from that peer through
   # the existing MST sync path.
+
+  getRegistryAdmin @19 () -> (registryAdmin :RegistryAdmin);
+  # Access the local registry grant administration interface.
 }
 
 struct Capabilities {

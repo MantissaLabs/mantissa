@@ -2,9 +2,9 @@ use super::Liveness;
 use crate::topology::Topology;
 use mantissa_protocol::{
     agents::agents, gossip::gossip, health::health, ingress::ingress, jobs::jobs,
-    network::networks, node::node, rest::rest_admin, scheduling::scheduler, secrets::secrets,
-    server::cluster_session, services::services, sync::sync, task::task, topology::topology,
-    volumes::volumes, workload::workload,
+    network::networks, node::node, registry_capnp::registry_admin, rest::rest_admin,
+    scheduling::scheduler, secrets::secrets, server::cluster_session, services::services,
+    sync::sync, task::task, topology::topology, volumes::volumes, workload::workload,
 };
 use std::rc::Rc;
 use uuid::Uuid;
@@ -30,6 +30,7 @@ pub struct ClusterSessionServices {
     pub ingress: ingress::Client,
     pub volumes: volumes::Client,
     pub rest_admin: rest_admin::Client,
+    pub registry_admin: Option<registry_admin::Client>,
 }
 
 /// Factory for cluster session capabilities served to peers and local clients.
@@ -174,12 +175,12 @@ impl ClusterSessionImpl {
     }
 
     /// Rejects local-only capabilities for peer-authenticated sessions.
-    fn ensure_local_admin(&self) -> Result<(), capnp::Error> {
+    fn ensure_local_admin(&self, capability: &str) -> Result<(), capnp::Error> {
         self.ensure_online()?;
         if self.peer_scope.is_some() {
-            return Err(capnp::Error::failed(
-                "REST admin capability is only available to local sessions".to_string(),
-            ));
+            return Err(capnp::Error::failed(format!(
+                "{capability} capability is only available to local sessions"
+            )));
         }
         Ok(())
     }
@@ -428,11 +429,27 @@ impl cluster_session::Server for ClusterSessionImpl {
         _params: cluster_session::GetRestAdminParams,
         mut results: cluster_session::GetRestAdminResults,
     ) -> Result<(), capnp::Error> {
-        self.ensure_local_admin()?;
+        self.ensure_local_admin("REST admin")?;
 
         results
             .get()
             .set_rest_admin(self.services.rest_admin.clone());
+        Ok(())
+    }
+
+    /// Keeps registry grant management on the local socket, outside the peer and OCI APIs.
+    async fn get_registry_admin(
+        self: Rc<Self>,
+        _params: cluster_session::GetRegistryAdminParams,
+        mut results: cluster_session::GetRegistryAdminResults,
+    ) -> Result<(), capnp::Error> {
+        self.ensure_local_admin("registry admin")?;
+        let admin = self.services.registry_admin.as_ref().ok_or_else(|| {
+            capnp::Error::failed("local registry store is unavailable".to_string())
+        })?;
+
+        results.get().set_registry_admin(admin.clone());
+
         Ok(())
     }
 }

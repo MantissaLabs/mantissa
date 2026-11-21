@@ -278,6 +278,10 @@ pub async fn run_cli_with_args(args: MantissaCli) -> Result<()> {
             },
         },
 
+        Command::Registry {
+            cmd: RegistryCommand::Token { cmd },
+        } => local.run_until(crate::registry::token(&cfg, cmd)).await?,
+
         Command::Tasks { cmd } => match cmd {
             TasksCommand::List(args) => {
                 cfg.cluster = args.cluster.clone();

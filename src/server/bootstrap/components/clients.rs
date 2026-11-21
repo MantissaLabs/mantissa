@@ -109,6 +109,12 @@ impl RuntimeBuilder<'_> {
             rest_admin: capnp_rpc::new_client(crate::rest::RestAdmin::new(
                 self.stores.rest_token_store.clone(),
             )),
+            registry_admin: self.ctx.registry_store.as_ref().map(|store| {
+                capnp_rpc::new_client(crate::server::registry_admin::RegistryAdmin::new(
+                    store.clone(),
+                    cluster.replication.cluster_view.clone(),
+                ))
+            }),
         }
     }
 }

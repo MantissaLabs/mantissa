@@ -76,3 +76,22 @@ are rounded to one decimal place when needed.
 `services stop` accepts an exact service name or a full UUID, just like
 `services inspect`. It requests an asynchronous stop; use `services inspect`
 to follow progress. Unknown services fail before a stop request is sent.
+
+## Registry credentials
+
+After enabling the [OCI registry](configuration.md#oci-registry), an operator can issue a
+repository grant through the local admin socket. This example issues a one-hour grant that
+lets Docker read and publish the `apps/demo` repository.
+
+```sh
+mantissa registry token create --repository apps/demo --action pull --action push --expires-in 3600 |
+    docker login --username mantissa --password-stdin 127.0.0.1:6581
+docker tag demo:1 127.0.0.1:6581/apps/demo:1
+docker push 127.0.0.1:6581/apps/demo:1
+```
+
+The create command prints the login secret once on stdout and its grant ID on stderr. Use
+`mantissa registry token list` to find the ID later and `mantissa registry token revoke <id>` to
+invalidate the login and its access tokens. To rotate credentials, create a replacement grant,
+update the publisher login, and revoke the old ID. Grants currently apply to the node where
+they were created. Deleting repository content requires a separate `delete` action.

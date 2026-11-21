@@ -24,6 +24,7 @@ fn main() {
         .file("schema/ingress.capnp")
         .file("schema/volumes.capnp")
         .file("schema/raft.capnp")
-        .file("schema/rest.capnp");
+        .file("schema/rest.capnp")
+        .file("schema/registry.capnp");
     cmd.run().expect("capnp compile schemas");
 }

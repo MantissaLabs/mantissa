@@ -18,6 +18,7 @@ pub mod bootstrap;
 pub mod config;
 pub mod credential;
 pub mod headless;
+mod registry_admin;
 mod service;
 pub mod session;
 pub(crate) mod session_bootstrap;
@@ -36,6 +37,7 @@ pub struct RunHandles {
     pub tcp_ready: Option<tokio::sync::oneshot::Receiver<()>>,
     pub tcp_addr: std::net::SocketAddr,
     pub unix_task: Option<tokio::task::JoinHandle<()>>,
+    registry_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl RunHandles {
@@ -71,11 +73,22 @@ impl RunHandles {
     /// Blocking daemon startup uses this inside a signal-aware select so it can
     /// still abort listeners when the process receives a shutdown signal.
     pub async fn wait(&mut self) {
-        if let Some(unix) = self.unix_task.as_mut() {
-            let _ = tokio::join!(&mut self.tcp_task, unix);
-        } else {
-            let _ = (&mut self.tcp_task).await;
+        let transports = async {
+            if let Some(unix) = self.unix_task.as_mut() {
+                let _ = tokio::join!(&mut self.tcp_task, unix);
+            } else {
+                let _ = (&mut self.tcp_task).await;
+            }
+        };
+        if let Some(registry) = self.registry_task.as_mut() {
+            tokio::select! {
+                _ = transports => {}
+                _ = registry => {}
+            }
+            return;
         }
+
+        transports.await;
     }
 
     /// Aborts the transport tasks for fast shutdown in tests.
@@ -83,6 +96,9 @@ impl RunHandles {
     /// Headless nodes use this instead of graceful transport shutdown to keep
     /// the integration tests deterministic and quick.
     pub fn abort(self) {
+        if let Some(registry) = self.registry_task {
+            registry.abort();
+        }
         if let Some(unix) = self.unix_task {
             unix.abort();
         }
@@ -346,6 +362,7 @@ impl Server {
             tcp_ready: Some(tcp_ready),
             tcp_addr: bound,
             unix_task,
+            registry_task: None,
         })
     }
 

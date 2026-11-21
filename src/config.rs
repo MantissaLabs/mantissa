@@ -44,6 +44,8 @@ pub struct Config {
     #[serde(default)]
     pub images: crate::images::config::ImagesConfig,
     #[serde(default)]
+    pub registry: Option<mantissa_registry::ListenerConfig>,
+    #[serde(default)]
     pub gpu: GpuConfig,
     #[serde(default)]
     pub scheduler: SchedulerConfig,
@@ -2274,6 +2276,12 @@ impl Config {
     ///
     /// Validate configuration values so runtime components receive sane inputs.
     pub fn validate(&self) -> Result<()> {
+        if let Some(registry) = &self.registry {
+            registry
+                .validate()
+                .context("validate OCI registry listener")?;
+        }
+
         if let Some(port) = self.network.wireguard.port
             && port == 0
         {
@@ -2693,6 +2701,9 @@ fn restart_required_changes(old: &Config, new: &Config) -> Vec<String> {
     let mut changes = Vec::new();
     if old.images != new.images {
         changes.push("images".into());
+    }
+    if old.registry != new.registry {
+        changes.push("registry".into());
     }
 
     if old.runtimes.oci.enabled != new.runtimes.oci.enabled {

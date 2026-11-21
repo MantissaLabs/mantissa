@@ -59,6 +59,7 @@ pub struct ContentStore(pub(super) Arc<Store>);
 
 pub(super) struct Store {
     pub(super) database: Database,
+    pub(super) root: PathBuf,
     pub(super) blobs: PathBuf,
     pub(super) staging: PathBuf,
     pub(super) limits: Limits,
@@ -149,6 +150,7 @@ impl ContentStore {
         write.open_table(REFERRERS)?;
         write.open_table(UPLOADS)?;
         write.open_table(REPOSITORY_BYTES)?;
+        write.open_table(crate::grants::GRANTS)?;
         write.commit()?;
 
         sync_directory(&blobs_root)?;
@@ -158,6 +160,7 @@ impl ContentStore {
 
         let store = Self(Arc::new(Store {
             database,
+            root: root.to_path_buf(),
             blobs,
             staging,
             limits,

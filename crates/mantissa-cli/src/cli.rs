@@ -149,6 +149,12 @@ pub enum Command {
         cmd: RestCommand,
     },
 
+    /// Administer the built-in OCI registry
+    Registry {
+        #[command(subcommand)]
+        cmd: RegistryCommand,
+    },
+
     /// Tasks subcommands
     #[command(alias = "t")]
     Tasks {
@@ -520,6 +526,42 @@ pub enum TokenCommand {
     Show,
     /// Rotates the token on the node
     Rotate,
+}
+
+#[derive(clap::Subcommand, Debug)]
+pub enum RegistryCommand {
+    /// Manage scoped credentials for Docker and other OCI clients
+    Token {
+        #[command(subcommand)]
+        cmd: RegistryTokenCommand,
+    },
+}
+
+#[derive(clap::Subcommand, Debug)]
+pub enum RegistryTokenCommand {
+    /// Create a grant and print its login secret once
+    Create {
+        /// Exact repository name. Repeat to allow more than one repository
+        #[arg(long, required = true)]
+        repository: Vec<String>,
+        /// Allowed action. Repeat to allow more than one action
+        #[arg(long, value_enum, required = true)]
+        action: Vec<RegistryTokenAction>,
+        /// Grant lifetime in seconds
+        #[arg(long, default_value_t = 3600, value_parser = clap::value_parser!(u64).range(1..))]
+        expires_in: u64,
+    },
+    /// List grant IDs, permissions and expiry
+    List,
+    /// Revoke a grant and its outstanding access tokens
+    Revoke { id: uuid::Uuid },
+}
+
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+pub enum RegistryTokenAction {
+    Pull,
+    Push,
+    Delete,
 }
 
 #[derive(Subcommand, Debug)]

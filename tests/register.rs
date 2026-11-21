@@ -732,7 +732,8 @@ local_test!(node_evict_revokes_existing_peer_session_inproc, {
     );
 });
 
-local_test!(peer_session_cannot_access_rest_admin_inproc, {
+// Peers can use the cluster session without obtaining either local admin capability.
+local_test!(peer_session_cannot_access_local_admin_inproc, {
     let anchor = TestNode::new_with_tick_ms(100).await;
     let peer = TestNode::new_with_tick_ms(100).await;
 
@@ -777,6 +778,20 @@ local_test!(peer_session_cannot_access_rest_admin_inproc, {
         err.to_string()
             .contains("REST admin capability is only available to local sessions"),
         "unexpected REST admin denial error: {err}"
+    );
+
+    let result = peer_session_to_anchor
+        .get_registry_admin_request()
+        .send()
+        .promise
+        .await;
+    let Err(err) = result else {
+        panic!("peer session should not get registry admin");
+    };
+    assert!(
+        err.to_string()
+            .contains("registry admin capability is only available to local sessions"),
+        "unexpected registry admin denial error: {err}"
     );
 });
 

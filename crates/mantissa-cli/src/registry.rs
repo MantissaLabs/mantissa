@@ -1,0 +1,82 @@
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, bail};
+use mantissa_client::{config::ClientConfig, registry};
+use mantissa_protocol::registry_capnp::RegistryAction;
+
+use crate::cli::{RegistryTokenAction, RegistryTokenCommand};
+
+/// Manages external OCI publisher and puller credentials through the local admin socket.
+pub(crate) async fn token(config: &ClientConfig, command: RegistryTokenCommand) -> Result<()> {
+    match command {
+        RegistryTokenCommand::Create {
+            repository,
+            action,
+            expires_in,
+        } => {
+            let expires_at = SystemTime::now()
+                .duration_since(UNIX_EPOCH)?
+                .as_secs()
+                .checked_add(expires_in)
+                .context("registry grant expiry is out of range")?;
+            let actions = action.into_iter().map(wire_action).collect::<Vec<_>>();
+            let (id, secret) =
+                registry::create_grant(config, &repository, &actions, expires_at).await?;
+
+            println!("{secret}");
+            eprintln!("Registry grant ID {id}");
+        }
+        RegistryTokenCommand::List => {
+            let grants = registry::list_grants(config).await?;
+            let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+
+            println!("ID\tSTATUS\tEXPIRES (UNIX SECONDS)\tACTIONS\tREPOSITORIES");
+            for grant in grants {
+                let status = if grant.revoked {
+                    "revoked"
+                } else if grant.expires_at <= now {
+                    "expired"
+                } else {
+                    "active"
+                };
+                let id = grant.id;
+                let expires = grant.expires_at;
+                let repositories = grant.repositories.join(",");
+                let actions = grant
+                    .actions
+                    .into_iter()
+                    .map(action_name)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                println!("{id}\t{status}\t{expires}\t{actions}\t{repositories}");
+            }
+        }
+        RegistryTokenCommand::Revoke { id } => {
+            if !registry::revoke_grant(config, id).await? {
+                bail!("registry grant {id} was not found in the active view");
+            }
+
+            println!("Revoked registry grant {id}");
+        }
+    }
+
+    Ok(())
+}
+
+/// Converts CLI action names to the local admin protocol's permission values.
+fn wire_action(action: RegistryTokenAction) -> RegistryAction {
+    match action {
+        RegistryTokenAction::Pull => RegistryAction::Pull,
+        RegistryTokenAction::Push => RegistryAction::Push,
+        RegistryTokenAction::Delete => RegistryAction::Delete,
+    }
+}
+
+/// Prints permission names in the same form the create command accepts.
+fn action_name(action: RegistryAction) -> &'static str {
+    match action {
+        RegistryAction::Pull => "pull",
+        RegistryAction::Push => "push",
+        RegistryAction::Delete => "delete",
+    }
+}

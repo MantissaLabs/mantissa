@@ -24,6 +24,35 @@ override the config for backwards compatibility.
 When Mantissa loads a config file, it watches that file for changes and reloads on updates.
 Some changes require a restart to fully apply (Mantissa logs a warning when those fields change).
 
+## OCI registry
+
+Add `registry: Some(())` to the top-level config to enable the built-in HTTPS listener at
+`127.0.0.1:6581`. On first start Mantissa creates a persistent TLS identity under
+`<state-dir>/registry/tls/`. For local Docker access, host setup installs that CA as
+`/etc/docker/certs.d/127.0.0.1:6581/ca.crt` on the Docker Engine host. OCI tools that accept a CA
+file can use `<state-dir>/registry/tls/ca.crt` directly.
+
+```sh
+sudo install -D -m 0644 /var/lib/mantissa/registry/tls/ca.crt \
+    /etc/docker/certs.d/127.0.0.1:6581/ca.crt
+```
+
+For clients on other hosts, provide a certificate for the advertised address and its key.
+
+```ron
+(
+    registry: Some((
+        bind: "0.0.0.0:6581",
+        advertised_url: Some("https://registry.example.org:6581"),
+        certificate: Some("/etc/mantissa/registry.pem"),
+        private_key: Some("/etc/mantissa/registry-key.pem"),
+    )),
+)
+```
+
+The advertised URL is used for token challenges and upload locations. Restart the daemon when
+changing the listener settings. See [registry credentials](cli.md#registry-credentials) for login.
+
 ## Example
 
 ```ron

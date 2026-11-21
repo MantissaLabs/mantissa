@@ -23,6 +23,7 @@ capnp::generated_code!(pub mod ingress_capnp);
 capnp::generated_code!(pub mod volumes_capnp);
 capnp::generated_code!(pub mod raft_capnp);
 capnp::generated_code!(pub mod rest_capnp);
+capnp::generated_code!(pub mod registry_capnp);
 
 /// Restores path bytes without altering Linux filenames in ownership and policy records.
 pub fn read_path(bytes: &[u8]) -> capnp::Result<std::path::PathBuf> {

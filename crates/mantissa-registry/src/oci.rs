@@ -7,16 +7,19 @@ use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get};
+use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 
 use crate::ContentStore;
 use crate::manifest::validate_repository;
 
+pub(super) mod auth;
 mod discovery;
 mod download;
 mod error;
 mod uploads;
 
+use auth::{Permission, RegistryAuth};
 use error::{ApiError, ApiResult};
 
 const API_VERSION: &str = "docker-distribution-api-version";
@@ -26,11 +29,23 @@ const OCI_INDEX: &str = "application/vnd.oci.image.index.v1+json";
 const OCTET_STREAM: &str = "application/octet-stream";
 
 /// The permission checked before an OCI operation looks up repository data.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Action {
     Pull,
     Push,
     Delete,
+}
+
+impl Action {
+    /// Names the repository action in grant listings and OCI token scopes.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pull => "pull",
+            Self::Push => "push",
+            Self::Delete => "delete",
+        }
+    }
 }
 
 type Authorizer = dyn Fn(&HeaderMap, Action, &str) -> bool + Send + Sync;
@@ -38,7 +53,13 @@ type Authorizer = dyn Fn(&HeaderMap, Action, &str) -> bool + Send + Sync;
 #[derive(Clone)]
 struct Registry {
     store: ContentStore,
-    authorize: Arc<Authorizer>,
+    access: Access,
+}
+
+#[derive(Clone)]
+enum Access {
+    Loopback(Arc<Authorizer>),
+    Tls(RegistryAuth),
 }
 
 enum Route<'a> {
@@ -67,26 +88,40 @@ pub async fn serve_loopback(
 
     let registry = Registry {
         store,
-        authorize: Arc::new(authorize),
+        access: Access::Loopback(Arc::new(authorize)),
     };
-    let router = Router::new()
-        .route("/v2", get(version))
-        .route("/v2/", get(version))
-        .route("/v2/{*path}", any(oci_request))
-        .with_state(registry);
 
-    axum::serve(listener, router)
+    axum::serve(listener, router().with_state(registry))
         .with_graceful_shutdown(shutdown)
         .await
 }
 
+/// Enables the token exchange only on the TLS listener and uses its advertised origin.
+pub(super) fn authenticated_router(store: ContentStore, auth: RegistryAuth) -> Router {
+    router()
+        .route("/token", get(auth::token))
+        .with_state(Registry {
+            store,
+            access: Access::Tls(auth),
+        })
+}
+
+/// Defines the OCI routes shared by the daemon and the isolated conformance listener.
+fn router() -> Router<Registry> {
+    Router::new()
+        .route("/v2", get(version))
+        .route("/v2/", get(version))
+        .route("/v2/{*path}", any(oci_request))
+}
+
 /// Identifies the listener as an OCI registry before a client chooses a repository.
-async fn version() -> Response {
-    let mut response = StatusCode::OK.into_response();
-    response.headers_mut().insert(
-        API_VERSION,
-        axum::http::HeaderValue::from_static("registry/2.0"),
-    );
+async fn version(State(registry): State<Registry>, headers: HeaderMap) -> Response {
+    let result = registry
+        .require(&headers, &[])
+        .await
+        .map(|()| StatusCode::OK);
+    let mut response = result.into_response();
+    registry.set_response_headers(&mut response);
 
     response
 }
@@ -102,10 +137,7 @@ async fn oci_request(
         Ok(Path(path)) => registry.dispatch(&path, request).await.into_response(),
         Err(_) => ApiError::invalid_name().into_response(),
     };
-    response.headers_mut().insert(
-        API_VERSION,
-        axum::http::HeaderValue::from_static("registry/2.0"),
-    );
+    registry.set_response_headers(&mut response);
     if head {
         *response.body_mut() = axum::body::Body::empty();
     }
@@ -114,25 +146,55 @@ async fn oci_request(
 }
 
 impl Registry {
+    /// Identifies the API and prevents clients from bypassing a fresh grant check with cached responses.
+    fn set_response_headers(&self, response: &mut Response) {
+        response.headers_mut().insert(
+            API_VERSION,
+            axum::http::HeaderValue::from_static("registry/2.0"),
+        );
+        if matches!(self.access, Access::Tls(_)) {
+            response.headers_mut().insert(
+                header::CACHE_CONTROL,
+                axum::http::HeaderValue::from_static("no-store"),
+            );
+        }
+    }
+
     /// Resolves the endpoint suffix so repositories may contain multiple path segments.
     async fn dispatch(&self, path: &str, request: Request) -> ApiResult<Response> {
         let (repository, route) = Route::parse(path)?;
         validate_repository(repository)?;
 
-        match route {
+        let mut response = match route {
             Route::Blob(digest) => self.blob(repository, digest, request).await,
             Route::Manifest(reference) => self.manifest(repository, reference, request).await,
             Route::StartUpload => self.start_upload(repository, request).await,
             Route::Upload(id) => self.upload(repository, id, request).await,
             Route::Tags => self.tags(repository, request).await,
             Route::Referrers(digest) => self.referrers(repository, digest, request).await,
+        }?;
+
+        if let Access::Tls(auth) = &self.access
+            && let Some(location) = response.headers().get(header::LOCATION)
+        {
+            let location = location.to_str().map_err(ApiError::worker)?;
+            let url = format!("{}{location}", auth.origin());
+            set_header(&mut response, header::LOCATION, &url)?;
         }
+
+        Ok(response)
     }
 
     /// Rejects a request before its repository metadata or content can be read or changed.
-    fn require(&self, headers: &HeaderMap, action: Action, repository: &str) -> ApiResult<()> {
-        if !(self.authorize)(headers, action, repository) {
-            return Err(ApiError::denied());
+    async fn require(&self, headers: &HeaderMap, required: &[Permission<'_>]) -> ApiResult<()> {
+        let authorize = match &self.access {
+            Access::Tls(auth) => return auth.require(headers, required).await,
+            Access::Loopback(authorize) => authorize,
+        };
+        for (repository, action) in required {
+            if !authorize(headers, *action, repository) {
+                return Err(ApiError::denied());
+            }
         }
 
         Ok(())

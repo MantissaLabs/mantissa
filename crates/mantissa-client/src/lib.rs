@@ -11,6 +11,7 @@ pub mod ingress;
 pub mod jobs;
 pub mod networks;
 pub mod nodes;
+pub mod registry;
 pub mod rest;
 mod runtime_contract;
 pub mod scheduler;

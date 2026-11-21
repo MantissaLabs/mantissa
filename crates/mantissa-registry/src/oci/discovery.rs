@@ -48,7 +48,8 @@ impl Registry {
         if request.method() != Method::GET {
             return Err(ApiError::method("GET"));
         }
-        self.require(request.headers(), Action::Pull, repository)?;
+        self.require(request.headers(), &[(repository, Action::Pull)])
+            .await?;
         let parameters: TagQuery = query(&request)?;
         let limit = parameters.n.unwrap_or(DEFAULT_TAG_PAGE).min(MAX_TAG_PAGE);
         let mut lookup = limit;
@@ -98,7 +99,8 @@ impl Registry {
         if request.method() != Method::GET {
             return Err(ApiError::method("GET"));
         }
-        self.require(request.headers(), Action::Pull, repository)?;
+        self.require(request.headers(), &[(repository, Action::Pull)])
+            .await?;
         let digest: Digest = digest.parse()?;
         let parameters: ReferrerQuery = query(&request)?;
         let after = parameters

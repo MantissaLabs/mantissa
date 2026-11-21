@@ -1,15 +1,20 @@
 //! Durable, repository-scoped OCI content on a single storage node.
 
+mod grants;
 mod manifest;
 mod oci;
 mod store;
+mod tls;
 mod upload;
 
+pub use grants::{Grant, GrantSpec};
 pub use manifest::{
     Descriptor, Digest, MAX_MANIFEST_BYTES, ManifestMetadata, ManifestReference, Referrer,
 };
+pub use oci::auth::RegistryAuth;
 pub use oci::{Action, serve_loopback};
 pub use store::{Blob, ContentStore, Limits, ReferrerPage, StoredManifest};
+pub use tls::{BoundRegistry, ListenerConfig};
 pub use uuid::Uuid as UploadId;
 
 use std::io;
@@ -49,6 +54,10 @@ pub enum Error {
     DiskHeadroom,
     #[error("invalid registry store limits")]
     Limits,
+    #[error(
+        "registry grants require a future expiry and between 1 and 32 repositories with at least one action"
+    )]
+    Grant,
     #[error("invalid manifest: {0}")]
     Manifest(&'static str),
     #[error("inconsistent registry state: {0}")]
