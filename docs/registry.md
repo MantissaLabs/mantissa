@@ -78,4 +78,6 @@ References with the same repository name and digest count even when they
 use a different registry address.
 
 The command reports an incomplete check if a member is unavailable or
-still catching up with the registry catalog. The report is read-only.
+still syncing with the cluster. A syncing member rejects new workload
+submissions and image checks for new workloads. Existing workloads can
+still pull their saved digests. The retirement report is read-only.

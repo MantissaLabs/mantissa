@@ -180,6 +180,11 @@ impl From<Error> for ApiError {
                 "UNAVAILABLE",
                 "registry holders are unavailable, retry the request",
             ),
+            Error::MemberSyncing(_) => Self::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "UNAVAILABLE",
+                "an image holder is still syncing with the cluster",
+            ),
             Error::ManifestBlobUnknown => Self::new(
                 StatusCode::BAD_REQUEST,
                 "MANIFEST_BLOB_UNKNOWN",

@@ -8,10 +8,12 @@ use mantissa::services::types::{
     ServicePreviousGeneration, ServiceSpecValue, TaskTemplateSpecValue,
 };
 use mantissa::store::replicated::registry_catalog::{CatalogError, StorageCandidate};
+use mantissa::topology::peers::NodeReadiness;
 use mantissa_protocol::sync::Domain;
 use mantissa_registry::{
     Action, ContentStore, Digest, GrantReader, GrantSpec, Limits, ManifestReference,
 };
+use mantissa_store::uuid_key::UuidKey;
 use std::time::Duration;
 
 const REPOSITORY: &str = "apps/demo";
@@ -88,6 +90,143 @@ async fn save_service_rollback(node: &HeadlessNode, reference: String) {
         .await
         .expect("save the service rollback on a node without the image");
 }
+
+/// Holds a standalone test node in a readiness state without racing a live join sync.
+async fn set_local_readiness(node: &HeadlessNode, readiness: NodeReadiness) {
+    let mut local = node
+        .registries
+        .peers
+        .peer_value_unscoped(node.id)
+        .expect("read the node's membership record");
+    local.readiness = readiness;
+    node.stores
+        .peers
+        .upsert(&UuidKey::from(node.id), local)
+        .await
+        .expect("save the node's readiness state");
+}
+
+// Keeps stale registry and workload state out of admission while a member is catching up.
+local_test!(registry_syncing_member_cannot_accept_new_workloads, {
+    const MEDIA_TYPE: &str = "application/vnd.oci.image.index.v1+json";
+
+    let directory = tempfile::tempdir().expect("registry directory");
+    let store = ContentStore::open(directory.path(), Limits::default()).expect("open registry");
+    let node = HeadlessNode::new_tcp_with_registry(store)
+        .await
+        .expect("start registry member");
+    let catalog = node.controllers.topology.registry_catalog();
+    let view = node.controllers.topology.active_cluster_view();
+
+    let manifest = serde_json::to_vec(&serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": MEDIA_TYPE,
+        "manifests": [],
+    }))
+    .expect("encode the manifest");
+    let digest = Digest::of(&manifest);
+    let (grant, _) = catalog
+        .create_grant(GrantSpec {
+            repositories: [REPOSITORY.to_owned()].into(),
+            actions: [Action::Pull, Action::Push].into(),
+            expires_at: u64::MAX,
+        })
+        .await
+        .expect("grant push and pull access");
+    let path = format!("/v2/{REPOSITORY}/manifests/{digest}");
+    let publish_status = std::cell::Cell::new(None);
+    assert!(
+        wait_until(
+            Duration::from_secs(5),
+            Duration::from_millis(25),
+            || async {
+                let publish = axum::extract::Request::put(path.as_str())
+                    .header(http::header::CONTENT_TYPE, MEDIA_TYPE)
+                    .body(axum::body::Body::from(manifest.clone()))
+                    .expect("build the initial manifest publication");
+                let response = node
+                    .registry_request_for_test(grant, publish)
+                    .await
+                    .expect("publish on one member");
+                let status = response.status();
+                publish_status.set(Some(status));
+
+                status == http::StatusCode::CREATED
+            }
+        )
+        .await,
+        "the single-node registry should publish once it advertises storage capacity, got {:?}",
+        publish_status.get()
+    );
+
+    set_local_readiness(&node, NodeReadiness::syncing(node.id, 1)).await;
+
+    let mut submission = node.clients.cluster.task.start_request();
+    let mut task = submission.get().init_request();
+    task.set_name("syncing-submission");
+    task.set_image("alpine:3.20");
+    task.set_cpu_millis(100);
+    task.set_memory_bytes(64 * 1024 * 1024);
+    let result = submission.send().promise.await;
+    let Err(error) = result else {
+        panic!("a syncing member accepted a new workload");
+    };
+    assert!(
+        error.to_string().contains("still syncing with the cluster"),
+        "the submission should explain why it was refused: {error}"
+    );
+
+    let admission = admission_check(&node, grant, &path).await;
+    assert_eq!(
+        admission.status(),
+        http::StatusCode::SERVICE_UNAVAILABLE,
+        "a syncing image holder must not approve new use"
+    );
+    let download = node
+        .read_registry_for_test(grant, &path)
+        .await
+        .expect("pull the accepted digest");
+    assert_eq!(
+        download.status(),
+        http::StatusCode::OK,
+        "an existing workload can still download its saved digest"
+    );
+
+    catalog
+        .retire(view, REPOSITORY, digest)
+        .await
+        .expect("mark the digest for retirement");
+    let images = [format!("{REPOSITORY}@{digest}")];
+    let incomplete = check_retirement(&node, &images)
+        .await
+        .expect_err("a syncing member cannot confirm retirement");
+    assert!(
+        incomplete
+            .to_string()
+            .contains("still syncing with the cluster")
+    );
+
+    set_local_readiness(&node, NodeReadiness::ready(node.id, 2)).await;
+
+    let submission = node
+        .hold_workload_submission_for_test()
+        .expect("ready members can accept new submissions");
+    drop(submission);
+
+    let admission = admission_check(&node, grant, &path).await;
+    assert_eq!(
+        admission.status(),
+        http::StatusCode::CONFLICT,
+        "a ready image holder applies the saved retirement decision"
+    );
+    let references = check_retirement(&node, &images)
+        .await
+        .expect("check retirement after readiness");
+    assert!(
+        references.is_empty(),
+        "the refused submission saved no reference"
+    );
+});
 
 // Verifies that equal catalog roots do not hide a damaged holder file.
 local_test!(registry_repairs_corrupt_file_with_equal_catalog_roots, {
@@ -305,7 +444,24 @@ local_test!(registry_replaces_a_failed_owner_and_preserves_retirement, {
     } else {
         &first
     };
-    let submission = backup.hold_workload_submission_for_test();
+    assert!(
+        wait_until(
+            Duration::from_secs(10),
+            Duration::from_millis(25),
+            || async {
+                backup
+                    .registries
+                    .peers
+                    .peer_readiness(backup.id)
+                    .is_some_and(|readiness| readiness.is_ready())
+            },
+        )
+        .await,
+        "the backup image holder must finish syncing before accepting a submission"
+    );
+    let submission = backup
+        .hold_workload_submission_for_test()
+        .expect("start a submission on a ready image holder");
 
     let retirement = spare.registry_request_for_test(grant, retire);
     tokio::pin!(retirement);

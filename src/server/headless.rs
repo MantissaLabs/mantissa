@@ -603,7 +603,7 @@ impl HeadlessNode {
     #[cfg(feature = "testkit")]
     pub fn hold_workload_submission_for_test(
         &self,
-    ) -> tokio_util::task::task_tracker::TaskTrackerToken {
+    ) -> anyhow::Result<tokio_util::task::task_tracker::TaskTrackerToken> {
         self.controllers.workloads.begin_workload_submission()
     }
 

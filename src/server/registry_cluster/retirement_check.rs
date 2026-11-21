@@ -186,11 +186,14 @@ impl RegistryCluster {
         if images.is_empty() || images.len() > MAX_RETIREMENT_CHECK_IMAGES {
             return Err(Error::Limits);
         }
-        let members: BTreeMap<_, _> = self
-            .active_peers(view)?
-            .into_iter()
-            .map(|(node, peer)| (node, peer.membership.incarnation))
-            .collect();
+        let mut members = BTreeMap::new();
+        for (node, peer) in self.active_peers(view)? {
+            if !peer.readiness.is_ready() {
+                return Err(Error::MemberSyncing(node));
+            }
+
+            members.insert(node, peer.membership.incarnation);
+        }
         if !members.contains_key(&self.0.node) {
             return Err(Error::Unavailable);
         }

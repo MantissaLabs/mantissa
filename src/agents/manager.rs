@@ -165,7 +165,7 @@ impl AgentController {
             .ensure_required_networks("agent session submission", &required_networks)
             .await?;
 
-        let submission = self.workload_manager.begin_workload_submission();
+        let submission = self.workload_manager.begin_workload_submission()?;
         self.workload_manager
             .resolve_execution(&mut execution, execution_platform)
             .await?;

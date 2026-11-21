@@ -50,6 +50,8 @@ pub enum Error {
     ImmutableTag,
     #[error("the required registry holders are unavailable")]
     Unavailable,
+    #[error("registry member {0} is still syncing with the cluster")]
+    MemberSyncing(uuid::Uuid),
     #[error("expected a lowercase SHA-256 digest")]
     Digest,
     #[error("uploaded bytes do not match the expected digest")]

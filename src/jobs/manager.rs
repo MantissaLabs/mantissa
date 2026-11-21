@@ -131,7 +131,7 @@ impl JobController {
             .ensure_required_networks("job submission", &request.required_networks)
             .await?;
 
-        let submission = self.workload_manager.begin_workload_submission();
+        let submission = self.workload_manager.begin_workload_submission()?;
         self.workload_manager
             .resolve_execution(&mut request.execution, request.execution_platform)
             .await?;

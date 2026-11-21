@@ -840,6 +840,9 @@ impl topology::Server for Topology {
                     .sync
                     .sync_all_domains(sync_cap, cluster_view, root_schema_version, Some(trace))
                     .await;
+                if topology.active_cluster_view() != cluster_view {
+                    return;
+                }
 
                 match topology.local_join_payload_superseded(&payload) {
                     Ok(true) => {
@@ -865,12 +868,9 @@ impl topology::Server for Topology {
                     warn!(target: "topology", "join: failed to restore local peer row after bootstrap sync: {err}");
                 }
                 if sync_completed {
-                    if let Err(err) = topology
-                        .publish_local_readiness_state(NodeReadinessState::Ready)
-                        .await
-                    {
-                        warn!(target: "topology", "join: failed to mark local node ready after bootstrap sync: {err}");
-                    }
+                    topology
+                        .promote_local_readiness_after_full_sync(cluster_view)
+                        .await;
                 } else {
                     warn!(target: "topology", "join: bootstrap sync failed; local node remains syncing");
                 }

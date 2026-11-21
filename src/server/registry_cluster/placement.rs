@@ -602,6 +602,13 @@ impl RegistryCluster {
         reference: &str,
         admission: bool,
     ) -> mantissa_registry::Result<()> {
+        if admission {
+            let holder = self.active_member(view, self.0.node)?;
+            if !holder.readiness.is_ready() {
+                return Err(Error::MemberSyncing(self.0.node));
+            }
+        }
+
         let (digest, tag) = match reference.parse() {
             Ok(digest) => (digest, None),
             Err(_) => {

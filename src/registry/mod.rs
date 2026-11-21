@@ -682,6 +682,19 @@ impl Registry {
             .map(|value| value.readiness)
     }
 
+    /// Reads the local join state before accepting revisions that can save new image references.
+    pub(crate) fn local_sync_in_progress(&self) -> AnyResult<bool> {
+        let local = self.peers.get_reg(&UuidKey::from(self.node_id))?;
+        let Some(peer) = local.as_ref().and_then(PeerValue::select_reg) else {
+            return Ok(false);
+        };
+        if !peer.is_active() {
+            return Ok(false);
+        }
+
+        Ok(!peer.readiness.is_ready())
+    }
+
     /// Returns the converged node-label metadata for one peer, if known locally.
     pub fn peer_labels(&self, peer_id: Uuid) -> Option<PeerLabelState> {
         self.peer_latest_value_unscoped(peer_id)

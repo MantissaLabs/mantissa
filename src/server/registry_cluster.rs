@@ -227,6 +227,26 @@ impl RegistryCluster {
 
     /// Revalidates membership and identity when using a peer's advertised address or key.
     fn member(&self, view: ClusterViewId, node: Uuid) -> mantissa_registry::Result<PeerValue> {
+        let peer = self.active_member(view, node)?;
+        let key =
+            ed25519_dalek::VerifyingKey::from_bytes(&peer.signing_pub).map_err(io::Error::other)?;
+        crate::node::identity::verify_peer_identity(
+            &key,
+            &node,
+            &peer.noise_static_pub,
+            &peer.identity_sig,
+        )
+        .map_err(io::Error::other)?;
+
+        Ok(peer)
+    }
+
+    /// Reads a member's current readiness in this view for local admission checks.
+    fn active_member(
+        &self,
+        view: ClusterViewId,
+        node: Uuid,
+    ) -> mantissa_registry::Result<PeerValue> {
         self.require_view(view)?;
         if !self.0.view.includes_node(&node) {
             return Err(Error::Unavailable);
@@ -244,16 +264,6 @@ impl RegistryCluster {
         if !peer.is_active() {
             return Err(Error::Unavailable);
         }
-
-        let key =
-            ed25519_dalek::VerifyingKey::from_bytes(&peer.signing_pub).map_err(io::Error::other)?;
-        crate::node::identity::verify_peer_identity(
-            &key,
-            &node,
-            &peer.noise_static_pub,
-            &peer.identity_sig,
-        )
-        .map_err(io::Error::other)?;
 
         Ok(peer)
     }

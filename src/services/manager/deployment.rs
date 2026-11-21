@@ -223,7 +223,7 @@ impl ServiceController {
             .await?;
         self.ensure_network_contracts(&service_name, task_templates.as_slice())?;
 
-        let submission = self.workload_manager.begin_workload_submission();
+        let submission = self.workload_manager.begin_workload_submission()?;
         for template in &mut task_templates {
             self.workload_manager
                 .resolve_execution(&mut template.execution, template.execution_platform)

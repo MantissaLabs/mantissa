@@ -908,9 +908,16 @@ impl WorkloadManager {
         self.local_state.workload_submissions.clone()
     }
 
-    /// Registers a submission before it starts resolving application and guest images.
-    pub(crate) fn begin_workload_submission(&self) -> TaskTrackerToken {
-        self.local_state.workload_submissions.begin()
+    /// Tracks submissions before checking whether the local node can save new image references.
+    pub(crate) fn begin_workload_submission(&self) -> anyhow::Result<TaskTrackerToken> {
+        let submission = self.local_state.workload_submissions.begin();
+        if self.core.registry.local_sync_in_progress()? {
+            return Err(anyhow!(
+                "this node is still syncing with the cluster and cannot accept new workloads"
+            ));
+        }
+
+        Ok(submission)
     }
 
     /// Rejects new workload admission after this daemon has entered shutdown.
@@ -1153,7 +1160,7 @@ impl WorkloadManager {
     ) -> anyhow::Result<TaskTrackerToken> {
         self.ensure_workload_admission_open()?;
 
-        let submission = self.begin_workload_submission();
+        let submission = self.begin_workload_submission()?;
         for request in requests {
             self.resolve_execution(&mut request.execution, request.execution_platform)
                 .await?;

@@ -455,18 +455,18 @@ impl Topology {
                     "failed to reconcile cluster operations after view-scoped sync: {err}"
                 );
             }
-            self.promote_local_readiness_after_full_sync().await;
+            self.promote_local_readiness_after_full_sync(cluster_view)
+                .await;
         } else {
             crate::observability::metrics::record_sync_attempt("view", "failure", "sync_failed");
         }
     }
 
-    /// Promotes a persisted local Syncing row after one successful full-domain sync.
-    ///
-    /// This recovers the conservative state left behind if a node crashes after join persists its
-    /// Syncing peer row but before the bootstrap task can publish Ready. A later all-domain sync
-    /// proves the node can reconcile from a peer again, so it can leave the scheduling fence.
-    async fn promote_local_readiness_after_full_sync(&self) {
+    /// Reopens admission after join or crash recovery syncs all domains for the active view.
+    pub(super) async fn promote_local_readiness_after_full_sync(&self, synced_view: ClusterViewId) {
+        if self.active_cluster_view() != synced_view {
+            return;
+        }
         if self.current_readiness_state().state != NodeReadinessState::Syncing {
             return;
         }
