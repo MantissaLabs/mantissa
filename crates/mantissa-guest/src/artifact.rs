@@ -468,6 +468,7 @@ pub fn sha256(path: &Path) -> Result<String> {
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Release {
+    pub version: String,
     pub kernel: Kernel,
     pub firecracker: String,
     pub tools: Tools,

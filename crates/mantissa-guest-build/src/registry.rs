@@ -23,6 +23,16 @@ use zeroize::Zeroizing;
 
 const SIGNATURE_MEDIA_TYPE: &str = "application/vnd.dev.sigstore.bundle.v0.3+json";
 
+mod archive;
+pub use archive::write_signed_archive;
+
+/// Keeps registry credentials and TLS trust scoped to one release repository.
+struct BootRegistry {
+    client: Client,
+    reference: Reference,
+    auth: RegistryAuth,
+}
+
 /// Selects the registry, optional login, and keys used to sign and verify boot bundles.
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -74,7 +84,7 @@ impl Settings {
     }
 
     /// Limits the CA and login to the configured registry during publication and fetch.
-    fn connection(&self, reference: &str) -> Result<(Client, Reference, RegistryAuth)> {
+    fn connection(&self, reference: &str) -> Result<BootRegistry> {
         let reference: Reference = reference.parse().context("development boot reference")?;
         ensure!(
             reference.registry() == self.registry,
@@ -93,64 +103,106 @@ impl Settings {
             }],
             ..Default::default()
         });
-        Ok((client, reference, auth))
-    }
-
-    /// Accepts only the explicitly provisioned development key, without disabling
-    /// production checks.
-    fn verify(&self, bytes: &[u8], signature: &[u8]) -> Result<()> {
-        let key = DerPublicKey::from_pem(&fs::read_to_string(&self.verification_key)?)?;
-        let bundle = Bundle::from_json(std::str::from_utf8(signature)?)?;
-        ensure!(
-            bundle.media_type == sigstore_types::MediaType::Bundle0_3
-                && matches!(
-                    bundle.verification_material.content,
-                    VerificationMaterialContent::PublicKey(_)
-                ),
-            "development bundle requires an explicit public-key signature"
-        );
-        let SignatureContent::MessageSignature(signature) = &bundle.content else {
-            anyhow::bail!("unsupported development signature content");
-        };
-        ensure!(
-            signature.message_digest.is_none(),
-            "development signature must cover the complete index bytes"
-        );
-
-        // Local keys have no transparency-log entry. The maintained crypto library
-        // verifies the signature over the exact index using the configured public key.
-        sigstore_crypto::verify_signature(
-            &key,
-            bytes,
-            &signature.signature,
-            SigningScheme::EcdsaP256Sha256,
-        )?;
-
-        Ok(())
+        Ok(BootRegistry {
+            client,
+            reference,
+            auth,
+        })
     }
 }
 
-/// Uploads an already verified native or combined layout, then checks its signed registry
-/// contents.
-pub async fn publish(directory: &Path, destination: &str, settings: &Settings) -> Result<String> {
-    let index = crate::bundle::verify_layout(directory)?;
-    let bytes = fs::read(directory.join("index.json"))?;
-    let key_path = settings
-        .signing_key
-        .as_ref()
-        .context("publishing requires a development signing key")?;
-    let key = KeyPair::from_pkcs8_der(&private_file(key_path)?)?;
+/// Checks the complete index bytes against the publisher's nominated public key.
+fn verify_index_signature(key_path: &Path, bytes: &[u8], signature: &[u8]) -> Result<()> {
+    let key = DerPublicKey::from_pem(&fs::read_to_string(key_path)?)?;
+    let bundle = Bundle::from_json(std::str::from_utf8(signature)?)?;
+    ensure!(
+        bundle.media_type == sigstore_types::MediaType::Bundle0_3,
+        "guest index signatures require a Sigstore v0.3 bundle"
+    );
+    ensure!(
+        matches!(
+            bundle.verification_material.content,
+            VerificationMaterialContent::PublicKey(_)
+        ),
+        "guest publisher requires an explicit public-key signature"
+    );
+    let SignatureContent::MessageSignature(signature) = &bundle.content else {
+        anyhow::bail!("unsupported guest signature content");
+    };
+    ensure!(
+        signature.message_digest.is_none(),
+        "guest signature must cover the complete index bytes"
+    );
+
+    // Local keys have no transparency-log entry. The maintained crypto library
+    // verifies the signature over the exact index using the configured public key.
+    sigstore_crypto::verify_signature(
+        &key,
+        bytes,
+        &signature.signature,
+        SigningScheme::EcdsaP256Sha256,
+    )?;
+
+    Ok(())
+}
+
+/// Stores a single signature as an OCI artifact whose subject is the exact signed index.
+struct BootSignature {
+    manifest: OciImageManifest,
+    config: Config,
+    layer: ImageLayer,
+}
+
+/// Signs the original index bytes and checks the supplied public key before producing an artifact.
+fn sign_index(bytes: &[u8], signing_key: &Path, verification_key: &Path) -> Result<BootSignature> {
+    let key = KeyPair::from_pkcs8_der(&private_file(signing_key)?)?;
     let bundle = BundleV03::new(
         VerificationMaterialV03::PublicKey {
             hint: String::new(),
         },
-        SignatureContent::MessageSignature(MessageSignature::new(key.sign(&bytes)?)),
+        SignatureContent::MessageSignature(MessageSignature::new(key.sign(bytes)?)),
     )
     .into_bundle();
     let signature = bundle.to_json()?.into_bytes();
-    settings.verify(&bytes, &signature)?;
+    verify_index_signature(verification_key, bytes, &signature)?;
 
-    let (client, reference, auth) = settings.connection(destination)?;
+    let layer = ImageLayer::new(signature, SIGNATURE_MEDIA_TYPE.into(), None);
+    let config = Config::new(
+        b"{}".to_vec(),
+        "application/vnd.oci.empty.v1+json".into(),
+        None,
+    );
+    let mut manifest = OciImageManifest::build(std::slice::from_ref(&layer), &config, None);
+    manifest.artifact_type = Some(SIGNATURE_MEDIA_TYPE.into());
+    manifest.subject = Some(OciDescriptor {
+        media_type: INDEX_MEDIA_TYPE.into(),
+        digest: digest(bytes),
+        size: bytes.len().try_into()?,
+        ..Default::default()
+    });
+
+    Ok(BootSignature {
+        manifest,
+        config,
+        layer,
+    })
+}
+
+/// Checks the signed index and every platform at its destination before exposing the release tag.
+pub async fn publish(directory: &Path, destination: &str, settings: &Settings) -> Result<String> {
+    let bytes = fs::read(directory.join("index.json"))?;
+    let index = crate::bundle::verify_index(directory, &bytes)?;
+    let key_path = settings
+        .signing_key
+        .as_ref()
+        .context("publishing requires a signing key")?;
+    let signature = sign_index(&bytes, key_path, &settings.verification_key)?;
+
+    let BootRegistry {
+        client,
+        reference,
+        auth,
+    } = settings.connection(destination)?;
     ensure!(
         reference.digest().is_none(),
         "publication destination must be a tag"
@@ -185,89 +237,77 @@ pub async fn publish(directory: &Path, destination: &str, settings: &Settings) -
         );
     }
 
-    let digest = digest(&bytes);
-    let pushed = client
-        .push_manifest_raw(&reference, bytes.clone(), INDEX_MEDIA_TYPE.parse()?)
-        .await?;
-    ensure!(pushed.digest == digest, "published boot index changed");
+    let immutable = reference.clone_with_digest(digest(&bytes));
+    push_manifest(&client, &immutable, &bytes, INDEX_MEDIA_TYPE).await?;
 
-    let layer = ImageLayer::new(signature, SIGNATURE_MEDIA_TYPE.into(), None);
-    let config = Config::new(
-        b"{}".to_vec(),
-        "application/vnd.oci.empty.v1+json".into(),
-        None,
-    );
-    let mut manifest = OciImageManifest::build(std::slice::from_ref(&layer), &config, None);
-    manifest.artifact_type = Some(SIGNATURE_MEDIA_TYPE.into());
-    manifest.subject = Some(OciDescriptor {
-        media_type: INDEX_MEDIA_TYPE.into(),
-        digest: digest.clone(),
-        size: bytes.len().try_into()?,
-        ..Default::default()
-    });
-    let signature_reference: Reference = format!(
-        "{}/{}:sha256-{}.sig",
-        reference.registry(),
-        reference.repository(),
-        digest.trim_start_matches("sha256:")
-    )
-    .parse()?;
+    let BootSignature {
+        manifest,
+        config,
+        layer,
+    } = signature;
+    let layer_digest = layer.sha256_digest();
     client
-        .push(
-            &signature_reference,
-            &[layer],
-            config,
-            &auth,
-            Some(manifest),
-        )
+        .push_blob(&immutable, layer.data, &layer_digest)
         .await?;
+    client
+        .push_blob(&immutable, config.data, &manifest.config.digest)
+        .await?;
+    let signature_manifest = serde_json::to_vec(&manifest)?;
+    let artifact = immutable.clone_with_digest(digest(&signature_manifest));
+    push_manifest(&client, &artifact, &signature_manifest, MANIFEST_MEDIA_TYPE).await?;
 
-    let immutable = reference.clone_with_digest(digest).whole();
+    let registry = BootRegistry {
+        client,
+        reference: immutable,
+        auth,
+    };
+    let (verified_bytes, verified_index) = registry.read_signed_index(settings).await?;
     let verified = tempfile::tempdir()?;
-    fetch(&immutable, &verified.path().join("bundle"), settings).await?;
+    for platform in &verified_index.manifests {
+        let architecture = crate::bundle::native_architecture(&platform.platform.architecture)?;
+        let directory = verified.path().join(architecture);
+        registry
+            .fetch_platform(&verified_bytes, &verified_index, architecture, &directory)
+            .await
+            .with_context(|| format!("verify published guest platform {architecture}"))?;
+    }
 
-    Ok(immutable)
-}
-
-/// Authenticates a bundle before publishing its verified native files into a new local
-/// directory.
-pub async fn fetch(source: &str, output: &Path, settings: &Settings) -> Result<()> {
-    ensure!(!output.exists(), "boot download destination already exists");
-    let (client, reference, auth) = settings.connection(source)?;
-    let expected = reference
-        .digest()
-        .context("boot download requires an immutable digest")?;
-
-    let (raw, actual) = client
-        .pull_manifest_raw(&reference, &auth, &[INDEX_MEDIA_TYPE])
-        .await?;
-    ensure!(
-        raw.len() <= 1024 * 1024 && actual == expected && digest(&raw) == expected,
-        "boot index identity mismatch"
-    );
-    verify_signature(&client, &reference, &auth, &raw, settings).await?;
-
-    let index: BootIndex = serde_json::from_slice(&raw)?;
-    let platform = index.select(std::env::consts::ARCH)?;
-    let selected = reference.clone_with_digest(platform.digest.clone());
-    let (manifest_raw, _) = client
-        .pull_manifest_raw(&selected, &auth, &[MANIFEST_MEDIA_TYPE])
-        .await?;
-    verify_bytes(&manifest_raw, &platform.descriptor())?;
-    let manifest: BootManifest = serde_json::from_slice(&manifest_raw)?;
-    manifest
-        .config
-        .validate(mantissa_guest::artifact::CONFIG_MEDIA_TYPE, 1024 * 1024)?;
-    let configuration_raw = download(
-        &client,
+    // The index and its signature are usable by digest before clients can find the release by tag.
+    push_manifest(
+        &registry.client,
         &reference,
-        &oci_descriptor(&manifest.config)?,
-        1024 * 1024,
+        &verified_bytes,
+        INDEX_MEDIA_TYPE,
     )
     .await?;
-    let configuration: BootConfiguration = serde_json::from_slice(&configuration_raw)?;
-    configuration.validate(std::env::consts::ARCH, &crate::release()?.firecracker)?;
-    manifest.validate(&configuration)?;
+
+    Ok(registry.reference.whole())
+}
+
+/// Confirms the destination accepted the exact bytes identified by the published manifest.
+async fn push_manifest(
+    client: &Client,
+    reference: &Reference,
+    bytes: &[u8],
+    media_type: &str,
+) -> Result<()> {
+    let expected = digest(bytes);
+    let pushed = client
+        .push_manifest_raw(reference, bytes.to_vec(), media_type.parse()?)
+        .await?;
+    ensure!(
+        pushed.digest == expected,
+        "published manifest digest changed"
+    );
+
+    Ok(())
+}
+
+/// Authenticates a bundle before exposing verified native files in the requested directory.
+pub async fn fetch(source: &str, output: &Path, settings: &Settings) -> Result<()> {
+    ensure!(!output.exists(), "boot download destination already exists");
+    let registry = settings.connection(source)?;
+    let (raw, index) = registry.read_signed_index(settings).await?;
 
     let parent = output
         .parent()
@@ -275,53 +315,106 @@ pub async fn fetch(source: &str, output: &Path, settings: &Settings) -> Result<(
         .unwrap_or(Path::new("."));
     fs::create_dir_all(parent)?;
     let staging = tempfile::tempdir_in(parent)?;
-    let layout = staging.path().join("oci");
-    fs::create_dir_all(layout.join("blobs/sha256"))?;
-    fs::write(layout.join("index.json"), &raw)?;
-    fs::write(
-        layout
-            .join("blobs/sha256")
-            .join(platform.digest.trim_start_matches("sha256:")),
-        &manifest_raw,
-    )?;
-    fs::write(
-        layout
-            .join("blobs/sha256")
-            .join(manifest.config.digest.trim_start_matches("sha256:")),
-        &configuration_raw,
-    )?;
-
-    for (name, descriptor) in [
-        ("kernel", &configuration.kernel),
-        ("kernel.config", &configuration.kernel_configuration),
-        ("initramfs.cpio", &configuration.initramfs),
-    ] {
-        let bytes = download(
-            &client,
-            &reference,
-            &oci_descriptor(descriptor)?,
-            descriptor.size,
-        )
+    registry
+        .fetch_platform(&raw, &index, std::env::consts::ARCH, staging.path())
         .await?;
-        fs::write(staging.path().join(name), &bytes)?;
-        fs::write(
-            layout
-                .join("blobs/sha256")
-                .join(descriptor.digest.trim_start_matches("sha256:")),
-            &bytes,
-        )?;
-    }
-
-    configuration.verify(
-        staging.path(),
-        std::env::consts::ARCH,
-        &crate::release()?.firecracker,
-    )?;
-
-    fs::write(staging.path().join("boot.json"), &configuration_raw)?;
     fs::rename(staging.path(), output)?;
 
     Ok(())
+}
+
+impl BootRegistry {
+    /// Checks the exact index digest and its signature before trusting any platform descriptors.
+    async fn read_signed_index(&self, settings: &Settings) -> Result<(Vec<u8>, BootIndex)> {
+        let expected = self
+            .reference
+            .digest()
+            .context("boot download requires an immutable digest")?;
+        let (raw, actual) = self
+            .client
+            .pull_manifest_raw(&self.reference, &self.auth, &[INDEX_MEDIA_TYPE])
+            .await?;
+        ensure!(
+            raw.len() <= 1024 * 1024 && actual == expected && digest(&raw) == expected,
+            "boot index identity mismatch"
+        );
+        verify_signature(&self.client, &self.reference, &self.auth, &raw, settings).await?;
+        let index = serde_json::from_slice(&raw)?;
+
+        Ok((raw.to_vec(), index))
+    }
+
+    /// Verifies one signed platform's full boot payload before it can be used or tagged.
+    async fn fetch_platform(
+        &self,
+        index_bytes: &[u8],
+        index: &BootIndex,
+        architecture: &str,
+        output: &Path,
+    ) -> Result<()> {
+        let platform = index.select(architecture)?;
+        let selected = self.reference.clone_with_digest(platform.digest.clone());
+        let (manifest_raw, _) = self
+            .client
+            .pull_manifest_raw(&selected, &self.auth, &[MANIFEST_MEDIA_TYPE])
+            .await?;
+        verify_bytes(&manifest_raw, &platform.descriptor())?;
+        let manifest: BootManifest = serde_json::from_slice(&manifest_raw)?;
+        manifest
+            .config
+            .validate(mantissa_guest::artifact::CONFIG_MEDIA_TYPE, 1024 * 1024)?;
+        let configuration_raw = self
+            .download_descriptor(&manifest.config, 1024 * 1024)
+            .await?;
+        let configuration: BootConfiguration = serde_json::from_slice(&configuration_raw)?;
+        let firecracker = crate::release()?.firecracker;
+        configuration.validate(architecture, &firecracker)?;
+        manifest.validate(&configuration)?;
+
+        let layout = output.join("oci");
+        let blobs = layout.join("blobs/sha256");
+        fs::create_dir_all(&blobs)?;
+        fs::write(layout.join("index.json"), index_bytes)?;
+        fs::write(
+            blobs.join(platform.digest.trim_start_matches("sha256:")),
+            &manifest_raw,
+        )?;
+        fs::write(
+            blobs.join(manifest.config.digest.trim_start_matches("sha256:")),
+            &configuration_raw,
+        )?;
+
+        for (name, descriptor) in [
+            ("kernel", &configuration.kernel),
+            ("kernel.config", &configuration.kernel_configuration),
+            ("initramfs.cpio", &configuration.initramfs),
+        ] {
+            let bytes = self
+                .download_descriptor(descriptor, descriptor.size)
+                .await?;
+            fs::write(output.join(name), &bytes)?;
+            fs::write(
+                blobs.join(descriptor.digest.trim_start_matches("sha256:")),
+                &bytes,
+            )?;
+        }
+
+        configuration.verify(output, architecture, &firecracker)?;
+        fs::write(output.join("boot.json"), &configuration_raw)?;
+
+        Ok(())
+    }
+
+    /// Downloads one boot descriptor through the repository client with its signed size limit.
+    async fn download_descriptor(&self, descriptor: &Descriptor, maximum: u64) -> Result<Vec<u8>> {
+        download(
+            &self.client,
+            &self.reference,
+            &oci_descriptor(descriptor)?,
+            maximum,
+        )
+        .await
+    }
 }
 
 /// Requires a signature over the selected index from the same registry repository before
@@ -341,6 +434,7 @@ async fn verify_signature(
         "boot signature count limit"
     );
 
+    let subject_digest = digest(bytes);
     for signature in signatures.manifests {
         ensure!(
             signature.size > 0 && signature.size <= 1024 * 1024,
@@ -360,18 +454,24 @@ async fn verify_signature(
             },
         )?;
         let manifest: OciImageManifest = serde_json::from_slice(&raw)?;
-        if manifest.artifact_type.as_deref() != Some(SIGNATURE_MEDIA_TYPE)
-            || manifest.subject.as_ref().is_none_or(|subject| {
-                subject.digest != digest(bytes) || subject.size != bytes.len() as i64
-            })
-            || manifest.layers.len() != 1
-            || manifest.layers[0].media_type != SIGNATURE_MEDIA_TYPE
-        {
+        if manifest.artifact_type.as_deref() != Some(SIGNATURE_MEDIA_TYPE) {
+            continue;
+        }
+        let Some(subject) = &manifest.subject else {
+            continue;
+        };
+        if subject.digest != subject_digest || subject.size != bytes.len() as i64 {
+            continue;
+        }
+        let [layer] = manifest.layers.as_slice() else {
+            continue;
+        };
+        if layer.media_type != SIGNATURE_MEDIA_TYPE {
             continue;
         }
 
-        let raw = download(client, reference, &manifest.layers[0], 1024 * 1024).await?;
-        if settings.verify(bytes, &raw).is_ok() {
+        let raw = download(client, reference, layer, 1024 * 1024).await?;
+        if verify_index_signature(&settings.verification_key, bytes, &raw).is_ok() {
             return Ok(());
         }
     }
@@ -506,7 +606,7 @@ mod tests {
         let key = KeyPair::generate_ecdsa_p256().unwrap();
         let public = directory.path().join("key.pub");
         fs::write(&public, key.public_key_der().unwrap().to_pem()).unwrap();
-        let mut settings = Settings {
+        let settings = Settings {
             registry: "registry.invalid:5000".into(),
             certificate_authority: directory.path().join("unused.crt"),
             username: None,
@@ -525,12 +625,9 @@ mod tests {
         .to_json()
         .unwrap();
 
-        settings.verify(bytes, signature.as_bytes()).unwrap();
-        assert!(
-            settings
-                .verify(b"altered index", signature.as_bytes())
-                .is_err()
-        );
+        let public = &settings.verification_key;
+        verify_index_signature(public, bytes, signature.as_bytes()).unwrap();
+        assert!(verify_index_signature(public, b"altered index", signature.as_bytes()).is_err());
         assert!(
             settings
                 .connection("other.invalid:5000/boot/example:dev")
@@ -547,9 +644,7 @@ mod tests {
                 .to_pem(),
         )
         .unwrap();
-        settings.verification_key = other;
-
-        assert!(settings.verify(bytes, signature.as_bytes()).is_err());
+        assert!(verify_index_signature(&other, bytes, signature.as_bytes()).is_err());
     }
 
     /// Rejects development signing material exposed to other users on the machine.

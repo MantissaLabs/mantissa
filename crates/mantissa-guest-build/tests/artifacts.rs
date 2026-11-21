@@ -471,3 +471,232 @@ fn boot_index_binds_both_architectures_and_survives_an_exact_layout_copy() {
         "mirror accepted a missing AMD64 manifest"
     );
 }
+
+#[cfg(feature = "registry")]
+struct SignedReleaseFixture {
+    layout: std::path::PathBuf,
+    index: mantissa_guest::artifact::Descriptor,
+    signing_key: std::path::PathBuf,
+    verification_key: std::path::PathBuf,
+    public_key: sigstore_types::DerPublicKey,
+}
+
+/// Builds a two-platform release and a temporary signer for publisher and archive tests.
+#[cfg(feature = "registry")]
+fn signed_release_fixture(directory: &Path) -> anyhow::Result<SignedReleaseFixture> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    use aws_lc_rs::rand::SystemRandom;
+    use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair};
+
+    let arm64 = directory.join("arm64");
+    let amd64 = directory.join("amd64");
+    fs::create_dir(&arm64)?;
+    fs::create_dir(&amd64)?;
+    fixture_for_architecture(&arm64, "aarch64");
+    fixture_for_architecture(&amd64, "x86_64");
+    let layout = directory.join("layout");
+    let index = mantissa_guest_build::bundle::index(&layout, &[&arm64, &amd64])?;
+
+    let key = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &SystemRandom::new())
+        .expect("generate a temporary signing key");
+    let signing_key = directory.join("signing-key.der");
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&signing_key)?
+        .write_all(key.as_ref())?;
+    let public_key = sigstore_crypto::KeyPair::from_pkcs8_der(key.as_ref())?.public_key_der()?;
+    let verification_key = directory.join("verification-key.pem");
+    fs::write(&verification_key, public_key.to_pem())?;
+
+    Ok(SignedReleaseFixture {
+        layout,
+        index,
+        signing_key,
+        verification_key,
+        public_key,
+    })
+}
+
+/// Opens the actual archive to check that its signed release remains an unchanged OCI blob.
+#[cfg(feature = "registry")]
+#[test]
+fn offline_archive_names_the_guest_and_keeps_its_signature_with_the_index() -> anyhow::Result<()> {
+    use std::collections::BTreeMap;
+    use std::io::Read;
+
+    use oci_client::manifest::{OciImageIndex, OciImageManifest};
+    use sigstore_crypto::SigningScheme;
+    use sigstore_types::Bundle;
+    use sigstore_types::bundle::SignatureContent;
+
+    let directory = tempfile::tempdir()?;
+    let release = signed_release_fixture(directory.path())?;
+    let index_bytes = fs::read(release.layout.join("index.json"))?;
+    let destination = directory.path().join("guest.oci.tar");
+    let digest = mantissa_guest_build::registry::write_signed_archive(
+        &release.layout,
+        &destination,
+        &release.signing_key,
+        &release.verification_key,
+    )?;
+    assert_eq!(digest, release.index.digest);
+
+    let mut members = BTreeMap::new();
+    let mut archive = tar::Archive::new(fs::File::open(destination)?);
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        let path = entry.path()?.into_owned();
+        let mut bytes = Vec::new();
+        entry.read_to_end(&mut bytes)?;
+        assert!(
+            members.insert(path, bytes).is_none(),
+            "duplicate archive entry"
+        );
+    }
+
+    let root: OciImageIndex = serde_json::from_slice(&members[Path::new("index.json")])?;
+    let [guest, signature] = root.manifests.as_slice() else {
+        panic!("expected one guest and one signature in the archive index");
+    };
+    let annotations = guest.annotations.as_ref().expect("the guest has a name");
+    assert_eq!(annotations["org.opencontainers.image.ref.name"], "guest");
+    assert_eq!(guest.digest, digest);
+
+    let get_blob = |digest: &str| {
+        let name = digest.strip_prefix("sha256:").expect("SHA-256 digest");
+        &members[Path::new("blobs/sha256").join(name).as_path()]
+    };
+    assert_eq!(get_blob(&guest.digest), &index_bytes);
+    let artifact: OciImageManifest = serde_json::from_slice(get_blob(&signature.digest))?;
+    let subject = artifact.subject.expect("signature identifies its subject");
+    assert_eq!(subject.digest, guest.digest);
+    assert_eq!(subject.size, guest.size);
+
+    let [layer] = artifact.layers.as_slice() else {
+        panic!("expected one signature bundle");
+    };
+    let bundle = Bundle::from_json(std::str::from_utf8(get_blob(&layer.digest))?)?;
+    let SignatureContent::MessageSignature(signature) = bundle.content else {
+        panic!("expected a signature over the complete index");
+    };
+    sigstore_crypto::verify_signature(
+        &release.public_key,
+        &index_bytes,
+        &signature.signature,
+        SigningScheme::EcdsaP256Sha256,
+    )?;
+
+    Ok(())
+}
+
+/// Publishes through Mantissa's authenticated OCI listener and checks the final tag and referrers.
+#[cfg(feature = "registry")]
+#[test]
+fn publisher_exposes_the_signed_release_through_the_mantissa_registry() -> anyhow::Result<()> {
+    use mantissa_guest_build::registry::{Settings, fetch, publish};
+    use mantissa_registry::{
+        Action, BoundRegistry, ContentStore, GrantSpec, Limits, ListenerConfig, ManifestReference,
+        RegistryAuth,
+    };
+
+    let directory = tempfile::tempdir()?;
+    let release = signed_release_fixture(directory.path())?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+
+    runtime.block_on(async {
+        let view = "guest-release-test";
+        let repository = "test/guest";
+        let store = ContentStore::open(directory.path().join("registry"), Limits::default())?;
+        let (_, password) = store.create_grant(
+            view,
+            GrantSpec {
+                repositories: [repository.to_owned()].into(),
+                actions: [Action::Pull, Action::Push].into(),
+                expires_at: u64::MAX,
+            },
+        )?;
+        let listener = BoundRegistry::bind(
+            ListenerConfig {
+                bind: "127.0.0.1:0".parse()?,
+                ..ListenerConfig::default()
+            },
+            &store,
+        )
+        .await?;
+        let issuer = uuid::Uuid::from_u128(1);
+        let issuer_key = ed25519_dalek::SigningKey::from_bytes(&[3; 32]);
+        let public_key = issuer_key.verifying_key().to_bytes();
+        let auth = RegistryAuth::new(
+            store.clone(),
+            listener.origin().to_owned(),
+            issuer,
+            &issuer_key,
+            move || view.to_owned(),
+            move |member| (member == issuer).then_some(public_key),
+        )?;
+        let settings = Settings {
+            registry: listener.local_addr()?.to_string(),
+            certificate_authority: listener.ca_certificate().expect("loopback CA").to_owned(),
+            username: Some("mantissa".to_owned()),
+            password: Some(password.to_string()),
+            verification_key: release.verification_key,
+            signing_key: Some(release.signing_key),
+        };
+        let server = tokio::spawn(listener.serve(store.clone(), auth));
+
+        let destination = format!("{}/{repository}:v1", settings.registry);
+        let published = publish(&release.layout, &destination, &settings).await?;
+        let expected = format!(
+            "{}/{repository}@{}",
+            settings.registry, release.index.digest
+        );
+        assert_eq!(published, expected);
+        let (tagged, _, _) = store
+            .manifest_info(repository, ManifestReference::Tag("v1"))?
+            .expect("verified release tag exists");
+        assert_eq!(tagged.to_string(), release.index.digest);
+        fetch(&published, &directory.path().join("download"), &settings).await?;
+
+        // Denying reads lets the publisher upload all blobs but prevents destination verification.
+        let unverified = "test/unverified";
+        let (_, push_only_password) = store.create_grant(
+            view,
+            GrantSpec {
+                repositories: [unverified.to_owned()].into(),
+                actions: [Action::Push].into(),
+                expires_at: u64::MAX,
+            },
+        )?;
+        let push_only = Settings {
+            password: Some(push_only_password.to_string()),
+            ..settings
+        };
+        let destination = format!("{}/{unverified}:v1", push_only.registry);
+        assert!(
+            publish(&release.layout, &destination, &push_only)
+                .await
+                .is_err()
+        );
+
+        let digest = ManifestReference::Digest(release.index.digest.parse()?);
+        assert!(
+            store.manifest_info(unverified, digest)?.is_some(),
+            "the publisher uploaded the index before verification failed"
+        );
+        assert!(
+            store
+                .manifest_info(unverified, ManifestReference::Tag("v1"))?
+                .is_none(),
+            "failed verification must leave the release tag unpublished"
+        );
+
+        server.abort();
+        Ok(())
+    })
+}

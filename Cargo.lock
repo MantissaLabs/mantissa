@@ -3522,9 +3522,12 @@ name = "mantissa-guest-build"
 version = "0.6.0"
 dependencies = [
  "anyhow",
+ "aws-lc-rs",
  "cpio",
+ "ed25519-dalek",
  "futures-util",
  "mantissa-guest",
+ "mantissa-registry",
  "oci-client",
  "serde",
  "serde_json",
@@ -3532,8 +3535,10 @@ dependencies = [
  "sigstore-bundle",
  "sigstore-crypto",
  "sigstore-types",
+ "tar",
  "tempfile",
  "tokio",
+ "uuid",
  "zeroize",
 ]
 

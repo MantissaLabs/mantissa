@@ -128,3 +128,19 @@ procedure. Restore with `mantissa init --restore-registry` so the node learns
 current deletion records before it serves images. Mantissa verifies its
 local image copies and rebuilds missing repository indexes from surviving
 image holders. [Backup and disaster recovery](disaster-recovery.md)
+
+## Package a signed Firecracker guest
+
+Build the ARM64 and AMD64 guest outputs from the same checkout. The guest
+release version comes from `guest/release.json`. On the publisher, combine
+the build outputs and sign the combined OCI index with the release key.
+
+```sh
+./scripts/build-guest.sh index ./guest-layout ./arm64-build ./amd64-build
+./scripts/build-guest.sh archive ./guest-layout ./guest.oci.tar \
+  ./signing-key.der ./verification-key.pem
+```
+
+The archive includes both platforms, the original signed index, and its
+signature as an OCI artifact. The command prints the digest of the signed
+index. [OCI image layout](https://github.com/opencontainers/image-spec/blob/v1.1.1/image-layout.md)

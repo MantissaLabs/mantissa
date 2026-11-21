@@ -32,6 +32,18 @@ fn main() -> Result<()> {
             })
         }
         #[cfg(feature = "registry")]
+        [command, directory, archive, signing_key, verification_key] if command == "archive" => {
+            let digest = mantissa_guest_build::registry::write_signed_archive(
+                Path::new(directory),
+                Path::new(archive),
+                Path::new(signing_key),
+                Path::new(verification_key),
+            )?;
+            println!("{digest}");
+
+            Ok(())
+        }
+        #[cfg(feature = "registry")]
         [command, reference, directory, settings] if command == "fetch" => {
             registry_command(async {
                 let settings = mantissa_guest_build::registry::Settings::load(Path::new(settings))?;
@@ -51,7 +63,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         _ => anyhow::bail!(
-            "usage: mantissa-guest-build build <directory> | verify <directory> | bundle <directory> | index <output> <arm64> <amd64> | publish <layout> <reference> <settings> | fetch <reference> <directory> <settings> | kernel"
+            "usage: mantissa-guest-build build <directory> | verify <directory> | bundle <directory> | index <output> <arm64> <amd64> | archive <layout> <output> <signing-key> <verification-key> | publish <layout> <reference> <settings> | fetch <reference> <directory> <settings> | kernel"
         ),
     }
 }

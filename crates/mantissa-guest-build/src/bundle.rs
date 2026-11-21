@@ -66,7 +66,7 @@ pub fn build(directory: &Path, kernel: &Path) -> Result<()> {
         },
     ];
     let configuration = BootConfiguration {
-        release: env!("CARGO_PKG_VERSION").into(),
+        release: release.version,
         programs,
         kernel_version: release.kernel.version,
         kernel,
@@ -255,17 +255,18 @@ pub fn blob_path(directory: &Path, descriptor: &Descriptor) -> Result<std::path:
 
 /// Verifies every platform in a native or combined layout before local publication.
 pub fn verify_layout(directory: &Path) -> Result<BootIndex> {
-    let index: BootIndex = serde_json::from_slice(&fs::read(directory.join("index.json"))?)?;
+    verify_index(directory, &fs::read(directory.join("index.json"))?)
+}
+
+/// Checks the exact index bytes the publisher will sign against all referenced platform files.
+pub(crate) fn verify_index(directory: &Path, bytes: &[u8]) -> Result<BootIndex> {
+    let index: BootIndex = serde_json::from_slice(bytes)?;
     let release = crate::release()?;
 
     ensure!(!index.manifests.is_empty(), "boot index has no platforms");
 
     for platform in &index.manifests {
-        let architecture = match platform.platform.architecture.as_str() {
-            "arm64" => "aarch64",
-            "amd64" => "x86_64",
-            _ => anyhow::bail!("unsupported boot platform"),
-        };
+        let architecture = native_architecture(&platform.platform.architecture)?;
         let selected = index.select(architecture)?;
         let manifest: BootManifest =
             serde_json::from_slice(&fs::read(blob_path(directory, &selected.descriptor())?)?)?;
@@ -283,6 +284,15 @@ pub fn verify_layout(directory: &Path) -> Result<BootIndex> {
     }
 
     Ok(index)
+}
+
+/// Maps OCI platform names to the native architecture names expected by guest validation.
+pub(crate) fn native_architecture(architecture: &str) -> Result<&'static str> {
+    match architecture {
+        "amd64" => Ok("x86_64"),
+        "arm64" => Ok("aarch64"),
+        _ => anyhow::bail!("unsupported boot architecture {architecture}"),
+    }
 }
 
 /// Writes deterministic content-addressed blobs so mirroring preserves the signed index

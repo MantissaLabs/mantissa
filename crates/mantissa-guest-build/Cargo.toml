@@ -17,6 +17,7 @@ registry = [
     "dep:sigstore-types",
     "dep:tokio",
     "dep:futures-util",
+    "dep:tar",
     "dep:tempfile",
     "dep:zeroize",
 ]
@@ -33,9 +34,14 @@ sigstore-bundle = { version = "=0.14.0", default-features = false, optional = tr
 sigstore-types = { version = "=0.14.0", default-features = false, optional = true }
 tokio = { version = "1.54.1", features = ["rt", "time", "net"], optional = true }
 futures-util = { version = "0.3", default-features = false, features = ["std"], optional = true }
+tar = { version = "0.4", default-features = false, optional = true }
 tempfile = { version = "3", optional = true }
 zeroize = { version = "1.9.1", default-features = false, features = ["alloc"], optional = true }
 
 [dev-dependencies]
+aws-lc-rs = { version = "1", default-features = false }
 cpio = "0.4.2"
+ed25519-dalek = "2"
+mantissa-registry = { path = "../mantissa-registry" }
 tempfile = "3"
+uuid = "1"
