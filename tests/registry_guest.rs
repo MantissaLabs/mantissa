@@ -250,10 +250,17 @@ local_test!(
             .await
             .expect("rerun an offline seed without replacing the selected guest");
         assert_eq!(seeded.digest, digest);
+
         let installed = install_guest(&submitting, &updated, Some(&public_key), false)
             .await
             .expect("install an updated release on the same daemon");
         assert_eq!(installed.digest, updated_digest);
+
+        let seeded = install_guest(&submitting, &initial, Some(&public_key), true)
+            .await
+            .expect("keep the explicitly selected guest when seeding the example");
+        assert_eq!(seeded.digest, updated_digest);
+
         let observed = guest_status(&observing)
             .await
             .expect("read the updated choice on the other holder");

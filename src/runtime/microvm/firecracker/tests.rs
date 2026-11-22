@@ -3,14 +3,13 @@ use std::path::PathBuf;
 
 use anyhow::Context;
 use futures::FutureExt;
-use mantissa_guest_build::registry::Settings;
 use mantissa_store::database::Database;
 use serde_json::json;
 
 use super::*;
-use crate::images::ImageOwner;
 use crate::images::config::{ImagesConfig, RegistryConfig, SignaturePolicy};
 use crate::images::fixtures::{Artifact, Registry, filesystem_layers};
+use crate::images::{ImageError, ImageOwner};
 use crate::runtime::records::RuntimeLaunchIdentity;
 use crate::runtime::resources::RuntimeOverhead;
 use crate::runtime::set::RuntimeSet;
@@ -31,6 +30,7 @@ mod startup;
 struct Fixture {
     _directory: tempfile::TempDir,
     _registry: Registry,
+    _boot_registry: Registry,
     images: Arc<ImageService>,
     image_config: ImagesConfig,
     database: Arc<Database>,
@@ -42,21 +42,14 @@ struct Fixture {
 }
 
 impl Fixture {
-    /// Uses a signed bundle from the provisioned Lima registry to exercise runtime downloads.
+    /// Serves the verified archive through a private OCI server for this test's downloads.
     async fn new() -> Result<Self> {
         let directory = tempfile::tempdir_in("/var/tmp")?;
-        let settings_directory = PathBuf::from(
-            std::env::var_os("MANTISSA_DEV_REGISTRY_SETTINGS")
-                .context("missing local registry settings")?,
-        );
-        let settings = Settings::load(&settings_directory.join("boot-registry.json"))?;
         let artifacts = PathBuf::from(
             std::env::var_os("MANTISSA_GUEST_ARTIFACTS")
-                .context("missing explicitly built guest artifacts")?,
+                .context("signed guest fixture is missing. Run scripts/run-firecracker-tests.sh")?,
         );
-        let reference = std::fs::read_to_string(artifacts.join("development-reference"))?
-            .trim()
-            .to_owned();
+        let (boot_registry, reference) = registry::serve_signed_boot_files(&artifacts).await?;
         let payload = directory.path().join("payload");
         let status = std::process::Command::new("rustc")
             .args([
@@ -94,7 +87,7 @@ impl Fixture {
             boot_bundle: Some(reference),
             boot_signatures: SignaturePolicy {
                 required: true,
-                public_keys: vec![settings.verification_key],
+                public_keys: vec![artifacts.join("verification-key.pem")],
                 ..Default::default()
             },
             overhead: RuntimeOverhead {
@@ -123,9 +116,9 @@ impl Fixture {
             },
         );
         image_config.registries.insert(
-            settings.registry,
+            boot_registry.host.clone(),
             RegistryConfig {
-                certificate_authorities: vec![settings.certificate_authority],
+                allow_http: true,
                 ..Default::default()
             },
         );
@@ -152,6 +145,7 @@ impl Fixture {
         Ok(Self {
             _directory: directory,
             _registry: registry,
+            _boot_registry: boot_registry,
             images,
             image_config,
             database,
@@ -869,14 +863,16 @@ async fn firecracker_runtime_recovers_live_guest_without_boot_trust() -> Result<
                 vec![fixture._directory.path().join("missing.pub")];
             fixture.reopen_backend(active).await?;
             let backend = active.as_ref().context("recovered worker backend")?;
+            backend.check_health().await?;
 
             ensure!(
-                backend.advertised_support().contracts.is_empty(),
-                "worker advertised new launches without a readable trust file"
-            );
-            ensure!(
-                backend.check_health().await.is_err(),
-                "missing trust file passed the worker health check"
+                fixture.boot().await.is_err_and(|error| {
+                    matches!(
+                        error.downcast_ref::<ImageError>(),
+                        Some(ImageError::Verification(_))
+                    )
+                }),
+                "the guest booted without a readable verification key"
             );
 
             let recovered = fixture.store.get(id)?.context("recovered VM")?;

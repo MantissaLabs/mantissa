@@ -11,7 +11,7 @@
         (
             name: "web",
             execution_platform: "microvm",
-            image: "lima-mantissa-1.internal:5000/applications/busybox:1.37.0",
+            image: "cluster://examples/busybox:1.37.0",
             command: [
                 "sh",
                 "-ec",
@@ -36,7 +36,7 @@
         (
             name: "client",
             execution_platform: "oci",
-            image: "lima-mantissa-1.internal:5000/applications/busybox:1.37.0",
+            image: "cluster://examples/busybox:1.37.0",
             depends_on: ["web"],
             command: [
                 "sh",

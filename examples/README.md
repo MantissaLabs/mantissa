@@ -137,111 +137,103 @@ should also show repeated successful curls against
 
 ## Run a Firecracker service in Lima
 
-The example pulls BusyBox and a signed guest boot bundle from Zot at
-`lima-mantissa-1.internal:5000`. The registry accepts anonymous pulls and pushes
-on the Lima VM network over HTTPS.
-
-Run setup from the Mantissa checkout on the Lima host to install Zot and its CA.
-For an existing cluster, start all VMs first and reuse the original registry
-state so setup can update each one with the same CA and signer.
+Run setup from the checkout on a Lima host with nested virtualization.
 
 ```sh
 ./setup-dev-cluster.sh -n 3 -r "$PWD"
 ```
 
-### Publish the signed boot bundle once
+When the checkout pins a published bundle, setup downloads and verifies it once
+on the host. It stages BusyBox and the signed guest for ARM64 and AMD64 under
+`/usr/share/mantissa/images` on each running VM. Each VM has its own TLS
+certificate and trusts its local registry at `127.0.0.1:6581` for Docker pulls.
+If a VM is stopped during setup, start it and rerun setup to stage the cached
+files on that VM.
 
-Run these commands on `mantissa-1` from the checkout if you need a development
-boot bundle. The build packages the kernel and guest programs. The publish
-command signs the bundle with the development key and prints the full
-`@sha256:...` reference to use on all nodes.
+For offline setup or a private release, pass `-i /path/to/release-media` with
+the files listed under [Prepare release media](#prepare-release-media).
+Unpublished checkouts need this override to stage the Firecracker example.
 
-```sh
-settings="$HOME/.config/mantissa/dev-registry"
-artifacts="target/guest/$(uname -m)"
-./scripts/build-guest.sh build "$artifacts"
-./scripts/build-guest.sh publish "$artifacts/oci" \
-  "lima-mantissa-1.internal:5000/boot/development:$(uname -m)" \
-  "$settings/boot-registry.json"
-```
+Setup installs the default Mantissa configuration in `/etc/mantissa/config.ron`.
+It enables Firecracker on VMs with KVM, Firecracker, and jailer. It preserves
+an existing custom system configuration.
 
-### Configure Mantissa on each node
-
-On each node that will submit or run microVM workloads, configure the same
-bundle in `/etc/mantissa/config.ron`. Replace `BOOT_BUNDLE_REFERENCE` with the
-full reference printed by `publish` and use your Lima user's absolute home
-directory for the public key. Remove any old `boot_credentials` entry when
-updating a node. The preparation settings below allow time for a debug build
-to prepare disks on first launch.
-
-```ron
-(
-    runtimes: (
-        microvm: (
-            enabled: true,
-            boot_bundle: Some("BOOT_BUNDLE_REFERENCE"),
-            boot_signatures: (
-                required: true,
-                public_keys: [
-                    "/home/USER.guest/.config/mantissa/dev-registry/boot-signing-key.pub",
-                ],
-            ),
-            preparation_cpu_millis: 1000,
-            preparation_memory_bytes: 268435456,
-            startup_timeout_secs: 90,
-            overhead: (
-                generation: 1,
-                guest_memory_bytes: 67108864,
-                host_memory_bytes: 134217728,
-                cpu_millis: 50,
-                max_vcpus: 2,
-            ),
-        ),
-    ),
-    images: (
-        registries: {
-            "lima-mantissa-1.internal:5000": (
-                certificate_authorities: [
-                    "/usr/local/share/ca-certificates/mantissa-dev-registry.crt",
-                ],
-            ),
-        },
-    ),
-)
-```
-
-Validate the file before starting Mantissa.
+Build Mantissa once in a VM. The checkout and build output are shared with
+the other VMs. Start Mantissa on each VM. On existing nodes, keep the
+original state directories and passphrases.
 
 ```sh
-sudo mantissa --config /etc/mantissa/config.ron config validate
+cargo build -p mantissa-cli --bin mantissa
+sudo mantissa init --detach
 ```
 
-Start Mantissa with this config. For an existing cluster, restart the daemons
-one at a time with their original state directories and master key passphrases
-to keep their cluster identities. `services run` uses the submitting daemon's
-boot bundle before it schedules the service.
+Join the other VMs to the cluster before seeding the example.
+[Lima cluster setup](../README.md#local-cluster-experimentation-dev-cluster)
 
-### Publish BusyBox once
-
-On `mantissa-1`, copy BusyBox to Zot if the tag is missing for your VM
-architecture.
+Run the seed script once from any joined node with the staged files. It
+imports BusyBox and selects the signed guest if the cluster has no guest.
+Rerunning the script preserves a guest already selected by an operator.
 
 ```sh
-image=lima-mantissa-1.internal:5000/applications/busybox:1.37.0
-docker pull busybox:1.37.0
-docker tag busybox:1.37.0 "$image"
-docker push "$image"
-```
-
-### Deploy the service
-
-```sh
+./scripts/seed-firecracker-example.sh
 mantissa services run examples/firecracker_service.ron
 mantissa services logs firecracker-demo --template client --tail 10
 ```
 
-Mantissa prepares the guest disks at launch. The Docker client logs the
-boot IDs it receives from the two Firecracker replicas over the VXLAN network.
+The VM servers and Docker client pull the image from Mantissa. The client
+logs the boot ID returned through the service name. To compare the replicas
+directly, find the `web` task IDs and look up each task's IP in the network
+attachments. Use the ID for `firecracker-demo-network` from `networks list`.
+
+```sh
+mantissa services tasks firecracker-demo --no-trunc
+mantissa networks list
+mantissa networks attachments <NETWORK_ID>
+mantissa services exec firecracker-demo --template client --no-stdin \
+  wget -qO- http://<REPLICA_IP>:8000/
+```
+
+### Prepare release media
+
+The publisher builds the guest once on each native architecture, combines the
+outputs, and signs the index. Use a new signing key for development releases
+if the previous key was copied to worker VMs. Keep the private key on the
+publisher. [Guest packaging](../docs/registry.md#package-a-signed-firecracker-guest)
+
+Place `busybox.oci.tar`, `guest.oci.tar`, and `guest-verification-key.pem`
+in the release directory. Use the pinned BusyBox 1.37.0 image and include
+both architectures in each archive. Record the checksums on the publisher.
+
+```sh
+sha256sum busybox.oci.tar guest.oci.tar guest-verification-key.pem > SHA256SUMS
+```
+
+For automatic staging, publish the four files in one `mantissa-lima-images.tar`
+release asset. Record its SHA-256 checksum and HTTPS download URL on one line
+in `guest/lima-images.release` in the checkout that uses this release. The
+checkout checksum also covers the public key delivered inside the archive.
+
+```sh
+tar --format=ustar -cf mantissa-lima-images.tar \
+  SHA256SUMS busybox.oci.tar guest.oci.tar guest-verification-key.pem
+sha256sum mantissa-lima-images.tar
+```
+
+The local test runner uses the same guest archive and public key. Set
+`MANTISSA_FIRECRACKER_MEDIA` when they are in a directory other than the
+one provisioned by setup.
+
+```sh
+./scripts/run-firecracker-tests.sh
+```
+
+### Move an existing development cluster
+
+Import the images and signed guests you still need while the old registry is
+reachable. Check the digests, then redeploy workloads with the new references.
+Keep the old registry's data until workloads and rollback targets using its
+address have been removed. After the move, disable the old registry service
+and remove its signing key from the workers.
 
 ## Submit a simple finite job
 

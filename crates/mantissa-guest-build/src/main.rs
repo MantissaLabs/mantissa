@@ -44,6 +44,14 @@ fn main() -> Result<()> {
             Ok(())
         }
         #[cfg(feature = "registry")]
+        [command, archive, output, verification_key] if command == "unpack" => {
+            mantissa_guest_build::registry::unpack_signed_archive(
+                Path::new(archive),
+                Path::new(output),
+                Path::new(verification_key),
+            )
+        }
+        #[cfg(feature = "registry")]
         [command, reference, directory, settings] if command == "fetch" => {
             registry_command(async {
                 let settings = mantissa_guest_build::registry::Settings::load(Path::new(settings))?;
@@ -63,7 +71,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         _ => anyhow::bail!(
-            "usage: mantissa-guest-build build <directory> | verify <directory> | bundle <directory> | index <output> <arm64> <amd64> | archive <layout> <output> <signing-key> <verification-key> | publish <layout> <reference> <settings> | fetch <reference> <directory> <settings> | kernel"
+            "usage: mantissa-guest-build build <directory> | verify <directory> | bundle <directory> | index <output> <arm64> <amd64> | archive <layout> <output> <signing-key> <verification-key> | unpack <archive> <output> <verification-key> | publish <layout> <reference> <settings> | fetch <reference> <directory> <settings> | kernel"
         ),
     }
 }

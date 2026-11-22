@@ -24,7 +24,7 @@ use zeroize::Zeroizing;
 const SIGNATURE_MEDIA_TYPE: &str = "application/vnd.dev.sigstore.bundle.v0.3+json";
 
 mod archive;
-pub use archive::write_signed_archive;
+pub use archive::{unpack_signed_archive, write_signed_archive};
 
 /// Keeps registry credentials and TLS trust scoped to one release repository.
 struct BootRegistry {

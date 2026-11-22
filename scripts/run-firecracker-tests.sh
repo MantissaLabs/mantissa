@@ -15,7 +15,6 @@ then
     RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" \
     CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" \
     DOCKER_CONFIG="$DOCKER_CONFIG" \
-    MANTISSA_DEV_REGISTRY_SETTINGS="$MANTISSA_DEV_REGISTRY_SETTINGS" \
     MANTISSA_GUEST_ARTIFACTS="$MANTISSA_GUEST_ARTIFACTS" \
     MANTISSA_RUN_GUEST_TESTS=1 \
     MANTISSA_RUN_GUEST_NETWORK_TESTS=1 \
@@ -35,28 +34,29 @@ then
   exit 1
 fi
 
-export MANTISSA_DEV_REGISTRY_SETTINGS="${MANTISSA_DEV_REGISTRY_SETTINGS:-$HOME/.config/mantissa/dev-registry}"
-export MANTISSA_GUEST_ARTIFACTS="${MANTISSA_GUEST_ARTIFACTS:-$repository/target/guest/$(uname -m)}"
-export DOCKER_CONFIG="${DOCKER_CONFIG:-$MANTISSA_DEV_REGISTRY_SETTINGS/test-docker}"
-export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
-export CARGO_INCREMENTAL=0
-export CARGO_PROFILE_DEV_DEBUG=0
-export CARGO_PROFILE_TEST_DEBUG=0
+media="${MANTISSA_FIRECRACKER_MEDIA:-/usr/share/mantissa/images}"
+guest_archive="$media/guest.oci.tar"
+guest_key="$media/guest-verification-key.pem"
 
-if [[ ! -r "$MANTISSA_DEV_REGISTRY_SETTINGS/boot-registry.json" ]]
+if [[ ! -r "$guest_archive" || ! -r "$guest_key" ]]
 then
-  echo 'The local registry is not provisioned. Run setup-dev-cluster.sh from the Lima host first.' >&2
+  echo "The Firecracker suite needs guest.oci.tar and guest-verification-key.pem in $media." >&2
   exit 1
 fi
 
+scratch="$(mktemp -d)"
+trap 'rm -rf -- "$scratch"' EXIT
+export MANTISSA_GUEST_ARTIFACTS="$scratch/guest"
+export DOCKER_CONFIG="${DOCKER_CONFIG:-$scratch/docker}"
+export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
+export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
+export CARGO_PROFILE_DEV_DEBUG=0
+export CARGO_PROFILE_TEST_DEBUG=0
+
 install -d -m 0700 "$DOCKER_CONFIG"
 sudo -n true
-bash scripts/build-guest.sh build "$MANTISSA_GUEST_ARTIFACTS"
+bash scripts/build-guest.sh unpack "$guest_archive" "$MANTISSA_GUEST_ARTIFACTS" "$guest_key"
 cargo test --locked -p mantissa-guest -p mantissa-guest-build --features mantissa-guest-build/registry
-bash scripts/build-guest.sh publish "$MANTISSA_GUEST_ARTIFACTS/oci" \
-  "lima-mantissa-1.internal:5000/boot/development:$(uname -m)" \
-  "$MANTISSA_DEV_REGISTRY_SETTINGS/boot-registry.json" \
-  > "$MANTISSA_GUEST_ARTIFACTS/development-reference"
 cargo build --locked -p mantissa-cli --bin mantissa --features mantissa/testkit
 
 # Cargo accepts a TOML array here, preserving a checkout path that contains spaces.
@@ -73,6 +73,9 @@ cargo --config "$runner" test --locked -p mantissa --features firecracker-tests 
   --lib firecracker_ -- --nocapture --test-threads=1
 cargo --config "$runner" test --locked -p mantissa --features firecracker-tests \
   --lib runtime_ownership -- --nocapture --test-threads=1
+cargo test --locked -p mantissa --features firecracker-tests --test registry_guest
+cargo test --locked -p mantissa --features firecracker-tests \
+  --lib registry_pull_survives_owner_loss_before_gossip
 
 if [[ -v MANTISSA_RUN_REPLICATED_VOLUME_TESTS ]]
 then

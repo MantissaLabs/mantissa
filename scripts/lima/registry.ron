@@ -1,0 +1,4 @@
+// Installed on Lima VMs that run Docker workloads.
+(
+    registry: Some(()),
+)

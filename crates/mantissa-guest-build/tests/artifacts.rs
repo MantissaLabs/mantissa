@@ -466,6 +466,27 @@ fn offline_archive_names_the_guest_and_keeps_its_signature_with_the_index() -> a
     )?;
     assert_eq!(digest, release.index.digest);
 
+    let unpacked = directory.path().join("native-guest");
+    mantissa_guest_build::registry::unpack_signed_archive(
+        &destination,
+        &unpacked,
+        &release.verification_key,
+    )?;
+    let configuration = mantissa_guest_build::bundle::verify(&unpacked)?;
+    assert_eq!(configuration.programs.architecture, std::env::consts::ARCH);
+    assert_eq!(fs::read(unpacked.join("index.json"))?, index_bytes);
+
+    let wrong_key = directory.path().join("wrong-key.pem");
+    let unrelated = sigstore_crypto::KeyPair::generate_ecdsa_p256()?;
+    fs::write(&wrong_key, unrelated.public_key_der()?.to_pem())?;
+    let rejected = directory.path().join("rejected-guest");
+    assert!(
+        mantissa_guest_build::registry::unpack_signed_archive(&destination, &rejected, &wrong_key)
+            .is_err(),
+        "an unrelated public key must not authorize the archive"
+    );
+    assert!(!rejected.exists(), "failed verification left boot files");
+
     let mut members = BTreeMap::new();
     let mut archive = tar::Archive::new(fs::File::open(destination)?);
     for entry in archive.entries()? {

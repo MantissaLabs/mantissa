@@ -103,7 +103,7 @@ pub(crate) fn boot_with_disks(
 ) -> Result<(Vm, Identity)> {
     let artifacts = PathBuf::from(
         std::env::var_os("MANTISSA_GUEST_ARTIFACTS")
-            .context("MANTISSA_GUEST_ARTIFACTS must name an explicit guest build directory")?,
+            .context("signed guest fixture is missing. Run scripts/run-firecracker-tests.sh")?,
     );
     boot_with_bundle(tap, application, disks, &artifacts)
 }

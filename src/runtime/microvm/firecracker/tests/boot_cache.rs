@@ -1,7 +1,6 @@
 use sigstore_verify::crypto::KeyPair;
 
 use super::*;
-use crate::images::ImageError;
 use crate::images::fixtures::sign_boot_index;
 
 #[derive(Clone, Copy)]
@@ -51,7 +50,9 @@ async fn check_boot_cache_recovery(failure: CacheFailure) -> Result<()> {
     let mut index = std::fs::read(original_cache.join("index.json"))?;
     index.push(b'\n');
     let signature = sign_boot_index(&index, &key);
-    let (registry, replacement) = registry::boot_registry(&original, index, signature).await?;
+    let (registry, replacement) =
+        registry::serve_boot_files_with_signature(&original.files.directory, index, signature)
+            .await?;
     drop(original);
 
     fixture.config.boot_signatures.public_keys = vec![original_key.clone(), new_key];
@@ -81,9 +82,16 @@ async fn check_boot_cache_recovery(failure: CacheFailure) -> Result<()> {
             match failure {
                 CacheFailure::RetiredSigner => {
                     std::fs::write(&original_key, b"invalid trust configuration")?;
+                    backend.check_health().await?;
+
                     ensure!(
-                        backend.check_health().await.is_err(),
-                        "invalid trust setup did not block Firecracker admission"
+                        fixture.boot().await.is_err_and(|error| {
+                            matches!(
+                                error.downcast_ref::<ImageError>(),
+                                Some(ImageError::Verification(_))
+                            )
+                        }),
+                        "the guest accepted a malformed verification key"
                     );
 
                     std::fs::write(&original_key, &new_public_key)?;

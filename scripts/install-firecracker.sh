@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Share installation between Lima provisioning and upgrades on existing VMs.
-# Set FIRECRACKER_VERSION to select a stable release instead of the latest one.
+# Install the same Firecracker and jailer pair that the guest release supports.
 if [[ "$(uname -s)" != "Linux" ]]
 then
   echo "Firecracker must be installed inside a Linux VM or on a Linux host." >&2
@@ -17,20 +16,13 @@ then
 fi
 
 FIRECRACKER_RELEASES="https://github.com/firecracker-microvm/firecracker/releases"
-FIRECRACKER_VERSION="${FIRECRACKER_VERSION:-latest}"
-
-# Resolve the release once so Firecracker, jailer, and their checksum use the
-# same version even if a new release appears during installation.
-if [[ "${FIRECRACKER_VERSION}" == "latest" ]]
-then
-  FIRECRACKER_RELEASE_URL="$(curl --proto '=https' --tlsv1.2 -fsSLI --retry 3 \
-    -o /dev/null -w '%{url_effective}' "${FIRECRACKER_RELEASES}/latest")"
-  FIRECRACKER_VERSION="${FIRECRACKER_RELEASE_URL##*/}"
-fi
+SCRIPT_DIRECTORY="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+RELEASE_VERSION="$(sed -n 's/^[[:space:]]*"firecracker":[[:space:]]*"\([^"]*\)",[[:space:]]*$/\1/p' "$SCRIPT_DIRECTORY/../guest/release.json")"
+FIRECRACKER_VERSION="v$RELEASE_VERSION"
 
 if [[ ! "${FIRECRACKER_VERSION}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
 then
-  echo "Expected a stable Firecracker version such as v1.18.0, got: ${FIRECRACKER_VERSION}" >&2
+  echo "Expected a Firecracker version in guest/release.json, got: ${RELEASE_VERSION}" >&2
   exit 1
 fi
 

@@ -19,7 +19,7 @@ async fn firecracker_boot_registry_revocation_blocks_new_submissions() -> Result
     let _serial = PRIVILEGED_TEST.lock().await;
     let fixture = Fixture::new().await?;
     let boot = fixture.boot().await?;
-    let (registry, boot_reference) = signed_boot_registry(&boot).await?;
+    let (registry, boot_reference) = serve_signed_boot_files(&boot.files.directory).await?;
 
     let login = STANDARD.encode("boot-reader:fixture-password");
     *registry.state.authorization.lock() = Some(format!("Basic {login}"));
@@ -103,8 +103,8 @@ async fn firecracker_boot_repository_survives_default_change() -> Result<()> {
     let _serial = PRIVILEGED_TEST.lock().await;
     let mut fixture = Fixture::new().await?;
     let boot = fixture.boot().await?;
-    let (original, approved) = signed_boot_registry(&boot).await?;
-    let (replacement, default) = signed_boot_registry(&boot).await?;
+    let (original, approved) = serve_signed_boot_files(&boot.files.directory).await?;
+    let (replacement, default) = serve_signed_boot_files(&boot.files.directory).await?;
 
     let original_login = STANDARD.encode("original:pull");
     let replacement_login = STANDARD.encode("replacement:pull");
@@ -324,17 +324,19 @@ async fn submit_on_oci_node(
         .await
 }
 
-/// Serves the already signed artifact through a registry with independently controlled access.
-async fn signed_boot_registry(boot: &PreparedBoot) -> Result<(Registry, String)> {
-    let index = std::fs::read(boot.files.directory.join("index.json"))?;
-    let signature = std::fs::read(boot.files.directory.join("signature.json"))?;
+/// Gives one test its own registry for signed files from the archive or boot cache.
+pub(super) async fn serve_signed_boot_files(
+    directory: &std::path::Path,
+) -> Result<(Registry, String)> {
+    let index = std::fs::read(directory.join("index.json"))?;
+    let signature = std::fs::read(directory.join("signature.json"))?;
 
-    boot_registry(boot, index, signature).await
+    serve_boot_files_with_signature(directory, index, signature).await
 }
 
 /// Serves a signed test index with the same platform manifests and files as the prepared guest.
-pub(super) async fn boot_registry(
-    boot: &PreparedBoot,
+pub(super) async fn serve_boot_files_with_signature(
+    directory: &std::path::Path,
     index: Vec<u8>,
     signature: Vec<u8>,
 ) -> Result<(Registry, String)> {
@@ -347,7 +349,7 @@ pub(super) async fn boot_registry(
         "kernel.config",
         "initramfs.cpio",
     ] {
-        let bytes = std::fs::read(boot.files.directory.join(name))?;
+        let bytes = std::fs::read(directory.join(name))?;
         blobs.insert(digest(&bytes), bytes);
     }
 

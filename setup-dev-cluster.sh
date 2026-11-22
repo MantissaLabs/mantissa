@@ -14,18 +14,23 @@ CREATED_COUNT=0
 SKIPPED_COUNT=0
 LIMA_ENABLE_VZNAT="${LIMA_ENABLE_VZNAT:-0}"
 HOST_SUPPORTS_VZ_NESTED=0
-REGISTRY_STATE="${MANTISSA_DEV_REGISTRY_STATE:-${XDG_STATE_HOME:-${HOME}/.local/state}/mantissa/dev-registry}"
+RELEASE_MEDIA="${MANTISSA_FIRECRACKER_MEDIA:-}"
+RELEASE_ARCHIVE=""
+RELEASE_FILES=(SHA256SUMS busybox.oci.tar guest.oci.tar guest-verification-key.pem)
 
 usage() {
   cat >&2 <<USAGE
-Usage: $0 [-n COUNT] [-r /abs/path/to/mantissa] [-P SSH_BASE] [-c CPUS] [-m MEM] [-d DISK]
+Usage: $0 [-n COUNT] [-r /path/to/mantissa] [-i /path/to/release-media] [-P SSH_BASE] [-c CPUS] [-m MEM] [-d DISK]
 Defaults: COUNT=2, REPO=\$HOME/dev/mantissa, SSH_BASE=7200, CPUS=10, MEM=24GiB, DISK=100GiB
 Notes:
   - Prefers VZ + virtiofs on supported macOS hosts and falls back to QEMU + 9p otherwise.
   - Enables Lima nested virtualization automatically on supported M3+ macOS 15+ hosts.
   - Uses Debian 13's Linux 6.12 kernel and enables the ublk kernel module.
-  - Installs the latest stable Firecracker and jailer when nested virtualization is enabled.
-  - Provisions a private OCI registry on mantissa-1 with persistent VM-local storage.
+  - Installs the pinned Firecracker and jailer when nested virtualization is enabled.
+  - Configures Mantissa for Firecracker on VMs with KVM and both binaries.
+  - Gives each VM its own TLS identity for Mantissa's loopback registry.
+  - Downloads the pinned Firecracker example files once and stages them on each running VM.
+  - Pass -i to stage local files for an offline or private release.
   - Mounts only the repo at /mantissa inside each VM.
   - Use "limactl shell --workdir /mantissa mantissa-N" to enter a VM.
   - Enables shared VM <-> VM network (user-v2) so VMs can ping each other.
@@ -37,10 +42,11 @@ USAGE
   exit 1
 }
 
-while getopts ":n:r:P:c:m:d:h" opt; do
+while getopts ":n:r:i:P:c:m:d:h" opt; do
   case $opt in
     n) COUNT="$OPTARG" ;;
     r) REPO="$OPTARG" ;;
+    i) RELEASE_MEDIA="$OPTARG" ;;
     P) SSH_BASE="$OPTARG" ;;
     c) CPUS="$OPTARG" ;;
     m) MEM="$OPTARG" ;;
@@ -58,6 +64,106 @@ if [[ ! -d "$REPO" ]]; then
   echo "Repo path not found: $REPO" >&2
   exit 1
 fi
+
+# Checks local release media before any VM starts so setup cannot stage an incomplete set.
+check_local_release_media() {
+  local file
+
+  for file in "${RELEASE_FILES[@]}"
+  do
+    if [[ ! -f "$RELEASE_MEDIA/$file" || -L "$RELEASE_MEDIA/$file" ]]
+    then
+      echo "Release media must contain a regular $file file at $RELEASE_MEDIA." >&2
+      exit 1
+    fi
+  done
+}
+
+# Checks the whole download, including the public key used later to verify the guest.
+archive_matches_release() {
+  local archive="$1"
+  local expected="$2"
+  local checksum
+
+  if command -v sha256sum >/dev/null 2>&1
+  then
+    checksum="$(sha256sum < "$archive")" || return 1
+  else
+    checksum="$(shasum -a 256 < "$archive")" || return 1
+  fi
+
+  [[ "${checksum%% *}" == "$expected" ]]
+}
+
+# Saves one verified archive on the host so every VM can reuse it, including on later runs.
+download_release_archive() (
+  set -e
+
+  local digest="$1"
+  local url="$2"
+  local cache="${XDG_CACHE_HOME:-$HOME/.cache}/mantissa/lima"
+  local archive="$cache/$digest.tar"
+  local temporary
+
+  if [[ -f "$archive" ]] && archive_matches_release "$archive" "$digest"
+  then
+    printf '%s\n' "$archive"
+    return
+  fi
+
+  mkdir -p "$cache"
+  temporary="$(mktemp "$cache/.download.XXXXXXXX")"
+  trap 'rm -f -- "$temporary"' EXIT
+
+  curl --proto '=https' --proto-redir '=https' --tlsv1.2 --fail --silent \
+    --show-error --location --retry 3 --output "$temporary" "$url"
+  if ! archive_matches_release "$temporary" "$digest"
+  then
+    echo 'The Lima release archive does not match the checksum in guest/lima-images.release.' >&2
+    return 1
+  fi
+
+  mv -f -- "$temporary" "$archive"
+  printf '%s\n' "$archive"
+)
+
+# Resolves the example files before VM setup, using a local override for private releases.
+prepare_release_media() {
+  local release="$REPO/guest/lima-images.release"
+  local digest url extra
+
+  if [[ -n "$RELEASE_MEDIA" ]]
+  then
+    check_local_release_media
+    return
+  fi
+
+  if [[ ! -f "$release" ]]
+  then
+    echo 'This checkout has no published Firecracker example files to stage.' >&2
+    return
+  fi
+
+  if ! read -r digest url extra < "$release"
+  then
+    echo "Unable to read the Lima release checksum and URL from $release." >&2
+    exit 1
+  fi
+
+  if [[ ! "$digest" =~ ^[0-9a-f]{64}$ ]]
+  then
+    echo "Expected a SHA-256 checksum in $release." >&2
+    exit 1
+  fi
+
+  if [[ "$url" != https://* || -n "$extra" ]]
+  then
+    echo "Expected one HTTPS download URL after the checksum in $release." >&2
+    exit 1
+  fi
+
+  RELEASE_ARCHIVE="$(download_release_archive "$digest" "$url")"
+}
 
 # Returns success when the current macOS version is at least the requested version.
 #
@@ -226,17 +332,13 @@ EOF
   - lima: user-v2
 EOF
 
-  if [[ "${NAME}" == mantissa-1 ]]; then
-    cat >> "${DEST}" <<'REGISTRY_PORT'
+  cat >> "${DEST}" <<'REGISTRY_PORT'
 
-# Keep Zot reachable over user-v2 without forwarding its port to the host.
+# Each VM's Docker Engine uses its own loopback registry.
 portForwards:
-  - guestPort: 5000
-    guestIP: "0.0.0.0"
-    guestIPMustBeZero: false
+  - guestPort: 6581
     ignore: true
 REGISTRY_PORT
-  fi
 
   cat >> "${DEST}" <<EOF
 mountType: "${MOUNT_TYPE}"
@@ -287,6 +389,7 @@ EOF
         libssl-dev \
         linux-image-cloud-arm64 \
         linux-perf \
+        openssl \
         pkg-config \
         ripgrep \
         util-linux \
@@ -552,41 +655,46 @@ start_vm() {
   fi
 }
 
-# Provisions registry trust on running VMs, including instances created by an earlier setup run.
-# Client provisioning uses saved host state and does not contact the registry VM.
-provision_registry() {
+# Installs the default Mantissa config and registry trust before the developer starts the daemon.
+# Stage the same release files on each VM so any joined node can run the seed script.
+provision_mantissa() {
   local name="$1"
-  local mode=client
-  local files=(ca.crt boot-signing-key.der boot-signing-key.pub)
+  local provision=(sudo bash /mantissa/scripts/provision-lima-mantissa.sh)
 
   if ! limactl shell "$name" true >/dev/null 2>&1
   then
-    echo "Registry provisioning deferred for stopped VM $name."
+    echo "Mantissa provisioning deferred for stopped VM $name."
     return 0
   fi
 
-  if [[ "$name" == mantissa-1 ]]
+  if [[ -n "$RELEASE_MEDIA" ]]
   then
-    mode=server
-    files+=(server.crt server.key)
+    COPYFILE_DISABLE=1 tar --format=ustar -C "$RELEASE_MEDIA" -cf - "${RELEASE_FILES[@]}" | \
+      limactl shell --workdir /mantissa "$name" "${provision[@]}" --stage-media
+    return
   fi
 
-  COPYFILE_DISABLE=1 tar --format=ustar -C "$REGISTRY_STATE" -cf - "${files[@]}" | \
-    limactl shell --workdir /mantissa "$name" bash /mantissa/scripts/install-dev-registry.sh "$mode"
+  if [[ -n "$RELEASE_ARCHIVE" ]]
+  then
+    limactl shell --workdir /mantissa "$name" "${provision[@]}" --stage-media < "$RELEASE_ARCHIVE"
+    return
+  fi
+
+  limactl shell --workdir /mantissa "$name" "${provision[@]}"
 }
 
-bash "$REPO/scripts/install-dev-registry.sh" prepare "$REGISTRY_STATE"
+prepare_release_media
 
 if host_supports_vz_stack && lima_supports_nested_virtualization_config && host_supports_vz_nested_virtualization; then
   HOST_SUPPORTS_VZ_NESTED=1
 fi
 
-# Create any missing instances before applying registry setup to running VMs.
+# Create missing instances and provision Mantissa on each running VM.
 for i in $(seq 1 "${COUNT}"); do
   NAME="mantissa-${i}"
   SSHPORT=$((SSH_BASE + i))
   start_vm "${NAME}" "${SSHPORT}"
-  provision_registry "${NAME}"
+  provision_mantissa "${NAME}"
 done
 
 echo
@@ -602,9 +710,10 @@ for i in $(seq 1 "${COUNT}"); do
   echo "  ssh -p $((SSH_BASE + i)) \$(whoami)@127.0.0.1   # then cd /mantissa"
 done
 echo
-echo "Inside each VM (open a new shell so env/alias apply):"
-echo "  cargo build -p mantissa"
-echo "  sudo mantissa init"
+echo "Build once from inside a VM:"
+echo "  cargo build -p mantissa-cli --bin mantissa"
+echo "Start Mantissa inside each VM (open a new shell so the build is on PATH):"
+echo "  sudo mantissa init --detach"
 echo
 echo "VMs can reach each other via DNS and IP:"
 echo "  ping -c1 lima-mantissa-2.internal     # from mantissa-1"
@@ -619,9 +728,17 @@ Join example:
 
   # On mantissa-1 (use DNS name or IP):
   sudo mantissa join --anchor lima-mantissa-2.internal:6578 --join-token <TOKEN>
-  # or:
-  sudo mantissa join --anchor <IP_OF_MANTISSA_2>:6578 --join-token <TOKEN>
 JOIN
+fi
+
+echo
+if [[ -n "$RELEASE_MEDIA" || -n "$RELEASE_ARCHIVE" ]]
+then
+  echo "After forming the cluster, run once on any node with the staged release files:"
+  echo "  ./scripts/seed-firecracker-example.sh"
+  echo "  mantissa services run examples/firecracker_service.ron"
+else
+  echo "Use -i to stage a local Firecracker release."
 fi
 
 echo

@@ -1,0 +1,19 @@
+// Installed on Lima VMs that can run Firecracker.
+(
+    registry: Some(()),
+    runtimes: (
+        microvm: (
+            enabled: true,
+            preparation_cpu_millis: 1000,
+            preparation_memory_bytes: 268435456,
+            startup_timeout_secs: 90,
+            overhead: (
+                generation: 1,
+                guest_memory_bytes: 67108864,
+                host_memory_bytes: 134217728,
+                cpu_millis: 50,
+                max_vcpus: 2,
+            ),
+        ),
+    ),
+)

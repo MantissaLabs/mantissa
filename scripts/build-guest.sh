@@ -7,7 +7,7 @@ cd "$repo_root"
 
 # Guest delivery is explicit so host builds never compile or embed guest executables.
 case "${1:-}" in
-  archive|publish|fetch)
+  archive|unpack|publish|fetch)
     exec cargo run --locked --package mantissa-guest-build --features registry -- "$@"
     ;;
 esac
