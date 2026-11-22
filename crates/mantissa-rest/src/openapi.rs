@@ -211,6 +211,10 @@ fn is_http_method(value: &str) -> bool {
 fn tags() -> Vec<Tag> {
     [
         ("health", "REST listener and local daemon health checks."),
+        (
+            "runtimes",
+            "Cluster selection of signed Firecracker guest releases.",
+        ),
         ("nodes", "Cluster node inspection and maintenance actions."),
         ("agents", "Durable agent session submission and control."),
         (

@@ -1,24 +1,40 @@
 use std::collections::BTreeSet;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use capnp::Error;
-use mantissa_protocol::registry_capnp::{RegistryAction, registry_admin, registry_grant_spec};
+use mantissa_protocol::registry_capnp::{
+    RegistryAction, guest_install_source, guest_release, imported_image, registry_admin,
+    registry_grant_spec,
+};
 use mantissa_registry::{Action, GrantSpec};
 use uuid::Uuid;
 
-use super::registry_cluster::{MAX_RETIREMENT_CHECK_IMAGES, RegistryCluster, RetiredImage};
-use crate::store::replicated::registry_catalog::RegistryCatalog;
+use super::registry_cluster::{
+    GuestInstallSource, ImportedImage, MAX_RETIREMENT_CHECK_IMAGES, RegistryCluster, RetiredImage,
+};
+use crate::images::ImageService;
+use crate::store::replicated::registry_catalog::{CatalogError, GuestRelease, RegistryCatalog};
 
-/// Manages registry grants and retirement checks for the active view on the local admin socket.
+/// Exposes registry maintenance and guest approval for the active view on the local admin socket.
 pub(super) struct RegistryAdmin {
     catalog: RegistryCatalog,
     cluster: Option<RegistryCluster>,
+    images: Arc<ImageService>,
 }
 
 impl RegistryAdmin {
     /// Shares registry state with the OCI listener and the authenticated peer listener.
-    pub(super) fn new(catalog: RegistryCatalog, cluster: Option<RegistryCluster>) -> Self {
-        Self { catalog, cluster }
+    pub(super) fn new(
+        catalog: RegistryCatalog,
+        cluster: Option<RegistryCluster>,
+        images: Arc<ImageService>,
+    ) -> Self {
+        Self {
+            catalog,
+            cluster,
+            images,
+        }
     }
 }
 
@@ -154,13 +170,99 @@ impl registry_admin::Server for RegistryAdmin {
             .await
             .map_err(|error| Error::failed(format!("image import failed: {error:#}")))?;
 
-        let mut output = results.get().init_image();
-        output.set_reference(&imported.reference);
-        output.set_digest(imported.digest.to_string());
-        output.set_copies(imported.copies);
+        write_imported_image(results.get().init_image(), imported);
 
         Ok(())
     }
+
+    /// Imports an external reference using the same publication path as a local archive.
+    async fn import_upstream_image(
+        self: Rc<Self>,
+        params: registry_admin::ImportUpstreamImageParams,
+        mut results: registry_admin::ImportUpstreamImageResults,
+    ) -> Result<(), Error> {
+        let input = params.get()?;
+        let cluster = self.cluster.as_ref().ok_or_else(|| {
+            Error::failed("registry peer service is unavailable on this node".into())
+        })?;
+        let imported = cluster
+            .import_upstream_image(
+                input.get_destination()?.to_str()?,
+                input.get_source()?.to_str()?,
+                &self.images,
+            )
+            .await
+            .map_err(|error| Error::failed(format!("image import failed: {error:#}")))?;
+        write_imported_image(results.get().init_image(), imported);
+
+        Ok(())
+    }
+
+    /// Tells the caller whether the cluster has a selected guest, no guest, or a conflict.
+    async fn guest_status(
+        self: Rc<Self>,
+        _params: registry_admin::GuestStatusParams,
+        mut results: registry_admin::GuestStatusResults,
+    ) -> Result<(), Error> {
+        let mut selection = results.get().init_selection();
+        let registry = self
+            .cluster
+            .as_ref()
+            .ok_or_else(|| Error::failed("managed registry is unavailable".into()))?;
+        match registry.selected_guest() {
+            Ok(Some(release)) => write_guest_release(selection.init_selected(), release),
+            Ok(None) => selection.set_unset(()),
+            Err(CatalogError::GuestConflict) => selection.set_conflict(()),
+            Err(error) => return Err(rpc_error(error)),
+        }
+
+        Ok(())
+    }
+
+    /// Installs a guest from the admin socket. A supplied public key
+    /// applies to this release only.
+    async fn install_guest(
+        self: Rc<Self>,
+        params: registry_admin::InstallGuestParams,
+        mut results: registry_admin::InstallGuestResults,
+    ) -> Result<(), Error> {
+        let input = params.get()?;
+        let source = match input.get_source()?.which()? {
+            guest_install_source::Reference(source) => {
+                GuestInstallSource::Reference(source?.to_str()?)
+            }
+            guest_install_source::Archive(source) => GuestInstallSource::Archive(source?),
+        };
+        let key = input.get_verification_key()?.to_string()?;
+        let key = (!key.is_empty()).then_some(key);
+        let registry = self
+            .cluster
+            .as_ref()
+            .ok_or_else(|| Error::failed("managed registry is unavailable".into()))?;
+        let release = registry
+            .install_guest(&self.images, source, key, input.get_if_unset())
+            .await
+            .map_err(|error| Error::failed(format!("guest install failed: {error:#}")))?;
+        write_guest_release(results.get().init_release(), release);
+
+        Ok(())
+    }
+}
+
+/// Writes the guest digest, version, and signer for the CLI and REST API.
+fn write_guest_release(mut output: guest_release::Builder<'_>, release: GuestRelease) {
+    output.set_reference(release.reference());
+    output.set_digest(release.digest.to_string());
+    output.set_version(release.version);
+    output.set_kernel_version(release.kernel_version);
+    output.set_signer(release.signer);
+}
+
+/// Reports the logical reference and copies confirmed by the repository owner for any source.
+fn write_imported_image(mut output: imported_image::Builder<'_>, image: ImportedImage) {
+    output.set_reference(image.reference);
+    output.set_digest(image.digest.to_string());
+    output.set_copies(image.copies);
 }
 
 /// Reads a bounded batch of exact digests so deletion cannot act on a tag or name alone.

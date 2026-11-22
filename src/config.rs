@@ -929,6 +929,7 @@ pub struct OciRuntimeConfig {
 pub struct MicrovmRuntimeConfig {
     pub enabled: bool,
     pub boot_bundle: Option<String>,
+    pub boot_release_repository: Option<String>,
     pub boot_signatures: crate::images::config::SignaturePolicy,
     pub boot_credentials: Option<std::path::PathBuf>,
     pub firecracker: std::path::PathBuf,
@@ -965,6 +966,7 @@ impl Default for MicrovmRuntimeConfig {
         Self {
             enabled: false,
             boot_bundle: None,
+            boot_release_repository: None,
             boot_signatures: crate::images::config::SignaturePolicy {
                 required: true,
                 ..Default::default()
@@ -1008,13 +1010,24 @@ impl RuntimeRegistryConfig {
     /// Validates submission trust on any node and checks local budgets only on workers.
     pub fn validate(&self) -> anyhow::Result<()> {
         let microvm = &self.microvm;
+        if let Some(source) = &microvm.boot_release_repository {
+            let tagged = format!("{source}:mantissa-release");
+            let reference: oci_client::Reference = tagged.parse()?;
+            anyhow::ensure!(
+                reference.whole() == tagged,
+                "boot_release_repository must be a normalized OCI registry and repository without a tag"
+            );
+        }
         if let Some(bundle) = &microvm.boot_bundle {
-            crate::workload::execution::parse_boot_reference(bundle)
+            crate::workload::execution::normalize_boot_reference(bundle)
                 .map_err(|error| anyhow::anyhow!("runtimes.microvm.boot_bundle: {error}"))?;
         }
 
-        if microvm.enabled || microvm.boot_bundle.is_some() {
-            let signatures = &microvm.boot_signatures;
+        let signatures = &microvm.boot_signatures;
+        if microvm.boot_bundle.is_some()
+            || !signatures.public_keys.is_empty()
+            || signatures.trusted_root.is_some()
+        {
             let certificate_identity = signatures
                 .identity
                 .as_deref()

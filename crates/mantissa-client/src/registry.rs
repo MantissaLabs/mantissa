@@ -4,7 +4,11 @@ use uuid::Uuid;
 
 use crate::{config::ClientConfig, connection};
 
+mod guest;
 mod import;
+pub use guest::{
+    GuestRelease, GuestSelection, guest_status, install_guest, install_guest_reference,
+};
 pub use import::{ImportedImage, import_image};
 
 /// Provides the saved repository permissions and expiry without exposing login material.

@@ -155,6 +155,12 @@ pub enum Command {
         cmd: ImagesCommand,
     },
 
+    /// Select the signed guest for new Firecracker workloads
+    Guest {
+        #[command(subcommand)]
+        cmd: GuestCommand,
+    },
+
     /// Administer the built-in OCI registry
     Registry {
         #[command(subcommand)]
@@ -540,15 +546,35 @@ pub enum TokenCommand {
 
 #[derive(clap::Subcommand, Debug)]
 pub enum ImagesCommand {
-    /// Import an OCI archive or layout directory
+    /// Import an OCI archive, layout directory, or upstream image reference
     Import {
-        /// Path on the machine running the CLI
+        /// Local path or upstream OCI reference
         source: std::path::PathBuf,
 
         /// Cluster repository and version, such as examples/busybox:1.37.0
         #[arg(long = "as", value_name = "REPOSITORY:VERSION")]
         destination: String,
     },
+}
+
+#[derive(clap::Subcommand, Debug)]
+pub enum GuestCommand {
+    /// Verify and select a signed guest release
+    Install {
+        /// Version, local OCI archive, or OCI reference pinned by digest
+        source: std::path::PathBuf,
+
+        /// Public verification key to approve for this release
+        #[arg(long)]
+        verify_with: Option<std::path::PathBuf>,
+
+        /// Select the release only when the cluster has no guest
+        #[arg(long)]
+        if_unset: bool,
+    },
+
+    /// Show the guest selected for new Firecracker workloads
+    Status,
 }
 
 #[derive(clap::Subcommand, Debug)]

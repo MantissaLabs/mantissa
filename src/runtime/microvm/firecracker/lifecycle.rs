@@ -262,6 +262,7 @@ impl FirecrackerRuntimeBackend {
             };
 
             self.inner.sandbox.record_guest_check(
+                self.inner.images.selected_guest_reference().ok().as_deref(),
                 &instance.state.boot_reference,
                 &instance.state.boot_manifest,
                 sandbox_ready,

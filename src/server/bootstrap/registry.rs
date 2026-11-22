@@ -28,12 +28,15 @@ pub(super) async fn start_daemon_transports(
         .clone();
 
     let listener = BoundRegistry::bind(config, &store).await?;
-    let handler = runtime
+    let cluster = runtime
         .server
         .registry_cluster
         .as_ref()
-        .ok_or_else(|| io::Error::other("registry cluster service is unavailable"))?
-        .handler();
+        .ok_or_else(|| io::Error::other("registry cluster service is unavailable"))?;
+    cluster
+        .set_docker_registry_address(listener.origin())
+        .map_err(io::Error::other)?;
+    let handler = cluster.handler();
     let issuer = runtime.server.identity.id;
     let signing_key = &runtime.server.identity.signing_key;
     let local_key = signing_key.verifying_key().to_bytes();
@@ -42,7 +45,7 @@ pub(super) async fn start_daemon_transports(
     let peers = runtime.stores.peers.clone();
 
     let auth = RegistryAuth::new(
-        runtime.components.replication.stores.catalog().clone(),
+        cluster.clone(),
         listener.origin().into(),
         issuer,
         signing_key,

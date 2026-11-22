@@ -9,6 +9,7 @@ mod error;
 mod isolation;
 pub(crate) mod leases;
 mod preparation;
+pub(crate) mod reference;
 mod registry;
 mod service;
 mod signatures;
@@ -22,6 +23,7 @@ pub(crate) use cache::PreparationPhase;
 pub use error::{ImageError, ImageResult};
 pub use leases::ImageOwner;
 pub use preparation::{ImageProcess, run_worker_if_requested};
+pub(crate) use registry::RegistrySession;
 pub use service::ImageService;
 pub(crate) use signatures::BUNDLE_MEDIA_TYPE as SIGNATURE_BUNDLE_MEDIA_TYPE;
 

@@ -9,7 +9,7 @@ use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 use tempfile::TempDir;
 
-const MAX_ARCHIVE_ENTRIES: usize = 65_536;
+pub(super) const MAX_ARCHIVE_ENTRIES: usize = 65_536;
 const MAX_MANIFEST_DEPTH: usize = 128;
 
 /// Keeps the exact manifest bytes and layer files until the cluster acknowledges publication.
@@ -122,23 +122,41 @@ impl ImageLayout {
             "unsupported OCI layout index schema"
         );
         let primary_entry = primary_image(&index.manifests)?;
-        let primary = primary_entry.digest.parse()?;
+        let primary = primary_entry.clone();
+        let roots = index
+            .manifests
+            .into_iter()
+            .map(|entry| entry.descriptor)
+            .collect();
+
+        Self::from_verified_image_files(directory, &primary, roots, archived)
+    }
+
+    /// Builds the order in which to publish the verified files. Registry
+    /// publication needs the platform manifests before the index that names them.
+    pub(super) fn from_verified_image_files(
+        directory: TempDir,
+        primary: &Descriptor,
+        roots: Vec<Descriptor>,
+        archived: BTreeMap<Digest, u64>,
+    ) -> Result<Self> {
+        let primary_digest = primary.digest.parse()?;
 
         let mut graph = Graph {
-            directory: root,
+            directory: directory.path(),
             archived: &archived,
             blobs: BTreeMap::new(),
             verified_manifests: BTreeMap::new(),
             visiting: BTreeSet::new(),
             manifests: Vec::new(),
         };
-        graph.visit_manifest(primary_entry, 0)?;
+        graph.visit_manifest(primary, 0)?;
         let mut related = graph.verified_manifests.keys().copied().collect();
-        for entry in &index.manifests {
-            graph.visit_manifest(&entry.descriptor, 0)?;
+        for entry in &roots {
+            graph.visit_manifest(entry, 0)?;
         }
-        for entry in &index.manifests {
-            graph.require_related(entry.descriptor.digest.parse()?, &mut related)?;
+        for entry in &roots {
+            graph.require_related(entry.digest.parse()?, &mut related)?;
         }
         let Graph {
             blobs, manifests, ..
@@ -146,20 +164,21 @@ impl ImageLayout {
 
         Ok(Self {
             directory,
-            primary,
+            primary: primary_digest,
             blobs,
             manifests,
         })
     }
 
-    /// Opens only the digest-named file already verified by the archive reader.
+    /// Finds the temporary file already checked against this digest.
     pub(super) fn path(&self, digest: Digest) -> PathBuf {
         blob_path(self.directory.path(), digest)
     }
 }
 
 impl Graph<'_> {
-    /// Lists child manifests and subjects before parents and detects cycles before publication.
+    /// Lists each manifest after the manifests it depends on. For example,
+    /// a signature goes after the image it signs. Rejects loops between manifests.
     fn visit_manifest(&mut self, descriptor: &Descriptor, depth: usize) -> Result<()> {
         ensure!(depth < MAX_MANIFEST_DEPTH, "OCI manifest graph is too deep");
         let digest = self.check_size(descriptor)?;
@@ -283,7 +302,7 @@ fn relative_path(path: &Path) -> Result<PathBuf> {
 }
 
 /// Maps a verified SHA-256 digest to a flat file inside the private import directory.
-fn blob_path(root: &Path, digest: Digest) -> PathBuf {
+pub(super) fn blob_path(root: &Path, digest: Digest) -> PathBuf {
     root.join(digest.to_string().replace(':', "-"))
 }
 

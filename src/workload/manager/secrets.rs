@@ -64,6 +64,10 @@ impl WorkloadManager {
         let Some(reference) = reference else {
             return Ok(None);
         };
+        anyhow::ensure!(
+            crate::images::reference::ManagedReference::parse(image)?.is_none(),
+            "cluster images do not accept an external registry secret"
+        );
 
         let value = self.load_registry_auth_value(reference)?;
         let keyring = self.secrets.secret_keyring.read().await;
@@ -72,6 +76,24 @@ impl WorkloadManager {
         RegistryAuth::from_config(&plaintext, image)
             .map(Some)
             .with_context(|| format!("registry_auth secret '{}'", reference.name))
+    }
+
+    /// Gets the login Docker needs for this pull. Mantissa issues a temporary
+    /// login for a cluster image and reads the saved secret for an external image.
+    pub(super) async fn resolve_docker_pull_auth(
+        &self,
+        source: &str,
+        reference: Option<&WorkloadSecretReference>,
+    ) -> Result<Option<RegistryAuth>> {
+        if let Some(auth) = self
+            .runtime
+            .images
+            .issue_managed_docker_pull_credentials(source)?
+        {
+            return Ok(Some(auth));
+        }
+
+        self.resolve_registry_auth(reference, source).await
     }
 
     /// Decrypts launch inputs without creating host files so each runtime can project them.

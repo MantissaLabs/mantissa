@@ -7,8 +7,8 @@ use mantissa_guest::artifact::{BootConfiguration, BootIndex, BootManifest};
 use parking_lot::Mutex;
 use tokio::sync::Semaphore;
 
-use crate::images::config::SignaturePolicy;
 use crate::runtime::resources::RuntimeStorageReservation;
+use crate::store::replicated::registry_catalog::GuestRelease;
 use crate::workload::execution::ImagePlatformManifest;
 
 use super::cache::DiskCache;
@@ -40,13 +40,24 @@ impl BootFiles {
     /// Checks the existing proof again when the operator's trust files change.
     pub(super) async fn verify_trust(&self, index: &str, trust: &BootTrust) -> ImageResult<()> {
         if *self.trust.lock() != trust.fingerprint {
-            let (bytes, signature) = read_signature(&self.directory).await?;
-            super::registry::verify_bytes(&bytes, index, None)?;
-            trust.verify(&bytes, &signature, None).await?;
+            self.verify_cached_boot_signature(index, trust).await?;
             *self.trust.lock() = trust.fingerprint;
         }
 
         Ok(())
+    }
+
+    /// Verifies the saved index bytes and signature against the current trust
+    /// policy before Firecracker boots the cached files.
+    pub(super) async fn verify_cached_boot_signature(
+        &self,
+        index: &str,
+        trust: &BootTrust,
+    ) -> ImageResult<()> {
+        let (bytes, signature) = read_signature(&self.directory).await?;
+        super::registry::verify_bytes(&bytes, index, None)?;
+
+        trust.verify(&bytes, &signature, None).await
     }
 }
 
@@ -137,7 +148,7 @@ impl BootCache {
         root: PathBuf,
         disks: Arc<DiskCache>,
         owners: Arc<BootOwners>,
-        trust: &BootTrust,
+        images: &super::ImageService,
         max_waiters: usize,
     ) -> ImageResult<Arc<Self>> {
         for directory in [root.clone(), root.join("entries"), root.join("staging")] {
@@ -173,8 +184,8 @@ impl BootCache {
         while let Some(entry) = entries.next_entry().await.map_err(boot_io)? {
             let directory = entry.path();
             let key = entry.file_name();
-            match restore_entry(&directory, &key, trust).await {
-                Ok((key, metadata)) => {
+            match restore_entry(&directory, &key, images).await {
+                Ok((key, metadata, trust)) => {
                     let storage =
                         Arc::new(cache.disks.restore_storage(metadata_bytes(&metadata)?)?);
                     let prepared = Arc::new(BootFiles {
@@ -182,7 +193,7 @@ impl BootCache {
                         directory,
                         configuration: metadata.configuration,
                         storage,
-                        trust: Mutex::new(trust.fingerprint),
+                        trust: Mutex::new(trust),
                     });
                     cache.entries.lock().insert(key, prepared);
                 }
@@ -422,12 +433,11 @@ impl BootCache {
 /// Authorizes the boot index at submission and retains only supported application platforms.
 pub(super) async fn resolve_platforms(
     session: &RegistrySession,
-    policy: &SignaturePolicy,
+    trust: &BootTrust,
     platforms: &mut Vec<ImagePlatformManifest>,
 ) -> ImageResult<()> {
-    let trust = BootTrust::load(policy).await?;
     let (_, digest, bytes) = session.manifest(&session.reference, None).await?;
-    super::signatures::verify_boot(session, &digest, &bytes, &trust).await?;
+    super::signatures::verify_boot(session, &digest, &bytes, trust).await?;
     let index: BootIndex = serde_json::from_slice(&bytes).map_err(boot_format)?;
     let mut supported = Vec::new();
 
@@ -435,9 +445,8 @@ pub(super) async fn resolve_platforms(
         let Ok(selected) = index.select(&platform.architecture) else {
             continue;
         };
-        let metadata = fetch_platform(session, selected).await?;
-        metadata
-            .0
+        let (configuration, _, _) = fetch_platform(session, selected).await?;
+        configuration
             .validate(&platform.architecture, &firecracker_version()?)
             .map_err(boot_format)?;
         supported.push(ImagePlatformManifest {
@@ -455,6 +464,75 @@ pub(super) async fn resolve_platforms(
     *platforms = supported;
 
     Ok(())
+}
+
+/// Checks the guest signature and downloads the AMD64 and ARM64 boot files.
+/// The cluster can select the release only after both builds pass verification.
+pub(super) async fn verify_guest_release(
+    session: &RegistrySession,
+    trust: &BootTrust,
+    verification_key: Option<String>,
+) -> ImageResult<GuestRelease> {
+    let (_, digest, bytes) = session.manifest(&session.reference, None).await?;
+    let signature = super::signatures::verify_boot(session, &digest, &bytes, trust).await?;
+    let signer = trust
+        .verify_and_identify_signer(&bytes, &signature, None)
+        .await?;
+    let index: BootIndex = serde_json::from_slice(&bytes).map_err(boot_format)?;
+    let version = firecracker_version()?;
+    let mut identity = None;
+
+    for architecture in ["x86_64", "aarch64"] {
+        let selected = index.select(architecture).map_err(boot_format)?;
+        let (configuration, _, _) = fetch_platform(session, selected).await?;
+        configuration
+            .validate(architecture, &version)
+            .map_err(boot_format)?;
+
+        let staging = tempfile::tempdir().map_err(boot_io)?;
+        for (name, descriptor) in payloads(&configuration) {
+            session
+                .download(&registry_descriptor(descriptor), &staging.path().join(name))
+                .await?;
+        }
+        let candidate =
+            verify_downloaded_guest_files(staging, configuration, architecture, version.clone())
+                .await?;
+        if identity.as_ref().is_some_and(|known| known != &candidate) {
+            return Err(ImageError::Verification(
+                "guest architectures have different release versions".into(),
+            ));
+        }
+        identity = Some(candidate);
+    }
+
+    let (version, kernel_version) = identity
+        .ok_or_else(|| ImageError::Verification("guest release has no platforms".into()))?;
+    Ok(GuestRelease {
+        digest: digest.parse().map_err(boot_format)?,
+        version,
+        kernel_version,
+        signer,
+        verification_key,
+    })
+}
+
+/// Checks the downloaded kernel, configuration, and startup filesystem.
+/// An admin can approve both builds without booting a VM.
+async fn verify_downloaded_guest_files(
+    staging: tempfile::TempDir,
+    configuration: BootConfiguration,
+    architecture: &'static str,
+    firecracker: String,
+) -> ImageResult<(String, String)> {
+    tokio::task::spawn_blocking(move || {
+        configuration
+            .verify(staging.path(), architecture, &firecracker)
+            .map_err(boot_format)?;
+        Ok((configuration.release, configuration.kernel_version))
+    })
+    .await
+    .map_err(|_| ImageError::Verification("guest verification task stopped".into()))?
 }
 
 /// Fetches the selected metadata only after the signed index has been authenticated.
@@ -506,8 +584,8 @@ async fn fetch_platform(
 async fn restore_entry(
     directory: &Path,
     name: &OsStr,
-    trust: &BootTrust,
-) -> ImageResult<(String, BootMetadata)> {
+    images: &super::ImageService,
+) -> ImageResult<(String, BootMetadata, [u8; 32])> {
     if !tokio::fs::symlink_metadata(directory)
         .await
         .map_err(boot_io)?
@@ -519,8 +597,10 @@ async fn restore_entry(
     }
 
     let (index_bytes, signature) = read_signature(directory).await?;
+    let index_digest = digest(&index_bytes);
+    let trust = images.restore_boot_trust(&index_digest).await?;
     trust.verify(&index_bytes, &signature, None).await?;
-    let key = cache_key(&digest(&index_bytes), std::env::consts::ARCH)?;
+    let key = cache_key(&index_digest, std::env::consts::ARCH)?;
     if name != OsStr::new(&key) {
         return Err(ImageError::Verification(
             "boot cache directory differs from its signed index".into(),
@@ -558,6 +638,7 @@ async fn restore_entry(
             configuration_bytes,
             signature,
         },
+        trust.fingerprint,
     ))
 }
 

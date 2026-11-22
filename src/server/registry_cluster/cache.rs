@@ -17,7 +17,7 @@ use tokio_util::io::StreamReader;
 use uuid::Uuid;
 
 use super::RegistryCluster;
-use super::transport::PeerOperation;
+use super::transport::{PeerOperation, ReadAccess};
 use crate::cluster::ClusterViewId;
 use crate::store::replicated::registry_catalog::RepositoryPlacement;
 
@@ -171,7 +171,7 @@ impl RegistryCluster {
         &self,
         view: ClusterViewId,
         placement: &RepositoryPlacement,
-        grant: Uuid,
+        access: ReadAccess,
         digest: Digest,
         uri: &Uri,
         headers: &HeaderMap,
@@ -190,7 +190,7 @@ impl RegistryCluster {
 
         let operation = PeerOperation::CacheRead {
             placement: placement.clone(),
-            grant,
+            access,
         };
         let response = self.route(node, view, operation, routed).await.ok()?;
         if !response.status().is_success() {
@@ -200,12 +200,13 @@ impl RegistryCluster {
         Some(response)
     }
 
-    /// Rechecks current repository membership at a holder before serving even a warm cache file.
+    /// Checks at an image holder that the blob still belongs to the repository
+    /// before serving it from this node's cache.
     pub(super) async fn serve_cached_read(
         &self,
         view: ClusterViewId,
         placement: RepositoryPlacement,
-        grant: Uuid,
+        access: ReadAccess,
         request: Request,
     ) -> Result<Response> {
         if request.method() != Method::GET || self.state.cache.quota == 0 {
@@ -215,7 +216,7 @@ impl RegistryCluster {
         let Operation::Blob(digest) = operation else {
             return Err(Error::Denied);
         };
-        self.verify_grant(view, &repository, &operation, request.method(), grant)?;
+        self.authorize_read(view, &repository, &operation, request.method(), access)?;
 
         let permit = self
             .state
@@ -227,7 +228,7 @@ impl RegistryCluster {
         let path = request.uri().path();
         let headers = HeaderMap::new();
         let membership = self
-            .fetch_from_holders(view, &placement, grant, &Method::HEAD, path, &headers)
+            .fetch_from_holders(view, &placement, access, &Method::HEAD, path, &headers)
             .await?;
         if membership.status() != StatusCode::OK {
             return Err(Error::Unavailable);
@@ -240,10 +241,10 @@ impl RegistryCluster {
             .ok_or(Error::SizeMismatch)?;
 
         let layer = self
-            .get_or_fill_layer(view, &placement, grant, path, digest, size)
+            .get_or_fill_layer(view, &placement, access, path, digest, size)
             .await?;
         self.require_view(view)?;
-        self.verify_grant(view, &repository, &operation, request.method(), grant)?;
+        self.authorize_read(view, &repository, &operation, request.method(), access)?;
 
         let response = cached_layer_response(layer, digest, request.headers(), permit).await;
 
@@ -255,7 +256,7 @@ impl RegistryCluster {
         &self,
         view: ClusterViewId,
         placement: &RepositoryPlacement,
-        grant: Uuid,
+        access: ReadAccess,
         path: &str,
         digest: Digest,
         size: u64,
@@ -270,7 +271,7 @@ impl RegistryCluster {
         let space = cache.reserve(size)?;
         let headers = HeaderMap::new();
         let response = self
-            .fetch_from_holders(view, placement, grant, &Method::GET, path, &headers)
+            .fetch_from_holders(view, placement, access, &Method::GET, path, &headers)
             .await?;
         if response.status() != StatusCode::OK {
             return Err(Error::Unavailable);

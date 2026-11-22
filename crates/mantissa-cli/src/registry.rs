@@ -119,3 +119,52 @@ pub(crate) async fn import_image(
 
     Ok(())
 }
+
+/// Installs a verified guest or displays the default selected for new microVM workloads.
+pub(crate) async fn guest(config: &ClientConfig, command: crate::cli::GuestCommand) -> Result<()> {
+    use crate::cli::GuestCommand;
+    use registry::GuestSelection;
+
+    match command {
+        GuestCommand::Install {
+            source,
+            verify_with,
+            if_unset,
+        } => {
+            let key = match verify_with {
+                Some(path) => {
+                    use tokio::io::AsyncReadExt;
+                    let mut file = tokio::fs::File::open(&path).await?.take(8193);
+                    let mut key = String::new();
+                    file.read_to_string(&mut key).await?;
+                    anyhow::ensure!(
+                        key.len() <= 8192 && !key.is_empty(),
+                        "invalid guest verification key size"
+                    );
+                    Some(key)
+                }
+                None => None,
+            };
+            let release =
+                registry::install_guest(config, &source, key.as_deref(), if_unset).await?;
+            show_guest(release);
+        }
+        GuestCommand::Status => match registry::guest_status(config).await? {
+            GuestSelection::Unset => crate::output::emit_line("No Firecracker guest selected"),
+            GuestSelection::Conflict => crate::output::emit_line(
+                "Conflicting guest selections. Run mantissa guest install to choose one",
+            ),
+            GuestSelection::Selected(release) => show_guest(release),
+        },
+    }
+
+    Ok(())
+}
+
+/// Displays the guest reference, kernel version, and approved signer.
+fn show_guest(release: registry::GuestRelease) {
+    crate::output::emit_line(release.reference);
+    crate::output::emit_line(format!("Guest {}", release.version));
+    crate::output::emit_line(format!("Kernel {}", release.kernel_version));
+    crate::output::emit_line(format!("Signer {}", release.signer));
+}

@@ -162,16 +162,35 @@ impl<'a> ReferenceCheck<'a> {
         if self.remaining.is_empty() {
             return;
         }
+        let root = root.and_then(|digest| digest.parse::<Digest>().ok());
+        if let Ok(Some(reference)) = crate::images::reference::ManagedReference::parse(source) {
+            self.check_repository_references(
+                reference.repository,
+                root.or_else(|| reference.digest().ok()),
+                platforms,
+            );
+            return;
+        }
         let Ok(reference) = source.parse::<Reference>() else {
             return;
         };
-        let repository = reference.repository();
+        let root = root.or_else(|| reference.digest().and_then(|digest| digest.parse().ok()));
+        self.check_repository_references(reference.repository(), root, platforms);
+    }
+
+    /// Checks saved digests against the retirement batch. If a workload still
+    /// has an unresolved tag, protect every candidate in its repository.
+    fn check_repository_references<'r>(
+        &mut self,
+        repository: &str,
+        root: Option<Digest>,
+        platforms: impl Iterator<Item = &'r str>,
+    ) {
         let Some(candidates) = self.remaining.get_mut(repository) else {
             return;
         };
 
-        let root = root.or_else(|| reference.digest());
-        if let Some(root) = root.and_then(|digest| digest.parse::<Digest>().ok()) {
+        if let Some(root) = root {
             let platforms = platforms.filter_map(|digest| digest.parse().ok());
             for digest in std::iter::once(root).chain(platforms) {
                 if candidates.remove(&digest) {

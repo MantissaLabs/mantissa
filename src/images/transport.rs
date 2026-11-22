@@ -1,10 +1,11 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
 use futures::TryStreamExt;
 use http::header::{
-    AUTHORIZATION, CONTENT_LENGTH, COOKIE, HeaderValue, LOCATION, PROXY_AUTHORIZATION,
+    AUTHORIZATION, CONTENT_LENGTH, COOKIE, HeaderValue, LINK, LOCATION, PROXY_AUTHORIZATION,
 };
 use http_body_util::{BodyExt, StreamBody};
 use mantissa_registry::{IMAGE_ADMISSION_HEADER, IMAGE_RETIRING_HEADER};
@@ -13,8 +14,11 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use super::config::{ImagesConfig, RegistryConfig};
 use super::{ImageError, ImageResult};
+use crate::server::registry_cluster::RegistryCluster;
 
-/// Applies bounded transport to the maintained OCI client's complete registry requests.
+const MAX_ATTACHMENT_PAGES: usize = 1024;
+
+/// Sends OCI requests to an external registry with limits on access and transfer size.
 #[derive(Clone)]
 pub(super) struct RegistryTransport {
     client: reqwest::Client,
@@ -23,6 +27,7 @@ pub(super) struct RegistryTransport {
     limits: Arc<ImagesConfig>,
     transfers: Arc<Semaphore>,
     admission: bool,
+    importing_image: bool,
 }
 
 impl RegistryTransport {
@@ -71,12 +76,20 @@ impl RegistryTransport {
             limits,
             transfers,
             admission: false,
+            importing_image: false,
         })
     }
 
     /// Asks a Mantissa registry to check retirement while a workload is being accepted.
     pub(super) fn for_admission(mut self) -> Self {
         self.admission = true;
+        self
+    }
+
+    /// Makes upstream imports read the full list of attachments, including signatures.
+    pub(super) fn for_import(mut self) -> Self {
+        self.importing_image = true;
+
         self
     }
 
@@ -123,16 +136,7 @@ impl RegistryTransport {
             )));
         }
 
-        let limit = if url.path().contains("/blobs/") {
-            self.limits
-                .max_layer_bytes
-                .max(self.limits.max_config_bytes)
-                .max(1 << 20)
-        } else if url.path().contains("/manifests/") || url.path().contains("/referrers/") {
-            self.limits.max_manifest_bytes
-        } else {
-            64 * 1024
-        };
+        let limit = response_limit(&self.limits, url.path());
 
         let body = body.collect().await?.to_bytes();
         if body.len() > 64 * 1024 {
@@ -216,6 +220,15 @@ impl RegistryTransport {
                 )));
             }
 
+            let attachment_request = url.path().contains("/referrers/");
+            let has_more_pages =
+                response.status().is_success() && response.headers().contains_key(LINK);
+            if self.importing_image && attachment_request && has_more_pages {
+                return self
+                    .collect_attachment_pages(response, url, headers, limit, permit)
+                    .await;
+            }
+
             let limit = if response.status().is_success() {
                 limit
             } else {
@@ -247,6 +260,186 @@ impl RegistryTransport {
 
         Err(Box::new(ImageError::Limit("registry redirects".into())))
     }
+
+    /// Fetches the remaining pages of an image's attachments, such as signatures.
+    /// Combines the pages so the OCI client receives one complete list for import.
+    ///
+    /// Every page must list attachments for the same image on the same registry.
+    /// This keeps credentials on that registry. The byte limit covers all pages.
+    async fn collect_attachment_pages(
+        &self,
+        mut response: reqwest::Response,
+        mut url: reqwest::Url,
+        headers: http::HeaderMap,
+        limit: u64,
+        _transfer_permit: OwnedSemaphorePermit,
+    ) -> Result<transport::Response, transport::BoxError> {
+        let registry_origin = url.origin();
+        let attachment_path = url.path().to_owned();
+        let first_page_url: http::Uri = url.as_str().parse()?;
+        let mut visited = HashSet::new();
+        let mut remaining_bytes = limit;
+        let mut attachments = Vec::new();
+
+        let last_page = loop {
+            if visited.len() >= MAX_ATTACHMENT_PAGES || !visited.insert(url.clone()) {
+                return Err(Box::new(ImageError::Limit(
+                    "upstream referrer pages".into(),
+                )));
+            }
+            let next = next_attachment_page_url(response.headers(), &url)?;
+            let mut stream = response.bytes_stream();
+            let mut bytes = Vec::new();
+            while let Some(chunk) = stream.try_next().await? {
+                remaining_bytes = remaining_bytes
+                    .checked_sub(chunk.len() as u64)
+                    .ok_or_else(|| ImageError::Limit("upstream referrer listing bytes".into()))?;
+                bytes.extend_from_slice(&chunk);
+            }
+            let mut page: oci_client::manifest::OciImageIndex = serde_json::from_slice(&bytes)?;
+            attachments.append(&mut page.manifests);
+
+            let Some(next) = next else {
+                break page;
+            };
+            let same_listing = next.origin() == registry_origin && next.path() == attachment_path;
+            let has_embedded_credentials = !next.username().is_empty() || next.password().is_some();
+            if !same_listing || has_embedded_credentials {
+                return Err(Box::new(ImageError::Authorization(
+                    "referrers page changed repository or registry".into(),
+                )));
+            }
+
+            url = next;
+            response = self
+                .client
+                .get(url.clone())
+                .headers(headers.clone())
+                .send()
+                .await?;
+            if !response.status().is_success() {
+                return Err(Box::new(ImageError::Transport(
+                    "upstream referrers page could not be read".into(),
+                )));
+            }
+        };
+
+        let combined = oci_client::manifest::OciImageIndex {
+            manifests: attachments,
+            ..last_page
+        };
+        let body = Body::from_bytes(serde_json::to_vec(&combined)?);
+        let mut response = http::Response::new(body);
+        response
+            .extensions_mut()
+            .insert(EffectiveUrl(first_page_url));
+
+        Ok(response)
+    }
+}
+
+/// Resolves the registry's next-page link so the caller can check its destination
+/// before sending another request.
+fn next_attachment_page_url(
+    headers: &http::HeaderMap,
+    current: &reqwest::Url,
+) -> Result<Option<reqwest::Url>, transport::BoxError> {
+    let Some(link) = headers.get(LINK) else {
+        return Ok(None);
+    };
+    let value = link.to_str()?.trim();
+    let Some((target, relation)) = value.split_once('>') else {
+        return Err(Box::new(ImageError::Verification(
+            "invalid upstream referrers continuation".into(),
+        )));
+    };
+    let target = target
+        .strip_prefix('<')
+        .ok_or_else(|| ImageError::Verification("invalid upstream referrers link URL".into()))?;
+    let relation = relation.trim().strip_prefix(';').map(str::trim);
+    if !matches!(relation, Some("rel=\"next\"" | "rel=next")) {
+        return Err(Box::new(ImageError::Verification(
+            "invalid upstream referrers link relation".into(),
+        )));
+    }
+
+    Ok(Some(current.join(target)?))
+}
+
+/// Sends an OCI read through Mantissa's peer connections and applies the same
+/// transfer limits used for an external registry.
+pub(super) async fn send_managed_registry_request(
+    registry: &RegistryCluster,
+    repository: &str,
+    request: transport::Request,
+    limits: Arc<ImagesConfig>,
+    transfers: Arc<Semaphore>,
+    admission: bool,
+) -> Result<transport::Response, transport::BoxError> {
+    let (mut parts, _) = request.into_parts();
+    let path = parts.uri.path();
+    let limit = response_limit(&limits, path);
+    if admission && path.contains("/manifests/") {
+        parts
+            .headers
+            .insert(IMAGE_ADMISSION_HEADER, HeaderValue::from_static("1"));
+    }
+    let permit = transfers.acquire_owned().await?;
+    let request = http::Request::from_parts(parts, axum::body::Body::empty());
+    let response = match registry
+        .read_for_local_image_service(repository, request)
+        .await
+    {
+        Ok(response) => response,
+        Err(error) => mantissa_registry::registry_error(error),
+    };
+    if admission && response.headers().contains_key(IMAGE_RETIRING_HEADER) {
+        return Err(Box::new(ImageError::Authorization(
+            "image digest is being retired".into(),
+        )));
+    }
+    let (parts, body) = response.into_parts();
+    let stream = body.into_data_stream();
+    let stream = futures::stream::try_unfold(
+        (stream, permit, 0u64),
+        move |(mut stream, permit, received)| async move {
+            let Some(data) = stream.try_next().await? else {
+                return Ok::<_, transport::BoxError>(None);
+            };
+            let received = received + data.len() as u64;
+            if received > limit {
+                return Err(Box::new(ImageError::Limit(
+                    "registry response bytes".into(),
+                )));
+            }
+
+            Ok(Some((
+                http_body::Frame::data(data),
+                (stream, permit, received),
+            )))
+        },
+    );
+
+    Ok(http::Response::from_parts(
+        parts,
+        Body::wrap(StreamBody::new(stream)),
+    ))
+}
+
+/// Gives manifests, attachments, and blobs their configured byte limits.
+/// Other responses, such as registry login replies, use the smaller default.
+fn response_limit(limits: &ImagesConfig, path: &str) -> u64 {
+    if path.contains("/blobs/") {
+        return limits
+            .max_layer_bytes
+            .max(limits.max_config_bytes)
+            .max(1 << 20);
+    }
+    if path.contains("/manifests/") || path.contains("/referrers/") {
+        return limits.max_manifest_bytes;
+    }
+
+    64 * 1024
 }
 
 /// Holds transfer admission until EOF or cancellation and rejects bodies larger than their limit.

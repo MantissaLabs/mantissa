@@ -10,7 +10,7 @@ use mantissa_registry::{Digest, Error, ManifestReference, Operation, validate_re
 use tokio_util::io::{ReaderStream, StreamReader};
 use uuid::Uuid;
 
-use super::transport::{PeerOperation, ReplicaPlacement};
+use super::transport::{PeerOperation, ReadAccess, ReplicaPlacement};
 use super::{RegistryCluster, RetiredImage, catalog_error, request};
 use crate::cluster::ClusterViewId;
 use crate::store::replicated::registry_catalog::{
@@ -50,6 +50,12 @@ impl RegistryCluster {
         let (repository, operation) = Operation::parse(&request)?;
         match access {
             WriteAccess::Grant(grant) => {
+                if repository
+                    == crate::store::replicated::registry_catalog::MANAGED_GUEST_REPOSITORY
+                    && request.method() != Method::DELETE
+                {
+                    return Err(Error::Denied);
+                }
                 self.verify_grant(view, &repository, &operation, request.method(), grant)?;
             }
             WriteAccess::AdminImport => match (request.method(), &operation) {
@@ -281,7 +287,9 @@ impl RegistryCluster {
             &format!("/v2/{source}/blobs/{digest}"),
             Body::empty(),
         )?;
-        let response = self.read(view, source, grant, get).await?;
+        let response = self
+            .read(view, source, ReadAccess::Grant(grant), get)
+            .await?;
         if response.status() == StatusCode::NOT_FOUND {
             return Ok(None);
         }

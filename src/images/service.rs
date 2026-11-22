@@ -1,4 +1,6 @@
-use std::sync::Arc;
+mod guest;
+
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use mantissa_store::database::Database;
@@ -8,14 +10,17 @@ use tokio_util::sync::CancellationToken;
 use crate::config::MicrovmRuntimeConfig;
 use crate::runtime::records::PreparedImage;
 use crate::runtime::registry_auth::RegistryAuth;
+use crate::server::registry_cluster::RegistryCluster;
+use crate::store::replicated::registry_catalog::RegistryCatalog;
 use crate::workload::execution::{
-    ImagePlatformManifest, ResolvedExecution, parse_boot_reference, validate_boot_reference,
+    ImagePlatformManifest, ResolvedExecution, normalize_boot_reference, validate_boot_reference,
 };
 use crate::workload::model::ExecutionPlatform;
 use crate::workload::types::ExecutionSpec;
 
 use super::cache::DiskCache;
 use super::config::ImagesConfig;
+use super::reference::ManagedReference;
 use super::registry::{RegistrySession, RegistryUse};
 use super::signatures::BootTrust;
 use super::{ImageError, ImageOwner, ImageResult};
@@ -24,6 +29,8 @@ use super::{ImageError, ImageOwner, ImageResult};
 pub struct ImageService {
     configuration: Arc<ImagesConfig>,
     runtime: MicrovmRuntimeConfig,
+    managed_registry: OnceLock<RegistryCluster>,
+    guest_approval_catalog: OnceLock<RegistryCatalog>,
     database: Option<Arc<Database>>,
     transfers: Arc<Semaphore>,
     submissions: Arc<Semaphore>,
@@ -35,6 +42,23 @@ pub struct ImageService {
 }
 
 impl ImageService {
+    /// Opens the source registry for an image import using the daemon's login.
+    pub(crate) async fn open_upstream_import_session(
+        &self,
+        source: &str,
+    ) -> ImageResult<RegistrySession> {
+        let credentials = self.credentials(source, None).await?;
+
+        RegistrySession::open(
+            source,
+            credentials.as_ref(),
+            self.configuration.clone(),
+            self.transfers.clone(),
+            RegistryUse::Import,
+        )
+        .await
+    }
+
     /// Leaves cache and worker creation lazy so OCI-only nodes need no preparation privileges.
     pub fn new(
         configuration: ImagesConfig,
@@ -46,6 +70,8 @@ impl ImageService {
             submissions: Arc::new(Semaphore::new(configuration.max_waiters)),
             configuration: Arc::new(configuration),
             runtime,
+            managed_registry: OnceLock::new(),
+            guest_approval_catalog: OnceLock::new(),
             database,
             cache: OnceCell::new(),
             boot_owners: Arc::default(),
@@ -53,6 +79,59 @@ impl ImageService {
             #[cfg(any(test, feature = "testkit"))]
             test_images: false,
         }
+    }
+
+    /// Connects the image service to the registry during startup so it can
+    /// send `cluster://` requests to image holders.
+    pub(crate) fn set_managed_registry(&self, registry: RegistryCluster) {
+        let _ = self.managed_registry.set(registry);
+    }
+
+    /// Lets Firecracker read saved approvals while reopening its boot cache
+    /// at startup, before the peer service is connected.
+    pub(crate) fn set_guest_approval_catalog(&self, catalog: RegistryCatalog) {
+        let _ = self.guest_approval_catalog.set(catalog);
+    }
+
+    /// Converts a `cluster://` reference to the worker's HTTPS registry address
+    /// before handing it to Docker. External OCI references already have an address.
+    pub(crate) fn docker_pull_reference(&self, source: &str) -> ImageResult<String> {
+        let Some(reference) = managed_reference(source)? else {
+            return Ok(source.to_owned());
+        };
+        if uses_remote_docker() {
+            let advertised = crate::config::global_config()
+                .registry
+                .and_then(|listener| listener.advertised_url);
+            if advertised.is_none() {
+                return Err(ImageError::Unsupported(
+                    "a remote Docker Engine needs registry.advertised_url to pull cluster images"
+                        .into(),
+                ));
+            }
+        }
+        let registry = self
+            .managed_registry()?
+            .docker_registry_address()
+            .map_err(|error| ImageError::Unsupported(error.to_string()))?;
+
+        Ok(reference.at_registry(registry).whole())
+    }
+
+    /// Gives Docker a temporary login that can only pull the requested
+    /// `cluster://` repository. The caller handles external registry secrets.
+    pub(crate) fn issue_managed_docker_pull_credentials(
+        &self,
+        source: &str,
+    ) -> ImageResult<Option<RegistryAuth>> {
+        let Some(reference) = managed_reference(source)? else {
+            return Ok(None);
+        };
+
+        self.managed_registry()?
+            .issue_docker_pull_credentials(reference.repository)
+            .map(Some)
+            .map_err(|error| ImageError::Authorization(error.to_string()))
     }
 
     /// Explicit test fixtures can use synthetic image names without contacting public registries.
@@ -102,32 +181,30 @@ impl ImageService {
             .map_err(|_| ImageError::Capacity("image submission queue is full".into()))?;
 
         let boot_reference = if platform == ExecutionPlatform::MicroVm {
-            let source = self.runtime.boot_bundle.as_deref().ok_or_else(|| {
-                ImageError::Unsupported("microVM execution requires an approved boot bundle".into())
-            })?;
-            let reference = parse_boot_reference(source)
-                .map_err(|error| ImageError::Unsupported(error.to_string()))?;
-            Some(reference.whole())
+            Some(self.selected_guest_reference()?)
         } else {
             None
         };
 
+        let managed = managed_reference(&execution.image)?;
         let credentials = self.credentials(&execution.image, credentials).await?;
         let resolution = async {
             let mut attempts = 0u32;
 
             loop {
-                let session = RegistrySession::open(
-                    &execution.image,
-                    credentials.as_ref(),
-                    self.configuration.clone(),
-                    self.transfers.clone(),
-                    RegistryUse::Admission,
-                )
-                .await?;
+                let session = self
+                    .application_session(
+                        &execution.image,
+                        credentials.as_ref(),
+                        RegistryUse::Admission,
+                    )
+                    .await?;
 
                 match session.resolve().await {
                     Ok((digest, images, _)) => {
+                        if let Some(reference) = managed {
+                            return Ok((reference.pin(&digest), digest, images));
+                        }
                         let source = oci_client::Reference::with_digest(
                             session.reference.registry().to_ascii_lowercase(),
                             session.reference.repository().to_owned(),
@@ -193,13 +270,10 @@ impl ImageService {
 
         if let Some(source) = &boot_reference {
             let session = self.boot_session(source, RegistryUse::Admission).await?;
+            let trust = self.trust_for_boot(source).await?;
             tokio::time::timeout(
                 Duration::from_secs(self.configuration.deadline_secs),
-                super::boot::resolve_platforms(
-                    &session,
-                    &self.runtime.boot_signatures,
-                    &mut platforms,
-                ),
+                super::boot::resolve_platforms(&session, &trust, &mut platforms),
             )
             .await
             .map_err(|_| ImageError::Transport("boot authorization deadline exceeded".into()))??;
@@ -259,13 +333,13 @@ impl ImageService {
         let credentials = self
             .credentials(&resolved.source_reference, credentials)
             .await?;
-        let session = RegistrySession::new(
-            &resolved.source_reference,
-            credentials.as_ref(),
-            self.configuration.clone(),
-            self.transfers.clone(),
-        )
-        .await?;
+        let session = self
+            .application_session(
+                &resolved.source_reference,
+                credentials.as_ref(),
+                RegistryUse::Pull,
+            )
+            .await?;
 
         cache
             .prepare(
@@ -336,15 +410,16 @@ impl ImageService {
             })
     }
 
-    /// Pulls accepted boot files from their approved repository when the local cache is cold.
+    /// Gets the guest files for the digest saved with the workload. Downloads
+    /// them from its approved repository when they are missing from the cache.
     pub(crate) async fn prepare_boot(
         &self,
         source: &str,
         manifest_digest: &str,
     ) -> ImageResult<super::PreparedBoot> {
-        let index_digest = boot_index(source)?;
-        let trust = BootTrust::load(&self.runtime.boot_signatures).await?;
-        let cache = self.boot_cache(&trust).await?;
+        let index_digest = validated_boot_index_digest(source)?;
+        let trust = self.trust_for_boot(source).await?;
+        let cache = self.boot_cache().await?;
 
         let files = if let Some(files) =
             cache.cached(&index_digest, manifest_digest, &trust).await?
@@ -384,19 +459,21 @@ impl ImageService {
         })
     }
 
-    /// Rechecks trust before the jail boots files that were approved during preparation.
+    /// Checks the guest signature against the approved signer before each VM
+    /// starts, including when it boots from cached files.
     #[cfg(target_os = "linux")]
     pub(crate) async fn verify_boot_approval(&self, boot: &super::PreparedBoot) -> ImageResult<()> {
-        let index = boot_index(&boot.reference)?;
-        let trust = BootTrust::load(&self.runtime.boot_signatures).await?;
+        let index = validated_boot_index_digest(&boot.reference)?;
+        let trust = self.trust_for_boot(&boot.reference).await?;
 
-        boot.files.verify_trust(&index, &trust).await
+        boot.files
+            .verify_cached_boot_signature(&index, &trust)
+            .await
     }
 
     /// Restores boot and application storage charges before runtime recovery admits new work.
     pub(crate) async fn restore_runtime_images(&self) -> ImageResult<()> {
-        let trust = BootTrust::load(&self.runtime.boot_signatures).await?;
-        self.boot_cache(&trust).await?;
+        self.boot_cache().await?;
 
         Ok(())
     }
@@ -404,7 +481,7 @@ impl ImageService {
     /// Holds a recovered launch's cache directory until its jail no longer mounts the files.
     #[cfg(target_os = "linux")]
     pub(crate) fn hold_boot(&self, source: &str) -> ImageResult<super::BootCachePin> {
-        self.boot_owners.hold(&boot_index(source)?)
+        self.boot_owners.hold(&validated_boot_index_digest(source)?)
     }
 
     /// Reclaims rejected entries after the backend has restored all jail ownership records.
@@ -439,14 +516,14 @@ impl ImageService {
     }
 
     /// Keeps signed boot content under the same physical budget as application preparation.
-    async fn boot_cache(&self, trust: &BootTrust) -> ImageResult<Arc<super::boot::BootCache>> {
+    async fn boot_cache(&self) -> ImageResult<Arc<super::boot::BootCache>> {
         self.boot_cache
             .get_or_try_init(|| async {
                 super::boot::BootCache::open(
                     self.runtime.cache_root.join("boot"),
                     self.disk_cache().await?,
                     self.boot_owners.clone(),
-                    trust,
+                    self,
                     self.configuration.max_waiters,
                 )
                 .await
@@ -457,6 +534,9 @@ impl ImageService {
 
     /// Uses operator boot credentials independently of the workload's application login.
     async fn boot_session(&self, source: &str, usage: RegistryUse) -> ImageResult<RegistrySession> {
+        if let Some(reference) = managed_reference(source)? {
+            return self.open_managed_registry_session(reference, usage);
+        }
         let default_path = super::credentials::config_path();
         let path = self
             .runtime
@@ -475,6 +555,51 @@ impl ImageService {
             usage,
         )
         .await
+    }
+
+    /// Opens the registry named by the workload. A `cluster://` reference
+    /// uses a peer connection, while an external image uses its registry login.
+    async fn application_session(
+        &self,
+        source: &str,
+        credentials: Option<&RegistryAuth>,
+        usage: RegistryUse,
+    ) -> ImageResult<RegistrySession> {
+        if let Some(reference) = managed_reference(source)? {
+            return self.open_managed_registry_session(reference, usage);
+        }
+
+        RegistrySession::open(
+            source,
+            credentials,
+            self.configuration.clone(),
+            self.transfers.clone(),
+            usage,
+        )
+        .await
+    }
+
+    /// Opens a session that fetches `cluster://` images from image holders
+    /// over Mantissa peer connections.
+    fn open_managed_registry_session(
+        &self,
+        reference: ManagedReference<'_>,
+        usage: RegistryUse,
+    ) -> ImageResult<RegistrySession> {
+        Ok(RegistrySession::from_managed_registry(
+            reference,
+            self.managed_registry()?.clone(),
+            self.configuration.clone(),
+            self.transfers.clone(),
+            usage,
+        ))
+    }
+
+    /// Returns the registry service required to resolve or pull a `cluster://` image.
+    fn managed_registry(&self) -> ImageResult<&RegistryCluster> {
+        self.managed_registry
+            .get()
+            .ok_or_else(|| ImageError::Transport("managed registry is unavailable".into()))
     }
 
     /// Opens durable cache ownership before any later preparation can evict a base image.
@@ -511,6 +636,16 @@ impl ImageService {
         image: &str,
         credentials: Option<RegistryAuth>,
     ) -> ImageResult<Option<RegistryAuth>> {
+        if managed_reference(image)?.is_some() {
+            if credentials.is_some() {
+                return Err(ImageError::Authorization(
+                    "cluster images do not accept an external registry secret".into(),
+                ));
+            }
+
+            return Ok(None);
+        }
+
         if let Some(credentials) = credentials {
             credentials.validate_image(image).map_err(|_| {
                 ImageError::Authorization(
@@ -526,12 +661,38 @@ impl ImageService {
     }
 }
 
+/// Parses `cluster://` references and reports invalid ones as image errors.
+fn managed_reference(source: &str) -> ImageResult<Option<ManagedReference<'_>>> {
+    ManagedReference::parse(source).map_err(|error| ImageError::Unsupported(error.to_string()))
+}
+
+/// Checks whether Docker is on another host and needs an advertised
+/// registry address to pull Mantissa images.
+fn uses_remote_docker() -> bool {
+    let configured =
+        crate::config::oci_runtime_host().or_else(|| std::env::var("DOCKER_HOST").ok());
+    let Some(uri) = configured.and_then(|host| host.parse::<http::Uri>().ok()) else {
+        return false;
+    };
+    if !matches!(uri.scheme_str(), Some("http" | "https" | "tcp")) {
+        return false;
+    }
+    let Some(host) = uri.host() else {
+        return false;
+    };
+    if host == "localhost" {
+        return false;
+    }
+
+    !host
+        .trim_matches(['[', ']'])
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
 /// Reads the index identity only from an approved, normalized boot reference.
-fn boot_index(source: &str) -> ImageResult<String> {
-    let reference = validate_boot_reference(source)
-        .map_err(|error| ImageError::Verification(error.to_string()))?;
-    reference
-        .digest()
-        .map(str::to_owned)
-        .ok_or_else(|| ImageError::Verification("boot bundle index digest is missing".into()))
+fn validated_boot_index_digest(source: &str) -> ImageResult<String> {
+    validate_boot_reference(source).map_err(|error| ImageError::Verification(error.to_string()))?;
+    super::reference::boot_reference_digest(source)
+        .map_err(|error| ImageError::Verification(error.to_string()))
 }

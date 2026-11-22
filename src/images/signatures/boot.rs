@@ -14,11 +14,17 @@ use super::{ImageError, ImageResult, SignaturePolicy};
 pub(in crate::images) struct BootTrust {
     pub(in crate::images) fingerprint: [u8; 32],
     verifier: Arc<BootVerifier>,
+    expected_signer: Option<String>,
 }
 
 enum BootVerifier {
-    Keys(Vec<VerificationKey>),
-    Certificate(Box<Verifier>, VerificationPolicy),
+    Keys(Vec<TrustedKey>),
+    Certificate(Box<Verifier>, VerificationPolicy, String),
+}
+
+struct TrustedKey {
+    signer: String,
+    verifier: VerificationKey,
 }
 
 impl BootTrust {
@@ -70,6 +76,7 @@ impl BootTrust {
             BootVerifier::Certificate(
                 Box::new(verifier),
                 VerificationPolicy::new(identity.as_str(), issuer),
+                format!("{identity} via {issuer}"),
             )
         } else {
             let mut keys = Vec::new();
@@ -78,17 +85,7 @@ impl BootTrust {
                 let bytes = crate::images::read_file(path, 64 << 10)
                     .await
                     .map_err(|_| ImageError::Verification("read boot verification key".into()))?;
-                let key = std::str::from_utf8(&bytes)
-                    .ok()
-                    .and_then(|pem| DerPublicKey::from_pem(pem).ok())
-                    .and_then(|key| {
-                        VerificationKey::from_spki_with_scheme(&key, SigningScheme::EcdsaP256Sha256)
-                            .ok()
-                    })
-                    .ok_or_else(|| {
-                        ImageError::Verification("invalid boot verification key".into())
-                    })?;
-                keys.push(key);
+                keys.push(read_key(&bytes)?);
                 fingerprint.update(Sha256::digest(&bytes));
             }
 
@@ -98,7 +95,31 @@ impl BootTrust {
         Ok(Self {
             fingerprint: fingerprint.finalize().into(),
             verifier: Arc::new(verifier),
+            expected_signer: None,
         })
+    }
+
+    /// Creates a verifier for the public key supplied with this guest release.
+    /// Other releases continue to use their own signing policy.
+    pub(in crate::images) fn from_public_key(key: &str) -> ImageResult<Self> {
+        let key = read_key(key.as_bytes())?;
+        Ok(Self {
+            fingerprint: Sha256::digest(key.signer.as_bytes()).into(),
+            verifier: Arc::new(BootVerifier::Keys(vec![key])),
+            expected_signer: None,
+        })
+    }
+
+    /// Requires the signer saved in the approval so a later change to the
+    /// node's trusted keys cannot authorize a different signer for this guest.
+    pub(in crate::images) fn restrict_to_signer(mut self, signer: &str) -> Self {
+        let mut fingerprint = Sha256::new();
+        fingerprint.update(self.fingerprint);
+        fingerprint.update(signer.as_bytes());
+        self.fingerprint = fingerprint.finalize().into();
+        self.expected_signer = Some(signer.to_owned());
+
+        self
     }
 
     /// Authorizes the exact index bytes using the trust loaded for this operation.
@@ -108,7 +129,21 @@ impl BootTrust {
         bundle: &[u8],
         permit: Option<OwnedSemaphorePermit>,
     ) -> ImageResult<()> {
+        self.verify_and_identify_signer(index, bundle, permit)
+            .await
+            .map(|_| ())
+    }
+
+    /// Checks the index signature and returns the matching public key or
+    /// certificate identity for the guest approval record.
+    pub(in crate::images) async fn verify_and_identify_signer(
+        &self,
+        index: &[u8],
+        bundle: &[u8],
+        permit: Option<OwnedSemaphorePermit>,
+    ) -> ImageResult<String> {
         let verifier = self.verifier.clone();
+        let expected = self.expected_signer.clone();
         let index = index.to_vec();
         let bundle = bundle.to_vec();
 
@@ -118,43 +153,70 @@ impl BootTrust {
                 .ok()
                 .and_then(|text| Bundle::from_json(text).ok())
                 .ok_or_else(|| ImageError::Verification("invalid boot signature bundle".into()))?;
-            let verified = match verifier.as_ref() {
+            let signer = match verifier.as_ref() {
                 BootVerifier::Keys(keys) => verify_keys(keys, &index, &bundle),
-                BootVerifier::Certificate(verifier, policy) => {
-                    verifier.verify(index.as_slice(), &bundle, policy).is_ok()
-                }
+                BootVerifier::Certificate(verifier, policy, identity) => verifier
+                    .verify(index.as_slice(), &bundle, policy)
+                    .is_ok()
+                    .then(|| identity.clone()),
             };
-
-            if !verified {
+            let Some(signer) = signer else {
                 return Err(ImageError::Verification(
                     "boot signature does not match operator trust policy".into(),
                 ));
+            };
+            if expected
+                .as_ref()
+                .is_some_and(|expected| expected != &signer)
+            {
+                return Err(ImageError::Verification(
+                    "boot signature differs from the approved signer".into(),
+                ));
             }
 
-            Ok(())
+            Ok(signer)
         })
         .await
         .map_err(|_| ImageError::Preparation("boot signature verifier stopped".into()))?
     }
 }
 
+/// Identifies a public key by its DER bytes so PEM formatting cannot change signer identity.
+fn read_key(bytes: &[u8]) -> ImageResult<TrustedKey> {
+    let key = std::str::from_utf8(bytes)
+        .ok()
+        .and_then(|pem| DerPublicKey::from_pem(pem).ok())
+        .ok_or_else(|| ImageError::Verification("invalid boot verification key".into()))?;
+    let verifier = VerificationKey::from_spki_with_scheme(&key, SigningScheme::EcdsaP256Sha256)
+        .map_err(|_| ImageError::Verification("unsupported boot verification key".into()))?;
+    let signer = format!("sha256:{:x}", Sha256::digest(key.as_bytes()));
+
+    Ok(TrustedKey { signer, verifier })
+}
+
 /// Offline boot keys sign the whole index directly using a Sigstore V0.3 message signature.
-fn verify_keys(keys: &[VerificationKey], index: &[u8], bundle: &Bundle) -> bool {
+fn verify_keys(keys: &[TrustedKey], index: &[u8], bundle: &Bundle) -> Option<String> {
     if bundle.media_type != MediaType::Bundle0_3
         || !matches!(
             bundle.verification_material.content,
             VerificationMaterialContent::PublicKey(_)
         )
     {
-        return false;
+        return None;
     }
 
     let SignatureContent::MessageSignature(signature) = &bundle.content else {
-        return false;
+        return None;
     };
 
-    signature.message_digest.is_none()
-        && keys
-            .iter()
-            .any(|key| key.verify(index, &signature.signature).is_ok())
+    if signature.message_digest.is_some() {
+        return None;
+    }
+
+    keys.iter().find_map(|key| {
+        key.verifier
+            .verify(index, &signature.signature)
+            .is_ok()
+            .then(|| key.signer.clone())
+    })
 }

@@ -1401,11 +1401,12 @@ impl WorkloadManager {
             });
         }
 
-        let image = resolved
+        let source = resolved
             .map(|resolved| resolved.runtime_image(spec.execution_assignment.as_ref()))
             .unwrap_or_else(|| spec.image.clone());
+        let image = self.runtime.images.docker_pull_reference(&source)?;
         let mut auth = if resolved.is_none() {
-            self.resolve_registry_auth(spec.registry_auth.as_ref(), &image)
+            self.resolve_docker_pull_auth(&source, spec.registry_auth.as_ref())
                 .await?
         } else {
             None
@@ -1421,7 +1422,7 @@ impl WorkloadManager {
         }
         if resolved.is_some() {
             auth = self
-                .resolve_registry_auth(spec.registry_auth.as_ref(), &image)
+                .resolve_docker_pull_auth(&source, spec.registry_auth.as_ref())
                 .await?;
         }
 
@@ -1437,10 +1438,11 @@ impl WorkloadManager {
 
         for attempt in 1..=IMAGE_PULL_MAX_ATTEMPTS {
             // The first pull reuses the registry credentials validated above.
-            // Retries reload the registry_auth secret to pick up credential rotation.
+            // On retry, refresh a managed login or reload the external secret
+            // in case its owner rotated the credentials.
             if attempt > 1 {
                 auth = self
-                    .resolve_registry_auth(spec.registry_auth.as_ref(), &image)
+                    .resolve_docker_pull_auth(&source, spec.registry_auth.as_ref())
                     .await?;
             }
 

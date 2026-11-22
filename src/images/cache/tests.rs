@@ -59,11 +59,12 @@ fn fixture(
 
 /// Gives each preparation a fresh registry client without sharing credential caches across callers.
 async fn session(registry: &Registry, config: &ImagesConfig) -> RegistrySession {
-    RegistrySession::new(
+    RegistrySession::open(
         &registry.image(),
         None,
         Arc::new(config.clone()),
         Arc::new(Semaphore::new(4)),
+        crate::images::registry::RegistryUse::Pull,
     )
     .await
     .unwrap()

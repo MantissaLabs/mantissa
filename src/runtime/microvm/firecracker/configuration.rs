@@ -29,7 +29,7 @@ impl FirecrackerRuntimeBackend {
                 || self
                     .inner
                     .sandbox
-                    .allows_manifest(&requested_boot.files.manifest_digest),
+                    .allows_sandbox_for_guest_build(&requested_boot.files.manifest_digest),
             "boot bundle cannot enforce the requested sandbox policy"
         );
         ensure!(

@@ -405,6 +405,7 @@ fn expected_operations() -> BTreeSet<(String, String)> {
         ("GET", "/v1/nodes"),
         ("GET", "/v1/nodes/{node_id}"),
         ("GET", "/v1/nodes/{node_id}/drain"),
+        ("GET", "/v1/runtimes/firecracker/boot"),
         ("GET", "/v1/scheduler/summary"),
         ("GET", "/v1/secrets"),
         ("GET", "/v1/secrets/{name}"),
@@ -442,6 +443,7 @@ fn expected_operations() -> BTreeSet<(String, String)> {
         ("POST", "/v1/volumes/{selector}/restore"),
         ("PUT", "/v1/ingress"),
         ("PUT", "/v1/nodes/{node_id}/labels"),
+        ("PUT", "/v1/runtimes/firecracker/boot"),
         ("PUT", "/v1/secrets/{name}"),
     ]
     .into_iter()

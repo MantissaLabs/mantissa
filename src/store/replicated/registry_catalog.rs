@@ -1,10 +1,12 @@
 //! Replicated registry metadata. The content store owns image bytes and upload sessions.
 
+mod guest;
 mod merge;
 mod placement;
 mod restore;
 mod split;
 
+pub(crate) use guest::{GuestRelease, MANAGED_GUEST_REPOSITORY};
 pub(crate) use merge::{MAX_REGISTRY_SNAPSHOT_BYTES, RegistryCatalogSnapshot};
 pub(crate) use placement::HolderReplacement;
 pub use placement::{RegistryStorageConfig, RepositoryPlacement, StorageCandidate};
@@ -61,6 +63,10 @@ pub enum CatalogError {
     Transition(Uuid),
     #[error("registry recovery is waiting for current catalog records")]
     Recovering,
+    #[error(
+        "the cluster has conflicting guest selections. Run mantissa guest install to choose one"
+    )]
+    GuestConflict,
     #[error(transparent)]
     Registry(#[from] mantissa_registry::Error),
     #[error(transparent)]
@@ -174,6 +180,11 @@ enum Row {
         operation: Uuid,
         release_digest: [u8; 32],
     },
+    GuestRelease(GuestRelease),
+    GuestSelection {
+        digest: Digest,
+        explicit: bool,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -189,6 +200,8 @@ enum RowType {
     TransitionFreeze = 9,
     SplitPlacement = 10,
     SplitPrepared = 11,
+    GuestRelease = 12,
+    GuestSelection = 13,
 }
 
 impl RegistryCatalog {
@@ -1314,6 +1327,10 @@ impl Row {
             Self::SplitPrepared { operation, .. } => {
                 RowType::SplitPrepared.key(&[operation.as_bytes()])
             }
+            Self::GuestRelease(release) => {
+                RowType::GuestRelease.key(&[release.digest.to_string().as_bytes()])
+            }
+            Self::GuestSelection { .. } => RowType::GuestSelection.key(&[]),
         }
     }
 
@@ -1344,6 +1361,8 @@ impl Row {
             }
             Self::Grant { record, .. } => record.spec.validate_scope()?,
             Self::Storage { .. } | Self::TransitionFreeze { .. } | Self::SplitPrepared { .. } => {}
+            Self::GuestRelease(release) => release.validate()?,
+            Self::GuestSelection { .. } => {}
             Self::Durability { replicas } => {
                 if !(1..=placement::MAX_REPLICAS).contains(replicas) {
                     return Err(CatalogError::ReplicaCount);

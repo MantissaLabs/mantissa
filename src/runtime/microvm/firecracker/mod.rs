@@ -161,7 +161,7 @@ impl FirecrackerRuntimeBackend {
             ..Default::default()
         };
         configuration.validate()?;
-        let sandbox = SandboxSupport::new(config.boot_bundle.as_deref())?;
+        let sandbox = SandboxSupport::default();
 
         let checked = config.clone();
         let (tools, lock) = tokio::task::spawn_blocking(move || {
@@ -760,7 +760,7 @@ impl RuntimeBackend for FirecrackerRuntimeBackend {
         health
     }
 
-    /// Publishes host features and the sandbox capability of the configured boot bundle.
+    /// Publishes host features and the sandbox capability of the currently selected guest.
     fn advertised_support(&self) -> RuntimeSupportProfile {
         if !self.inner.ready.load(Ordering::Acquire) {
             return RuntimeSupportProfile::from_contracts([]);
@@ -777,7 +777,9 @@ impl RuntimeBackend for FirecrackerRuntimeBackend {
                 .chain(std::iter::once(VOLUME_MOUNTS).filter(|_| self.inner.volumes.is_some()))
                 .map(str::to_owned)
                 .chain(self.capabilities().feature_flags()),
-            self.inner.sandbox.advertised(),
+            self.inner.sandbox.can_schedule_sandboxed_workloads(|| {
+                self.inner.images.selected_guest_reference().ok()
+            }),
         )
     }
 }

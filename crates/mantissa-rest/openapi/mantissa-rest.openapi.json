@@ -1134,6 +1134,107 @@
         ],
         "type": "object"
       },
+      "GuestInstallRequest": {
+        "additionalProperties": false,
+        "description": "Selects a guest from a version or digest reference without allowing server-side file paths.",
+        "properties": {
+          "if_unset": {
+            "type": "boolean"
+          },
+          "source": {
+            "type": "string"
+          },
+          "verification_key": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "source"
+        ],
+        "type": "object"
+      },
+      "GuestRelease": {
+        "description": "The exact guest identity approved by the cluster for new microVM submissions.",
+        "properties": {
+          "digest": {
+            "type": "string"
+          },
+          "kernel_version": {
+            "type": "string"
+          },
+          "reference": {
+            "type": "string"
+          },
+          "signer": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "reference",
+          "digest",
+          "version",
+          "kernel_version",
+          "signer"
+        ],
+        "type": "object"
+      },
+      "GuestSelection": {
+        "description": "Explicitly represents a missing or conflicting guest selection for CLI and REST callers.",
+        "oneOf": [
+          {
+            "properties": {
+              "status": {
+                "enum": [
+                  "unset"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "status"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "release": {
+                "$ref": "#/components/schemas/GuestRelease"
+              },
+              "status": {
+                "enum": [
+                  "selected"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "release",
+              "status"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "status": {
+                "enum": [
+                  "conflict"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "status"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "HealthResponse": {
         "description": "Full health response returned after pinging the local daemon session.",
         "properties": {
@@ -10107,6 +10208,178 @@
         ]
       }
     },
+    "/v1/runtimes/firecracker/boot": {
+      "get": {
+        "description": "Shows the guest selected for new microVM workloads or reports a conflict.",
+        "operationId": "guest_status",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GuestSelection"
+                }
+              }
+            },
+            "description": "Firecracker guest selection"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RestErrorBody"
+                }
+              }
+            },
+            "description": "Invalid request syntax, query parameters, or resource selector."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RestErrorBody"
+                }
+              }
+            },
+            "description": "Missing or invalid REST bearer token."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RestErrorBody"
+                }
+              }
+            },
+            "description": "Requested resource was not found."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RestErrorBody"
+                }
+              }
+            },
+            "description": "Request conflicts with the current resource state."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RestErrorBody"
+                }
+              }
+            },
+            "description": "Unexpected REST facade or local client failure."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RestErrorBody"
+                }
+              }
+            },
+            "description": "Local daemon or REST worker is unavailable."
+          }
+        },
+        "summary": "Get Firecracker guest",
+        "tags": [
+          "runtimes"
+        ]
+      },
+      "put": {
+        "description": "Selects the guest for new workloads after the image holders save its signed release and approval.",
+        "operationId": "install_guest",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GuestInstallRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GuestRelease"
+                }
+              }
+            },
+            "description": "Verified guest release"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RestErrorBody"
+                }
+              }
+            },
+            "description": "Invalid request syntax, query parameters, or resource selector."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RestErrorBody"
+                }
+              }
+            },
+            "description": "Missing or invalid REST bearer token."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RestErrorBody"
+                }
+              }
+            },
+            "description": "Requested resource was not found."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RestErrorBody"
+                }
+              }
+            },
+            "description": "Request conflicts with the current resource state."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RestErrorBody"
+                }
+              }
+            },
+            "description": "Unexpected REST facade or local client failure."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RestErrorBody"
+                }
+              }
+            },
+            "description": "Local daemon or REST worker is unavailable."
+          }
+        },
+        "summary": "Install Firecracker guest",
+        "tags": [
+          "runtimes"
+        ]
+      }
+    },
     "/v1/scheduler/summary": {
       "get": {
         "description": "Fetches scheduler capacity summary from the local scheduler capability.",
@@ -13260,6 +13533,10 @@
     {
       "description": "REST listener and local daemon health checks.",
       "name": "health"
+    },
+    {
+      "description": "Cluster selection of signed Firecracker guest releases.",
+      "name": "runtimes"
     },
     {
       "description": "Cluster node inspection and maintenance actions.",

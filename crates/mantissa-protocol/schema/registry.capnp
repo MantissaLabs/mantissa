@@ -34,6 +34,29 @@ struct ImportedImage {
   copies @2 :UInt16;
 }
 
+struct GuestRelease {
+  reference @0 :Text;
+  digest @1 :Text;
+  version @2 :Text;
+  kernelVersion @3 :Text;
+  signer @4 :Text;
+}
+
+struct GuestSelection {
+  union {
+    unset @0 :Void;
+    selected @1 :GuestRelease;
+    conflict @2 :Void;
+  }
+}
+
+struct GuestInstallSource {
+  union {
+    reference @0 :Text;
+    archive @1 :ImageImportSource;
+  }
+}
+
 interface RegistryAdmin {
   # Manages grants and image retirement through the local admin socket.
 
@@ -55,4 +78,13 @@ interface RegistryAdmin {
 
   importImage @5 (destination :Text, source :ImageImportSource) -> (image :ImportedImage);
   # Publishes an OCI archive and returns only after its release tag is durable.
+
+  importUpstreamImage @6 (destination :Text, source :Text) -> (image :ImportedImage);
+  # Copies an upstream OCI reference using the daemon's registry credentials.
+
+  guestStatus @7 () -> (selection :GuestSelection);
+  # Returns the selected guest or the condition blocking admission.
+
+  installGuest @8 (source :GuestInstallSource, verificationKey :Text, ifUnset :Bool) -> (release :GuestRelease);
+  # Verifies and selects a guest and confirms its approval on the image holders.
 }

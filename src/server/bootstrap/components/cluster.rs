@@ -139,6 +139,7 @@ impl RuntimeBuilder<'_> {
 
         let scheduler = self.build_scheduler(registry.clone()).await?;
         let images = self.build_image_service();
+        images.set_guest_approval_catalog(sync_stores.catalog().clone());
         let runtime_set = self
             .build_runtime_set(images.clone(), volumes.runtime.clone())
             .await?;

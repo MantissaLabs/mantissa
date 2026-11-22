@@ -184,19 +184,29 @@ pub(crate) fn parse_boot_reference(source: &str) -> anyhow::Result<oci_client::R
     ))
 }
 
-/// Rejects old digest-only rows and prevents different spellings of the same saved reference.
-pub(crate) fn validate_boot_reference(source: &str) -> anyhow::Result<oci_client::Reference> {
+/// Normalizes the digest reference saved for a guest. A `cluster://` reference
+/// keeps its repository name so the worker can find it on any image holder.
+pub(crate) fn normalize_boot_reference(source: &str) -> anyhow::Result<String> {
+    if let Some(reference) = crate::images::reference::ManagedReference::parse(source)? {
+        return Ok(reference.pin(reference.digest()?));
+    }
+
+    Ok(parse_boot_reference(source)?.whole())
+}
+
+/// Requires a normalized repository and digest so another worker can
+/// download the exact guest that was approved for this workload.
+pub(crate) fn validate_boot_reference(source: &str) -> anyhow::Result<()> {
     anyhow::ensure!(
         source.contains('@'),
         "saved boot bundle has no approved repository reference, resubmit the microVM workload"
     );
-    let reference = parse_boot_reference(source)?;
     anyhow::ensure!(
-        reference.whole() == source,
+        normalize_boot_reference(source)? == source,
         "saved boot bundle reference must contain a normalized registry, repository, and digest"
     );
 
-    Ok(reference)
+    Ok(())
 }
 
 /// Checks descriptor identities shared by controller revisions and platform assignments.

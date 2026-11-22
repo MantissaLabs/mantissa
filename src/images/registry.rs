@@ -17,9 +17,12 @@ use super::transport::RegistryTransport;
 use super::{ImageError, ImageResult};
 use crate::runtime::registry_auth::RegistryAuth;
 
-const ACCEPTED_MANIFESTS: &[&str] = &[
-    "application/vnd.oci.image.index.v1+json",
-    "application/vnd.oci.image.manifest.v1+json",
+const OCI_INDEX: &str = "application/vnd.oci.image.index.v1+json";
+const OCI_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
+
+pub(super) const ACCEPTED_MANIFESTS: &[&str] = &[
+    OCI_INDEX,
+    OCI_MANIFEST,
     "application/vnd.docker.distribution.manifest.list.v2+json",
     "application/vnd.docker.distribution.manifest.v2+json",
 ];
@@ -73,7 +76,7 @@ pub(super) struct ImageManifest {
 }
 
 /// A fresh session prevents one submission's cached login from authorizing another submission.
-pub(super) struct RegistrySession {
+pub(crate) struct RegistrySession {
     pub reference: Reference,
     pub client: Client,
     auth: OciAuth,
@@ -81,21 +84,116 @@ pub(super) struct RegistrySession {
     pub verification_limiter: Arc<Semaphore>,
 }
 
-/// Distinguishes a new workload's image check from a download for an accepted workload.
+/// Chooses registry behavior for a new submission, workload pull, or image import.
 pub(super) enum RegistryUse {
     Admission,
     Pull,
+    Import,
 }
 
 impl RegistrySession {
-    /// Opens a registry session to download content an existing workload already accepted.
-    pub(super) async fn new(
-        source: &str,
-        credentials: Option<&RegistryAuth>,
+    /// Lets the OCI client fetch `cluster://` images through Mantissa's peer
+    /// connections. The image service can use this even with HTTPS disabled.
+    pub(super) fn from_managed_registry(
+        source: super::reference::ManagedReference<'_>,
+        registry: crate::server::registry_cluster::RegistryCluster,
         limits: Arc<ImagesConfig>,
         transfers: Arc<Semaphore>,
-    ) -> ImageResult<Self> {
-        Self::open(source, credentials, limits, transfers, RegistryUse::Pull).await
+        usage: RegistryUse,
+    ) -> Self {
+        let reference = source.with_internal_registry_address();
+        let repository = source.repository.to_owned();
+        let admission = matches!(usage, RegistryUse::Admission);
+        let client_limits = limits.clone();
+        let client_transfers = transfers.clone();
+        let client = Client::new_with_transport(
+            ClientConfig {
+                platform_resolver: None,
+                ..Default::default()
+            },
+            tower::service_fn(move |request| {
+                let registry = registry.clone();
+                let repository = repository.clone();
+                let limits = client_limits.clone();
+                let transfers = client_transfers.clone();
+                async move {
+                    super::transport::send_managed_registry_request(
+                        &registry,
+                        &repository,
+                        request,
+                        limits,
+                        transfers,
+                        admission,
+                    )
+                    .await
+                }
+            }),
+        );
+
+        Self {
+            reference,
+            client,
+            auth: OciAuth::Anonymous,
+            limits,
+            verification_limiter: transfers,
+        }
+    }
+
+    /// Reads the original manifest bytes and checks their digest before import.
+    /// Keeping the bytes intact preserves signatures attached to that digest.
+    pub(crate) async fn read_upstream_manifest(
+        &self,
+        reference: &Reference,
+    ) -> ImageResult<(mantissa_registry::Descriptor, bytes::Bytes)> {
+        let (raw, digest) = self
+            .client
+            .pull_manifest_raw(reference, &self.auth, ACCEPTED_MANIFESTS)
+            .await
+            .map_err(registry_error)?;
+        if raw.len() as u64 > self.limits.max_manifest_bytes {
+            return Err(ImageError::Limit("manifest bytes".into()));
+        }
+        verify_bytes(&raw, &digest, None)?;
+        if reference
+            .digest()
+            .is_some_and(|expected| expected != digest)
+        {
+            return Err(ImageError::Verification("upstream manifest digest".into()));
+        }
+
+        let document: Manifest = serde_json::from_slice(&raw)
+            .map_err(|_| ImageError::Verification("invalid upstream manifest JSON".into()))?;
+        let media_type = document.media_type.unwrap_or_else(|| {
+            if document.config.is_some() {
+                OCI_MANIFEST.to_owned()
+            } else {
+                OCI_INDEX.to_owned()
+            }
+        });
+        let descriptor = mantissa_registry::Descriptor {
+            media_type,
+            digest,
+            size: raw.len() as u64,
+        };
+
+        Ok((descriptor, raw))
+    }
+
+    /// Downloads a layer or config to the temporary import directory and checks
+    /// it against the digest and size declared by the manifest.
+    pub(crate) async fn download_upstream_blob(
+        &self,
+        descriptor: mantissa_registry::Descriptor,
+        path: &std::path::Path,
+    ) -> ImageResult<()> {
+        let descriptor = Descriptor {
+            media_type: descriptor.media_type,
+            digest: descriptor.digest,
+            size: descriptor.size,
+            ..Default::default()
+        };
+
+        self.download(&descriptor, path).await
     }
 
     /// Delegates OCI requests to the pinned client and marks manifest checks for new workloads.
@@ -138,6 +236,7 @@ impl RegistrySession {
         let transport = match usage {
             RegistryUse::Admission => transport.for_admission(),
             RegistryUse::Pull => transport,
+            RegistryUse::Import => transport.for_import(),
         };
 
         let client_configuration = ClientConfig {

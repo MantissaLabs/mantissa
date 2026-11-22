@@ -34,11 +34,12 @@ async fn session(
     config: ImagesConfig,
     auth: Option<&RegistryAuth>,
 ) -> RegistrySession {
-    RegistrySession::new(
+    RegistrySession::open(
         &registry.image(),
         auth,
         Arc::new(config),
         Arc::new(Semaphore::new(4)),
+        super::registry::RegistryUse::Pull,
     )
     .await
     .unwrap()
@@ -362,4 +363,174 @@ async fn image_service_keeps_accepted_offline_access_separate_from_new_authoriza
         .release_application(private.lease_id.unwrap())
         .await
         .unwrap();
+}
+
+/// Checks that a worker with no saved copy can use a private imported image
+/// and read its attachments through the image holders.
+#[tokio::test]
+async fn registry_imports_a_private_upstream_and_resolves_a_managed_workload() -> anyhow::Result<()>
+{
+    use super::registry::RegistryUse;
+    use crate::server::headless::HeadlessNode;
+    use crate::store::replicated::registry_catalog::RepositoryPlacement;
+    use mantissa_registry::{Action, GrantReader};
+
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let arm64 = Artifact::new(
+                "arm64",
+                vec![simple_layer(&[("arm64", b"first")])],
+                json!({}),
+                false,
+            );
+            let amd64 = Artifact::new(
+                "amd64",
+                vec![simple_layer(&[("amd64", b"second")])],
+                json!({}),
+                false,
+            );
+            let release = Artifact::index(&[("arm64", &arm64), ("amd64", &amd64)]);
+            let upstream = Registry::start(&release).await;
+            let encoded = STANDARD.encode("fixture:pull-only");
+            *upstream.state.authorization.lock() = Some(format!("Basic {encoded}"));
+            upstream
+                .publish_boot_signature(&release.manifest, b"opaque fixture signature".to_vec());
+            let auth = RegistryAuth {
+                registry: upstream.host.clone(),
+                username: Some("fixture".into()),
+                password: Some("pull-only".into()),
+                identity_token: None,
+                registry_token: None,
+            };
+            let session = RegistrySession::open(
+                &upstream.image(),
+                Some(&auth),
+                Arc::new(configuration(&upstream)),
+                Arc::new(Semaphore::new(4)),
+                RegistryUse::Import,
+            )
+            .await?;
+
+            let (owner, owner_registry) = HeadlessNode::registry_fixture(81)
+                .await
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
+            let (replica, _) = HeadlessNode::registry_fixture(82)
+                .await
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
+            let (worker, worker_registry) = HeadlessNode::registry_fixture(83)
+                .await
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
+            let token = owner.current_join_token().await?;
+            replica
+                .join_anchor_addr(&owner.client_addr(), &token)
+                .await?;
+            worker
+                .join_anchor_addr(&owner.client_addr(), &token)
+                .await?;
+
+            let repository = "images/private";
+            let topology = &owner.controllers.topology;
+            let view = topology.active_cluster_view();
+            let placement = RepositoryPlacement {
+                owner: owner.id,
+                holders: [owner.id, replica.id].into(),
+                revision: 0,
+                required_replicas: 2,
+            };
+            topology
+                .registry_catalog()
+                .install_placement(view, repository, placement)
+                .await?;
+            let result = owner_registry
+                .import_upstream_session(&format!("{repository}:v1"), session)
+                .await?;
+            assert_eq!(result.digest.to_string(), release.digest);
+            assert_eq!(result.copies, 2);
+
+            drop(upstream);
+            let images = ImageService::new(
+                ImagesConfig::default(),
+                MicrovmRuntimeConfig::default(),
+                None,
+            );
+            images.set_managed_registry(worker_registry.clone());
+            let mut request: ExecutionSpec<uuid::Uuid> = serde_json::from_value(json!({
+                "image": result.reference,
+                "cpu_millis": 100,
+                "memory_bytes": 64 * 1024 * 1024,
+            }))?;
+            images
+                .resolve_new(&mut request, ExecutionPlatform::Oci, None)
+                .await?;
+            let accepted = request
+                .resolved_execution
+                .expect("retain the managed reference");
+            assert_eq!(
+                accepted.source_reference,
+                format!("cluster://{repository}@{}", release.digest)
+            );
+            assert_eq!(accepted.image_platforms.len(), 2);
+            let pinned = super::reference::ManagedReference::parse(&accepted.source_reference)?
+                .expect("managed reference");
+            let worker_session = RegistrySession::from_managed_registry(
+                pinned,
+                worker_registry.clone(),
+                Arc::new(ImagesConfig::default()),
+                Arc::new(Semaphore::new(4)),
+                RegistryUse::Pull,
+            );
+            let referrers = worker_session
+                .client
+                .pull_referrers(&worker_session.reference, None)
+                .await?;
+            assert_eq!(
+                referrers.manifests.len(),
+                1,
+                "the upstream signature was kept"
+            );
+            let amd64_reference = worker_session.reference.clone_with_digest(amd64.digest);
+            let (manifest, _, _) = worker_session.manifest(&amd64_reference, None).await?;
+            let layer = &manifest.layers[0];
+            let saved_layer = worker_session.blob(layer, 1 << 20).await?;
+            let upstream_layer = amd64.blobs.get(&layer.digest).expect("upstream layer");
+
+            assert_eq!(
+                &saved_layer, upstream_layer,
+                "the worker read the original layer bytes"
+            );
+
+            worker_registry.set_docker_registry_address("https://127.0.0.1:6581")?;
+            let engine_image = images.docker_pull_reference(&accepted.source_reference)?;
+            assert_eq!(
+                engine_image,
+                format!("127.0.0.1:6581/{repository}@{}", release.digest)
+            );
+            let credentials = images
+                .issue_managed_docker_pull_credentials(&accepted.source_reference)?
+                .expect("temporary Docker credentials");
+            let secret = credentials
+                .password
+                .as_deref()
+                .expect("temporary Docker login password");
+            let id = secret
+                .split('.')
+                .nth(1)
+                .expect("credential grant id")
+                .parse()?;
+            let grant = worker_registry
+                .grant(&view.to_string(), id)?
+                .expect("local Docker grant");
+            assert!(grant.authorizes(repository, Action::Pull));
+            assert!(!grant.authorizes(repository, Action::Push));
+            assert!(!grant.authorizes("images/other", Action::Pull));
+            assert!(
+                topology
+                    .registry_catalog()
+                    .grant(&view.to_string(), id)?
+                    .is_none()
+            );
+
+            Ok(())
+        })
+        .await
 }

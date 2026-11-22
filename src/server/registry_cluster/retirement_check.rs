@@ -155,12 +155,25 @@ impl RegistryCluster {
                     .clone()
                     .try_acquire_owned()
                     .map_err(|_| Error::Unavailable)?;
-                let in_use = tokio::task::spawn_blocking(move || {
+                let mut in_use = tokio::task::spawn_blocking(move || {
                     let _permit = permit;
                     references.in_use(&candidates)
                 })
                 .await
                 .map_err(io::Error::other)??;
+                let guests = self
+                    .state
+                    .catalog
+                    .guest_selection_digests(view)
+                    .map_err(catalog_error)?;
+                for image in &images {
+                    if image.repository
+                        == crate::store::replicated::registry_catalog::MANAGED_GUEST_REPOSITORY
+                        && guests.contains(&image.digest)
+                    {
+                        in_use.insert(image.clone());
+                    }
+                }
 
                 axum::Json(in_use).into_response()
             }

@@ -8,7 +8,7 @@ use mantissa_health::Status as HealthStatus;
 use mantissa_registry::{Error, ManifestReference, Operation, registry_error};
 use uuid::Uuid;
 
-use super::transport::{PeerOperation, ReplicaPlacement};
+use super::transport::{PeerOperation, ReadAccess, ReplicaPlacement};
 use super::{RegistryCluster, catalog_error, request};
 use crate::cluster::ClusterViewId;
 use crate::store::replicated::registry_catalog::{
@@ -432,7 +432,7 @@ impl RegistryCluster {
         &self,
         view: ClusterViewId,
         repository: &str,
-        grant: Uuid,
+        access: ReadAccess,
         request: Request,
     ) -> mantissa_registry::Result<Response> {
         let placement = match self.find_placement(view, repository).await? {
@@ -448,7 +448,7 @@ impl RegistryCluster {
                 .try_cached_read(
                     view,
                     &placement,
-                    grant,
+                    access,
                     digest,
                     request.uri(),
                     request.headers(),
@@ -465,7 +465,7 @@ impl RegistryCluster {
             .to_owned();
         let headers = request.headers().clone();
         let response = self
-            .fetch_from_holders(view, &placement, grant, &method, &path, &headers)
+            .fetch_from_holders(view, &placement, access, &method, &path, &headers)
             .await;
         if !matches!(response, Err(Error::Unavailable)) {
             return response;
@@ -478,7 +478,7 @@ impl RegistryCluster {
             return response;
         }
 
-        self.fetch_from_holders(view, &refreshed, grant, &method, &path, &headers)
+        self.fetch_from_holders(view, &refreshed, access, &method, &path, &headers)
             .await
     }
 
@@ -487,7 +487,7 @@ impl RegistryCluster {
         &self,
         view: ClusterViewId,
         placement: &RepositoryPlacement,
-        grant: Uuid,
+        access: ReadAccess,
         method: &Method,
         path: &str,
         headers: &HeaderMap,
@@ -504,7 +504,7 @@ impl RegistryCluster {
             *forwarded.headers_mut() = headers.clone();
             let operation = PeerOperation::Read {
                 placement: placement.clone(),
-                grant,
+                access,
             };
             match self.route(*node, view, operation, forwarded).await {
                 Ok(response) if response.status().is_success() => return Ok(response),
@@ -523,16 +523,17 @@ impl RegistryCluster {
         definitive.ok_or(Error::Unavailable)
     }
 
-    /// Checks local ownership and publication before exposing manifest bytes to a reader.
+    /// Checks read access and confirms this node still holds the repository.
+    /// Uses the catalog to hide deleted content and unpublished manifests.
     pub(super) async fn serve_read(
         &self,
         view: ClusterViewId,
         placement: RepositoryPlacement,
-        grant: Uuid,
+        access: ReadAccess,
         mut request: Request,
     ) -> mantissa_registry::Result<Response> {
         let (repository, operation) = Operation::parse(&request)?;
-        self.verify_grant(view, &repository, &operation, request.method(), grant)?;
+        self.authorize_read(view, &repository, &operation, request.method(), access)?;
         if !matches!(*request.method(), Method::GET | Method::HEAD) {
             return Err(Error::Unavailable);
         }

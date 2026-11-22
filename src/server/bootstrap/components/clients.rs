@@ -121,6 +121,7 @@ impl RuntimeBuilder<'_> {
                 crate::server::registry_admin::RegistryAdmin::new(
                     cluster.replication.stores.catalog().clone(),
                     registry_cluster,
+                    cluster.images.clone(),
                 ),
             ),
         }

@@ -59,6 +59,10 @@ fn documented_router() -> OpenApiRouter<AppState> {
     let mut router = OpenApiRouter::with_openapi(openapi::base_document())
         .routes(openapi_routes!(routes::health::liveness))
         .routes(openapi_routes!(routes::health::health))
+        .routes(openapi_routes!(
+            routes::runtimes::guest_status,
+            routes::runtimes::install_guest
+        ))
         .routes(openapi_routes!(routes::nodes::list))
         .routes(openapi_routes!(routes::nodes::get, routes::nodes::evict))
         .routes(openapi_routes!(

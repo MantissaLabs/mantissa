@@ -46,7 +46,7 @@ use mantissa_client::{
     config::ClientConfig,
     connection,
     error::{ClientError, ClientErrorKind},
-    ingress, jobs, networks, nodes, scheduler, secrets, services, tasks, volumes,
+    ingress, jobs, networks, nodes, registry, scheduler, secrets, services, tasks, volumes,
 };
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
@@ -74,6 +74,23 @@ impl ClientWorkerHandle {
     /// Sends one health command to the worker and awaits the daemon result.
     pub async fn health(&self) -> Result<ClientHealth, ClientWorkerError> {
         self.send(ClientCommand::Health).await
+    }
+
+    /// Reads the selected guest using the same local admin capability as the CLI.
+    pub async fn guest_status(&self) -> Result<registry::GuestSelection, ClientWorkerError> {
+        self.send(ClientCommand::GuestStatus).await
+    }
+
+    /// Starts verified guest installation while keeping other REST operations responsive.
+    pub async fn install_guest(
+        &self,
+        request: crate::routes::runtimes::GuestInstallRequest,
+    ) -> Result<registry::GuestRelease, ClientWorkerError> {
+        self.send(|respond_to| ClientCommand::InstallGuest {
+            request,
+            respond_to,
+        })
+        .await
     }
 
     /// Validates one REST bearer token through the daemon-owned token store.
@@ -886,6 +903,11 @@ impl From<ClientError> for ClientWorkerError {
 
 /// Commands accepted by the local Cap'n Proto client worker.
 enum ClientCommand {
+    GuestStatus(oneshot::Sender<Result<registry::GuestSelection, ClientWorkerError>>),
+    InstallGuest {
+        request: crate::routes::runtimes::GuestInstallRequest,
+        respond_to: oneshot::Sender<Result<registry::GuestRelease, ClientWorkerError>>,
+    },
     Health(oneshot::Sender<Result<ClientHealth, ClientWorkerError>>),
     ValidateRestToken {
         token: String,
@@ -1148,6 +1170,29 @@ fn run_client_thread(config: ClientConfig, receiver: mpsc::Receiver<ClientComman
 async fn client_worker_loop(config: ClientConfig, mut receiver: mpsc::Receiver<ClientCommand>) {
     while let Some(command) = receiver.recv().await {
         match command {
+            ClientCommand::GuestStatus(respond_to) => {
+                let result = registry::guest_status(&config)
+                    .await
+                    .map_err(operation_failed_error);
+                let _ignored = respond_to.send(result);
+            }
+            ClientCommand::InstallGuest {
+                request,
+                respond_to,
+            } => {
+                let config = config.clone();
+                tokio::task::spawn_local(async move {
+                    let result = registry::install_guest_reference(
+                        &config,
+                        &request.source,
+                        request.verification_key.as_deref(),
+                        request.if_unset,
+                    )
+                    .await
+                    .map_err(operation_failed_error);
+                    let _ignored = respond_to.send(result);
+                });
+            }
             ClientCommand::Health(respond_to) => {
                 let result = check_daemon_health(&config).await;
                 let _ignored = respond_to.send(result);

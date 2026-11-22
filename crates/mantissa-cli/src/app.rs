@@ -292,6 +292,10 @@ pub async fn run_cli_with_args(args: MantissaCli) -> Result<()> {
             }
         },
 
+        Command::Guest { cmd } => {
+            local.run_until(crate::registry::guest(&cfg, cmd)).await?;
+        }
+
         Command::Registry { cmd } => match cmd {
             RegistryCommand::Token { cmd } => {
                 local.run_until(crate::registry::token(&cfg, cmd)).await?

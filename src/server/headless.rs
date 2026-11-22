@@ -354,7 +354,7 @@ impl HeadlessNode {
 
     /// Gives registry tests independent durable stores and authenticated TCP peers.
     #[cfg(test)]
-    pub(super) async fn registry_fixture(
+    pub(crate) async fn registry_fixture(
         seed: u8,
     ) -> Result<(Box<Self>, super::registry_cluster::RegistryCluster), Box<dyn std::error::Error>>
     {

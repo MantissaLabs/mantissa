@@ -4,7 +4,9 @@ use std::path::Path;
 use std::rc::Rc;
 
 use anyhow::{Context, Result, ensure};
-use mantissa_protocol::registry_capnp::{IMAGE_IMPORT_CHUNK_BYTES, image_import_source};
+use mantissa_protocol::registry_capnp::{
+    IMAGE_IMPORT_CHUNK_BYTES, image_import_source, imported_image,
+};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::Mutex;
 use tokio_util::io::SyncIoBridge;
@@ -45,15 +47,26 @@ impl<R: AsyncRead + Unpin + 'static> image_import_source::Server for ArchiveSour
     }
 }
 
-/// Streams an OCI archive or layout directory through the local admin socket.
+/// Sends local files over the admin socket or asks the daemon to fetch an upstream reference.
 pub async fn import_image(
     config: &ClientConfig,
     source: &Path,
     destination: &str,
 ) -> Result<ImportedImage> {
-    let metadata = tokio::fs::symlink_metadata(source)
-        .await
-        .with_context(|| format!("open image source {}", source.display()))?;
+    let metadata = match tokio::fs::symlink_metadata(source).await {
+        Ok(metadata) => metadata,
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound && !is_explicit_local_path(source) =>
+        {
+            let reference = source
+                .to_str()
+                .context("upstream image reference must be UTF-8")?;
+            return import_upstream(config, reference, destination).await;
+        }
+        Err(error) => {
+            return Err(error).with_context(|| format!("open image source {}", source.display()));
+        }
+    };
     if metadata.is_file() {
         let file = tokio::fs::File::open(source).await?;
         return stream_archive(config, destination, file).await;
@@ -88,16 +101,53 @@ async fn stream_archive(
     reader: impl AsyncRead + Unpin + 'static,
 ) -> Result<ImportedImage> {
     let admin = local_admin(config).await?;
-    let source = capnp_rpc::new_client(ArchiveSource {
-        reader: Mutex::new(reader),
-    });
+    let source = archive_source(reader);
     let mut request = admin.import_image_request();
     let mut input = request.get();
     input.set_destination(destination);
     input.set_source(source);
 
     let response = request.send().promise.await?;
-    let image = response.get()?.get_image()?;
+    read_imported_image(response.get()?.get_image()?)
+}
+
+/// Lets the daemon read a local archive over the admin socket in fixed-size chunks.
+pub(super) fn archive_source(
+    reader: impl AsyncRead + Unpin + 'static,
+) -> image_import_source::Client {
+    capnp_rpc::new_client(ArchiveSource {
+        reader: Mutex::new(reader),
+    })
+}
+
+/// Treats a missing archive or explicit path as a local file error.
+pub(super) fn is_explicit_local_path(path: &Path) -> bool {
+    if path.is_absolute() || path.starts_with(".") || path.starts_with("..") {
+        return true;
+    }
+
+    path.extension().is_some_and(|extension| extension == "tar")
+}
+
+/// Sends an upstream reference to the daemon, which pulls the image with
+/// its own credentials and publishes it to the cluster.
+async fn import_upstream(
+    config: &ClientConfig,
+    source: &str,
+    destination: &str,
+) -> Result<ImportedImage> {
+    let admin = local_admin(config).await?;
+    let mut request = admin.import_upstream_image_request();
+    let mut input = request.get();
+    input.set_destination(destination);
+    input.set_source(source);
+
+    let response = request.send().promise.await?;
+    read_imported_image(response.get()?.get_image()?)
+}
+
+/// Returns the same image identity and copy count for archive and upstream imports.
+fn read_imported_image(image: imported_image::Reader<'_>) -> Result<ImportedImage> {
     Ok(ImportedImage {
         reference: image.get_reference()?.to_string()?,
         digest: image.get_digest()?.to_string()?,

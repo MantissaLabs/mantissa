@@ -277,12 +277,10 @@ cluster back online. [Backup procedure](disaster-recovery.md#backup-procedure)
 1. Find the old boot digest with `mantissa tasks inspect <id> --details`. Use
    the previous configuration or deployment records to find the repository
    that supplied it.
-2. Set `runtimes.microvm.boot_bundle` on the daemon that will receive the new
-   submission. Use the full reference, for example
-   `registry.example/boot@<saved-digest>`. If that daemon is already running,
-   restart it to apply the setting. If the old bundle cannot be found or its
-   signature fails verification, choose an approved signed bundle before
-   resubmitting.
+2. Run `mantissa guest install registry.example/boot@<saved-digest>` from a
+   cluster member to verify that release and select it for new submissions.
+   If the old release is unavailable, select another trusted signed guest
+   before resubmitting. [Guest installation](registry.md#select-a-firecracker-guest)
 3. If an old VM is still running, stop its workload and wait for it to release
    any volumes. Resubmit the service, job, agent, or standalone task with its
    existing volume references. Pin the application image to its saved digest

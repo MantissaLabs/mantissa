@@ -47,6 +47,13 @@ pub(super) enum ReplicaPlacement {
     Restore(RepositoryPlacement),
 }
 
+/// The holder rechecks a public grant or accepts an internal read from an authenticated member.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub(super) enum ReadAccess {
+    Grant(Uuid),
+    Managed,
+}
+
 #[derive(Serialize, Deserialize)]
 pub(super) enum PeerOperation {
     Lookup {
@@ -59,13 +66,17 @@ pub(super) enum PeerOperation {
     Import {
         placement: RepositoryPlacement,
     },
+    ConfirmGuest {
+        digest: Digest,
+        selected: bool,
+    },
     Read {
         placement: RepositoryPlacement,
-        grant: Uuid,
+        access: ReadAccess,
     },
     CacheRead {
         placement: RepositoryPlacement,
-        grant: Uuid,
+        access: ReadAccess,
     },
     RepairRead {
         placement: RepositoryPlacement,
@@ -309,11 +320,14 @@ impl RegistryCluster {
                 )
                 .await
             }
-            PeerOperation::Read { placement, grant } => {
-                self.serve_read(view, placement, grant, request).await
+            PeerOperation::ConfirmGuest { digest, selected } => {
+                self.confirm_guest(view, digest, selected)
             }
-            PeerOperation::CacheRead { placement, grant } => {
-                self.serve_cached_read(view, placement, grant, request)
+            PeerOperation::Read { placement, access } => {
+                self.serve_read(view, placement, access, request).await
+            }
+            PeerOperation::CacheRead { placement, access } => {
+                self.serve_cached_read(view, placement, access, request)
                     .await
             }
             PeerOperation::RepairRead { placement } => {

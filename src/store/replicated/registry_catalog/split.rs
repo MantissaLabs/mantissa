@@ -479,6 +479,8 @@ impl Partition {
             RowType::Publication,
             RowType::Deletion,
             RowType::Durability,
+            RowType::GuestRelease,
+            RowType::GuestSelection,
         ] {
             releases.extend(self.rows(kind)?);
         }

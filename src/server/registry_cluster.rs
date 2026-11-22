@@ -2,6 +2,7 @@
 
 mod cache;
 mod deletion;
+mod guest;
 mod import;
 mod merge;
 mod placement;
@@ -11,6 +12,7 @@ mod replacement;
 mod restore;
 mod retirement;
 mod retirement_check;
+mod runtime_reads;
 mod scrub;
 mod split;
 #[cfg(test)]
@@ -44,7 +46,9 @@ use crate::store::replicated::registry_catalog::RegistryCatalog;
 use crate::topology::peers::PeerValue;
 use crate::workload::manager::WorkloadSubmissions;
 
-use self::transport::PeerOperation;
+use self::transport::{PeerOperation, ReadAccess};
+pub(super) use guest::GuestInstallSource;
+pub(super) use import::ImportedImage;
 pub(crate) use merge::RegistryMergeMember;
 pub(super) use references::{RetiredImage, RetirementReferences};
 pub(super) use retirement_check::MAX_RETIREMENT_CHECK_IMAGES;
@@ -85,6 +89,7 @@ struct RegistryClusterState {
     retirement_references: RetirementReferences,
     retirement_scan: Arc<Semaphore>,
     image_import: Semaphore,
+    docker_pulls: runtime_reads::DockerPullAccess,
     store: ContentStore,
     local: Router,
     inbound: Arc<Semaphore>,
@@ -113,6 +118,7 @@ impl RegistryCluster {
             retirement_references: deps.retirement_references,
             retirement_scan: Arc::new(Semaphore::new(1)),
             image_import: Semaphore::new(1),
+            docker_pulls: runtime_reads::DockerPullAccess::default(),
             local: mantissa_registry::local_router(store.clone()),
             store,
             inbound: Arc::new(Semaphore::new(64)),
@@ -203,7 +209,16 @@ impl RegistryCluster {
         };
 
         if !is_write {
-            return self.read(view, &repository, grant, request).await;
+            let access = match self.docker_pull_grant(&view.to_string(), grant) {
+                Some(runtime)
+                    if runtime.authorizes(&repository, mantissa_registry::Action::Pull) =>
+                {
+                    ReadAccess::Managed
+                }
+                Some(_) => return Err(Error::Denied),
+                None => ReadAccess::Grant(grant),
+            };
+            return self.read(view, &repository, access, request).await;
         }
 
         let ticket = match &operation {

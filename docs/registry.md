@@ -73,7 +73,7 @@ acknowledges retirement after those submissions finish.
 Run `mantissa registry check-retirement <repository>@<digest>` to check
 saved references to a retiring image. Pass up to 16 images to check them
 together. Each member checks tasks, services and their rollback templates,
-jobs, agent sessions and runs, and its configured Firecracker guest.
+jobs, agent sessions and runs, and the selected Firecracker guest.
 References with the same repository name and digest count even when they
 use a different registry address.
 
@@ -102,21 +102,28 @@ an image and its signature may need a second run after the image holders
 remove the signature's reference. Mantissa keeps the deletion decisions it
 has already saved.
 
-## Import an OCI archive or layout
+## Import an image
 
 Run the import from a cluster member with access to the local admin socket.
-The source can be an OCI tar archive or a directory containing `oci-layout`,
-`index.json`, and the digest-named blobs.
+The source can be an upstream OCI reference, an OCI tar archive, or a
+directory containing `oci-layout`, `index.json`, and the digest-named blobs.
 If `index.json` lists multiple entries, it must name one primary image.
 The other entries must be attached to that image or one of its manifests.
 
 ```sh
 mantissa images import ./busybox.oci.tar --as examples/busybox:1.37.0
+mantissa images import ghcr.io/team/reviewer:v3 --as agents/reviewer:v3
 ```
 
 Mantissa verifies the full image and its attached artifacts before publishing.
 It saves the exact manifest bytes on the image holders and publishes the tag
 last. The command prints the cluster reference, digest, and durable copy count.
+
+Upstream imports use the daemon user's registry credentials. Importing a
+private image makes the copied release available to workloads in this cluster.
+Use the returned `cluster://` reference in a workload manifest. For Docker,
+the engine must trust the registry listener's certificate. A remote Docker
+Engine needs a reachable `registry.advertised_url` on the worker.
 
 ## Split and merge
 
@@ -160,3 +167,21 @@ the build outputs and sign the combined OCI index with the release key.
 The archive includes both platforms, the original signed index, and its
 signature as an OCI artifact. The command prints the digest of the signed
 index. [OCI image layout](https://github.com/opencontainers/image-spec/blob/v1.1.1/image-layout.md)
+
+## Select a Firecracker guest
+
+Run the install once from a cluster member. It verifies the signed release
+for ARM64 and AMD64, confirms the approval on the image holders, and selects
+it for new submissions. Workloads already accepted keep their saved guest.
+
+```sh
+mantissa guest install ./guest.oci.tar --verify-with ./verification-key.pem
+mantissa guest status
+```
+
+Pass `--if-unset` when seeding a new cluster. An explicit install can change
+an existing selection. The public key supplied with `--verify-with` applies
+to that release. To install by version, configure
+`runtimes.microvm.boot_release_repository` with the release OCI repository
+and configure `runtimes.microvm.boot_signatures` for the release signer.
+An explicit OCI source must be pinned by digest.

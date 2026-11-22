@@ -47,7 +47,11 @@ impl RegistryCluster {
             anyhow::ensure!(peer.readiness.is_ready(), "node {node} is still syncing");
             members.insert(node);
         }
-        let guest = self.state.retirement_references.approved_guest.clone();
+        let guest = self
+            .state
+            .catalog
+            .guest_selection(view)?
+            .map(|release| release.reference());
 
         let store = self.state.store.clone();
         let node = self.state.node;

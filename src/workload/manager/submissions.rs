@@ -17,7 +17,7 @@ struct SubmissionTrackers {
 
 impl WorkloadSubmissions {
     /// Keeps a submission visible to retirement until it saves its image choices or fails.
-    pub(super) fn begin(&self) -> TaskTrackerToken {
+    pub(crate) fn begin(&self) -> TaskTrackerToken {
         self.trackers.lock().current.token()
     }
 
