@@ -143,20 +143,20 @@ Run setup from the checkout on a Lima host with nested virtualization.
 ./setup-dev-cluster.sh -n 3 -r "$PWD"
 ```
 
-When the checkout pins a published bundle, setup downloads and verifies it once
-on the host. It stages BusyBox and the signed guest for ARM64 and AMD64 under
-`/usr/share/mantissa/images` on each running VM. Each VM has its own TLS
-certificate and trusts its local registry at `127.0.0.1:6581` for Docker pulls.
-If a VM is stopped during setup, start it and rerun setup to stage the cached
-files on that VM.
+Setup stages prepared release files from `.lima/firecracker-media/` in the
+shared checkout. Each running VM gets BusyBox, the signed guest for ARM64 and
+AMD64, and the verification key under `/usr/share/mantissa/images/`. If a VM is
+stopped during setup, start it and rerun setup to stage the files on that VM.
 
-For offline setup or a private release, pass `-i /path/to/release-media` with
-the files listed under [Prepare release media](#prepare-release-media).
-Unpublished checkouts need this override to stage the Firecracker example.
+If `guest/lima-images.release` is present, setup downloads the listed bundle
+once and verifies its checksum on the host. To select a different local
+directory, pass `-i /path/to/release-media`.
+[Prepare release media](#prepare-release-media)
 
 Setup installs the default Mantissa configuration in `/etc/mantissa/config.ron`.
 It enables Firecracker on VMs with KVM, Firecracker, and jailer. It preserves
-an existing custom system configuration.
+an existing custom system configuration. Each VM has its own TLS certificate
+and trusts its local registry at `127.0.0.1:6581` for Docker pulls.
 
 Build Mantissa once in a VM. The checkout and build output are shared with
 the other VMs. Start Mantissa on each VM. On existing nodes, keep the
@@ -208,10 +208,10 @@ both architectures in each archive. Record the checksums on the publisher.
 sha256sum busybox.oci.tar guest.oci.tar guest-verification-key.pem > SHA256SUMS
 ```
 
-For automatic staging, publish the four files in one `mantissa-lima-images.tar`
-release asset. Record its SHA-256 checksum and HTTPS download URL on one line
-in `guest/lima-images.release` in the checkout that uses this release. The
-checkout checksum also covers the public key delivered inside the archive.
+To distribute the bundle with a release, publish the four files in one
+`mantissa-lima-images.tar` asset. Record its SHA-256 checksum and HTTPS URL
+on one line in `guest/lima-images.release` in the checkout that uses this
+release. The checksum also covers the public key in the archive.
 
 ```sh
 tar --format=ustar -cf mantissa-lima-images.tar \

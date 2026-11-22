@@ -60,9 +60,10 @@ download_release_archive() (
   printf '%s\n' "$archive"
 )
 
-# Resolves the example files before VM setup, using a local override for private releases.
+# Finds the example files before VM setup so every running VM can receive the same bundle.
 prepare_release_media() {
   local release="$REPO/guest/lima-images.release"
+  local prepared_media="$REPO/.lima/firecracker-media"
   local digest url extra
 
   if [[ -n "$RELEASE_MEDIA" ]]
@@ -73,7 +74,15 @@ prepare_release_media() {
 
   if [[ ! -f "$release" ]]
   then
-    echo 'This checkout has no published Firecracker example files to stage.' >&2
+    if [[ -d "$prepared_media" ]]
+    then
+      RELEASE_MEDIA="$prepared_media"
+      check_local_release_media
+      echo "Using local Firecracker example files from $RELEASE_MEDIA."
+      return
+    fi
+
+    echo 'Firecracker example files are unavailable for this checkout.' >&2
     return
   fi
 

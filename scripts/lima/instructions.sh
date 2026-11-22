@@ -45,8 +45,6 @@ JOIN
     echo "After forming the cluster, run once on any node with the staged release files:"
     echo "  ./scripts/seed-firecracker-example.sh"
     echo "  mantissa services run examples/firecracker_service.ron"
-  else
-    echo "Use -i to stage a local Firecracker release."
   fi
 
   echo
