@@ -65,20 +65,17 @@ runner_path="${runner_path//\\/\\\\}"
 runner_path="${runner_path//\"/\\\"}"
 runner="target.$(uname -m)-unknown-linux-gnu.runner = [\"bash\", \"$runner_path\", \"--runner\"]"
 
-cargo --config "$runner" test --locked -p mantissa --features firecracker-tests \
-  --test guest -- --nocapture --test-threads=1
-cargo --config "$runner" test --locked -p mantissa --features firecracker-tests \
-  --lib image_cache_boots_verified_filesystem_and_matches_docker_process_defaults -- --nocapture
-cargo --config "$runner" test --locked -p mantissa --features firecracker-tests \
-  --lib firecracker_ -- --nocapture --test-threads=1
-cargo --config "$runner" test --locked -p mantissa --features firecracker-tests \
-  --lib runtime_ownership -- --nocapture --test-threads=1
-cargo test --locked -p mantissa --features firecracker-tests --test registry_guest
-cargo test --locked -p mantissa --features firecracker-tests \
-  --lib registry_pull_survives_owner_loss_before_gossip
+test_options=(test --locked -p mantissa --features firecracker-tests)
+privileged_test=(cargo --config "$runner" "${test_options[@]}")
+
+"${privileged_test[@]}" --test guest -- --nocapture --test-threads=1
+"${privileged_test[@]}" --lib image_cache_boots_verified_filesystem_and_matches_docker_process_defaults -- --nocapture
+"${privileged_test[@]}" --lib firecracker_ -- --nocapture --test-threads=1
+"${privileged_test[@]}" --lib runtime_ownership -- --nocapture --test-threads=1
+cargo "${test_options[@]}" --test registry_guest
+cargo "${test_options[@]}" --lib registry_pull_survives_owner_loss_before_gossip
 
 if [[ -v MANTISSA_RUN_REPLICATED_VOLUME_TESTS ]]
 then
-  cargo --config "$runner" test --locked -p mantissa --features firecracker-tests \
-    --test volumes replicated_volume_guest_flush_survives_vm_termination -- --nocapture
+  "${privileged_test[@]}" --test volumes replicated_volume_guest_flush_survives_vm_termination -- --nocapture
 fi

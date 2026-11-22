@@ -28,8 +28,8 @@ fi
 
 # Read only each version line because Firecracker also prints shutdown logs.
 # Reinstall the pair if either binary is missing or reports another version.
-if [[ "$(firecracker --version 2>/dev/null | head -n 1 || true)" == "Firecracker ${FIRECRACKER_VERSION}" &&
-      "$(jailer --version 2>/dev/null | head -n 1 || true)" == "Jailer ${FIRECRACKER_VERSION}" ]]
+if [[ "$(firecracker --version 2>/dev/null | head -n 1 || true)" == "Firecracker ${FIRECRACKER_VERSION}" ]] &&
+   [[ "$(jailer --version 2>/dev/null | head -n 1 || true)" == "Jailer ${FIRECRACKER_VERSION}" ]]
 then
   echo "Firecracker and jailer ${FIRECRACKER_VERSION} are already installed."
   exit 0
@@ -41,19 +41,19 @@ FIRECRACKER_TMP="$(mktemp -d)"
 trap 'rm -rf "${FIRECRACKER_TMP}"' EXIT
 cd "${FIRECRACKER_TMP}"
 
-curl --proto '=https' --tlsv1.2 -fsSL --retry 3 \
-  "${FIRECRACKER_URL}/${FIRECRACKER_ARCHIVE}" -o "${FIRECRACKER_ARCHIVE}"
-curl --proto '=https' --tlsv1.2 -fsSL --retry 3 \
-  "${FIRECRACKER_URL}/${FIRECRACKER_ARCHIVE}.sha256.txt" -o "${FIRECRACKER_ARCHIVE}.sha256.txt"
+for file in "${FIRECRACKER_ARCHIVE}" "${FIRECRACKER_ARCHIVE}.sha256.txt"
+do
+  curl --proto '=https' --tlsv1.2 -fsSL --retry 3 "${FIRECRACKER_URL}/${file}" -o "${file}"
+done
+
 sha256sum --check "${FIRECRACKER_ARCHIVE}.sha256.txt"
 tar -xzf "${FIRECRACKER_ARCHIVE}"
 
-sudo install -m 0755 \
-  "release-${FIRECRACKER_VERSION}-${FIRECRACKER_ARCH}/firecracker-${FIRECRACKER_VERSION}-${FIRECRACKER_ARCH}" \
-  /usr/local/bin/firecracker
-sudo install -m 0755 \
-  "release-${FIRECRACKER_VERSION}-${FIRECRACKER_ARCH}/jailer-${FIRECRACKER_VERSION}-${FIRECRACKER_ARCH}" \
-  /usr/local/bin/jailer
+platform="${FIRECRACKER_VERSION}-${FIRECRACKER_ARCH}"
+for binary in firecracker jailer
+do
+  sudo install -m 0755 "release-${platform}/${binary}-${platform}" "/usr/local/bin/${binary}"
+done
 
 firecracker --version
 jailer --version
