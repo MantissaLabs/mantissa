@@ -8,6 +8,7 @@ use crate::codec::TombstoneRecord;
 use crate::table_set::TableSet;
 use merkle_search_tree::digest::Hasher as MstHasher;
 use redb::ReadableTable;
+use std::ops::Bound;
 
 impl<C, H, T> CrdtMstStore<C, H, T>
 where
@@ -65,22 +66,36 @@ where
         start: &C::Key,
         end: &C::Key,
     ) -> crate::Result<Registers<C::Key, C::Reg>> {
-        let start = Self::encode_key(start);
+        self.load_regs_page(Bound::Included(start), end, usize::MAX)
+    }
+
+    /// Reads a bounded page in stored key order so callers can resume after a returned key.
+    pub fn load_regs_page(
+        &self,
+        start: Bound<&C::Key>,
+        end: &C::Key,
+        limit: usize,
+    ) -> crate::Result<Registers<C::Key, C::Reg>> {
+        let start = start.map(Self::encode_key);
         let end = Self::encode_key(end);
         let read = self.begin_read()?;
         let values = read.open_table(T::values()).map_err(into_store_error)?;
         let rows = values
-            .range(start.as_slice()..=end.as_slice())
+            .range::<&[u8]>((
+                start.as_ref().map(|key| key.as_slice()),
+                Bound::Included(end.as_slice()),
+            ))
             .map_err(into_store_error)?;
 
-        rows.map(|row| {
-            let (key, register) = row.map_err(into_store_error)?;
-            Ok((
-                Self::decode_key(key.value())?,
-                Self::decode_reg(register.value())?,
-            ))
-        })
-        .collect()
+        rows.take(limit)
+            .map(|row| {
+                let (key, register) = row.map_err(into_store_error)?;
+                Ok((
+                    Self::decode_key(key.value())?,
+                    Self::decode_reg(register.value())?,
+                ))
+            })
+            .collect()
     }
 
     /// Loads durable snapshots and tombstones into reusable buffers for store scans.

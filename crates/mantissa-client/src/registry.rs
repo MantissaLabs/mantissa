@@ -9,7 +9,48 @@ mod import;
 pub use guest::{
     GuestRelease, GuestSelection, guest_status, install_guest, install_guest_reference,
 };
-pub use import::{ImportedImage, import_image};
+pub use import::{ImageImportUpdate, ImportedImage, import_image, import_image_with_progress};
+pub use mantissa_protocol::registry_capnp::ImageImportStage;
+
+/// Names a published cluster tag and the exact image digest it resolves to.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ListedImage {
+    pub reference: String,
+    pub digest: String,
+}
+
+/// Collects the active catalog's tagged images through bounded admin responses.
+pub async fn list_images(
+    config: &ClientConfig,
+    repository: Option<&str>,
+) -> Result<Vec<ListedImage>> {
+    let admin = local_admin(config).await?;
+    let mut images = Vec::new();
+    let mut after = String::new();
+
+    loop {
+        let mut request = admin.list_images_request();
+        let mut input = request.get();
+        input.set_repository(repository.unwrap_or_default());
+        input.set_after(after.as_str());
+
+        let response = request.send().promise.await?;
+        let output = response.get()?;
+        for image in output.get_images()? {
+            images.push(ListedImage {
+                reference: image.get_reference()?.to_string()?,
+                digest: image.get_digest()?.to_string()?,
+            });
+        }
+
+        after = output.get_next()?.to_string()?;
+        if after.is_empty() {
+            break;
+        }
+    }
+
+    Ok(images)
+}
 
 /// Provides the saved repository permissions and expiry without exposing login material.
 #[derive(Debug)]

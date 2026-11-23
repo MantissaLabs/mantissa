@@ -326,6 +326,20 @@ impl RegistryCluster {
         Ok(())
     }
 
+    /// Reads the active catalog once this member has finished syncing its registry.
+    pub(super) fn list_images(
+        &self,
+        repository: &str,
+        after: &str,
+    ) -> anyhow::Result<crate::store::replicated::registry_catalog::ImageListPage> {
+        let view = self.state.view.active_view();
+        self.require_registry_ready(view)?;
+        let page = self.state.catalog.list_images(view, repository, after)?;
+        self.require_view(view)?;
+
+        Ok(page)
+    }
+
     /// Rejects a request that crossed a split or merge while a transfer was running.
     fn require_view(&self, view: ClusterViewId) -> mantissa_registry::Result<()> {
         if self.state.view.active_view() != view {

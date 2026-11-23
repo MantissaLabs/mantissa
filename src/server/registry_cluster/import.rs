@@ -6,8 +6,12 @@ use axum::body::{Body, to_bytes};
 use axum::extract::Request;
 use http::header::{CONTENT_LENGTH, CONTENT_TYPE};
 use http::{HeaderValue, Method, StatusCode};
-use mantissa_protocol::registry_capnp::{IMAGE_IMPORT_CHUNK_BYTES, image_import_source};
+use mantissa_protocol::registry_capnp::{
+    IMAGE_IMPORT_CHUNK_BYTES, ImageImportStage, image_import_progress, image_import_source,
+};
 use mantissa_registry::{Digest, ManifestReference, validate_repository};
+use std::cell::Cell;
+use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio_util::io::{ReaderStream, SyncIoBridge};
 
@@ -21,6 +25,7 @@ use crate::store::replicated::registry_catalog::RepositoryPlacement;
 
 pub(super) const DURABLE_COPIES: &str = "mantissa-registry-copies";
 const MAX_ARCHIVE_BYTES: u64 = 32 * 1024 * 1024 * 1024 + 16 * 1024 * 1024;
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Reports the `cluster://` reference, digest, and number of saved image copies.
 pub(crate) struct ImportedImage {
@@ -35,16 +40,76 @@ struct ImportDestination<'a> {
     placement: RepositoryPlacement,
 }
 
+/// Reports import stages without making publication depend on the caller reading progress.
+#[derive(Default)]
+pub(crate) struct ImportProgress {
+    client: Option<image_import_progress::Client>,
+    last_update: Cell<Option<Instant>>,
+    disconnected: Cell<bool>,
+}
+
+impl ImportProgress {
+    /// Gives CLI imports a progress receiver while guest installs can run without one.
+    fn new(client: Option<image_import_progress::Client>) -> Self {
+        Self {
+            client,
+            ..Self::default()
+        }
+    }
+
+    /// Sends stage changes and the final byte count even when a periodic update just ran.
+    async fn report(&self, stage: ImageImportStage, bytes: u64, total: u64) {
+        if self.disconnected.get() {
+            return;
+        }
+        let Some(client) = &self.client else {
+            return;
+        };
+
+        self.last_update.set(Some(Instant::now()));
+        let mut request = client.update_request();
+        let mut update = request.get();
+        update.set_stage(stage);
+        update.set_bytes(bytes);
+        update.set_total_bytes(total);
+
+        let response = tokio::time::timeout(PROGRESS_INTERVAL, request.send().promise).await;
+        self.disconnected.set(!matches!(response, Ok(Ok(_))));
+    }
+
+    /// Limits periodic byte updates so archive chunks and small layers do not flood the CLI.
+    async fn transfer(&self, stage: ImageImportStage, bytes: u64, total: u64) {
+        if self.client.is_none() {
+            return;
+        }
+        if self
+            .last_update
+            .get()
+            .is_none_or(|last| last.elapsed() >= PROGRESS_INTERVAL)
+        {
+            self.report(stage, bytes, total).await;
+        }
+    }
+}
+
 impl RegistryCluster {
     /// Validates the caller's archive and publishes its verified contents through the image owner.
     pub(in crate::server) async fn import_image(
         &self,
         destination: &str,
         source: image_import_source::Client,
+        archive_bytes: u64,
+        progress: Option<image_import_progress::Client>,
     ) -> Result<ImportedImage> {
         let (repository, tag) = parse_destination(destination)?;
-        self.import_verified_image(repository, Some(tag), receive_layout(source))
-            .await
+        let progress = ImportProgress::new(progress);
+        self.import_verified_image(
+            repository,
+            Some(tag),
+            receive_layout(source, archive_bytes, &progress),
+            &progress,
+        )
+        .await
     }
 
     /// Copies an OCI reference into the cluster using the daemon's upstream registry credentials.
@@ -53,9 +118,15 @@ impl RegistryCluster {
         destination: &str,
         source: &str,
         images: &crate::images::ImageService,
+        progress: Option<image_import_progress::Client>,
     ) -> Result<ImportedImage> {
+        let progress = ImportProgress::new(progress);
+        progress
+            .report(ImageImportStage::FetchingUpstream, 0, 0)
+            .await;
         let session = images.open_upstream_import_session(source).await?;
-        self.import_upstream_session(destination, session).await
+        self.import_upstream_session(destination, session, &progress)
+            .await
     }
 
     /// Copies an image from an open OCI session and publishes it under the
@@ -64,10 +135,16 @@ impl RegistryCluster {
         &self,
         destination: &str,
         session: crate::images::RegistrySession,
+        progress: &ImportProgress,
     ) -> Result<ImportedImage> {
         let (repository, tag) = parse_destination(destination)?;
-        self.import_verified_image(repository, Some(tag), upstream::download_image(session))
-            .await
+        self.import_verified_image(
+            repository,
+            Some(tag),
+            upstream::download_image(session, progress),
+            progress,
+        )
+        .await
     }
 
     /// Copies an offline archive into `mantissa/guest` by digest. The installer
@@ -76,10 +153,12 @@ impl RegistryCluster {
         &self,
         source: image_import_source::Client,
     ) -> Result<ImportedImage> {
+        let progress = ImportProgress::default();
         self.import_verified_image(
             crate::store::replicated::registry_catalog::MANAGED_GUEST_REPOSITORY,
             None,
-            receive_layout(source),
+            receive_layout(source, 0, &progress),
+            &progress,
         )
         .await
     }
@@ -90,10 +169,12 @@ impl RegistryCluster {
         &self,
         session: crate::images::RegistrySession,
     ) -> Result<ImportedImage> {
+        let progress = ImportProgress::default();
         self.import_verified_image(
             crate::store::replicated::registry_catalog::MANAGED_GUEST_REPOSITORY,
             None,
-            upstream::download_image(session),
+            upstream::download_image(session, &progress),
+            &progress,
         )
         .await
     }
@@ -105,6 +186,7 @@ impl RegistryCluster {
         repository: &str,
         tag: Option<&str>,
         layout: impl Future<Output = Result<ImageLayout>>,
+        progress: &ImportProgress,
     ) -> Result<ImportedImage> {
         let view = self.state.view.active_view();
         self.require_registry_ready(view)?;
@@ -120,22 +202,22 @@ impl RegistryCluster {
             .iter()
             .find(|manifest| manifest.digest == layout.primary)
             .context("OCI archive has no primary manifest")?;
+        let bytes = layout.blobs.values().sum::<u64>()
+            + layout
+                .manifests
+                .iter()
+                .map(|manifest| manifest.size)
+                .sum::<u64>();
+        let stage = ImageImportStage::SavingCopies;
+        progress.report(stage, 0, bytes).await;
+
         let placement = {
             // Allocation is a registry write and must stop while a split or merge is preparing.
             let _mutation = self.registry_mutation(view)?;
             match self.find_placement(view, repository).await? {
                 Lookup::Found(placement) => placement,
                 Lookup::Uncertain => anyhow::bail!("registry placement could not be confirmed"),
-                Lookup::Absent => {
-                    let blob_bytes = layout.blobs.values().sum::<u64>();
-                    let manifest_bytes = layout
-                        .manifests
-                        .iter()
-                        .map(|manifest| manifest.size)
-                        .sum::<u64>();
-                    self.allocate(view, repository, blob_bytes + manifest_bytes)
-                        .await?
-                }
+                Lookup::Absent => self.allocate(view, repository, bytes).await?,
             }
         };
         let target = ImportDestination {
@@ -143,10 +225,13 @@ impl RegistryCluster {
             repository,
             placement,
         };
+        let mut saved = 0;
         for (&digest, &size) in &layout.blobs {
             let path = blob_destination(repository, digest);
             let request = import_request(Method::POST, &path, &layout, digest, size).await?;
             self.publish_import_part(&target, digest, request).await?;
+            saved += size;
+            progress.transfer(stage, saved, bytes).await;
         }
         let mut copies = 0;
         for manifest in &layout.manifests {
@@ -156,10 +241,14 @@ impl RegistryCluster {
             if manifest.digest == layout.primary {
                 copies = confirmed;
             }
+            saved += manifest.size;
+            progress.transfer(stage, saved, bytes).await;
         }
 
         // Publish the tag last so clients can discover a release only after its artifacts are saved.
         let reference = if let Some(tag) = tag {
+            progress.report(stage, saved, bytes).await;
+            progress.report(ImageImportStage::PublishingTag, 0, 0).await;
             copies = self
                 .publish_import_manifest(&target, &layout, primary, tag)
                 .await?;
@@ -248,7 +337,14 @@ fn parse_destination(destination: &str) -> Result<(&str, &str)> {
 }
 
 /// Connects bounded RPC chunks to the blocking tar reader without storing a second archive copy.
-async fn receive_layout(source: image_import_source::Client) -> Result<ImageLayout> {
+async fn receive_layout(
+    source: image_import_source::Client,
+    archive_bytes: u64,
+    progress: &ImportProgress,
+) -> Result<ImageLayout> {
+    let stage = ImageImportStage::ReceivingArchive;
+    progress.report(stage, 0, archive_bytes).await;
+
     let limit = IMAGE_IMPORT_CHUNK_BYTES as usize;
     let (mut output, input) = tokio::io::duplex(limit);
     let input = SyncIoBridge::new(input);
@@ -259,6 +355,7 @@ async fn receive_layout(source: image_import_source::Client) -> Result<ImageLayo
             let response = source.read_request().send().promise.await?;
             let bytes = response.get()?.get_data()?;
             if bytes.is_empty() {
+                progress.report(stage, total, archive_bytes).await;
                 return Ok::<_, anyhow::Error>(());
             }
             ensure!(
@@ -271,6 +368,7 @@ async fn receive_layout(source: image_import_source::Client) -> Result<ImageLayo
                 "OCI archive exceeds its byte limit"
             );
             output.write_all(bytes).await?;
+            progress.transfer(stage, total, archive_bytes).await;
         }
     };
     // Check the unpack result first so a rejected archive reports the validation error.

@@ -165,8 +165,17 @@ impl registry_admin::Server for RegistryAdmin {
         let cluster = self.cluster.as_ref().ok_or_else(|| {
             Error::failed("registry peer service is unavailable on this node".into())
         })?;
+        let progress = input
+            .has_progress()
+            .then(|| input.get_progress())
+            .transpose()?;
         let imported = cluster
-            .import_image(input.get_destination()?.to_str()?, input.get_source()?)
+            .import_image(
+                input.get_destination()?.to_str()?,
+                input.get_source()?,
+                input.get_archive_bytes(),
+                progress,
+            )
             .await
             .map_err(|error| Error::failed(format!("image import failed: {error:#}")))?;
 
@@ -185,15 +194,49 @@ impl registry_admin::Server for RegistryAdmin {
         let cluster = self.cluster.as_ref().ok_or_else(|| {
             Error::failed("registry peer service is unavailable on this node".into())
         })?;
+        let progress = input
+            .has_progress()
+            .then(|| input.get_progress())
+            .transpose()?;
         let imported = cluster
             .import_upstream_image(
                 input.get_destination()?.to_str()?,
                 input.get_source()?.to_str()?,
                 &self.images,
+                progress,
             )
             .await
             .map_err(|error| Error::failed(format!("image import failed: {error:#}")))?;
         write_imported_image(results.get().init_image(), imported);
+
+        Ok(())
+    }
+
+    /// Lists published tag references from the local member's active catalog.
+    async fn list_images(
+        self: Rc<Self>,
+        params: registry_admin::ListImagesParams,
+        mut results: registry_admin::ListImagesResults,
+    ) -> Result<(), Error> {
+        let input = params.get()?;
+        let repository = input.get_repository()?.to_string()?;
+        let after = input.get_after()?.to_string()?;
+        let cluster = self.cluster.clone().ok_or_else(|| {
+            Error::failed("registry peer service is unavailable on this node".into())
+        })?;
+
+        let page = tokio::task::spawn_blocking(move || cluster.list_images(&repository, &after))
+            .await
+            .map_err(rpc_error)?
+            .map_err(rpc_error)?;
+        let mut output = results.get();
+        output.set_next(page.next);
+        let mut images = output.init_images(page.images.len() as u32);
+        for (index, (reference, digest)) in (0..).zip(page.images) {
+            let mut image = images.reborrow().get(index);
+            image.set_reference(reference);
+            image.set_digest(digest.to_string());
+        }
 
         Ok(())
     }

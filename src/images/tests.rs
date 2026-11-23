@@ -442,7 +442,7 @@ async fn registry_imports_a_private_upstream_and_resolves_a_managed_workload() -
                 .install_placement(view, repository, placement)
                 .await?;
             let result = owner_registry
-                .import_upstream_session(&format!("{repository}:v1"), session)
+                .import_upstream_session(&format!("{repository}:v1"), session, &Default::default())
                 .await?;
             assert_eq!(result.digest.to_string(), release.digest);
             assert_eq!(result.copies, 2);

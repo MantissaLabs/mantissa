@@ -282,6 +282,11 @@ pub async fn run_cli_with_args(args: MantissaCli) -> Result<()> {
         },
 
         Command::Images { cmd } => match cmd {
+            crate::cli::ImagesCommand::List { repository } => {
+                local
+                    .run_until(crate::registry::list_images(&cfg, repository.as_deref()))
+                    .await?;
+            }
             crate::cli::ImagesCommand::Import {
                 source,
                 destination,

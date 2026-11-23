@@ -5,7 +5,8 @@ use std::rc::Rc;
 
 use anyhow::{Context, Result, ensure};
 use mantissa_protocol::registry_capnp::{
-    IMAGE_IMPORT_CHUNK_BYTES, image_import_source, imported_image,
+    IMAGE_IMPORT_CHUNK_BYTES, ImageImportStage, image_import_progress, image_import_source,
+    imported_image,
 };
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::Mutex;
@@ -20,6 +21,35 @@ pub struct ImportedImage {
     pub reference: String,
     pub digest: String,
     pub copies: u16,
+}
+
+/// Describes the work in progress and its byte count when the daemon can measure it.
+#[derive(Clone, Copy, Debug)]
+pub struct ImageImportUpdate {
+    pub stage: ImageImportStage,
+    pub bytes: u64,
+    pub total_bytes: Option<u64>,
+}
+
+struct ProgressReceiver<F>(F);
+
+impl<F: Fn(ImageImportUpdate) + 'static> image_import_progress::Server for ProgressReceiver<F> {
+    /// Delivers daemon progress to the caller without changing the final import response.
+    async fn update(
+        self: Rc<Self>,
+        params: image_import_progress::UpdateParams,
+        _results: image_import_progress::UpdateResults,
+    ) -> capnp::Result<()> {
+        let input = params.get()?;
+        let total = input.get_total_bytes();
+        (self.0)(ImageImportUpdate {
+            stage: input.get_stage()?,
+            bytes: input.get_bytes(),
+            total_bytes: (total != 0).then_some(total),
+        });
+
+        Ok(())
+    }
 }
 
 struct ArchiveSource<R> {
@@ -53,6 +83,27 @@ pub async fn import_image(
     source: &Path,
     destination: &str,
 ) -> Result<ImportedImage> {
+    import(config, source, destination, None).await
+}
+
+/// Reports transfer and publication progress while importing through the same admin socket.
+pub async fn import_image_with_progress(
+    config: &ClientConfig,
+    source: &Path,
+    destination: &str,
+    report: impl Fn(ImageImportUpdate) + 'static,
+) -> Result<ImportedImage> {
+    let receiver = capnp_rpc::new_client(ProgressReceiver(report));
+    import(config, source, destination, Some(receiver)).await
+}
+
+/// Selects the archive or upstream import so both source types use the same progress receiver.
+async fn import(
+    config: &ClientConfig,
+    source: &Path,
+    destination: &str,
+    progress: Option<image_import_progress::Client>,
+) -> Result<ImportedImage> {
     let metadata = match tokio::fs::symlink_metadata(source).await {
         Ok(metadata) => metadata,
         Err(error)
@@ -61,7 +112,7 @@ pub async fn import_image(
             let reference = source
                 .to_str()
                 .context("upstream image reference must be UTF-8")?;
-            return import_upstream(config, reference, destination).await;
+            return import_upstream(config, reference, destination, progress).await;
         }
         Err(error) => {
             return Err(error).with_context(|| format!("open image source {}", source.display()));
@@ -69,7 +120,7 @@ pub async fn import_image(
     };
     if metadata.is_file() {
         let file = tokio::fs::File::open(source).await?;
-        return stream_archive(config, destination, file).await;
+        return stream_archive(config, destination, file, metadata.len(), progress).await;
     }
     ensure!(
         metadata.is_dir(),
@@ -79,7 +130,10 @@ pub async fn import_image(
     let (input, output) = tokio::io::duplex(IMAGE_IMPORT_CHUNK_BYTES as usize);
     let layout = source.to_owned();
     let pack = tokio::task::spawn_blocking(move || pack_layout(&layout, SyncIoBridge::new(output)));
-    let (imported, packed) = tokio::join!(stream_archive(config, destination, input), pack);
+    let (imported, packed) = tokio::join!(
+        stream_archive(config, destination, input, 0, progress),
+        pack
+    );
     let packed = packed?;
     if let Err(error) = packed {
         // A closed pipe follows a rejected import. Keep the daemon's validation error in that case.
@@ -99,6 +153,8 @@ async fn stream_archive(
     config: &ClientConfig,
     destination: &str,
     reader: impl AsyncRead + Unpin + 'static,
+    archive_bytes: u64,
+    progress: Option<image_import_progress::Client>,
 ) -> Result<ImportedImage> {
     let admin = local_admin(config).await?;
     let source = archive_source(reader);
@@ -106,6 +162,10 @@ async fn stream_archive(
     let mut input = request.get();
     input.set_destination(destination);
     input.set_source(source);
+    input.set_archive_bytes(archive_bytes);
+    if let Some(progress) = progress {
+        input.set_progress(progress);
+    }
 
     let response = request.send().promise.await?;
     read_imported_image(response.get()?.get_image()?)
@@ -135,12 +195,16 @@ async fn import_upstream(
     config: &ClientConfig,
     source: &str,
     destination: &str,
+    progress: Option<image_import_progress::Client>,
 ) -> Result<ImportedImage> {
     let admin = local_admin(config).await?;
     let mut request = admin.import_upstream_image_request();
     let mut input = request.get();
     input.set_destination(destination);
     input.set_source(source);
+    if let Some(progress) = progress {
+        input.set_progress(progress);
+    }
 
     let response = request.send().promise.await?;
     read_imported_image(response.get()?.get_image()?)

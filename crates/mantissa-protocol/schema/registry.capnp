@@ -34,6 +34,23 @@ struct ImportedImage {
   copies @2 :UInt16;
 }
 
+struct ListedImage {
+  reference @0 :Text;
+  digest @1 :Text;
+}
+
+enum ImageImportStage {
+  receivingArchive @0;
+  fetchingUpstream @1;
+  savingCopies @2;
+  publishingTag @3;
+}
+
+interface ImageImportProgress {
+  update @0 (stage :ImageImportStage, bytes :UInt64, totalBytes :UInt64) -> ();
+  # A zero total means the transfer size is unknown.
+}
+
 struct GuestRelease {
   reference @0 :Text;
   digest @1 :Text;
@@ -76,10 +93,10 @@ interface RegistryAdmin {
   reclaimRetired @4 (images :List(Text)) -> ();
   # Confirms deletion of retired repository@digest references before local file cleanup.
 
-  importImage @5 (destination :Text, source :ImageImportSource) -> (image :ImportedImage);
+  importImage @5 (destination :Text, source :ImageImportSource, archiveBytes :UInt64, progress :ImageImportProgress) -> (image :ImportedImage);
   # Publishes an OCI archive and returns only after its release tag is durable.
 
-  importUpstreamImage @6 (destination :Text, source :Text) -> (image :ImportedImage);
+  importUpstreamImage @6 (destination :Text, source :Text, progress :ImageImportProgress) -> (image :ImportedImage);
   # Copies an upstream OCI reference using the daemon's registry credentials.
 
   guestStatus @7 () -> (selection :GuestSelection);
@@ -87,4 +104,7 @@ interface RegistryAdmin {
 
   installGuest @8 (source :GuestInstallSource, verificationKey :Text, ifUnset :Bool) -> (release :GuestRelease);
   # Verifies and selects a guest and confirms its approval on the image holders.
+
+  listImages @9 (repository :Text, after :Text) -> (images :List(ListedImage), next :Text);
+  # Empty repository selects all repositories. An empty cursor starts or ends the listing.
 }

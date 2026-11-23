@@ -1,14 +1,18 @@
 mod common;
 
+use std::cell::RefCell;
 use std::fs::{self, File};
 use std::path::Path;
+use std::rc::Rc;
 use std::time::Duration;
 
 use common::convergence::wait_until;
 use mantissa::server::headless::HeadlessNode;
 use mantissa::store::replicated::registry_catalog::StorageCandidate;
 use mantissa_client::config::ClientConfig;
-use mantissa_client::registry::import_image;
+use mantissa_client::registry::{
+    ImageImportStage, ListedImage, import_image, import_image_with_progress, list_images,
+};
 use mantissa_registry::{ContentStore, Descriptor, Digest, Limits, ManifestReference};
 
 const REPOSITORY: &str = "tests/release";
@@ -207,14 +211,68 @@ local_test!(
         );
 
         let destination = format!("{REPOSITORY}:v1");
-        for source in [&layout_path, &archive] {
-            let published = import_image(&config, source, &destination)
+        let archive_size = fs::metadata(&archive).expect("read archive size").len();
+        for (source, total) in [(&layout_path, None), (&archive, Some(archive_size))] {
+            let updates = Rc::new(RefCell::new(Vec::new()));
+            let received = updates.clone();
+            let published =
+                import_image_with_progress(&config, source, &destination, move |update| {
+                    received.borrow_mut().push(update);
+                })
                 .await
                 .expect("publish the exact release through the admin socket");
+
             assert_eq!(published.reference, format!("cluster://{destination}"));
             assert_eq!(published.digest, layout.index.digest);
             assert_eq!(published.copies, 2);
+
+            let updates = updates.borrow();
+            let mut stages: Vec<_> = updates.iter().map(|update| update.stage).collect();
+            stages.dedup();
+            assert_eq!(
+                stages,
+                [
+                    ImageImportStage::ReceivingArchive,
+                    ImageImportStage::SavingCopies,
+                    ImageImportStage::PublishingTag,
+                ],
+                "progress follows the import stages"
+            );
+            let received = updates
+                .iter()
+                .rfind(|update| update.stage == ImageImportStage::ReceivingArchive)
+                .expect("receive the final archive byte count");
+            assert!(
+                received.bytes > 0,
+                "progress counts bytes read from the archive"
+            );
+            assert_eq!(received.total_bytes, total);
+            if let Some(total) = total {
+                assert_eq!(
+                    received.bytes, total,
+                    "the archive cursor reaches the file size"
+                );
+            }
         }
+
+        let published = list_images(&config, Some(REPOSITORY))
+            .await
+            .expect("list the published repository through the admin socket");
+        assert_eq!(
+            published,
+            [ListedImage {
+                reference: format!("cluster://{destination}"),
+                digest: layout.index.digest.clone(),
+            }],
+            "the listing returns the tag and exact digest used for deployment"
+        );
+        assert!(
+            list_images(&config, Some("tests/unrelated"))
+                .await
+                .expect("list a different repository")
+                .is_empty(),
+            "the repository filter excludes the published tag"
+        );
 
         let primary = layout
             .index

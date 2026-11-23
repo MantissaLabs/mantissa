@@ -546,6 +546,12 @@ pub enum TokenCommand {
 
 #[derive(clap::Subcommand, Debug)]
 pub enum ImagesCommand {
+    /// List published images in the cluster registry
+    List {
+        /// Show only tags in this repository
+        repository: Option<String>,
+    },
+
     /// Import an OCI archive, layout directory, or upstream image reference
     Import {
         /// Local path or upstream OCI reference

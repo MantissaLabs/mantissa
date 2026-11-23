@@ -1,4 +1,7 @@
+use std::cell::Cell;
+use std::io::{self, IsTerminal, Write};
 use std::path::Path;
+use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
@@ -6,6 +9,7 @@ use mantissa_client::{config::ClientConfig, registry};
 use mantissa_protocol::registry_capnp::RegistryAction;
 
 use crate::cli::{RegistryTokenAction, RegistryTokenCommand};
+use crate::resources::format_bytes;
 
 /// Prints the cluster's saved reference check for each requested retiring image.
 pub(crate) async fn check_retirement(config: &ClientConfig, images: &[String]) -> Result<()> {
@@ -106,18 +110,101 @@ fn action_name(action: RegistryAction) -> &'static str {
         RegistryAction::Delete => "delete",
     }
 }
-/// Displays the image identity and confirmed copies returned by the registry owner.
+
+/// Shows the tags users can put in a workload manifest and the digest each tag selects.
+pub(crate) async fn list_images(config: &ClientConfig, repository: Option<&str>) -> Result<()> {
+    let mut images = registry::list_images(config, repository).await?;
+    if images.is_empty() {
+        crate::output::emit_line("no published images found");
+        return Ok(());
+    }
+
+    images.sort_unstable_by(|left, right| left.reference.cmp(&right.reference));
+    let mut table = tabwriter::TabWriter::new(Vec::new());
+    writeln!(table, "REFERENCE\tDIGEST")?;
+    for image in images {
+        let registry::ListedImage { reference, digest } = image;
+        writeln!(table, "{reference}\t{digest}")?;
+    }
+    crate::output::emit_block(String::from_utf8(table.into_inner()?)?);
+
+    Ok(())
+}
+
+/// Shows import progress on stderr and prints the durable image reference on stdout.
 pub(crate) async fn import_image(
     config: &ClientConfig,
     source: &Path,
     destination: &str,
 ) -> Result<()> {
-    let image = registry::import_image(config, source, destination).await?;
+    let display = Rc::new(ImageImportDisplay {
+        terminal: io::stderr().is_terminal(),
+        last_stage: Cell::new(None),
+    });
+    let observer = display.clone();
+    let result = registry::import_image_with_progress(config, source, destination, move |update| {
+        observer.show(update);
+    })
+    .await;
+    display.finish();
+
+    let image = result?;
     crate::output::emit_line(image.reference);
     crate::output::emit_line(format!("Digest {}", image.digest));
     crate::output::emit_line(format!("Durable copies {}", image.copies));
 
     Ok(())
+}
+
+struct ImageImportDisplay {
+    terminal: bool,
+    last_stage: Cell<Option<registry::ImageImportStage>>,
+}
+
+impl ImageImportDisplay {
+    /// Refreshes terminal byte counts while keeping redirected progress to one line per stage.
+    fn show(&self, update: registry::ImageImportUpdate) {
+        use registry::ImageImportStage;
+
+        let previous = self.last_stage.replace(Some(update.stage));
+        let phase_changed = previous != Some(update.stage);
+        if !self.terminal && !phase_changed {
+            return;
+        }
+
+        let action = match update.stage {
+            ImageImportStage::ReceivingArchive => "Reading OCI archive",
+            ImageImportStage::FetchingUpstream => "Fetching upstream image",
+            ImageImportStage::SavingCopies => "Saving image copies",
+            ImageImportStage::PublishingTag => "Publishing tag",
+        };
+        let mut stderr = io::stderr().lock();
+        if !self.terminal {
+            let _ = writeln!(stderr, "{action}");
+            return;
+        }
+
+        if phase_changed && previous.is_some() {
+            let _ = writeln!(stderr);
+        }
+        let _ = write!(stderr, "\r\x1b[K{action}");
+        if let Some(total) = update.total_bytes {
+            let current = format_bytes(update.bytes);
+            let total = format_bytes(total);
+            let _ = write!(stderr, " {current} / {total}");
+        } else if update.bytes > 0 {
+            let current = format_bytes(update.bytes);
+            let _ = write!(stderr, " {current}");
+        }
+        let _ = stderr.flush();
+    }
+
+    /// Leaves the terminal ready for the final reference or error even if the import failed.
+    fn finish(&self) {
+        if self.terminal && self.last_stage.get().is_some() {
+            let _ = writeln!(io::stderr().lock());
+        }
+    }
 }
 
 /// Installs a verified guest or displays the default selected for new microVM workloads.

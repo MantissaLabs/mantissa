@@ -117,13 +117,29 @@ mantissa images import ghcr.io/team/reviewer:v3 --as agents/reviewer:v3
 
 Mantissa verifies the full image and its attached artifacts before publishing.
 It saves the exact manifest bytes on the image holders and publishes the tag
-last. The command prints the cluster reference, digest, and durable copy count.
+last. Progress on stderr shows the transfer, saving copies, and publishing the
+tag. In a terminal it also shows byte counts. The command prints the cluster
+reference, digest, and durable copy count on stdout when the import succeeds.
 
 Upstream imports use the daemon user's registry credentials. Importing a
 private image makes the copied release available to workloads in this cluster.
 Use the returned `cluster://` reference in a workload manifest. For Docker,
 the engine must trust the registry listener's certificate. A remote Docker
 Engine needs a reachable `registry.advertised_url` on the worker.
+
+## List published images
+
+Run `mantissa images list` from a cluster member to find published tags and
+their exact digests. Pass a repository name to show only its tags.
+
+```sh
+mantissa images list
+mantissa images list examples/busybox
+```
+
+The list uses the member's active registry catalog. A tag published on another
+member can take a moment to appear. Removed, retired, and conflicting tags
+are omitted because they cannot be used for a new deployment.
 
 ## Split and merge
 

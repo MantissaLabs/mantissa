@@ -1,11 +1,12 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use anyhow::{Context, Result, ensure};
+use mantissa_protocol::registry_capnp::ImageImportStage;
 use mantissa_registry::{Descriptor, Digest, ManifestMetadata};
 use tempfile::TempDir;
 
-use super::MAX_ARCHIVE_BYTES;
 use super::layout::{ImageLayout, MAX_ARCHIVE_ENTRIES, blob_path};
+use super::{ImportProgress, MAX_ARCHIVE_BYTES};
 use crate::images::RegistrySession;
 
 struct UpstreamImage {
@@ -20,7 +21,10 @@ struct UpstreamImage {
 
 /// Downloads the complete image, including all architectures and
 /// attachments, so the registry can publish the original bytes.
-pub(super) async fn download_image(session: RegistrySession) -> Result<ImageLayout> {
+pub(super) async fn download_image(
+    session: RegistrySession,
+    progress: &ImportProgress,
+) -> Result<ImageLayout> {
     let (primary, raw) = session.read_upstream_manifest(&session.reference).await?;
     let primary_digest: Digest = primary.digest.parse()?;
     let mut image = UpstreamImage {
@@ -54,7 +58,7 @@ pub(super) async fn download_image(session: RegistrySession) -> Result<ImageLayo
             .save_manifest_and_find_dependencies(&session, &descriptor, &raw)
             .await?;
     }
-    image.download_blobs(&session).await?;
+    image.download_blobs(&session, progress).await?;
 
     ImageLayout::from_verified_image_files(
         image.directory,
@@ -135,8 +139,21 @@ impl UpstreamImage {
 
     /// Downloads the layers and configs listed by the verified manifests.
     /// Reuses bytes already saved under the same digest.
-    async fn download_blobs(&mut self, session: &RegistrySession) -> Result<()> {
-        for (digest, descriptor) in std::mem::take(&mut self.blobs) {
+    async fn download_blobs(
+        &mut self,
+        session: &RegistrySession,
+        progress: &ImportProgress,
+    ) -> Result<()> {
+        let blobs = std::mem::take(&mut self.blobs);
+        let total = blobs
+            .iter()
+            .filter(|(digest, _)| !self.saved.contains_key(digest))
+            .try_fold(self.bytes, |bytes, (_, file)| bytes.checked_add(file.size))
+            .unwrap_or(0);
+        let stage = ImageImportStage::FetchingUpstream;
+        progress.report(stage, self.bytes, total).await;
+
+        for (digest, descriptor) in blobs {
             if let Some(size) = self.saved.get(&digest) {
                 ensure!(
                     *size == descriptor.size,
@@ -144,11 +161,22 @@ impl UpstreamImage {
                 );
                 continue;
             }
+            let previously_received = self.bytes;
             self.reserve_bytes(digest, descriptor.size)?;
             session
-                .download_upstream_blob(descriptor, &blob_path(self.directory.path(), digest))
+                .download_upstream_blob(
+                    descriptor,
+                    &blob_path(self.directory.path(), digest),
+                    async |received| {
+                        progress
+                            .transfer(stage, previously_received + received, total)
+                            .await;
+                    },
+                )
                 .await?;
         }
+
+        progress.report(stage, self.bytes, total).await;
 
         Ok(())
     }

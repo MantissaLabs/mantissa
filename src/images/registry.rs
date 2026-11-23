@@ -185,6 +185,7 @@ impl RegistrySession {
         &self,
         descriptor: mantissa_registry::Descriptor,
         path: &std::path::Path,
+        progress: impl AsyncFnMut(u64),
     ) -> ImageResult<()> {
         let descriptor = Descriptor {
             media_type: descriptor.media_type,
@@ -193,7 +194,8 @@ impl RegistrySession {
             ..Default::default()
         };
 
-        self.download(&descriptor, path).await
+        self.download_with_progress(&descriptor, path, progress)
+            .await
     }
 
     /// Delegates OCI requests to the pinned client and marks manifest checks for new workloads.
@@ -489,6 +491,17 @@ impl RegistrySession {
         descriptor: &Descriptor,
         path: &std::path::Path,
     ) -> ImageResult<()> {
+        self.download_with_progress(descriptor, path, async |_| {})
+            .await
+    }
+
+    /// Counts bytes written to the staging file before verifying the complete layer digest.
+    async fn download_with_progress(
+        &self,
+        descriptor: &Descriptor,
+        path: &std::path::Path,
+        mut progress: impl AsyncFnMut(u64),
+    ) -> ImageResult<()> {
         validate_descriptor(descriptor, self.limits.max_layer_bytes)?;
 
         let mut output = tokio::fs::OpenOptions::new()
@@ -516,6 +529,7 @@ impl RegistrySession {
                 .write_all(&chunk)
                 .await
                 .map_err(|error| ImageError::storage(error, "write downloaded image layer"))?;
+            progress(received).await;
         }
 
         if received != descriptor.size

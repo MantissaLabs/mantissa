@@ -1,12 +1,14 @@
 //! Replicated registry metadata. The content store owns image bytes and upload sessions.
 
 mod guest;
+mod images;
 mod merge;
 mod placement;
 mod restore;
 mod split;
 
 pub(crate) use guest::{GuestRelease, MANAGED_GUEST_REPOSITORY};
+pub(crate) use images::ImageListPage;
 pub(crate) use merge::{MAX_REGISTRY_SNAPSHOT_BYTES, RegistryCatalogSnapshot};
 pub(crate) use placement::HolderReplacement;
 pub use placement::{RegistryStorageConfig, RepositoryPlacement, StorageCandidate};
