@@ -147,6 +147,29 @@ async fn wait_catalog(nodes: &[RegistryNode], repository: &str, digest: Digest) 
     );
 }
 
+/// Waits for the saved source count that split validation checks after metadata sync.
+/// Peer readiness can become visible before that count reaches every member.
+async fn wait_for_split_source_count(nodes: &[RegistryNode], view: ClusterViewId) {
+    let expected =
+        u32::try_from(nodes.len()).expect("source member count fits in cluster metadata");
+    assert!(
+        wait_until(WAIT, POLL, || async {
+            nodes.iter().all(|member| {
+                let count = member
+                    .node
+                    .stores
+                    .cluster_view
+                    .winning_cluster_node_count_for(view.cluster_id)
+                    .expect("read the saved source count");
+
+                count.is_some_and(|count| count.source_view == view && count.node_count == expected)
+            })
+        })
+        .await,
+        "all source members save the same count of {expected} nodes for view {view}"
+    );
+}
+
 /// Calls OCI deletion with an explicit path so tag unlink and digest retirement stay distinct.
 async fn delete(node: &RegistryNode, grant: Uuid, path: &str) -> http::StatusCode {
     let request = axum::extract::Request::delete(path)
@@ -285,6 +308,7 @@ local_test!(registry_split_stages_replicas_and_keeps_deletion_history, {
         "all source members are ready"
     );
 
+    // Publish two images on the same two holders. Keep one and reclaim the other before splitting.
     let original = nodes[0].view();
     let holders = [&nodes[0], &nodes[1]];
     let digest = publish(&nodes[0], REPOSITORY, &holders, &holders).await;
@@ -317,6 +341,10 @@ local_test!(registry_split_stages_replicas_and_keeps_deletion_history, {
         "record deletion before preparing the children"
     );
 
+    // Wait for the saved membership count so the split reaches the registry replica check.
+    wait_for_split_source_count(&nodes, original).await;
+
+    // A one-member child cannot keep both registry replicas. The rejection names the repository.
     let (unsafe_id, _, _) = split(&nodes[0], [&nodes[..1], &nodes[1..]], false).await;
     let (stage, detail) = outcome(&nodes[0], unsafe_id).await;
     assert_eq!(stage, ClusterOperationStage::Aborted, "{detail}");
@@ -326,6 +354,7 @@ local_test!(registry_split_stages_replicas_and_keeps_deletion_history, {
     );
     assert!(nodes.iter().all(|node| node.view() == original));
 
+    // Both two-member children have room for the replicas and should appear in the dry run.
     let (_, _, preview) = split(&nodes[0], [&nodes[..2], &nodes[2..]], true).await;
     for child in ["registry-child-0", "registry-child-1"] {
         assert!(
@@ -349,6 +378,7 @@ local_test!(registry_split_stages_replicas_and_keeps_deletion_history, {
         "all members install their child catalog"
     );
 
+    // Each child needs local files, the live tag, and the record of the reclaimed image.
     for node in &nodes {
         let catalog = node.node.controllers.topology.registry_catalog();
         assert!(
@@ -377,6 +407,7 @@ local_test!(registry_split_stages_replicas_and_keeps_deletion_history, {
         );
     }
 
+    // Removing a tag in only one child leaves a conflict the merge must report.
     let version = format!("/v2/{REPOSITORY}/manifests/v1");
     let source_grant = grant(&nodes[0], REPOSITORY).await;
     assert!(
@@ -395,6 +426,7 @@ local_test!(registry_split_stages_replicas_and_keeps_deletion_history, {
     );
     assert_eq!(nodes[0].view(), children[0]);
 
+    // Remove the tag in the other child so the catalogs can merge.
     let target_grant = grant(&nodes[2], REPOSITORY).await;
     assert!(
         wait_until(WAIT, POLL, || async {
@@ -413,6 +445,8 @@ local_test!(registry_split_stages_replicas_and_keeps_deletion_history, {
         .await,
         "both child views install the merged catalog"
     );
+
+    // The merged catalog keeps the live digest and both deletions.
     for node in &nodes {
         let catalog = node.node.controllers.topology.registry_catalog();
         assert!(
