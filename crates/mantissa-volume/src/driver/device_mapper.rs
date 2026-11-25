@@ -505,7 +505,10 @@ mod platform {
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
-    use devicemapper::{DM, DevId, Device, DeviceInfo, DmFlags, DmName, DmOptions, DmUuid};
+    use devicemapper::errors::Error as DmCoreError;
+    use devicemapper::{
+        DM, DevId, Device, DeviceInfo, DmError, DmFlags, DmName, DmOptions, DmUuid,
+    };
     use nix::sys::stat::{major, minor};
 
     use super::{
@@ -1021,40 +1024,41 @@ mod platform {
             Ok(())
         }
 
-        /// Removes this node's owned mapping for one volume generation.
+        /// Clears the volume mapping before shutdown can release its backing device.
+        /// The mapping keeps its UUID when its name changes.
         pub fn remove(
             &self,
             node_id: VolumeNodeId,
             key: ReplicaKey,
         ) -> Result<(), MappedVolumeError> {
             let identity = MappedVolumeIdentity::new(node_id, key)?;
-            let devices = self.inner.all_mappings()?;
-            if let Some(named) = devices.iter().find(|device| device.name == identity.name)
-                && named.uuid.as_deref() != Some(identity.uuid.as_str())
+            let name = dm_name(&identity)?;
+            let uuid = dm_uuid(&identity)?;
+
+            let named = self.inner.device_info_if_present(
+                &DevId::Name(name),
+                "inspect mapping name before removal",
+            )?;
+            if let Some(named) = named
+                && named.uuid() != Some(uuid)
             {
                 return Err(MappedVolumeError::ForeignName {
-                    name: identity.name,
-                    actual_uuid: named.uuid.clone(),
+                    name: name.to_string(),
+                    actual_uuid: named.uuid().map(ToString::to_string),
                 });
             }
-            let owned = self
-                .owned_devices()?
-                .into_iter()
-                .filter(|device| device.node_id() == node_id && device.key() == key)
-                .collect::<Vec<_>>();
-            for device in &owned {
-                self.inner.remove_owned(device)?;
-            }
-            if self
-                .owned_devices()?
-                .iter()
-                .any(|device| device.node_id() == node_id && device.key() == key)
-            {
+
+            self.inner.remove_by_uuid(uuid)?;
+            let remaining = self
+                .inner
+                .device_info_if_present(&DevId::Uuid(uuid), "confirm mapping removal")?;
+            if remaining.is_some() {
                 return Err(MappedVolumeError::WrongLayout {
-                    name: identity.name,
+                    name: name.to_string(),
                     reason: "owned mapping still exists after removal".to_string(),
                 });
             }
+
             Ok(())
         }
 
@@ -1242,7 +1246,7 @@ mod platform {
     }
 
     impl LinuxMappedVolumeSystem {
-        /// Reads identity fields for every mapping in one kernel snapshot.
+        /// Reads each listed identity and skips mappings removed between the two kernel calls.
         fn all_mappings(&self) -> Result<Vec<KernelMapping>, MappedVolumeError> {
             let listed = self
                 .dm
@@ -1250,10 +1254,13 @@ mod platform {
                 .map_err(|error| kernel_error("list devices", error))?;
             let mut devices = Vec::with_capacity(listed.len());
             for (name, _, _) in listed {
-                let info = self
-                    .dm
-                    .device_info(&DevId::Name(name.as_ref()))
-                    .map_err(|error| kernel_error("inspect device identity", error))?;
+                let Some(info) = self.device_info_if_present(
+                    &DevId::Name(name.as_ref()),
+                    "inspect device identity",
+                )?
+                else {
+                    continue;
+                };
                 devices.push(KernelMapping {
                     name: name.to_string(),
                     uuid: info.uuid().map(ToString::to_string),
@@ -1261,6 +1268,19 @@ mod platform {
                 });
             }
             Ok(devices)
+        }
+
+        /// Distinguishes a mapping that disappeared from a failed identity check.
+        fn device_info_if_present(
+            &self,
+            id: &DevId<'_>,
+            operation: &'static str,
+        ) -> Result<Option<DeviceInfo>, MappedVolumeError> {
+            match self.dm.device_info(id) {
+                Ok(info) => Ok(Some(info)),
+                Err(error) if mapping_disappeared(&error) => Ok(None),
+                Err(error) => Err(kernel_error(operation, error)),
+            }
         }
 
         /// Lists owned mappings and all devices referenced by their tables.
@@ -1314,26 +1334,40 @@ mod platform {
             Ok(owned)
         }
 
-        /// Removes one still-identical owned mapping without deferred deletion.
+        /// Removes a leftover mapping only if it still matches the discovered device.
         fn remove_owned(&self, expected: &OwnedMappedVolume) -> Result<(), MappedVolumeError> {
             let name = DmName::new(expected.name())
                 .map_err(|error| kernel_error("validate removal name", error))?;
-            let info = self
-                .dm
-                .device_info(&DevId::Name(name))
-                .map_err(|error| kernel_error("inspect mapping before removal", error))?;
-            if info.uuid().map(ToString::to_string).as_deref() != Some(expected.uuid())
-                || block_number(info.device()) != expected.device_number()
-            {
+            let Some(info) =
+                self.device_info_if_present(&DevId::Name(name), "inspect mapping before removal")?
+            else {
+                return Ok(());
+            };
+
+            let uuid = DmUuid::new(expected.uuid())
+                .map_err(|error| kernel_error("validate removal UUID", error))?;
+            let same_uuid = info.uuid() == Some(uuid);
+            let same_device_number = block_number(info.device()) == expected.device_number();
+            if !same_uuid || !same_device_number {
                 return Err(MappedVolumeError::WrongLayout {
                     name: expected.name.clone(),
                     reason: "mapping identity changed before removal".to_string(),
                 });
             }
-            self.dm
-                .device_remove(&DevId::Name(name), DmOptions::default())
-                .map_err(|error| kernel_error("remove mapped volume", error))?;
-            Ok(())
+
+            self.remove_by_uuid(uuid)
+        }
+
+        /// Removes the owned UUID so reusing the mapping name cannot redirect removal.
+        fn remove_by_uuid(&self, uuid: &DmUuid) -> Result<(), MappedVolumeError> {
+            match self
+                .dm
+                .device_remove(&DevId::Uuid(uuid), DmOptions::default())
+            {
+                Ok(_) => Ok(()),
+                Err(error) if mapping_disappeared(&error) => Ok(()),
+                Err(error) => Err(kernel_error("remove mapped volume", error)),
+            }
         }
 
         /// Atomically replaces one still-identical owned table with `error`.
@@ -1581,11 +1615,57 @@ mod platform {
         BlockDeviceNumber::new(device.major, device.minor)
     }
 
+    /// Recognizes the kernel's missing-device result during a lookup or removal.
+    fn mapping_disappeared(error: &DmError) -> bool {
+        match error {
+            DmError::Core(DmCoreError::Ioctl(_, _, _, errno)) => **errno as i32 == libc::ENXIO,
+            _ => false,
+        }
+    }
+
     /// Removes dependency error types from the public crate boundary.
     fn kernel_error(operation: &'static str, error: impl std::fmt::Display) -> MappedVolumeError {
         MappedVolumeError::Kernel {
             operation,
             message: error.to_string(),
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// Forces the inventory race by removing a mapping after listing it and before inspection.
+        #[test]
+        #[ignore = "requires root and Linux device-mapper"]
+        fn listed_mapping_can_disappear_before_identity_lookup() {
+            let system = MappedVolumeSystem::new().expect("open device-mapper");
+            let dm = &system.inner.dm;
+            let name = format!("mantissa-test-{}", uuid::Uuid::new_v4().simple());
+            let name = DmName::new(&name).expect("valid test mapping name");
+            dm.device_create(name, None, DmOptions::default())
+                .expect("create empty test mapping");
+
+            // Keep the kernel listing, then remove the mapping before looking up its identity.
+            let listed = dm.list_devices();
+            dm.device_remove(&DevId::Name(name), DmOptions::default())
+                .expect("remove test mapping before inspection");
+
+            let (listed_name, _, _) = listed
+                .expect("list mappings before removal")
+                .into_iter()
+                .find(|(listed_name, _, _)| {
+                    let listed_name: &DmName = listed_name.as_ref();
+                    listed_name == name
+                })
+                .expect("test mapping was in the kernel list");
+
+            // A name from the stale listing should now produce an absent device, with no error.
+            let info = system
+                .inner
+                .device_info_if_present(&DevId::Name(listed_name.as_ref()), "inspect test mapping")
+                .expect("removal during inventory is harmless");
+            assert!(info.is_none(), "removed mapping must be absent");
         }
     }
 }

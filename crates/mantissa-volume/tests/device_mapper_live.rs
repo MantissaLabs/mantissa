@@ -860,6 +860,16 @@ fn live_foreign_name_and_wrong_table_are_rejected() -> Result<(), Box<dyn Error>
         mapped_volumes.create_or_verify(&layout),
         Err(MappedVolumeError::ForeignName { .. })
     ));
+
+    // Cleanup must leave the foreign device intact even though it has Mantissa's expected name.
+    assert!(matches!(
+        mapped_volumes.remove(layout.node_id(), layout.key()),
+        Err(MappedVolumeError::ForeignName { .. })
+    ));
+    assert_eq!(
+        dm.device_info(&DevId::Name(dm_name))?.uuid(),
+        Some(foreign_uuid)
+    );
     assert!(!mapped_volumes.underlying_device_is_referenced(ublk_device.block_path())?);
     let ublk_device_number = std::fs::read_to_string(format!(
         "/sys/class/block/ublkb{}/dev",
@@ -897,6 +907,9 @@ fn live_foreign_name_and_wrong_table_are_rejected() -> Result<(), Box<dyn Error>
     assert!(empty.underlying_device_numbers().is_empty());
     mapped_volumes.create_or_verify(&layout)?;
     assert!(mapped_volumes.underlying_device_is_referenced(ublk_device.block_path())?);
+
+    // A repeated cleanup must succeed after the first call removes the mapping.
+    mapped_volumes.remove(layout.node_id(), layout.key())?;
     mapped_volumes.remove(layout.node_id(), layout.key())?;
     drop(empty_cleanup);
 
@@ -939,6 +952,16 @@ fn live_foreign_name_and_wrong_table_are_rejected() -> Result<(), Box<dyn Error>
         mapped_volumes.create_or_verify(&layout),
         Err(MappedVolumeError::WrongName { .. })
     ));
+
+    // Verification rejects the wrong name, but cleanup can still find the owned UUID.
+    mapped_volumes.remove(layout.node_id(), layout.key())?;
+    assert!(
+        !mapped_volumes
+            .owned_devices()?
+            .iter()
+            .any(|device| device.uuid() == uuid),
+        "removal must find the owned UUID even when the device has a different name"
+    );
     drop(wrong_name_cleanup);
 
     let dm_name = DmName::new(&name)?;
