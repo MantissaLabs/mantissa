@@ -1187,9 +1187,31 @@ async fn image_cache_cancelled_delivery_cannot_delete_a_retried_launch_disk() {
 
     // The result is buffered in the reply channel because the first caller has not polled again.
     assert!(
-        cache.copies.try_lock().is_err(),
+        cache.copy_lock(owner).try_lock().is_err(),
         "unconfirmed disk delivery released ownership before cancellation cleanup ended"
     );
+
+    // A different launch can finish while the first caller still has a disk to acknowledge.
+    let independent_owner = ImageOwner {
+        workload_id: Uuid::new_v4(),
+        ..owner
+    };
+    let independent_cancellation = CancellationToken::new();
+    let independent = tokio::time::timeout(
+        Duration::from_secs(10),
+        cache.private_copy(independent_owner, &base, &independent_cancellation),
+    )
+    .await
+    .expect("an unrelated launch should not wait for the first disk to be acknowledged")
+    .expect("prepare independent launch disk");
+    let independent_lease = independent.lease_id.expect("independent disk lease");
+    assert_ne!(independent_lease, unclaimed);
+    cache
+        .release(independent_lease)
+        .await
+        .expect("release independent disk");
+
+    // Retrying the first launch must wait for its abandoned disk to be removed.
     let second_cancellation = CancellationToken::new();
     let mut second = Box::pin(cache.private_copy(owner, &base, &second_cancellation));
     assert!(futures::poll!(second.as_mut()).is_pending());

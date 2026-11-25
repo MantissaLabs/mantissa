@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -46,6 +46,7 @@ impl DiskCache {
             .try_acquire_owned()
             .map_err(|_| ImageError::Capacity("image copy queue is full".into()))?;
 
+        let copy_lock = self.copy_lock(owner);
         let cancellation = cancellation.child_token();
         let guard = cancellation.clone().drop_guard();
         let cache = self.clone();
@@ -58,13 +59,14 @@ impl DiskCache {
         tokio::spawn(async move {
             let _permit = permit;
 
-            // Keep retries from reusing the disk until the caller accepts it or cleanup finishes.
+            // A retry of this launch must wait until the caller accepts its disk or cleanup ends.
+            // Other launches can use the preparation pool at the same time.
             let _copy_guard = tokio::select! {
                 _ = cancellation.cancelled() => {
                     let _ = sender.send(Err(ImageError::Cancelled));
                     return;
                 },
-                copy = cache.copies.clone().lock_owned() => copy,
+                copy = copy_lock.lock_owned() => copy,
             };
 
             let result = cache.private_copy_inner(owner, &base, &cancellation).await;
@@ -88,6 +90,24 @@ impl DiskCache {
         let _ = acknowledge.send(());
 
         result
+    }
+
+    /// Shares one lock per launch while its callers still hold image copy permits.
+    pub(super) fn copy_lock(&self, owner: ImageOwner) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.copy_locks.lock();
+        if let Some(lock) = locks.get(&owner).and_then(Weak::upgrade) {
+            return lock;
+        }
+
+        // Permit holders bound the number of live locks. Remove old entries before adding more.
+        if locks.len() >= self.configuration.max_waiters {
+            locks.retain(|_, lock| lock.strong_count() != 0);
+        }
+
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        locks.insert(owner, Arc::downgrade(&lock));
+
+        lock
     }
 
     /// Allocates a separate writable inode and records ownership before a runtime can receive it.

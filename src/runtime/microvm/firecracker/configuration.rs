@@ -3,6 +3,7 @@ use std::fs::File;
 use anyhow::{Context, Result, ensure};
 use mantissa_guest::model::{ApplicationDisk, Configuration, Limits};
 
+use super::reservation::{InstanceCreation, InstanceReservation};
 use super::restart::BootConfiguration;
 use super::*;
 
@@ -106,72 +107,50 @@ impl FirecrackerRuntimeBackend {
 
         configuration.validate()?;
 
-        let creation = deadline
-            .run("waiting for runtime creation", self.inner.creation.lock())
-            .await?;
-        let existing = self.inner.catalog.read().names.get(&request.name).cloned();
-        if let Some(existing) = existing {
-            drop(creation);
+        let reservation = loop {
+            deadline.check("claiming a microVM identity")?;
+            let creation = InstanceReservation::claim(
+                &self.inner.catalog,
+                &request.name,
+                owner,
+                &launch.slot_ids,
+            )?;
+            match creation {
+                InstanceCreation::Reserved(reservation) => break reservation,
+                InstanceCreation::Pending(mut completion) => {
+                    // The first caller closes this channel after publishing or releasing the name.
+                    let _ = deadline
+                        .run("waiting for the same microVM", completion.changed())
+                        .await?;
+                }
+                InstanceCreation::Existing(instance) => {
+                    let mut instance = deadline
+                        .run("waiting for the previous boot", instance.lock())
+                        .await?;
+                    ensure!(
+                        !instance.removed
+                            && instance.record.workload_id == owner.workload_id
+                            && instance.record.task_epoch == owner.task_epoch,
+                        "microVM name belongs to another workload assignment"
+                    );
 
-            let instance = self.instance(&existing)?;
-            let mut instance = deadline
-                .run("waiting for the previous boot", instance.lock())
-                .await?;
+                    return Box::pin(self.reuse_instance(
+                        &mut instance,
+                        request,
+                        BootConfiguration {
+                            configuration,
+                            boot,
+                            egress,
+                            deadline,
+                        },
+                    ))
+                    .await;
+                }
+            }
+        };
 
-            ensure!(
-                !instance.removed
-                    && instance.record.workload_id == owner.workload_id
-                    && instance.record.task_epoch == owner.task_epoch,
-                "microVM name belongs to another workload assignment"
-            );
-
-            return Box::pin(self.reuse_instance(
-                &mut instance,
-                request,
-                BootConfiguration {
-                    configuration,
-                    boot,
-                    egress,
-                    deadline,
-                },
-            ))
-            .await;
-        }
-        ensure!(
-            !self
-                .inner
-                .catalog
-                .read()
-                .owners
-                .contains(&(owner.workload_id, owner.task_epoch)),
-            "microVM workload assignment already owns an instance"
-        );
-        {
-            let catalog = self.inner.catalog.read();
-            ensure!(
-                launch
-                    .slot_ids
-                    .iter()
-                    .all(|slot| !catalog.slots.contains_key(slot)),
-                "scheduler slots are still owned by another microVM instance"
-            );
-        }
-        let uid = self
-            .inner
-            .catalog
-            .read()
-            .free_uids
-            .first()
-            .copied()
-            .context("microVM host identity range is exhausted")?;
-        let cid = self
-            .inner
-            .catalog
-            .read()
-            .free_cids
-            .first()
-            .copied()
-            .context("microVM vsock address range is exhausted")?;
+        let uid = reservation.uid;
+        let cid = reservation.cid;
         ensure!(
             nix::unistd::User::from_uid(nix::unistd::Uid::from_raw(uid))?.is_none()
                 && nix::unistd::Group::from_gid(nix::unistd::Gid::from_raw(uid))?.is_none(),
@@ -292,22 +271,9 @@ impl FirecrackerRuntimeBackend {
             _storage: storage,
         };
 
-        let mut catalog = self.inner.catalog.write();
-        catalog.free_uids.remove(&uid);
-        catalog.free_cids.remove(&cid);
-        catalog.owners.insert((owner.workload_id, owner.task_epoch));
-
-        for slot in &launch.slot_ids {
-            catalog.slots.insert(*slot, launch.workload_id);
-        }
-
-        catalog.names.insert(request.name, handle.to_string());
-        catalog
-            .instances
-            .insert(handle.to_string(), Arc::new(Mutex::new(instance)));
-
         // Even an uncertain database write retains its disk and identity in inventory.
         // Cleanup can retry without leaving a private copy owned by no controller.
+        reservation.publish(instance);
         saved?;
 
         Ok(handle.to_string())

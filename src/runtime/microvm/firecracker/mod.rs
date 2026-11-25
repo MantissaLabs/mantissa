@@ -8,7 +8,7 @@ use anyhow::{Result, ensure};
 use async_trait::async_trait;
 use mantissa_guest::model::{Configuration, Identity, Phase, Status};
 use parking_lot::RwLock;
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::{Mutex, Semaphore, watch};
 use uuid::Uuid;
 
 use crate::config::{MicrovmEgressConfig, MicrovmRuntimeConfig};
@@ -32,6 +32,7 @@ mod io;
 mod lifecycle;
 mod logs;
 mod process;
+mod reservation;
 mod restart;
 mod sandbox;
 mod state;
@@ -67,7 +68,6 @@ struct Inner {
     store: RuntimeInstanceStore,
     volumes: Option<Arc<crate::volumes::replicated::ReplicatedVolumeRuntime>>,
     catalog: RwLock<Catalog>,
-    creation: Mutex<()>,
     operations: Arc<Semaphore>,
     log_readers: Semaphore,
     log_capture: Arc<Semaphore>,
@@ -82,6 +82,7 @@ struct Inner {
 struct Catalog {
     instances: BTreeMap<String, Arc<Mutex<Instance>>>,
     names: BTreeMap<String, String>,
+    pending: BTreeMap<String, watch::Receiver<()>>,
     free_uids: BTreeSet<u32>,
     free_cids: BTreeSet<u32>,
     owners: BTreeSet<(Uuid, u64)>,
@@ -206,7 +207,6 @@ impl FirecrackerRuntimeBackend {
                     free_cids,
                     ..Default::default()
                 }),
-                creation: Mutex::new(()),
                 guests: Guests::new().await.map_err(anyhow::Error::from)?,
                 ready: AtomicBool::new(ready),
                 sandbox,
@@ -459,12 +459,12 @@ impl RuntimeBackend for FirecrackerRuntimeBackend {
         Some(Duration::from_secs(self.inner.config.startup_timeout_secs))
     }
 
-    /// Includes incomplete cleanup so failed or deleted workloads cannot free capacity under a VMM.
+    /// Keeps slots reserved during disk preparation and until instance cleanup finishes.
     fn owned_slots(&self) -> RuntimeResult<BTreeMap<u64, Uuid>> {
         Ok(self.inner.catalog.read().slots.clone())
     }
 
-    /// Looks up one durable reservation without locking a VM that may still be booting.
+    /// Checks a slot without waiting for its disk preparation or boot to finish.
     fn owns_slot(&self, slot_id: u64) -> RuntimeResult<bool> {
         Ok(self.inner.catalog.read().slots.contains_key(&slot_id))
     }

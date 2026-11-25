@@ -2,7 +2,7 @@ use super::*;
 use crate::server::headless::{HeadlessConfig, HeadlessNode};
 use mantissa_client::{config::ClientConfig, services, tasks};
 
-/// Exhausted host identities reject a launch before a writable disk or runtime record is created.
+/// Concurrent launches keep separate identities and refuse extra disks once capacity is used.
 #[tokio::test]
 async fn firecracker_runtime_limits_instances_without_leaking_private_disks() -> Result<()> {
     if !enabled() {
@@ -13,12 +13,15 @@ async fn firecracker_runtime_limits_instances_without_leaking_private_disks() ->
     let fixture = Fixture::new().await?;
     let backend = fixture.backend().await?;
     let result = async {
-        let first = backend
-            .create_instance(fixture.request("first-instance").await?)
-            .await?;
-        let second = backend
-            .create_instance(fixture.request("second-instance").await?)
-            .await?;
+        let first_request = fixture.request("first-instance").await?;
+        let second_request = fixture.request("second-instance").await?;
+        let (first, second) = tokio::join!(
+            backend.create_instance(first_request),
+            backend.create_instance(second_request),
+        );
+        let first = first?;
+        let second = second?;
+
         let refused = backend
             .create_instance(fixture.request("exhausted-range").await?)
             .await;
