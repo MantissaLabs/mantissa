@@ -52,6 +52,9 @@ The system needs to be:
 - Use variables directly inside print statements, ie. instead of `print!("{}", output);` use `print!("{output}");`.
 - unwrap() is allowed only in tests. Never use in production code.
 - The source code needs to _breathe_. In new and modified code, use blank lines to separate logical steps within methods, such as validation, data transformation, policy handling, and response construction. Readers should be able to locate these groups while reviewing the method.
+- In function and method bodies, including tests, leave a blank line before a standalone
+  comment when it follows code in the same block. Keep consecutive comment lines together
+  and next to the code they describe so readers can spot each section while skimming.
 - Keep related setup and variables together with the loop or operation that uses them. After that computation, put a blank line before processing its result or starting the next independent step.
 - Keep statements that form one logical step together. Do not add blank lines mechanically after every statement. Use whitespace to show these groups without adding comments that merely label each step.
 - Write distinct validation and policy rules as separate checks in the order they
