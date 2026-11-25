@@ -33,7 +33,7 @@ impl DiskCache {
         Ok(())
     }
 
-    /// Owns copy cancellation until the isolated worker exits and its staging files are removed.
+    /// Prepares a writable disk for one launch and handles cleanup if the caller cancels.
     pub async fn private_copy(
         self: &Arc<Self>,
         owner: ImageOwner,
@@ -51,13 +51,15 @@ impl DiskCache {
         let cache = self.clone();
         let base = base.clone();
         let (sender, receiver) = tokio::sync::oneshot::channel();
-        // Keep cleanup ownership until the caller receives the disk, including completed copies.
-        let (accepted, acceptance) = tokio::sync::oneshot::channel();
+
+        // The copy task owns cleanup for a new disk until the caller acknowledges receipt.
+        let (acknowledge, acknowledgment) = tokio::sync::oneshot::channel();
 
         tokio::spawn(async move {
             let _permit = permit;
-            // A retry cannot adopt this disk while the first delivery still owns cancellation cleanup.
-            let _copy = tokio::select! {
+
+            // Keep retries from reusing the disk until the caller accepts it or cleanup finishes.
+            let _copy_guard = tokio::select! {
                 _ = cancellation.cancelled() => {
                     let _ = sender.send(Err(ImageError::Cancelled));
                     return;
@@ -66,20 +68,24 @@ impl DiskCache {
             };
 
             let result = cache.private_copy_inner(owner, &base, &cancellation).await;
-            let new_copy = result
-                .as_ref()
-                .ok()
-                .and_then(|(image, created)| created.then_some(image.lease_id).flatten());
-            if (sender.send(result.map(|(image, _)| image)).is_err() || acceptance.await.is_err())
-                && let Some(id) = new_copy
-            {
-                let _ = cache.release(id).await;
+            let new_lease_id = match &result {
+                Ok((image, true)) => image.lease_id,
+                _ => None,
+            };
+
+            let delivered = sender.send(result.map(|(image, _)| image)).is_ok();
+            if delivered && acknowledgment.await.is_ok() {
+                return;
+            }
+
+            if let Some(lease_id) = new_lease_id {
+                let _ = cache.release(lease_id).await;
             }
         });
 
         let result = receiver.await.map_err(|_| ImageError::Cancelled)?;
         guard.disarm();
-        let _ = accepted.send(());
+        let _ = acknowledge.send(());
 
         result
     }

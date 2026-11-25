@@ -383,9 +383,8 @@ where
                 .open_table(T::tombstone_index())
                 .map_err(into_store_error)?;
 
-            // Replacing a tombstone requires removing the previous index row
-            // first. The timestamp is part of the old payload, not derivable from
-            // the key or from the incoming record.
+            // The row key alone cannot identify the old index entry. Read the
+            // saved tombstone to get its origin and sequence before replacing it.
             let old = match tombs.get(kb.as_slice()).map_err(into_store_error)? {
                 Some(row) => Some(Self::decode_tombstone(row.value())?),
                 None => None,

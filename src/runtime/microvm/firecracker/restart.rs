@@ -28,22 +28,32 @@ impl FirecrackerRuntimeBackend {
             .launch
             .as_ref()
             .context("microVM launch identity is missing")?;
-        let same_attempt = launch.attempt == instance.state.attempt;
+        let saved_attempt = instance.state.attempt;
+        let same_attempt = launch.attempt == saved_attempt;
         let stage = instance.state.stage;
         let needs_configuration = stage == Stage::Created && instance.configuration.is_none();
-        let interrupted_preparation =
-            matches!(stage, Stage::Stopping | Stage::Stopped) && instance.state.awaiting_start;
-        if same_attempt && !needs_configuration && !interrupted_preparation {
-            return Err(RuntimeError::backend(Some(409), "microVM name already exists").into());
+
+        if same_attempt {
+            let interrupted_preparation =
+                matches!(stage, Stage::Stopping | Stage::Stopped) && instance.state.awaiting_start;
+            if !needs_configuration && !interrupted_preparation {
+                return Err(RuntimeError::backend(Some(409), "microVM name already exists").into());
+            }
+        } else {
+            let is_next_attempt = launch.previous_attempt == Some(saved_attempt)
+                && saved_attempt.checked_add(1) == Some(launch.attempt);
+            let can_replace_boot = match stage {
+                Stage::Stopped => true,
+                Stage::Running | Stage::Stopping => instance.state.exit_code.is_some(),
+                _ => false,
+            };
+
+            ensure!(
+                is_next_attempt && can_replace_boot,
+                "microVM still belongs to a different launch attempt"
+            );
         }
-        ensure!(
-            same_attempt
-                || (launch.previous_attempt == Some(instance.state.attempt)
-                    && instance.state.attempt.checked_add(1) == Some(launch.attempt)
-                    && matches!(stage, Stage::Running | Stage::Stopping | Stage::Stopped)
-                    && (instance.state.exit_code.is_some() || stage == Stage::Stopped)),
-            "microVM still belongs to a different launch attempt"
-        );
+
         ensure!(
             request.reservation == Some(instance.record.resources)
                 && launch.slot_ids == instance.record.slot_ids
@@ -114,7 +124,7 @@ impl FirecrackerRuntimeBackend {
         Ok(instance.record.runtime.handle.clone())
     }
 
-    /// Fences the old boot before saving a new identity that can prepare a VMM.
+    /// Stops the old VM and releases its devices before saving the next boot record.
     pub(super) async fn replace_boot(
         &self,
         instance: &mut Instance,

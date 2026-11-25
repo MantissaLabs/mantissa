@@ -620,8 +620,9 @@ impl ServiceController {
             owns_missing_repair,
             generation_owner: env.generation_owner,
         };
+
         let handoff_candidates = self
-            .collect_slot_handoff_candidates(&context, env.inventory)
+            .find_slot_replacements_and_stop_rejected(&context, env.inventory)
             .await;
 
         match disposition {
@@ -922,16 +923,17 @@ impl ServiceController {
         self.move_slot_task(context, task).await
     }
 
-    /// Finds replacements for the current assignment so slot owners avoid starting them twice.
-    /// The generation owner decides when a replacement can be stopped. Other slot owners may
-    /// still see an older assignment while the new one is making its way to them.
-    async fn collect_slot_handoff_candidates(
+    /// Finds replacements already started for this slot so reconciliation can reuse them.
+    /// Only the generation owner requests stops for rejected replacements because other nodes
+    /// may still see an older slot assignment.
+    async fn find_slot_replacements_and_stop_rejected(
         &self,
         context: &SlotReconcileContext<'_>,
         inventory: &TaskInventory,
     ) -> Vec<SlotHandoffCandidate> {
         let spec = context.spec;
         let slot = context.slot;
+        let owns_generation = context.generation_owner == self.local_node_id;
         let mut candidates = Vec::new();
         for task in inventory.service_slot_tasks(
             &spec.service_name,
@@ -951,8 +953,9 @@ impl ServiceController {
             let Some(handoff) = metadata.handoff.as_ref() else {
                 continue;
             };
+
             if handoff.previous_task_id != context.assigned_task_id {
-                if context.generation_owner == self.local_node_id {
+                if owns_generation {
                     self.abort_replacement_task_best_effort(
                         &spec.service_name,
                         task.id,
@@ -974,7 +977,7 @@ impl ServiceController {
                     owner_active_cluster_member,
                 )
             {
-                if context.generation_owner == self.local_node_id {
+                if owns_generation {
                     self.abort_replacement_task_best_effort(
                         &spec.service_name,
                         task.id,
@@ -990,6 +993,7 @@ impl ServiceController {
                 node_id: task.node_id,
             });
         }
+
         candidates
     }
 
