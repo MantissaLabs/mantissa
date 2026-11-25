@@ -212,26 +212,35 @@ struct ServiceReconcileScan {
     scanned_at: Instant,
 }
 
-/// Returns whether changed inputs, an explicit wake, or the safety interval requires a full scan.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ServiceReconcileScanReason {
+    ChangedInputs,
+    TimerOrRequest,
+}
+
+/// Records why a full scan is due so a follow-up request cannot keep making more requests.
 fn service_reconcile_scan_due(
     previous: &mut Option<ServiceReconcileScan>,
     inputs: ServiceReconcileInputs,
     now: Instant,
     force: bool,
-) -> bool {
+) -> Option<ServiceReconcileScanReason> {
     let safety_interval = Duration::from_secs(SERVICE_RECONCILE_SAFETY_SWEEP_SECS);
-    let due = force
-        || previous.as_ref().is_none_or(|previous| {
-            previous.inputs != inputs
-                || now.saturating_duration_since(previous.scanned_at) >= safety_interval
-        });
-    if due {
-        *previous = Some(ServiceReconcileScan {
-            inputs,
-            scanned_at: now,
-        });
-    }
-    due
+    let reason = match previous.as_ref() {
+        None => ServiceReconcileScanReason::ChangedInputs,
+        Some(previous) if previous.inputs != inputs => ServiceReconcileScanReason::ChangedInputs,
+        Some(previous) if now.saturating_duration_since(previous.scanned_at) >= safety_interval => {
+            ServiceReconcileScanReason::TimerOrRequest
+        }
+        Some(_) if force => ServiceReconcileScanReason::TimerOrRequest,
+        Some(_) => return None,
+    };
+
+    *previous = Some(ServiceReconcileScan {
+        inputs,
+        scanned_at: now,
+    });
+    Some(reason)
 }
 
 /// Removes elapsed one-shot deadlines and reports whether at least one became due.
@@ -461,7 +470,7 @@ pub struct ServiceController {
     inflight_slots: Arc<AsyncMutex<HashSet<SlotKey>>>,
     inflight_generations: Arc<AsyncMutex<HashSet<ServiceGenerationExecutionKey>>>,
     generation_retry_after: Arc<AsyncMutex<HashMap<ServiceGenerationExecutionKey, Instant>>>,
-    inflight_reconciles: Arc<AsyncMutex<HashSet<Uuid>>>,
+    inflight_reconciles: Arc<SyncMutex<HashMap<Uuid, bool>>>,
     inflight_traffic_publish_waiters: Arc<AsyncMutex<HashSet<Uuid>>>,
     slot_missing_after: Arc<AsyncMutex<HashMap<SlotKey, Instant>>>,
     slot_rebalance_after: Arc<AsyncMutex<HashMap<SlotKey, Instant>>>,
@@ -508,17 +517,43 @@ impl Drop for AutoscaleInflightGuard {
 /// Local guard that keeps one service reconciliation pass exclusive per controller.
 struct ServiceReconcileGuard {
     service_id: Uuid,
-    inflight: Arc<AsyncMutex<HashSet<Uuid>>>,
+    inflight: Arc<SyncMutex<HashMap<Uuid, bool>>>,
+    trigger: ServiceReconcileTrigger,
+}
+
+impl ServiceReconcileGuard {
+    /// Starts a pass or remembers new inputs for another scan when the running pass finishes.
+    fn try_start(
+        service_id: Uuid,
+        inflight: &Arc<SyncMutex<HashMap<Uuid, bool>>>,
+        trigger: &ServiceReconcileTrigger,
+        reason: ServiceReconcileScanReason,
+    ) -> Option<Self> {
+        let mut running = inflight.lock();
+        if let Some(needs_follow_up) = running.get_mut(&service_id) {
+            if reason == ServiceReconcileScanReason::ChangedInputs {
+                *needs_follow_up = true;
+            }
+            return None;
+        }
+        running.insert(service_id, false);
+
+        Some(Self {
+            service_id,
+            inflight: inflight.clone(),
+            trigger: trigger.clone(),
+        })
+    }
 }
 
 impl Drop for ServiceReconcileGuard {
-    /// Clears the service in-flight marker once the spawned reconcile task exits.
+    /// Releases the service and requests another scan if one was skipped while it was busy.
+    /// The scan has already recorded its input clocks, so a normal tick may not process it again.
     fn drop(&mut self) {
-        let inflight = self.inflight.clone();
-        let service_id = self.service_id;
-        tokio::task::spawn_local(async move {
-            inflight.lock().await.remove(&service_id);
-        });
+        let needs_follow_up = self.inflight.lock().remove(&self.service_id) == Some(true);
+        if needs_follow_up {
+            self.trigger.request_reconcile();
+        }
     }
 }
 
@@ -571,7 +606,7 @@ impl ServiceController {
             inflight_slots: Arc::new(AsyncMutex::new(HashSet::new())),
             inflight_generations: Arc::new(AsyncMutex::new(HashSet::new())),
             generation_retry_after: Arc::new(AsyncMutex::new(HashMap::new())),
-            inflight_reconciles: Arc::new(AsyncMutex::new(HashSet::new())),
+            inflight_reconciles: Arc::new(SyncMutex::new(HashMap::new())),
             inflight_traffic_publish_waiters: Arc::new(AsyncMutex::new(HashSet::new())),
             slot_missing_after: Arc::new(AsyncMutex::new(HashMap::new())),
             slot_rebalance_after: Arc::new(AsyncMutex::new(HashMap::new())),
@@ -904,14 +939,14 @@ impl ServiceController {
             view_revision: self.reconcile_trigger.current_view_revision(),
             eligible_nodes: eligible_nodes.as_ref().clone(),
         };
-        if !service_reconcile_scan_due(
+        let Some(reason) = service_reconcile_scan_due(
             &mut self.reconcile_scan.lock(),
             inputs,
             Instant::now(),
             force || due_reconcile_deadline,
-        ) {
+        ) else {
             return Ok(());
-        }
+        };
 
         let specs = self.registry.list()?;
         if specs.is_empty() {
@@ -926,7 +961,12 @@ impl ServiceController {
                 .await;
 
             if should_reconcile_status(spec.status()) {
-                let Some(guard) = self.try_begin_service_reconcile(spec.id).await else {
+                let Some(guard) = ServiceReconcileGuard::try_start(
+                    spec.id,
+                    &self.inflight_reconciles,
+                    &self.reconcile_trigger,
+                    reason,
+                ) else {
                     continue;
                 };
                 active_specs.push((spec, guard));
@@ -1009,23 +1049,6 @@ impl ServiceController {
             !cooling_slots.contains(key)
                 && now.saturating_duration_since(plan.observed_at)
                     >= self.timing.rebalance_plan_stability
-        })
-    }
-
-    /// Claims a local service reconciliation marker so expensive service scans do not overlap.
-    async fn try_begin_service_reconcile(&self, service_id: Uuid) -> Option<ServiceReconcileGuard> {
-        let mut inflight = self.inflight_reconciles.lock().await;
-        if !inflight.insert(service_id) {
-            tracing::debug!(
-                target: "services",
-                service = %service_id,
-                "skipping service reconcile while previous pass is still running"
-            );
-            return None;
-        }
-        Some(ServiceReconcileGuard {
-            service_id,
-            inflight: self.inflight_reconciles.clone(),
         })
     }
 

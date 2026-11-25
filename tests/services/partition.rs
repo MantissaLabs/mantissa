@@ -64,6 +64,7 @@ local_test!(
         let right_a = &cluster[2];
         let right_b = &cluster[3];
 
+        // Split the four-node service into two children with equal membership.
         let source_view = current_cluster_view(&left_a.topology()).await;
         let mut split_req = left_a.topology().split_cluster_request();
         {
@@ -120,13 +121,29 @@ local_test!(
         wait_for_cluster_view(&right_a.topology(), right_view, Duration::from_secs(15)).await;
         wait_for_cluster_view(&right_b.topology(), right_view, Duration::from_secs(15)).await;
 
-        let split_task_count_converged =
-            wait_for_service_task_count_all(&cluster, service_name, 8, Duration::from_secs(30))
-                .await;
-        if !split_task_count_converged {
+        // Every saved assignment must point to a running task in the same child.
+        let assignments_converged = wait_until(
+            Duration::from_secs(30),
+            Duration::from_millis(100),
+            || async {
+                child_has_running_service_assignments([left_a, left_b], service_id, service_name, 8)
+                    .await
+                    && child_has_running_service_assignments(
+                        [right_a, right_b],
+                        service_id,
+                        service_name,
+                        8,
+                    )
+                    .await
+            },
+        )
+        .await;
+        if !assignments_converged {
             let details = collect_service_task_count_debug(&cluster, service_name).await;
-            panic!("each partition should converge on eight active tasks after split: {details}");
+            panic!("each child cluster should agree on eight running assignments: {details}");
         }
+
+        // Also check that each child spreads its tasks across both members.
         assert!(
             wait_for_min_local_service_task_count_refs(
                 &[left_a, left_b],
@@ -148,6 +165,7 @@ local_test!(
             "right partition should converge to at least two local tasks per node"
         );
 
+        // Merge the children and wait for all four nodes to reconnect.
         let mut merge_req = left_a.topology().merge_clusters_request();
         {
             let mut req = merge_req.get().init_req();
@@ -180,6 +198,7 @@ local_test!(
         )
         .await;
 
+        // The merged cluster must settle at eight tasks again, with work on every node.
         assert!(
             wait_for_service_running_tasks_stable_all(
                 &cluster,
@@ -203,6 +222,60 @@ local_test!(
         );
     }
 );
+
+/// Checks the saved assignments against the running tasks in one child cluster.
+/// Both members must agree on the assigned task IDs and host the tasks inside their child view.
+async fn child_has_running_service_assignments(
+    members: [&TestNode; 2],
+    service_id: Uuid,
+    service_name: &str,
+    expected: usize,
+) -> bool {
+    let member_ids = members.map(TestNode::id);
+    let mut first_member_assignments = None;
+    for member in members {
+        let services = member
+            .node
+            .controllers
+            .services
+            .list_services()
+            .expect("read saved service assignments");
+        let Some(service) = services
+            .into_iter()
+            .find(|service| service.id == service_id)
+        else {
+            return false;
+        };
+        let task_ids = service.assigned_replica_ids();
+        if task_ids.len() != expected {
+            return false;
+        }
+        if first_member_assignments
+            .as_ref()
+            .is_some_and(|saved| *saved != task_ids)
+        {
+            return false;
+        }
+
+        let tasks =
+            list_active_service_tasks(&member.node.controllers.workloads, service_name).await;
+        if tasks.len() != expected {
+            return false;
+        }
+        let all_assignments_running = tasks
+            .iter()
+            .all(|task| task.state == WorkloadPhase::Running && task_ids.contains(&task.id));
+        if !all_assignments_running {
+            return false;
+        }
+        if tasks.iter().any(|task| !member_ids.contains(&task.node_id)) {
+            return false;
+        }
+        first_member_assignments = Some(task_ids);
+    }
+
+    true
+}
 
 local_test!(
     services_split_merge_traffic_publication_converges_after_heal,

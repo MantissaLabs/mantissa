@@ -169,39 +169,81 @@ fn service_reconcile_scan_is_change_driven_and_bounded() {
     };
     let mut previous = None;
 
-    assert!(service_reconcile_scan_due(
-        &mut previous,
-        inputs.clone(),
-        started_at,
-        false
-    ));
-    assert!(!service_reconcile_scan_due(
-        &mut previous,
-        inputs.clone(),
-        started_at + Duration::from_secs(1),
-        false
-    ));
+    // The first scan records its inputs so the next tick can skip unchanged work.
+    assert_eq!(
+        service_reconcile_scan_due(&mut previous, inputs.clone(), started_at, false),
+        Some(ServiceReconcileScanReason::ChangedInputs)
+    );
+    assert_eq!(
+        service_reconcile_scan_due(
+            &mut previous,
+            inputs.clone(),
+            started_at + Duration::from_secs(1),
+            false,
+        ),
+        None
+    );
 
+    // A workload write should trigger a scan without waiting for the periodic sweep.
     let mut changed = inputs.clone();
     changed.workload_clock += 1;
-    assert!(service_reconcile_scan_due(
-        &mut previous,
-        changed.clone(),
-        started_at + Duration::from_secs(2),
-        false
-    ));
-    assert!(service_reconcile_scan_due(
-        &mut previous,
-        changed.clone(),
-        started_at + Duration::from_secs(3),
-        true
-    ));
-    assert!(service_reconcile_scan_due(
-        &mut previous,
-        changed,
-        started_at + Duration::from_secs(SERVICE_RECONCILE_SAFETY_SWEEP_SECS + 3),
-        false
-    ));
+    assert_eq!(
+        service_reconcile_scan_due(
+            &mut previous,
+            changed.clone(),
+            started_at + Duration::from_secs(2),
+            false,
+        ),
+        Some(ServiceReconcileScanReason::ChangedInputs)
+    );
+
+    // An explicit request and the safety timer can both run with unchanged inputs.
+    assert_eq!(
+        service_reconcile_scan_due(
+            &mut previous,
+            changed.clone(),
+            started_at + Duration::from_secs(3),
+            true,
+        ),
+        Some(ServiceReconcileScanReason::TimerOrRequest)
+    );
+    assert_eq!(
+        service_reconcile_scan_due(
+            &mut previous,
+            changed,
+            started_at + Duration::from_secs(SERVICE_RECONCILE_SAFETY_SWEEP_SECS + 3),
+            false,
+        ),
+        Some(ServiceReconcileScanReason::TimerOrRequest)
+    );
+}
+
+/// Queues a fresh service scan when workload changes arrive during a running pass.
+#[test]
+fn service_reconcile_retries_a_scan_skipped_while_busy() {
+    use futures::FutureExt;
+
+    let inflight = Arc::new(SyncMutex::new(HashMap::new()));
+    let trigger = ServiceReconcileTrigger::new();
+    let service = Uuid::new_v4();
+    let changed = ServiceReconcileScanReason::ChangedInputs;
+    let requested = ServiceReconcileScanReason::TimerOrRequest;
+    let original = ServiceReconcileGuard::try_start(service, &inflight, &trigger, changed)
+        .expect("start the first service pass");
+
+    // New inputs during a pass request one follow-up after that pass releases the service.
+    assert!(ServiceReconcileGuard::try_start(service, &inflight, &trigger, changed).is_none());
+    assert!(trigger.wait_for_reconcile().now_or_never().is_none());
+
+    drop(original);
+    assert!(trigger.wait_for_reconcile().now_or_never().is_some());
+
+    // A request arriving during the follow-up must not schedule another scan by itself.
+    let follow_up = ServiceReconcileGuard::try_start(service, &inflight, &trigger, requested)
+        .expect("start a fresh pass after the wake");
+    assert!(ServiceReconcileGuard::try_start(service, &inflight, &trigger, requested).is_none());
+    drop(follow_up);
+    assert!(trigger.wait_for_reconcile().now_or_never().is_none());
 }
 
 /// Future cooldowns remain dormant and elapsed cooldowns wake reconciliation exactly once.

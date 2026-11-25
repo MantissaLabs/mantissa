@@ -1176,6 +1176,13 @@ pub(crate) async fn collect_service_task_count_debug(
     for node in cluster {
         let mut tasks =
             list_active_service_tasks(&node.node.controllers.workloads, service_name).await;
+        let workload_rows = node
+            .node
+            .controllers
+            .workloads
+            .list_workloads(&TaskStateFilter::all())
+            .await
+            .expect("list workload rows for service placement diagnostics");
         let service_summary = node
             .node
             .controllers.services
@@ -1185,8 +1192,26 @@ pub(crate) async fn collect_service_task_count_debug(
                     .into_iter()
                     .find(|service| service.service_name == service_name)
                     .map(|service| {
+                        // An inactive assignment may have a stopped task or no workload row.
+                        let mut inactive_assignments = Vec::new();
+                        for (index, task_id) in service.assigned_replica_ids().into_iter().enumerate()
+                        {
+                            if tasks.iter().any(|task| task.id == task_id) {
+                                continue;
+                            }
+
+                            let row = workload_rows.iter().find(|task| task.id == task_id);
+                            let slot = index + 1;
+                            let detail = match row {
+                                Some(task) => format!("{}:{:?}", task.node_id, task.state),
+                                None => "no workload row".to_owned(),
+                            };
+                            inactive_assignments.push(format!("slot {slot}={task_id} ({detail})"));
+                        }
+                        let inactive_assignments = inactive_assignments.join(", ");
+
                         format!(
-                            "status={:?} detail={:?} epoch={} phase={} assigned={} compact_segments={} explicit_ids={}",
+                            "status={:?} detail={:?} epoch={} phase={} assigned={} compact_segments={} explicit_ids={} inactive_assignments=[{inactive_assignments}]",
                             service.status(),
                             service.status_detail,
                             service.service_epoch,

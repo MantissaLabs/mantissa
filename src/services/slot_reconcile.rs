@@ -37,7 +37,7 @@ struct SlotReconcileEnv<'a> {
     slot_targets: &'a HashMap<SlotKey, Uuid>,
     service_degraded: bool,
     owns_missing_repair: bool,
-    owns_rebalance: bool,
+    generation_owner: Uuid,
 }
 
 /// Immutable inputs shared by the repair and healthy reconciliation paths for one slot.
@@ -52,7 +52,7 @@ struct SlotReconcileContext<'a> {
     health_snapshot: &'a HashMap<Uuid, HealthStatus>,
     service_degraded: bool,
     owns_missing_repair: bool,
-    owns_rebalance: bool,
+    generation_owner: Uuid,
 }
 
 /// Observed task details that require the assigned slot to be repaired or replaced.
@@ -336,10 +336,13 @@ impl ServiceController {
         self.reconcile_extra_tasks(&spec, &service_tasks, eligible_nodes, health_snapshot)
             .await;
 
-        // Missing replicas remain sharded by slot so independent failures heal in parallel.
-        // Healthy placement moves update the whole service assignment row, so one deterministic
-        // generation owner performs those moves sequentially and avoids lost concurrent updates.
-        let generation_owner = select_generation_owner(spec.id, spec.service_epoch, eligible_nodes);
+        // Slot owners can start repairs in parallel. Only the generation owner can assign those
+        // replacements, because each update saves the full list of replicas for the service.
+        let Some(generation_owner) =
+            select_generation_owner(spec.id, spec.service_epoch, eligible_nodes)
+        else {
+            return Ok(());
+        };
 
         for slot in slots {
             if !self.slot_view_is_current(view_installation) {
@@ -363,8 +366,7 @@ impl ServiceController {
                 continue;
             };
             let owns_missing_repair = slot_owner == self.local_node_id;
-            let owns_rebalance = generation_owner == Some(self.local_node_id);
-            if !owns_missing_repair && !owns_rebalance {
+            if !owns_missing_repair && generation_owner != self.local_node_id {
                 continue;
             }
 
@@ -385,7 +387,7 @@ impl ServiceController {
                         slot_targets: &slot_targets,
                         service_degraded,
                         owns_missing_repair,
-                        owns_rebalance,
+                        generation_owner,
                     },
                     &key,
                 )
@@ -597,6 +599,14 @@ impl ServiceController {
                 disposition => disposition,
             };
 
+        // Pinned volume repair can record a blocked replacement before it starts. The same
+        // controller must launch that repair and save its assignment and service status.
+        let owns_missing_repair = if requires_pinned_target {
+            env.generation_owner == self.local_node_id
+        } else {
+            env.owns_missing_repair
+        };
+
         let context = SlotReconcileContext {
             view_installation: env.view_installation,
             spec,
@@ -607,8 +617,8 @@ impl ServiceController {
             preferred_node,
             health_snapshot: env.health_snapshot,
             service_degraded: env.service_degraded,
-            owns_missing_repair: env.owns_missing_repair,
-            owns_rebalance: env.owns_rebalance,
+            owns_missing_repair,
+            generation_owner: env.generation_owner,
         };
         let handoff_candidates = self
             .collect_slot_handoff_candidates(&context, env.inventory)
@@ -693,7 +703,7 @@ impl ServiceController {
         if let Some(candidate) =
             select_slot_handoff_candidate(handoff_candidates, context.preferred_node)
         {
-            if !context.owns_rebalance {
+            if context.generation_owner != self.local_node_id {
                 return Ok(());
             }
             self.complete_slot_handoff(
@@ -756,6 +766,17 @@ impl ServiceController {
             return Ok(());
         }
 
+        tracing::debug!(
+            target: "diag.service_slot",
+            node = %self.local_node_id,
+            service = %context.spec.service_name,
+            template = %context.slot.template.name,
+            replica = context.slot.replica,
+            assigned_task = %context.assigned_task_id,
+            observed_state = ?observation.task.map(|task| &task.state),
+            ?delay,
+            "starting replacement for an unavailable service task"
+        );
         self.start_slot_task(context).await
     }
 
@@ -847,7 +868,7 @@ impl ServiceController {
             select_slot_handoff_candidate(&handoff_candidates, Some(context.desired_node))
         {
             self.clear_rebalance_plan(context.key).await;
-            if !context.owns_rebalance {
+            if context.generation_owner != self.local_node_id {
                 return Ok(());
             }
             self.complete_slot_handoff(
@@ -869,9 +890,9 @@ impl ServiceController {
             return Ok(());
         }
 
-        // Only the generation owner moves healthy slots because cutover saves the full assignment.
+        // The generation owner also moves healthy slots once every replica is available.
         let service_can_rebalance = context.spec.status() == ServiceStatus::Running
-            && context.owns_rebalance
+            && context.generation_owner == self.local_node_id
             && context.slot.template.replicas > 1
             && !context.service_degraded;
 
@@ -901,7 +922,9 @@ impl ServiceController {
         self.move_slot_task(context, task).await
     }
 
-    /// Collects valid handoffs and stops replacements that can no longer claim the slot.
+    /// Finds replacements for the current assignment so slot owners avoid starting them twice.
+    /// The generation owner decides when a replacement can be stopped. Other slot owners may
+    /// still see an older assignment while the new one is making its way to them.
     async fn collect_slot_handoff_candidates(
         &self,
         context: &SlotReconcileContext<'_>,
@@ -929,12 +952,14 @@ impl ServiceController {
                 continue;
             };
             if handoff.previous_task_id != context.assigned_task_id {
-                self.abort_replacement_task_best_effort(
-                    &spec.service_name,
-                    task.id,
-                    "handoff source no longer owns service slot",
-                )
-                .await;
+                if context.generation_owner == self.local_node_id {
+                    self.abort_replacement_task_best_effort(
+                        &spec.service_name,
+                        task.id,
+                        "handoff source no longer owns service slot",
+                    )
+                    .await;
+                }
                 continue;
             }
 
@@ -949,12 +974,14 @@ impl ServiceController {
                     owner_active_cluster_member,
                 )
             {
-                self.abort_replacement_task_best_effort(
-                    &spec.service_name,
-                    task.id,
-                    "handoff target is no longer available",
-                )
-                .await;
+                if context.generation_owner == self.local_node_id {
+                    self.abort_replacement_task_best_effort(
+                        &spec.service_name,
+                        task.id,
+                        "handoff target is no longer available",
+                    )
+                    .await;
+                }
                 continue;
             }
 
@@ -1084,14 +1111,13 @@ impl ServiceController {
                         );
                     }
                     return self
-                        .complete_slot_handoff(
+                        .finish_started_slot_repair(
                             context,
                             SlotReplacement {
                                 previous_task_id: task_id,
                                 replacement_task_id,
                                 replacement_node_id: preferred_node,
                             },
-                            &[],
                         )
                         .await;
                 }
@@ -1170,16 +1196,31 @@ impl ServiceController {
             ));
         };
 
-        self.complete_slot_handoff(
+        self.finish_started_slot_repair(
             context,
             SlotReplacement {
                 previous_task_id: task_id,
                 replacement_task_id,
                 replacement_node_id: fallback_node_id,
             },
-            &[],
         )
         .await
+    }
+
+    /// Completes a local repair or tells the generation owner where to find the replacement row.
+    async fn finish_started_slot_repair(
+        &self,
+        context: &SlotReconcileContext<'_>,
+        replacement: SlotReplacement,
+    ) -> anyhow::Result<()> {
+        if context.generation_owner == self.local_node_id {
+            return self.complete_slot_handoff(context, replacement, &[]).await;
+        }
+
+        self.workload_manager
+            .notify_workload_rows_available(context.generation_owner)
+            .await;
+        Ok(())
     }
 
     /// Marks the current service generation as blocked on node-local volume availability.
@@ -1403,6 +1444,14 @@ impl ServiceController {
         replacement_task_id: Uuid,
         context: &str,
     ) {
+        tracing::debug!(
+            target: "diag.service_slot",
+            node = %self.local_node_id,
+            service = %service_name,
+            replacement_task = %replacement_task_id,
+            reason = %context,
+            "requesting stop for a service replacement"
+        );
         if let Err(err) = self
             .workload_manager
             .request_workload_stop(replacement_task_id)
