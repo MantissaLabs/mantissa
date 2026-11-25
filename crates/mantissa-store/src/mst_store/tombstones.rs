@@ -1,13 +1,13 @@
 //! Tombstone metadata, deletion merges, and the prune frontiers exchanged between peers.
 //!
-//! Every deletion updates both the primary tombstone table and its observed-time index
+//! Every deletion updates both the primary tombstone table and its sequence index
 //! in one transaction. Prune frontiers prevent forgotten deletions from returning in sync.
 
 use super::{CrdtMstStore, Entry, TombstonePruneFrontiers, into_store_error, now_unix_ms};
 use crate::adapter::RegAdapter;
 use crate::codec::TombstoneRecord;
 use crate::error::Error;
-use crate::table_set::TableSet;
+use crate::table_set::{TableSet, TombstoneIndexKey};
 use merkle_search_tree::digest::Hasher as MstHasher;
 use redb::{ReadableTable, Table};
 use std::{collections::HashMap, io};
@@ -15,30 +15,12 @@ use std::{collections::HashMap, io};
 /// Prefix for per-origin tombstone prune frontier entries in the metadata table.
 const TOMB_PRUNED_META_PREFIX: &str = "tomb_pruned/";
 
-/// Builds the age-index key for one tombstone row.
-///
-/// Big-endian time keeps Redb range scans in chronological order. The raw key suffix makes
-/// the index unique even when many tombstones are observed in the same millisecond.
-pub(super) fn tombstone_observed_index_key(key_bytes: &[u8], record: &TombstoneRecord) -> Vec<u8> {
-    let mut out = Vec::with_capacity(std::mem::size_of::<u64>() + key_bytes.len());
-    out.extend_from_slice(&record.observed_at_unix_ms.to_be_bytes());
-    out.extend_from_slice(key_bytes);
-    out
-}
-
-/// Recovers observation time and the primary row key when garbage collection scans the index.
-pub(super) fn decode_tombstone_observed_index_key(index_key: &[u8]) -> crate::Result<(u64, &[u8])> {
-    let timestamp_width = std::mem::size_of::<u64>();
-    if index_key.len() < timestamp_width {
-        return Err(Box::new(Error::Other(format!(
-            "tombstone observed index key is too short: {} bytes",
-            index_key.len()
-        ))));
-    }
-
-    let mut timestamp = [0u8; 8];
-    timestamp.copy_from_slice(&index_key[..timestamp_width]);
-    Ok((u64::from_be_bytes(timestamp), &index_key[timestamp_width..]))
+/// Identifies the index row so GC can apply each origin's deletions in sequence order.
+pub(super) fn tombstone_index_key<'a>(
+    key_bytes: &'a [u8],
+    record: &'a TombstoneRecord,
+) -> TombstoneIndexKey<'a> {
+    (&record.origin_actor, record.sequence, key_bytes)
 }
 
 /// Builds the metadata key for one origin actor's tombstone prune frontier.
@@ -225,8 +207,8 @@ where
         let mut pruned = 0usize;
         {
             let mut tombs = w.open_table(T::tombs()).map_err(into_store_error)?;
-            let mut tombs_by_observed = w
-                .open_table(T::tombs_by_observed())
+            let mut tombstone_index = w
+                .open_table(T::tombstone_index())
                 .map_err(into_store_error)?;
             let mut meta = w.open_table(T::meta()).map_err(into_store_error)?;
 
@@ -245,12 +227,12 @@ where
                     continue;
                 }
 
-                let index_key = tombstone_observed_index_key(key_bytes.as_slice(), &record);
+                let index_key = tombstone_index_key(key_bytes.as_slice(), &record);
                 let _ = tombs
                     .remove(key_bytes.as_slice())
                     .map_err(into_store_error)?;
-                let _ = tombs_by_observed
-                    .remove(index_key.as_slice())
+                let _ = tombstone_index
+                    .remove(index_key)
                     .map_err(into_store_error)?;
                 pruned = pruned.saturating_add(1);
             }
@@ -384,11 +366,11 @@ where
         }
         {
             let mut tombs = w.open_table(T::tombs()).map_err(into_store_error)?;
-            let mut tombs_by_observed = w
-                .open_table(T::tombs_by_observed())
+            let mut tombstone_index = w
+                .open_table(T::tombstone_index())
                 .map_err(into_store_error)?;
 
-            // Replacing a tombstone requires removing the previous age-index row
+            // Replacing a tombstone requires removing the previous index row
             // first. The timestamp is part of the old payload, not derivable from
             // the key or from the incoming record.
             let old = match tombs.get(kb.as_slice()).map_err(into_store_error)? {
@@ -397,9 +379,9 @@ where
             };
 
             if let Some(record) = old {
-                let index_key = tombstone_observed_index_key(kb.as_slice(), &record);
-                let _ = tombs_by_observed
-                    .remove(index_key.as_slice())
+                let index_key = tombstone_index_key(kb.as_slice(), &record);
+                let _ = tombstone_index
+                    .remove(index_key)
                     .map_err(into_store_error)?;
             }
 
@@ -412,9 +394,9 @@ where
                 )
                 .map_err(into_store_error)?;
 
-            let index_key = tombstone_observed_index_key(kb.as_slice(), &next_tombstone);
-            tombs_by_observed
-                .insert(index_key.as_slice(), &[] as &[u8])
+            let index_key = tombstone_index_key(kb.as_slice(), &next_tombstone);
+            tombstone_index
+                .insert(index_key, next_tombstone.observed_at_unix_ms)
                 .map_err(into_store_error)?;
         }
         self.commit_store_write(w, true)?;

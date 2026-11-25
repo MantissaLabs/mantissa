@@ -7,9 +7,8 @@
 //! Tombstones have two durable representations:
 //! - `T::tombs()` is the primary `key -> TombstoneRecord` lookup used by sync,
 //!   merge, rebuild, and range export.
-//! - `T::tombs_by_observed()` is a secondary age index keyed by
-//!   `observed_at_unix_ms || key`, used by garbage collection to scan old tombstones
-//!   without walking every deleted key.
+//! - `T::tombstone_index()` records local observation times in origin and sequence
+//!   order so garbage collection can stop at the first ineligible delete from each origin.
 //!
 //! Any code path that creates, replaces, or removes a tombstone must keep those
 //! two tables in sync before updating the in-memory MST.
@@ -147,6 +146,8 @@ where
     // the anti-entropy root reflect that durable state. Redb already serializes
     // write transactions. This lock also covers the in-memory index update after commit.
     write_lock: Mutex<()>,
+    // Remembers where the last GC batch stopped so a busy origin cannot fill every batch.
+    next_tombstone_gc_origin: parking_lot::Mutex<Vec<u8>>,
     root_schema_version: AtomicU32,
     change_clock: AtomicU64,
     // Zero forces a rebuild. Other values identify the store generation represented by the MST.

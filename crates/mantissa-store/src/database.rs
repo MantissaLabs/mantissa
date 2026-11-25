@@ -470,6 +470,11 @@ impl WriteTransaction<'_> {
         self.inner.open_table(definition)
     }
 
+    /// Drops a derived table so it can be rebuilt from primary rows in this transaction.
+    pub(crate) fn delete_table(&self, table: impl redb::TableHandle) -> Result<bool, TableError> {
+        self.inner.delete_table(table)
+    }
+
     /// Preserves the commit outcome and requests recovery only when Redb invalidates its handle.
     /// TransactionPoisoned means rollback succeeded, so subsequent transactions remain allowed.
     pub fn commit(self) -> Result<(), CommitError> {

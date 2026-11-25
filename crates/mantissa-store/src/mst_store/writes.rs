@@ -1,6 +1,6 @@
 //! Local register mutations and deletions, committed before their Merkle tree updates.
 
-use super::tombstones::tombstone_observed_index_key;
+use super::tombstones::tombstone_index_key;
 use super::{CrdtMstStore, Entry, into_store_error};
 use crate::adapter::RegAdapter;
 use crate::table_set::TableSet;
@@ -63,8 +63,8 @@ where
                 // tombstone tables inside the same write transaction that observed the latest
                 // register so a stale read cannot overwrite a concurrent local update.
                 let mut tombs = w.open_table(T::tombs()).map_err(into_store_error)?;
-                let mut tombs_by_observed = w
-                    .open_table(T::tombs_by_observed())
+                let mut tombstone_index = w
+                    .open_table(T::tombstone_index())
                     .map_err(into_store_error)?;
                 let existing = match tombs.get(kb.as_slice()).map_err(into_store_error)? {
                     Some(row) => Some(Self::decode_tombstone(row.value())?),
@@ -72,9 +72,9 @@ where
                 };
 
                 if let Some(record) = existing {
-                    let index_key = tombstone_observed_index_key(kb.as_slice(), &record);
-                    let _ = tombs_by_observed
-                        .remove(index_key.as_slice())
+                    let index_key = tombstone_index_key(kb.as_slice(), &record);
+                    let _ = tombstone_index
+                        .remove(index_key)
                         .map_err(into_store_error)?;
                 }
 
@@ -130,8 +130,8 @@ where
             {
                 let mut values = w.open_table(T::values()).map_err(into_store_error)?;
                 let mut tombs = w.open_table(T::tombs()).map_err(into_store_error)?;
-                let mut tombs_by_observed = w
-                    .open_table(T::tombs_by_observed())
+                let mut tombstone_index = w
+                    .open_table(T::tombstone_index())
                     .map_err(into_store_error)?;
                 for (key, value) in requested {
                     let kb = Self::encode_key(&key);
@@ -157,9 +157,9 @@ where
                     };
 
                     if let Some(record) = existing {
-                        let index_key = tombstone_observed_index_key(kb.as_slice(), &record);
-                        let _ = tombs_by_observed
-                            .remove(index_key.as_slice())
+                        let index_key = tombstone_index_key(kb.as_slice(), &record);
+                        let _ = tombstone_index
+                            .remove(index_key)
                             .map_err(into_store_error)?;
                     }
 
@@ -254,8 +254,8 @@ where
         }
         {
             let mut tombs = w.open_table(T::tombs()).map_err(into_store_error)?;
-            let mut tombs_by_observed = w
-                .open_table(T::tombs_by_observed())
+            let mut tombstone_index = w
+                .open_table(T::tombstone_index())
                 .map_err(into_store_error)?;
             let kb = Self::encode_key(k);
 
@@ -267,11 +267,10 @@ where
                 )
                 .map_err(into_store_error)?;
 
-            // Only the index key is needed to find old tombstones in time order.
-            let index_key = tombstone_observed_index_key(kb.as_slice(), &tombstone);
+            let index_key = tombstone_index_key(kb.as_slice(), &tombstone);
 
-            tombs_by_observed
-                .insert(index_key.as_slice(), &[] as &[u8])
+            tombstone_index
+                .insert(index_key, tombstone.observed_at_unix_ms)
                 .map_err(into_store_error)?;
         }
         self.commit_store_write(w, true)?;
@@ -302,23 +301,23 @@ where
         }
         {
             let mut tombs = w.open_table(T::tombs()).map_err(into_store_error)?;
-            let mut tombs_by_observed = w
-                .open_table(T::tombs_by_observed())
+            let mut tombstone_index = w
+                .open_table(T::tombstone_index())
                 .map_err(into_store_error)?;
             let kb = Self::encode_key(k);
 
             // Purge is not a replicated delete. It removes local state so the
             // next anti-entropy pass can repopulate the key. That means both
-            // the primary tombstone and the age index must be removed locally.
+            // the primary tombstone and the tombstone index must be removed locally.
             let existing = match tombs.get(kb.as_slice()).map_err(into_store_error)? {
                 Some(row) => Some(Self::decode_tombstone(row.value())?),
                 None => None,
             };
 
             if let Some(record) = existing {
-                let index_key = tombstone_observed_index_key(kb.as_slice(), &record);
-                let _ = tombs_by_observed
-                    .remove(index_key.as_slice())
+                let index_key = tombstone_index_key(kb.as_slice(), &record);
+                let _ = tombstone_index
+                    .remove(index_key)
                     .map_err(into_store_error)?;
             }
             let _ = tombs.remove(kb.as_slice()).map_err(into_store_error)?;

@@ -3,22 +3,67 @@
 //! Callers supply the peer convergence barrier. These passes keep durable tables and
 //! the Merkle tree consistent while limiting the rows examined or changed per pass.
 
-use super::tombstones::{
-    advance_tombstone_prune_frontier_in_meta, decode_tombstone_observed_index_key,
-    tombstone_observed_index_key,
-};
+use super::tombstones::{advance_tombstone_prune_frontier_in_meta, tombstone_index_key};
 use super::{CrdtMstStore, Entry, into_store_error};
 use crate::adapter::RegAdapter;
+use crate::database::ReadTable;
 use crate::error::Error;
 use crate::gc::{GcBarrier, StoreGcPolicy, StoreGcReport};
-use crate::table_set::TableSet;
+use crate::table_set::{TableSet, TombstoneIndexKey};
 use merkle_search_tree::digest::Hasher as MstHasher;
 use redb::ReadableTable;
 
-/// Candidate tombstone age-index row selected for one GC pass.
+/// Candidate tombstone selected in deletion sequence order for one GC pass.
 struct TombstoneGcCandidate {
-    index_key: Vec<u8>,
+    origin_actor: Vec<u8>,
+    sequence: u64,
     key_bytes: Vec<u8>,
+}
+
+/// Scans one range of origins in deletion order. Later deletions from an origin
+/// must wait if peers still need to keep an earlier deletion from that origin.
+fn scan_tombstone_origins(
+    index: &ReadTable<'_, TombstoneIndexKey<'static>, u64>,
+    start_at_origin: &[u8],
+    stop_before_origin: Option<&[u8]>,
+    eligible_before_unix_ms: u64,
+    batch_limit: usize,
+    candidates: &mut Vec<TombstoneGcCandidate>,
+) -> crate::Result<()> {
+    let mut first_origin = start_at_origin.to_vec();
+    'origins: loop {
+        if stop_before_origin.is_some_and(|limit| first_origin.as_slice() >= limit) {
+            return Ok(());
+        }
+
+        // The index sorts by origin, sequence, then row key. Start at the first key for this origin.
+        let first_index_key = (first_origin.as_slice(), 0, &[][..]);
+        for row in index.range(first_index_key..).map_err(into_store_error)? {
+            let (key, observed_at) = row.map_err(into_store_error)?;
+            let (origin_actor, sequence, key_bytes) = key.value();
+            if stop_before_origin.is_some_and(|limit| origin_actor >= limit) {
+                return Ok(());
+            }
+            if observed_at.value() >= eligible_before_unix_ms {
+                // Appending zero gives the first key after this origin in byte order.
+                first_origin.clear();
+                first_origin.extend_from_slice(origin_actor);
+                first_origin.push(0);
+                continue 'origins;
+            }
+
+            candidates.push(TombstoneGcCandidate {
+                origin_actor: origin_actor.to_vec(),
+                sequence,
+                key_bytes: key_bytes.to_vec(),
+            });
+            if candidates.len() == batch_limit {
+                return Ok(());
+            }
+        }
+
+        return Ok(());
+    }
 }
 
 /// Candidate register row selected for one compaction pass.
@@ -45,7 +90,7 @@ where
 {
     /// Garbage-collects tombstones proven safe by an external sync barrier.
     ///
-    /// The store owns only the local mechanics: scanning the age index, removing
+    /// The store owns only the local mechanics: scanning the deletion index, removing
     /// eligible primary/index rows, advancing the per-origin prune frontier, and
     /// refreshing the in-memory MST. The caller is responsible for passing a
     /// barrier built from active peer/root-equality state.
@@ -59,30 +104,48 @@ where
         if policy.tombstone_batch_limit == 0 {
             return Ok(report);
         }
-        let _write_guard = self.write_lock.lock().await;
-        self.ensure_mst_matches_storage().await?;
-        if barrier.root_schema_version != self.current_root_schema_version() {
-            return Err(Box::new(Error::Other(format!(
-                "tombstone GC barrier root schema {} does not match current store root schema {}",
-                barrier.root_schema_version,
-                self.current_root_schema_version()
-            ))));
-        }
 
+        // Scan before taking the write lock so writers can proceed during candidate selection.
+        self.recover_database().await?;
+        let change_clock_before_scan = self.change_clock();
         let retention_cutoff = now_unix_ms.saturating_sub(policy.tombstone_min_retention_ms);
         let eligible_before_unix_ms = barrier.safe_observed_before_unix_ms.min(retention_cutoff);
         let candidates = self.collect_tombstone_gc_candidates(
             eligible_before_unix_ms,
             policy.tombstone_batch_limit,
-            &mut report,
         )?;
+        report.tombstones_scanned = candidates.len();
+
+        let _write_guard = self.write_lock.lock().await;
+        self.ensure_mst_matches_storage().await?;
+        let root_schema_version = self.current_root_schema_version();
+        if barrier.root_schema_version != root_schema_version {
+            return Err(Box::new(Error::Other(format!(
+                "tombstone GC barrier root schema {} does not match current store root schema {root_schema_version}",
+                barrier.root_schema_version,
+            ))));
+        }
+
         if candidates.is_empty() {
+            return Ok(report);
+        }
+
+        // A write or database recovery may have changed the order of eligible deletions.
+        if change_clock_before_scan != self.change_clock() {
             return Ok(report);
         }
 
         report.tombstones_pruned =
             self.prune_tombstone_gc_candidates(&candidates, eligible_before_unix_ms)?;
         if report.tombstones_pruned > 0 {
+            if let Some(last) = candidates.last() {
+                let mut next_origin = self.next_tombstone_gc_origin.lock();
+                next_origin.clone_from(&last.origin_actor);
+
+                // The zero suffix sorts immediately after this origin in byte order.
+                next_origin.push(0);
+            }
+
             // The MST crate currently supports upsert but not delete. Rebuild
             // once per GC batch instead of trying to emulate removal with a
             // sentinel leaf, which would keep deleted keys in the root.
@@ -138,39 +201,44 @@ where
         Ok(report)
     }
 
-    /// Collects tombstone index rows older than the exclusive GC cutoff.
+    /// Collects eligible tombstones in sequence order for each origin actor.
     ///
-    /// The age index is ordered by big-endian observed time, so scanning can stop
-    /// as soon as the first non-eligible row is reached.
+    /// Peers discard every sequence at or below an advertised cutoff. Stop at
+    /// the first tombstone that is too recent so the cutoff cannot skip a delete
+    /// this node still needs to keep. Start after the last batch's origin so
+    /// later origins get a turn even when the first origin keeps filling batches.
     fn collect_tombstone_gc_candidates(
         &self,
         eligible_before_unix_ms: u64,
         batch_limit: usize,
-        report: &mut StoreGcReport,
     ) -> crate::Result<Vec<TombstoneGcCandidate>> {
-        let r = self.begin_read()?;
-        let tombs_by_observed = r
-            .open_table(T::tombs_by_observed())
+        let read = self.begin_read()?;
+        let index = read
+            .open_table(T::tombstone_index())
             .map_err(into_store_error)?;
         let mut candidates = Vec::with_capacity(batch_limit.min(1024));
-        let mut it = tombs_by_observed.iter().map_err(into_store_error)?;
+        let resume_origin = self.next_tombstone_gc_origin.lock().clone();
 
-        while candidates.len() < batch_limit {
-            let Some(row) = it.next() else {
-                break;
-            };
-            let (index_key_guard, _) = row.map_err(into_store_error)?;
-            let index_key = index_key_guard.value();
-            let (observed_at_unix_ms, key_bytes) = decode_tombstone_observed_index_key(index_key)?;
-            if observed_at_unix_ms >= eligible_before_unix_ms {
-                break;
-            }
+        // Give origins after the previous batch the first chance to fill this one.
+        scan_tombstone_origins(
+            &index,
+            &resume_origin,
+            None,
+            eligible_before_unix_ms,
+            batch_limit,
+            &mut candidates,
+        )?;
 
-            report.tombstones_scanned = report.tombstones_scanned.saturating_add(1);
-            candidates.push(TombstoneGcCandidate {
-                index_key: index_key.to_vec(),
-                key_bytes: key_bytes.to_vec(),
-            });
+        // If there is room left, wrap to the first origin and stop where the first scan started.
+        if candidates.len() < batch_limit && !resume_origin.is_empty() {
+            scan_tombstone_origins(
+                &index,
+                &[],
+                Some(&resume_origin),
+                eligible_before_unix_ms,
+                batch_limit,
+                &mut candidates,
+            )?;
         }
 
         Ok(candidates)
@@ -259,8 +327,8 @@ where
     /// Removes selected tombstones and advances prune frontiers in one transaction.
     ///
     /// Each candidate is verified against the primary tombstone row before
-    /// deletion. If the primary row is missing or now points at a different
-    /// observed-time index key, only the stale secondary index row is removed.
+    /// deletion. Missing or replaced primary rows leave no delete to prune,
+    /// so only their stale index entries are removed.
     fn prune_tombstone_gc_candidates(
         &self,
         candidates: &[TombstoneGcCandidate],
@@ -270,44 +338,40 @@ where
         let mut pruned = 0usize;
         {
             let mut tombs = w.open_table(T::tombs()).map_err(into_store_error)?;
-            let mut tombs_by_observed = w
-                .open_table(T::tombs_by_observed())
+            let mut index = w
+                .open_table(T::tombstone_index())
                 .map_err(into_store_error)?;
             let mut meta = w.open_table(T::meta()).map_err(into_store_error)?;
 
             for candidate in candidates {
-                let current = match tombs
-                    .get(candidate.key_bytes.as_slice())
-                    .map_err(into_store_error)?
-                {
+                let key_bytes = candidate.key_bytes.as_slice();
+                let index_key = (
+                    candidate.origin_actor.as_slice(),
+                    candidate.sequence,
+                    key_bytes,
+                );
+                let current = match tombs.get(key_bytes).map_err(into_store_error)? {
                     Some(row) => Some(Self::decode_tombstone(row.value())?),
                     None => None,
                 };
 
                 let Some(record) = current else {
-                    let _ = tombs_by_observed
-                        .remove(candidate.index_key.as_slice())
-                        .map_err(into_store_error)?;
+                    index.remove(index_key).map_err(into_store_error)?;
                     continue;
                 };
 
-                let expected_index_key =
-                    tombstone_observed_index_key(candidate.key_bytes.as_slice(), &record);
-                if expected_index_key != candidate.index_key
-                    || record.observed_at_unix_ms >= eligible_before_unix_ms
-                {
-                    let _ = tombs_by_observed
-                        .remove(candidate.index_key.as_slice())
-                        .map_err(into_store_error)?;
+                if tombstone_index_key(key_bytes, &record) != index_key {
+                    index.remove(index_key).map_err(into_store_error)?;
                     continue;
                 }
+                if record.observed_at_unix_ms >= eligible_before_unix_ms {
+                    return Err(Box::new(Error::Other(
+                        "tombstone observation time changed during garbage collection".into(),
+                    )));
+                }
 
-                let _ = tombs
-                    .remove(candidate.key_bytes.as_slice())
-                    .map_err(into_store_error)?;
-                let _ = tombs_by_observed
-                    .remove(candidate.index_key.as_slice())
-                    .map_err(into_store_error)?;
+                tombs.remove(key_bytes).map_err(into_store_error)?;
+                index.remove(index_key).map_err(into_store_error)?;
                 advance_tombstone_prune_frontier_in_meta(
                     &mut meta,
                     &record.origin_actor,

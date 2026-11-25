@@ -3,7 +3,7 @@
 //! A session holds the store write lock across all chunks and final tree reconstruction.
 //! This keeps other writers from installing a tree built from an incomplete stream.
 
-use super::tombstones::{tombstone_observed_index_key, tombstone_prune_frontier_key};
+use super::tombstones::{tombstone_index_key, tombstone_prune_frontier_key};
 use super::{
     CrdtMstStore, Entry, Registers, RegistersAndTombs, Tombstones, into_store_error, now_unix_ms,
 };
@@ -135,8 +135,8 @@ where
             // metadata for the key has to be removed from both tombstone tables in the
             // same transaction that observed and merged the latest durable register.
             let mut tombs = w.open_table(T::tombs()).map_err(into_store_error)?;
-            let mut tombs_by_observed = w
-                .open_table(T::tombs_by_observed())
+            let mut tombstone_index = w
+                .open_table(T::tombstone_index())
                 .map_err(into_store_error)?;
             let existing = match tombs.get(kb.as_slice()).map_err(into_store_error)? {
                 Some(row) => Some(Self::decode_tombstone(row.value())?),
@@ -144,9 +144,9 @@ where
             };
 
             if let Some(record) = existing {
-                let index_key = tombstone_observed_index_key(kb.as_slice(), &record);
-                let _ = tombs_by_observed
-                    .remove(index_key.as_slice())
+                let index_key = tombstone_index_key(kb.as_slice(), &record);
+                let _ = tombstone_index
+                    .remove(index_key)
                     .map_err(into_store_error)?;
             }
             let _ = tombs.remove(kb.as_slice()).map_err(into_store_error)?;
@@ -235,8 +235,8 @@ where
         {
             let mut values = w.open_table(T::values()).map_err(into_store_error)?;
             let mut tomb_table = w.open_table(T::tombs()).map_err(into_store_error)?;
-            let mut tombs_by_observed = w
-                .open_table(T::tombs_by_observed())
+            let mut tombstone_index = w
+                .open_table(T::tombstone_index())
                 .map_err(into_store_error)?;
             let meta = w.open_table(T::meta()).map_err(into_store_error)?;
 
@@ -287,9 +287,9 @@ where
                     .map_err(into_store_error)?;
 
                 if let Some(record) = existing {
-                    let index_key = tombstone_observed_index_key(key_bytes.as_slice(), &record);
-                    let _ = tombs_by_observed
-                        .remove(index_key.as_slice())
+                    let index_key = tombstone_index_key(key_bytes.as_slice(), &record);
+                    let _ = tombstone_index
+                        .remove(index_key)
                         .map_err(into_store_error)?;
                 }
                 let _ = tomb_table
@@ -329,7 +329,7 @@ where
                     .is_some();
 
                 // Wire tombstones leave observed_at_unix_ms unset so each receiver
-                // can index them by local observation time. Existing local
+                // can measure retention from its own observation time. Existing local
                 // tombstones keep their original timestamp when they win the merge.
                 let incoming = Self::normalize_incoming_tombstone(incoming, observed_at_unix_ms);
                 let next_tombstone = Self::merge_tombstone_records(current_tomb.clone(), incoming);
@@ -340,9 +340,9 @@ where
                 }
 
                 if let Some(record) = current_tomb.filter(|_| !tombstone_unchanged) {
-                    let index_key = tombstone_observed_index_key(key_bytes.as_slice(), &record);
-                    let _ = tombs_by_observed
-                        .remove(index_key.as_slice())
+                    let index_key = tombstone_index_key(key_bytes.as_slice(), &record);
+                    let _ = tombstone_index
+                        .remove(index_key)
                         .map_err(into_store_error)?;
                 }
 
@@ -353,10 +353,9 @@ where
                             Self::encode_tombstone(&next_tombstone)?.as_slice(),
                         )
                         .map_err(into_store_error)?;
-                    let index_key =
-                        tombstone_observed_index_key(key_bytes.as_slice(), &next_tombstone);
-                    tombs_by_observed
-                        .insert(index_key.as_slice(), &[] as &[u8])
+                    let index_key = tombstone_index_key(key_bytes.as_slice(), &next_tombstone);
+                    tombstone_index
+                        .insert(index_key, next_tombstone.observed_at_unix_ms)
                         .map_err(into_store_error)?;
                 }
                 let _ = values

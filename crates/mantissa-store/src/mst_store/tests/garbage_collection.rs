@@ -132,6 +132,223 @@ async fn tombstone_gc_honors_batch_limit() {
     assert_eq!(store.tombstone_prune_frontier(&origin).unwrap(), 2);
 }
 
+/// Peers can see deletions out of order. GC must keep their trees equal when a peer
+/// applies the advertised prune frontier.
+#[tokio::test]
+async fn tombstone_gc_prunes_in_origin_sequence_order() {
+    let (_local_dir, local_db) = temp_db();
+    let local: CrdtMstStore<Adapter, XXHash128, TestTables> =
+        CrdtMstStore::open(local_db, actor(1)).unwrap();
+    let (_peer_dir, peer_db) = temp_db();
+    let peer: CrdtMstStore<Adapter, XXHash128, TestTables> =
+        CrdtMstStore::open(peer_db, actor(2)).unwrap();
+    let origin = <Adapter as RegAdapter>::actor_to_bytes(&actor(3));
+    let first_deleted_key = key(2);
+    let second_deleted_key = key(1);
+
+    // Both peers saw deletion 2 before deletion 1, reversing their observation times.
+    let tombstones = vec![
+        (
+            second_deleted_key,
+            TombstoneRecord::new(2, origin.clone(), 10),
+        ),
+        (
+            first_deleted_key,
+            TombstoneRecord::new(1, origin.clone(), 20),
+        ),
+    ];
+    for store in [&local, &peer] {
+        store
+            .apply_delta_chunk_update_mst(Vec::new(), tombstones.clone())
+            .await
+            .unwrap();
+    }
+
+    // Only deletion 2 is old enough. Advertising a cutoff of 2 would also erase deletion 1.
+    let policy = tombstone_gc_policy(0, 1);
+    let early_report = local
+        .garbage_collect_tombstones(&policy, tombstone_gc_barrier(15), 30)
+        .await
+        .unwrap();
+    peer.apply_tombstone_prune_frontiers(local.load_tombstone_prune_frontiers().unwrap())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        local.root_hex().await.unwrap(),
+        peer.root_hex().await.unwrap()
+    );
+    assert_eq!(early_report.tombstones_pruned, 0);
+    assert_eq!(local.tombstone_prune_frontier(&origin).unwrap(), 0);
+
+    // When both are old enough, the one-row batch must prune deletion 1 first.
+    let report = local
+        .garbage_collect_tombstones(&policy, tombstone_gc_barrier(25), 30)
+        .await
+        .unwrap();
+    peer.apply_tombstone_prune_frontiers(local.load_tombstone_prune_frontiers().unwrap())
+        .await
+        .unwrap();
+
+    // Check the retained row and the roots after the peer applies the same cutoff.
+    assert_eq!(report.tombstones_pruned, 1);
+    assert_eq!(local.tombstone_prune_frontier(&origin).unwrap(), 1);
+    assert!(!local.has_tombstone(&first_deleted_key).unwrap());
+    assert!(local.has_tombstone(&second_deleted_key).unwrap());
+    assert_eq!(
+        local.root_hex().await.unwrap(),
+        peer.root_hex().await.unwrap()
+    );
+}
+
+/// A recent deletion from one origin must not block older deletions from another.
+#[tokio::test]
+async fn tombstone_gc_skips_only_the_origin_with_a_recent_deletion() {
+    let (_dir, db) = temp_db();
+    let store: CrdtMstStore<Adapter, XXHash128, TestTables> =
+        CrdtMstStore::open(db, actor(1)).unwrap();
+    let waiting_origin = <Adapter as RegAdapter>::actor_to_bytes(&actor(2));
+    let eligible_origin = <Adapter as RegAdapter>::actor_to_bytes(&actor(3));
+    let oldest_sequence_key = key(1);
+    let later_sequence_key = key(2);
+    let eligible_key = key(3);
+
+    // One origin has a recent deletion ahead of an older one in sequence order.
+    // The other origin has only an old deletion.
+    store
+        .apply_delta_chunk_update_mst(
+            Vec::new(),
+            vec![
+                (
+                    oldest_sequence_key,
+                    TombstoneRecord::new(1, waiting_origin.clone(), 20),
+                ),
+                (
+                    later_sequence_key,
+                    TombstoneRecord::new(2, waiting_origin.clone(), 10),
+                ),
+                (
+                    eligible_key,
+                    TombstoneRecord::new(1, eligible_origin.clone(), 10),
+                ),
+            ],
+        )
+        .await
+        .unwrap();
+
+    let report = store
+        .garbage_collect_tombstones(&tombstone_gc_policy(0, 2), tombstone_gc_barrier(15), 30)
+        .await
+        .unwrap();
+
+    // Only the second origin can advance. Both deletions from the first must stay.
+    assert_eq!(report.tombstones_pruned, 1);
+    assert_eq!(store.tombstone_prune_frontier(&waiting_origin).unwrap(), 0);
+    assert_eq!(store.tombstone_prune_frontier(&eligible_origin).unwrap(), 1);
+    assert!(store.has_tombstone(&oldest_sequence_key).unwrap());
+    assert!(store.has_tombstone(&later_sequence_key).unwrap());
+    assert!(!store.has_tombstone(&eligible_key).unwrap());
+}
+
+/// An origin that keeps filling the batch must leave room for other origins on later passes.
+#[tokio::test]
+async fn tombstone_gc_rotates_between_origins_when_a_batch_fills() {
+    let (_dir, db) = temp_db();
+    let store: CrdtMstStore<Adapter, XXHash128, TestTables> =
+        CrdtMstStore::open(db, actor(1)).unwrap();
+    let busy_origin = <Adapter as RegAdapter>::actor_to_bytes(&actor(2));
+    let quiet_origin = <Adapter as RegAdapter>::actor_to_bytes(&actor(3));
+    let quiet_key = key(3);
+    store
+        .apply_delta_chunk_update_mst(
+            Vec::new(),
+            vec![
+                (key(1), TombstoneRecord::new(1, busy_origin.clone(), 10)),
+                (key(2), TombstoneRecord::new(2, busy_origin.clone(), 10)),
+                (quiet_key, TombstoneRecord::new(1, quiet_origin.clone(), 10)),
+            ],
+        )
+        .await
+        .unwrap();
+
+    // Each pass can prune one deletion, and all three are old enough.
+    let policy = tombstone_gc_policy(0, 1);
+    let barrier = tombstone_gc_barrier(20);
+
+    store
+        .garbage_collect_tombstones(&policy, barrier, 30)
+        .await
+        .unwrap();
+    assert_eq!(store.tombstone_prune_frontier(&busy_origin).unwrap(), 1);
+    assert!(store.has_tombstone(&quiet_key).unwrap());
+
+    store
+        .garbage_collect_tombstones(&policy, barrier, 30)
+        .await
+        .unwrap();
+
+    // The second pass gives the quiet origin a turn while the busy origin still has work.
+    assert_eq!(store.tombstone_prune_frontier(&quiet_origin).unwrap(), 1);
+    assert!(store.has_tombstone(&key(2)).unwrap());
+
+    store
+        .garbage_collect_tombstones(&policy, barrier, 30)
+        .await
+        .unwrap();
+
+    // The third pass wraps back to the busy origin and prunes its remaining deletion.
+    assert_eq!(store.tombstone_prune_frontier(&busy_origin).unwrap(), 2);
+}
+
+/// On open, replace the old index and reconcile deletes that peers already cover.
+#[tokio::test]
+async fn tombstone_index_rebuild_recovers_rows_under_a_saved_prune_frontier() {
+    let (_dir, db) = temp_db();
+    let origin = <Adapter as RegAdapter>::actor_to_bytes(&actor(2));
+    let covered_key = key(1);
+    let retained_key = key(2);
+
+    // Recreate an older database with a saved cutoff and primary rows on both sides of it.
+    {
+        let w = db.begin_write().unwrap();
+        let old_index = redb::TableDefinition::<&[u8], &[u8]>::new(TestTables::TOMBS_BY_OBSERVED);
+        let _ = w.open_table(old_index).unwrap();
+        {
+            let mut meta = w.open_table(TestTables::meta()).unwrap();
+            let frontier = super::super::tombstones::tombstone_prune_frontier_key(&origin);
+            meta.insert(frontier.as_str(), 2).unwrap();
+
+            let mut tombstones = w.open_table(TestTables::tombs()).unwrap();
+            for (row_key, sequence) in [(covered_key, 1), (retained_key, 3)] {
+                let record = TombstoneRecord::new(sequence, origin.clone(), 10);
+                let encoded = crate::codec::encode_tombstone_row(&record).unwrap();
+                tombstones
+                    .insert(row_key.as_ref(), encoded.as_slice())
+                    .unwrap();
+            }
+        }
+        w.commit().unwrap();
+    }
+
+    let store: CrdtMstStore<Adapter, XXHash128, TestTables> =
+        CrdtMstStore::open(db, actor(1)).unwrap();
+
+    // Opening the store discards the row covered by the cutoff and leaves the newer row.
+    assert!(!store.has_tombstone(&covered_key).unwrap());
+    assert!(store.has_tombstone(&retained_key).unwrap());
+    assert_eq!(store.tombstone_prune_frontier(&origin).unwrap(), 2);
+
+    // A successful GC pass proves the rebuilt index includes the retained row.
+    let report = store
+        .garbage_collect_tombstones(&tombstone_gc_policy(0, 1), tombstone_gc_barrier(20), 30)
+        .await
+        .unwrap();
+
+    assert_eq!(report.tombstones_pruned, 1);
+    assert!(!store.has_tombstone(&retained_key).unwrap());
+    assert_eq!(store.tombstone_prune_frontier(&origin).unwrap(), 3);
+}
+
 /// Compaction must persist the adapter-selected values and update the tree to match them.
 #[tokio::test]
 async fn register_compaction_rewrites_opt_in_adapter_and_updates_root() {

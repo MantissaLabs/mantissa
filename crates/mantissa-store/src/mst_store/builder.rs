@@ -1,10 +1,14 @@
 //! Store construction and the options that must remain consistent during tree rebuilds.
 
+use super::tombstones::{tombstone_index_key, tombstone_prune_frontier_key};
 use super::{CrdtMstStore, DEFAULT_ROOT_SCHEMA_VERSION, Entry, into_store_error};
 use crate::adapter::RegAdapter;
+use crate::codec::decode_tombstone_row;
+use crate::database::WriteTransaction;
 use crate::table_set::TableSet;
 use merkle_search_tree::builder::Builder;
 use merkle_search_tree::digest::Hasher as MstHasher;
+use redb::{ReadableTable, TableError};
 use std::sync::{
     Arc,
     atomic::{AtomicU32, AtomicU64},
@@ -65,10 +69,8 @@ where
         let w = self.db.begin_write().map_err(into_store_error)?;
         let _ = w.open_table(T::values()).map_err(into_store_error)?;
         let _ = w.open_table(T::tombs()).map_err(into_store_error)?;
-        let _ = w
-            .open_table(T::tombs_by_observed())
-            .map_err(into_store_error)?;
         let _ = w.open_table(T::meta()).map_err(into_store_error)?;
+        open_tombstone_index::<T>(&w)?;
         w.commit().map_err(into_store_error)?;
 
         let hasher = self.hasher.unwrap_or_default();
@@ -81,6 +83,7 @@ where
             hasher,
             mst,
             write_lock: Mutex::new(()),
+            next_tombstone_gc_origin: parking_lot::Mutex::default(),
             root_schema_version: AtomicU32::new(DEFAULT_ROOT_SCHEMA_VERSION),
             change_clock: AtomicU64::new(1),
             indexed_change_clock: AtomicU64::new(0),
@@ -89,6 +92,54 @@ where
             _tables: std::marker::PhantomData,
         })
     }
+}
+
+/// Replaces the old observation-time index with one that can enforce deletion order.
+///
+/// The primary rows and persisted prune cutoffs are the source of truth. Remove any
+/// tombstones left behind under an already advertised cutoff before rebuilding the index.
+fn open_tombstone_index<T: TableSet>(w: &WriteTransaction<'_>) -> crate::Result<()> {
+    let definition = T::tombstone_index();
+    match w.open_table(definition) {
+        Ok(_) => return Ok(()),
+        Err(TableError::TableTypeMismatch { .. }) => {}
+        Err(error) => return Err(into_store_error(error)),
+    }
+
+    w.delete_table(definition).map_err(into_store_error)?;
+    let mut index = w.open_table(definition).map_err(into_store_error)?;
+    let meta = w.open_table(T::meta()).map_err(into_store_error)?;
+    let mut tombstones = w.open_table(T::tombs()).map_err(into_store_error)?;
+    let mut keys_covered_by_cutoff = Vec::new();
+    for row in tombstones.iter().map_err(into_store_error)? {
+        let (key, encoded) = row.map_err(into_store_error)?;
+        let record = decode_tombstone_row(encoded.value())?;
+        let frontier_key = tombstone_prune_frontier_key(&record.origin_actor);
+        let covered_by_saved_cutoff = meta
+            .get(frontier_key.as_str())
+            .map_err(into_store_error)?
+            .is_some_and(|frontier| record.sequence <= frontier.value());
+        if covered_by_saved_cutoff {
+            keys_covered_by_cutoff.push(key.value().to_vec());
+            continue;
+        }
+
+        index
+            .insert(
+                tombstone_index_key(key.value(), &record),
+                record.observed_at_unix_ms,
+            )
+            .map_err(into_store_error)?;
+    }
+
+    // Remove the covered rows once the iterator no longer borrows the table.
+    for key in keys_covered_by_cutoff {
+        tombstones
+            .remove(key.as_slice())
+            .map_err(into_store_error)?;
+    }
+
+    Ok(())
 }
 
 impl<C, H, T> CrdtMstStore<C, H, T>

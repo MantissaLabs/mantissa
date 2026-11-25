@@ -359,7 +359,7 @@ where
             // Tombstones in [start, end].
             //
             // Export from the primary tombstone table so the receiver gets the
-            // complete TombstoneRecord. The observed-time index is deliberately
+            // complete TombstoneRecord. The tombstone index is deliberately
             // local-only and is never streamed to peers.
             {
                 for row in tombstones.range(start..=end).map_err(into_store_error)? {

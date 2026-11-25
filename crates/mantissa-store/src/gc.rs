@@ -20,7 +20,7 @@ pub struct GcBarrier {
 pub struct StoreGcPolicy {
     /// Minimum local age a tombstone must reach before it can be pruned.
     pub tombstone_min_retention_ms: u64,
-    /// Maximum tombstone index rows to process in one GC pass.
+    /// Maximum eligible tombstones to process in one GC pass.
     pub tombstone_batch_limit: usize,
     /// Maximum register rows to inspect in one future MVReg compaction pass.
     pub mvreg_batch_limit: usize,
@@ -43,7 +43,7 @@ impl Default for StoreGcPolicy {
 /// Store-local GC counters returned by one maintenance pass.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct StoreGcReport {
-    /// Tombstone age-index rows considered before hitting cutoff or batch limit.
+    /// Eligible tombstone index rows considered before hitting the batch limit.
     pub tombstones_scanned: usize,
     /// Primary tombstone rows removed from the replicated store.
     pub tombstones_pruned: usize,

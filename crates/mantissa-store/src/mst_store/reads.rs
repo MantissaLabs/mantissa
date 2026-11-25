@@ -214,7 +214,7 @@ where
 
     /// Visit all tombstones using a single read transaction without building a Vec.
     ///
-    /// This visits primary tombstone rows, not the observed-time index. Callers get
+    /// This visits primary tombstone rows, not the tombstone index. Callers get
     /// full metadata so later maintenance code can inspect sequence, origin actor,
     /// and local observation time without doing a second lookup.
     pub fn for_each_tombstone<F>(&self, mut f: F) -> crate::Result<()>
