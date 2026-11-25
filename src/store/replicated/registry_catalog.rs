@@ -61,6 +61,8 @@ pub enum CatalogError {
     Retired,
     #[error("registry catalog request is outside the active view")]
     View,
+    #[error("registry catalog is closed")]
+    Closed,
     #[error("registry changes are paused for cluster operation {0}")]
     Transition(Uuid),
     #[error("registry recovery is waiting for current catalog records")]
@@ -112,9 +114,18 @@ struct CatalogState {
     policy: RegistryStorageConfig,
     changed: Arc<tokio::sync::Notify>,
     files: Mutex<BTreeMap<ClusterViewId, std::sync::Weak<CatalogStore>>>,
-    active: Mutex<Option<(ClusterViewId, Arc<Partition>)>>,
+    active: Mutex<ActiveCatalog>,
     recovery_pending: std::sync::atomic::AtomicBool,
     backed_up_peers: std::sync::OnceLock<BTreeSet<Uuid>>,
+}
+
+enum ActiveCatalog {
+    Unopened,
+    Open {
+        view: ClusterViewId,
+        partition: Arc<Partition>,
+    },
+    Closed,
 }
 
 struct Partition {
@@ -484,12 +495,19 @@ impl RegistryCatalog {
             policy,
             changed: Arc::new(tokio::sync::Notify::new()),
             files: Mutex::new(BTreeMap::new()),
-            active: Mutex::new(None),
+            active: Mutex::new(ActiveCatalog::Unopened),
             recovery_pending: std::sync::atomic::AtomicBool::new(recovery_pending),
             backed_up_peers: std::sync::OnceLock::new(),
         });
 
         Ok(Self { state })
+    }
+
+    /// Releases the headless node's open database when the runtime exits.
+    /// Peer sessions may still hold a catalog clone. Closing the shared state keeps those
+    /// sessions from reopening the database before the replacement node starts.
+    pub(crate) fn close(&self) {
+        *self.state.active.lock() = ActiveCatalog::Closed;
     }
 
     /// Pins sync to the catalog for the requested view across roots, ranges, and delta application.
@@ -508,10 +526,13 @@ impl RegistryCatalog {
             return Err(CatalogError::View);
         }
 
-        if let Some((current, partition)) = active.as_ref()
-            && *current == view
-        {
-            return Ok(partition.clone());
+        match &*active {
+            ActiveCatalog::Open {
+                view: current,
+                partition,
+            } if *current == view => return Ok(partition.clone()),
+            ActiveCatalog::Closed => return Err(CatalogError::Closed),
+            _ => {}
         }
 
         let mut files = self.state.files.lock();
@@ -530,7 +551,10 @@ impl RegistryCatalog {
             store,
             placements: Mutex::new(None),
         });
-        *active = Some((view, partition.clone()));
+        *active = ActiveCatalog::Open {
+            view,
+            partition: partition.clone(),
+        };
 
         Ok(partition)
     }

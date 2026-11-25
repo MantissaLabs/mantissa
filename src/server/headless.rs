@@ -1160,7 +1160,7 @@ impl HeadlessNode {
 }
 
 impl Drop for HeadlessNode {
-    /// Stops connections and background peer writes before a test discards this runtime.
+    /// Stops connections and background peer writes before releasing the runtime's databases.
     fn drop(&mut self) {
         self.lifecycle.server.set_online(false);
         self.controllers.topology.stop_cluster_background_tasks();
@@ -1181,6 +1181,8 @@ impl Drop for HeadlessNode {
         if let Some(runtime_tasks) = self.lifecycle.runtime_tasks.take() {
             runtime_tasks.abort();
         }
+        self.controllers.topology.registry_catalog().close();
+
         crate::workload::manager::cleanup_secret_runtime_roots_for_node(self.id);
         if let Some(directory) = self.resources.temporary_directory.take() {
             let _ = std::fs::remove_dir_all(directory);
