@@ -51,30 +51,12 @@ const LEAVE_DIRECT_BROADCAST_FANOUT: usize = 5;
 /// Delay between direct leave notification retry passes.
 const LEAVE_DIRECT_BROADCAST_RETRY_DELAY: Duration = Duration::from_millis(50);
 
+#[derive(Default)]
 struct LeaveBroadcastReport {
     peer_count: usize,
-    selected_count: usize,
-    rpc_attempts: usize,
+    attempts: usize,
     delivered: usize,
-    failed: Vec<Uuid>,
-}
-
-impl LeaveBroadcastReport {
-    /// Builds an empty report for one direct leave notification pass.
-    fn empty(peer_count: usize, selected_count: usize) -> Self {
-        Self {
-            peer_count,
-            selected_count,
-            rpc_attempts: 0,
-            delivered: 0,
-            failed: Vec::new(),
-        }
-    }
-
-    /// Returns true when this report reached at least one retained peer.
-    fn reached_survivor(&self) -> bool {
-        self.delivered > 0
-    }
+    last_failure: Option<String>,
 }
 
 struct JoinInputs {
@@ -613,88 +595,65 @@ impl Topology {
         }
     }
 
-    /// Sends a direct leave event once to one bounded retained-peer set.
-    async fn broadcast_leave_event_once(
-        &self,
-        event: &TopologyEvent,
-        peer_count: usize,
-        selected_peer_ids: &[Uuid],
-        cluster_view: ClusterViewId,
-    ) -> LeaveBroadcastReport {
-        let mut report = LeaveBroadcastReport::empty(peer_count, selected_peer_ids.len());
-        for peer_id in selected_peer_ids.iter().copied() {
-            report.rpc_attempts = report.rpc_attempts.saturating_add(1);
-            match self
-                .send_leave_event_to_peer_once(peer_id, event, cluster_view)
-                .await
-            {
-                Ok(()) => {
-                    report.delivered = report.delivered.saturating_add(1);
-                }
-                Err(err) => {
-                    self.deps
-                        .registry
-                        .invalidate_peer_capabilities(peer_id)
-                        .await;
-                    warn!(
-                        target: "topology",
-                        peer_id = %peer_id,
-                        "leave: direct leave broadcast attempt failed: {err}"
-                    );
-                    report.failed.push(peer_id);
-                }
-            }
-        }
-        report
-    }
-
-    /// Flushes a clean leave event directly to retained peers before this node fences itself.
+    /// Gives surviving peers a chance to relay the departure before this node stops contacting them.
     async fn broadcast_leave_event_to_scoped_peers(
         &self,
         event: &TopologyEvent,
         mut peer_ids: Vec<Uuid>,
         cluster_view: ClusterViewId,
     ) -> LeaveBroadcastReport {
-        let peer_count = peer_ids.len();
-        let mut attempts = 0usize;
-        let mut report = LeaveBroadcastReport::empty(peer_count, 0);
+        let mut report = LeaveBroadcastReport {
+            peer_count: peer_ids.len(),
+            ..Default::default()
+        };
+        if peer_ids.is_empty() {
+            return report;
+        }
 
-        while attempts < LEAVE_DIRECT_BROADCAST_ATTEMPTS && !peer_ids.is_empty() {
-            attempts = attempts.saturating_add(1);
-            let selected_peer_ids =
-                take_random_leave_broadcast_peers(&mut peer_ids, LEAVE_DIRECT_BROADCAST_FANOUT);
-            let mut pass_report = self
-                .broadcast_leave_event_once(event, peer_count, &selected_peer_ids, cluster_view)
-                .await;
-            report.selected_count = report
-                .selected_count
-                .saturating_add(pass_report.selected_count);
-            report.rpc_attempts = report.rpc_attempts.saturating_add(pass_report.rpc_attempts);
-            report.delivered = report.delivered.saturating_add(pass_report.delivered);
-            report.failed.append(&mut pass_report.failed);
-
-            if selected_peer_ids.is_empty() || report.reached_survivor() {
-                return report;
-            }
-            if attempts < LEAVE_DIRECT_BROADCAST_ATTEMPTS && !peer_ids.is_empty() {
+        let mut failed_peer_ids = Vec::new();
+        for round in 0..LEAVE_DIRECT_BROADCAST_ATTEMPTS {
+            if round > 0 {
                 tokio::time::sleep(LEAVE_DIRECT_BROADCAST_RETRY_DELAY).await;
+            }
+
+            // Prefer peers we have yet to contact. A small cluster may need to retry the
+            // same peer after discarding its failed session.
+            if peer_ids.is_empty() {
+                std::mem::swap(&mut peer_ids, &mut failed_peer_ids);
+            }
+
+            let selected =
+                take_random_leave_broadcast_peers(&mut peer_ids, LEAVE_DIRECT_BROADCAST_FANOUT);
+            for peer_id in selected {
+                report.attempts += 1;
+                let result = self
+                    .send_leave_event_to_peer_once(peer_id, event, cluster_view)
+                    .await;
+                match result {
+                    Ok(()) => report.delivered += 1,
+                    Err(error) => {
+                        self.deps
+                            .registry
+                            .invalidate_peer_capabilities(peer_id)
+                            .await;
+                        warn!(
+                            target: "topology",
+                            peer_id = %peer_id,
+                            "leave: direct leave broadcast attempt failed: {error}"
+                        );
+                        report.last_failure = Some(error);
+                        failed_peer_ids.push(peer_id);
+                    }
+                }
+            }
+
+            if report.delivered > 0 {
+                break;
             }
         }
 
         report
     }
-}
-
-/// Returns a compact string describing one graceful leave notification report.
-fn describe_leave_broadcast_report(report: &LeaveBroadcastReport) -> String {
-    format!(
-        "peers={}, selected={}, delivered={}, failed={}, rpc_attempts={}",
-        report.peer_count,
-        report.selected_count,
-        report.delivered,
-        report.failed.len(),
-        report.rpc_attempts
-    )
 }
 
 /// Takes a random bounded survivor set from the remaining graceful-leave candidates.
@@ -893,8 +852,7 @@ impl topology::Server for Topology {
         Ok(())
     }
 
-    /// Leave the cluster: tombstone *this node* in its local Peers store and
-    /// trigger an immediate sync so peers learn about the removal quickly.
+    /// Gives surviving peers the departure before stopping local cluster communication.
     async fn leave(
         self: Rc<Self>,
         _params: topology::LeaveParams,
@@ -916,11 +874,21 @@ impl topology::Server for Topology {
         let leave_report = self
             .broadcast_leave_event_to_scoped_peers(&leave_event, leave_peer_ids, cluster_view)
             .await;
-        if leave_report.peer_count > 0 && !leave_report.reached_survivor() {
-            return Err(capnp::Error::failed(format!(
-                "leave: failed to notify any retained peer before local shutdown ({})",
-                describe_leave_broadcast_report(&leave_report)
-            )));
+        if leave_report.peer_count > 0 && leave_report.delivered == 0 {
+            // The peer may have saved the departure even if its reply did not arrive.
+            let departure_saved = self
+                .peer_membership_unscoped(self_id)?
+                .is_some_and(|membership| membership.has_applied_leave(leave_incarnation));
+            if !departure_saved {
+                let reason = leave_report
+                    .last_failure
+                    .as_deref()
+                    .unwrap_or("no notification was accepted");
+                return Err(capnp::Error::failed(format!(
+                    "leave: failed to notify a surviving peer after {} attempts (peers={}): {reason}",
+                    leave_report.attempts, leave_report.peer_count
+                )));
+            }
         }
 
         self.mark_peer_left(self_id, leave_incarnation)
@@ -930,13 +898,13 @@ impl topology::Server for Topology {
         self.broadcast_topology_event_now(&leave_event).await;
         self.gossip_topology_event(leave_event).await?;
 
-        if !leave_report.failed.is_empty() {
+        if leave_report.last_failure.is_some() {
             warn!(
                 target: "topology",
                 delivered = leave_report.delivered,
-                failed = leave_report.failed.len(),
-                rpc_attempts = leave_report.rpc_attempts,
-                "leave: direct broadcast reached a subset of retained peers; relying on anti-entropy from delivered peers"
+                failed = leave_report.attempts - leave_report.delivered,
+                attempts = leave_report.attempts,
+                "leave: completed after one or more notification attempts failed"
             );
         }
 

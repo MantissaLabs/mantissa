@@ -1,5 +1,8 @@
 #[macro_use]
 mod common;
+#[path = "register/leave.rs"]
+mod leave;
+
 use std::time::Duration;
 
 use common::testkit::{ClusterConfig, TestNode};
