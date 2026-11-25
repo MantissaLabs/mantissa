@@ -1,6 +1,6 @@
 use crate::cluster::operations::{
     ClusterOperationKind, ClusterOperationRecord, ClusterOperationStage, ClusterOperationStageRank,
-    MergeServicePolicy,
+    MergeServicePolicy, SplitNetworkPolicy, SplitServicePolicy,
 };
 use crate::cluster::transition::ClusterTransition;
 use crate::cluster::{ClusterId, ClusterViewId};
@@ -915,6 +915,11 @@ impl Topology {
             return Ok(0);
         }
 
+        let paused_split = self
+            .stores
+            .cluster_view_store
+            .split_with_paused_view_writes()
+            .map_err(|error| capnp::Error::failed(error.to_string()))?;
         terminal.sort_by(|left, right| {
             right
                 .updated_at_unix_ms
@@ -933,7 +938,10 @@ impl Topology {
         let to_delete = terminal
             .into_iter()
             .skip(CLUSTER_OPERATION_FINALIZED_RETENTION_COUNT)
-            .filter(|operation| operation.updated_at_unix_ms <= eligible_before_unix_ms)
+            .filter(|operation| {
+                Some(operation.id) != paused_split
+                    && operation.updated_at_unix_ms <= eligible_before_unix_ms
+            })
             .map(|operation| operation.id)
             .collect::<Vec<_>>();
         if to_delete.is_empty()
@@ -1049,12 +1057,13 @@ impl Topology {
 
         self.ensure_cluster_transition_can_apply(operation)?;
 
+        let source_view = self.active_cluster_view();
         let transition = self.transition_for_operation(operation)?;
         let out_of_view_node_ids = self.out_of_view_node_ids_for_transition(&transition)?;
-        if transition.is_split() && self.active_cluster_view() != transition.local_target_view {
+        if transition.is_split() && source_view != transition.local_target_view {
             self.registry_catalog()
                 .activate_split_catalog(
-                    self.active_cluster_view(),
+                    source_view,
                     operation.id,
                     transition.local_target_view,
                     self.runtime.registry_cluster.get().is_some(),
@@ -1065,6 +1074,16 @@ impl Topology {
                         transition.local_target_view
                     ))
                 })?;
+
+            let prunes_partitioned_state = transition.split_service_policy
+                == SplitServicePolicy::Partitioned
+                || transition.split_network_policy == SplitNetworkPolicy::Isolate;
+            if prunes_partitioned_state {
+                self.stores
+                    .cluster_view_store
+                    .pause_split_view_writes(source_view, operation.id)
+                    .map_err(|error| capnp::Error::failed(error.to_string()))?;
+            }
         }
         let reports = self
             .run_cluster_transition_participants(&transition)
@@ -1182,6 +1201,34 @@ impl Topology {
         );
 
         Ok(())
+    }
+
+    /// Finds interrupted pruning that must finish before another operation can change the view.
+    /// If the split aborted, parent-view sync can restore rows removed by local pruning.
+    fn split_with_paused_view_writes(
+        &self,
+    ) -> Result<Option<ClusterOperationRecord>, capnp::Error> {
+        let views = &self.stores.cluster_view_store;
+        let Some(id) = views
+            .split_with_paused_view_writes()
+            .map_err(|error| capnp::Error::failed(error.to_string()))?
+        else {
+            return Ok(None);
+        };
+        let operation = self.load_cluster_operation(id)?.ok_or_else(|| {
+            capnp::Error::failed(format!(
+                "split {id} paused writes and has no operation record"
+            ))
+        })?;
+
+        if operation.stage == ClusterOperationStage::Aborted {
+            views
+                .resume_aborted_split_view_writes(id)
+                .map_err(|error| capnp::Error::failed(error.to_string()))?;
+            return Ok(None);
+        }
+
+        Ok(Some(operation))
     }
 
     /// Returns whether a finalized merge still has local split scope to clear.
@@ -1304,6 +1351,20 @@ impl Topology {
         });
     }
 
+    /// Retries local split pruning even when no peer has sent newer operation metadata.
+    pub(in crate::topology) async fn retry_paused_split(&self) -> Result<(), capnp::Error> {
+        let paused = self
+            .stores
+            .cluster_view_store
+            .split_with_paused_view_writes()
+            .map_err(|error| capnp::Error::failed(error.to_string()))?;
+        if let Some(id) = paused {
+            self.progress_cluster_operation(id, false).await?;
+        }
+
+        Ok(())
+    }
+
     /// Starts local progression for the next ready queued operation, if one exists.
     pub(crate) fn trigger_ready_cluster_operation_progress(&self) {
         match self.active_cluster_operation() {
@@ -1404,6 +1465,16 @@ impl Topology {
         &self,
         replay_context: &'static str,
     ) -> Result<(), capnp::Error> {
+        if let Some(split) = self.split_with_paused_view_writes()? {
+            if split.stage != ClusterOperationStage::Finalized {
+                self.trigger_operation_progress(split.id, false, false);
+                return Ok(());
+            }
+
+            self.replay_finalized_cluster_transition_for_active_view(&split, replay_context)
+                .await?;
+        }
+
         let completed = self.publish_pending_view_retirements().await?;
         if completed > 0 {
             info!(
@@ -1478,6 +1549,14 @@ impl Topology {
     ) -> Result<(), capnp::Error> {
         let _guard = self.runtime.cluster_operation_gate.gate.lock().await;
 
+        let paused_split = self.split_with_paused_view_writes()?;
+        if let Some(split) = &paused_split
+            && split.id != operation_id
+        {
+            self.trigger_operation_progress(split.id, false, false);
+            return Ok(());
+        }
+
         let mut operation = self.load_cluster_operation(operation_id)?.ok_or_else(|| {
             capnp::Error::failed(format!("cluster operation not found: {operation_id}"))
         })?;
@@ -1551,9 +1630,15 @@ impl Topology {
             );
             return Ok(());
         }
-        if let Some(active) = self.active_cluster_operation()?
-            && active.id != operation.id
-        {
+
+        // A split with local pruning in progress keeps its place until it can install the child.
+        let earlier_operation = if paused_split.is_some() {
+            None
+        } else {
+            self.active_cluster_operation()?
+                .filter(|active| active.id != operation.id)
+        };
+        if let Some(active) = earlier_operation {
             debug!(
                 target: "cluster_view",
                 operation_id = %operation.id,
@@ -1723,6 +1808,10 @@ impl Topology {
                 }
             }
             ClusterOperationStage::Committed => {
+                if paused_split.is_some() {
+                    self.apply_cluster_transition(&operation).await?;
+                }
+
                 self.update_cluster_operation_stage(
                     &mut operation,
                     ClusterOperationStage::Finalized,
@@ -1731,12 +1820,15 @@ impl Topology {
                 .await?;
             }
             ClusterOperationStage::Finalized => {
-                let _ = self
-                    .replay_finalized_cluster_transition_for_active_view(
+                if paused_split.is_some() {
+                    self.apply_cluster_transition(&operation).await?;
+                } else {
+                    self.replay_finalized_cluster_transition_for_active_view(
                         &operation,
                         "operation progress",
                     )
                     .await?;
+                }
             }
             ClusterOperationStage::Aborted => {}
         }
@@ -1805,6 +1897,158 @@ mod tests {
     use super::*;
     use crate::cluster::operations::{SplitNetworkPolicy, SplitServicePolicy};
     use tokio::time::{Duration, timeout};
+
+    /// A paused split must retry after a local write error even with no peer or new operation row.
+    #[tokio::test]
+    async fn split_metadata_tick_retries_paused_pruning() {
+        use crate::cluster::operations::SplitNodeAssignment;
+        use crate::runtime::set::RuntimeSet;
+        use crate::runtime::testing::{
+            IN_MEMORY_RUNTIME_BACKEND_KIND, new_in_memory_runtime_backend,
+        };
+        use crate::server::headless::{HeadlessConfig, HeadlessKeys, HeadlessNode};
+        use crate::store::replicated::workloads::WorkloadTables;
+        use mantissa_net::noise::NoiseKeys;
+        use mantissa_store::database::Database;
+        use mantissa_store::table_set::TableSet;
+        use std::sync::Arc;
+
+        tokio::task::LocalSet::new()
+            .run_until(Box::pin(async {
+                let directory = tempfile::tempdir().expect("create split database directory");
+                let db = Arc::new(
+                    Database::create(directory.path().join("state.redb"))
+                        .expect("open split database"),
+                );
+                let node_id = Uuid::new_v4();
+                let node = HeadlessNode::new_with(
+                    db.clone(),
+                    node_id,
+                    HeadlessKeys::new(
+                        Arc::new(NoiseKeys::from_private_bytes([42; 32])),
+                        ed25519_dalek::SigningKey::from_bytes(&[43; 32]),
+                    ),
+                    HeadlessConfig {
+                        runtime_set: Some(RuntimeSet::singleton(
+                            IN_MEMORY_RUNTIME_BACKEND_KIND,
+                            new_in_memory_runtime_backend(),
+                        )),
+                        global_metadata_sync_tick: Some(Duration::from_secs(60)),
+                        sync_tick: Some(Duration::from_secs(60)),
+                        local_volume_root: Some(directory.path().join("volumes")),
+                        ..HeadlessConfig::default()
+                    },
+                )
+                .await
+                .expect("start split participant");
+                let topology = &node.controllers.topology;
+                let parent = topology.active_cluster_view();
+                let child =
+                    ClusterViewId::new(ClusterId::from_uuid(Uuid::new_v4()), parent.epoch + 1);
+                let sibling =
+                    ClusterViewId::new(ClusterId::from_uuid(Uuid::new_v4()), parent.epoch + 1);
+                let operation = ClusterOperationRecord {
+                    id: Uuid::new_v4(),
+                    submitted_by_node_id: node_id,
+                    kind: ClusterOperationKind::Split,
+                    stage: ClusterOperationStage::Committed,
+                    dry_run: false,
+                    created_at_unix_ms: 1,
+                    dependency_operation_ids: Vec::new(),
+                    source_views: vec![parent],
+                    target_views: vec![child, sibling],
+                    target_cluster_names: Vec::new(),
+                    split_assignments: vec![
+                        SplitNodeAssignment {
+                            node_id,
+                            target_index: 0,
+                        },
+                        SplitNodeAssignment {
+                            node_id: Uuid::new_v4(),
+                            target_index: 1,
+                        },
+                    ],
+                    split_service_policy: SplitServicePolicy::Partitioned,
+                    split_network_policy: SplitNetworkPolicy::default(),
+                    merge_service_policy: MergeServicePolicy::default(),
+                    updated_at_unix_ms: 1,
+                    details: String::new(),
+                };
+
+                // Start from a committed split that paused parent writes before pruning.
+                node.stores
+                    .cluster_operations
+                    .put_record(&operation)
+                    .await
+                    .expect("save committed split");
+                node.stores
+                    .cluster_view
+                    .pause_split_view_writes(parent, operation.id)
+                    .expect("persist pause");
+
+                // Interrupt pruning with an unreadable row without changing the operation ledger.
+                let unreadable_key = Uuid::new_v4();
+                let transaction = db.begin_write().expect("open fault transaction");
+                {
+                    let mut workloads = transaction
+                        .open_table(WorkloadTables::values())
+                        .expect("open workload table");
+                    workloads
+                        .insert(
+                            unreadable_key.as_bytes().as_slice(),
+                            b"invalid register".as_slice(),
+                        )
+                        .expect("inject unreadable workload");
+                }
+                transaction.commit().expect("commit unreadable workload");
+
+                // The first retry fails before installing the child. Keep the pause so parent sync cannot undo pruning.
+                topology
+                    .retry_paused_split()
+                    .await
+                    .expect_err("pruning must fail while a workload is unreadable");
+                assert_eq!(topology.active_cluster_view(), parent);
+                assert_eq!(
+                    node.stores
+                        .cluster_view
+                        .split_with_paused_view_writes()
+                        .expect("read split pause"),
+                    Some(operation.id)
+                );
+
+                // Repair the workload table only. No peer or new operation record will prompt another attempt.
+                let transaction = db.begin_write().expect("open recovery transaction");
+                {
+                    let mut workloads = transaction
+                        .open_table(WorkloadTables::values())
+                        .expect("open workload table");
+                    workloads
+                        .remove(unreadable_key.as_bytes().as_slice())
+                        .expect("remove unreadable workload");
+                }
+                transaction.commit().expect("restore workload store");
+
+                topology.periodic_global_metadata_sync_tick().await;
+
+                // The metadata tick must finish the split, clear the pause, and finalize the operation.
+                assert_eq!(topology.active_cluster_view(), child);
+                assert_eq!(
+                    node.stores
+                        .cluster_view
+                        .split_with_paused_view_writes()
+                        .expect("read cleared split pause"),
+                    None
+                );
+                let saved = node
+                    .stores
+                    .cluster_operations
+                    .get_record(operation.id)
+                    .expect("read split operation")
+                    .expect("split operation");
+                assert_eq!(saved.stage, ClusterOperationStage::Finalized);
+            }))
+            .await;
+    }
 
     /// Builds one finalized merge row for causal-order tests.
     fn finalized_merge_operation(

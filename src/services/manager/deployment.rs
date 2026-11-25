@@ -16,6 +16,7 @@ use super::sharding::{
 };
 use super::state::deploying_assignment_incomplete;
 use super::*;
+use crate::cluster::view::ClusterViewInstallation;
 use crate::workload::manager::OwnedWorkloadStatus;
 use anyhow::Context;
 use thiserror::Error;
@@ -25,6 +26,7 @@ use tokio::time::timeout;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ServiceSlotCutover {
     Applied,
+    ViewChanged,
     Stale {
         current_task_id: Option<Uuid>,
         reason: ServiceSlotCutoverStaleReason,
@@ -36,6 +38,7 @@ pub(super) enum ServiceSlotCutover {
 pub(super) enum ServiceSlotCutoverStaleReason {
     ServiceMissing,
     ManifestAdvanced,
+    ServiceInactive,
     SlotMissing,
     DesiredTaskMissing,
     SlotAlreadyMoved,
@@ -47,11 +50,23 @@ impl ServiceSlotCutoverStaleReason {
         match self {
             Self::ServiceMissing => "service missing",
             Self::ManifestAdvanced => "manifest advanced",
+            Self::ServiceInactive => "service no longer accepts repairs",
             Self::SlotMissing => "slot missing",
             Self::DesiredTaskMissing => "desired task missing",
             Self::SlotAlreadyMoved => "slot already moved",
         }
     }
+}
+
+/// Identifies the view and saved assignment a ready replacement is allowed to change.
+pub(super) struct ServiceSlotCutoverRequest<'a> {
+    pub installation: ClusterViewInstallation,
+    pub service_id: Uuid,
+    pub manifest_id: Uuid,
+    pub template_name: &'a str,
+    pub replica: u16,
+    pub previous_task_id: Uuid,
+    pub replacement_task_id: Uuid,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2289,72 +2304,129 @@ impl ServiceController {
         }
     }
 
-    /// Replaces one service slot's desired task id after a fresh replacement is ready.
+    /// Saves a ready replacement only if the same view and assignment still permit cutover.
     ///
-    /// Service slot identity is positional inside `replica_ids`, so start-first handoff must
-    /// update exactly one slot once the replacement task is ready instead of reusing the
-    /// previous task id across multiple placements.
+    /// The view and current assignment are checked in one Redb transaction so a split or another
+    /// assignment update cannot slip between the check and the write.
     pub(super) async fn swap_service_slot_task_id_for_cutover(
         &self,
-        service_id: Uuid,
-        manifest_id: Uuid,
-        template_name: &str,
-        replica: u16,
-        previous_task_id: Uuid,
-        replacement_task_id: Uuid,
+        request: ServiceSlotCutoverRequest<'_>,
     ) -> anyhow::Result<ServiceSlotCutover> {
-        let Some(mut current) = self.registry.get(service_id)? else {
-            return Ok(ServiceSlotCutover::Stale {
-                current_task_id: None,
-                reason: ServiceSlotCutoverStaleReason::ServiceMissing,
-            });
+        let mut outcome = ServiceSlotCutover::Stale {
+            current_task_id: None,
+            reason: ServiceSlotCutoverStaleReason::ServiceMissing,
         };
-        if current.manifest_id != manifest_id {
-            return Ok(ServiceSlotCutover::Stale {
-                current_task_id: None,
-                reason: ServiceSlotCutoverStaleReason::ManifestAdvanced,
-            });
+        let mut changed = None;
+        let write = self
+            .registry
+            .update_in_view(
+                request.service_id,
+                Some(request.installation.view),
+                |current| {
+                    if self.cluster_registry.cluster_view().installation() != request.installation {
+                        outcome = ServiceSlotCutover::ViewChanged;
+                        return None;
+                    }
+
+                    let current = current?;
+                    let (decision, replacement) = prepare_service_slot_cutover(&request, &current);
+                    outcome = decision;
+                    let replacement = replacement?;
+                    changed = Some((current, replacement.clone()));
+                    Some(replacement)
+                },
+            )
+            .await;
+
+        if let Err(error) = write {
+            if matches!(&*error, mantissa_store::error::Error::Io(error)
+                if error.kind() == std::io::ErrorKind::WouldBlock)
+            {
+                return Ok(ServiceSlotCutover::ViewChanged);
+            }
+            return Err(anyhow::Error::new(*error).context("save service slot cutover"));
         }
 
-        let Some(slot_index) = service_slot_index(&current, template_name, replica) else {
-            return Ok(ServiceSlotCutover::Stale {
-                current_task_id: None,
-                reason: ServiceSlotCutoverStaleReason::SlotMissing,
-            });
-        };
+        if let Some((previous, current)) = changed {
+            self.schedule_ingress_pool_network_reconcile(Some(&previous), &current)
+                .await;
+            if self.cluster_registry.cluster_view().installation() != request.installation {
+                return Ok(ServiceSlotCutover::ViewChanged);
+            }
 
-        match service_slot_cutover_decision(
-            current.assigned_replica_id(slot_index),
-            previous_task_id,
-            replacement_task_id,
-        ) {
-            ServiceSlotCutoverDecision::AlreadyApplied => return Ok(ServiceSlotCutover::Applied),
-            ServiceSlotCutoverDecision::Stale {
-                current_task_id,
-                reason,
-            } => {
-                return Ok(ServiceSlotCutover::Stale {
+            tracing::debug!(
+                target: "diag.service_slot",
+                node = %self.local_node_id,
+                service = %current.service_name,
+                template = %request.template_name,
+                replica = request.replica,
+                previous_task = %request.previous_task_id,
+                replacement_task = %request.replacement_task_id,
+                phase_version = current.phase_version,
+                "applied service slot cutover"
+            );
+            if let Err(error) = self
+                .broadcast_in_view(request.installation.view, ServiceEvent::Upsert(current))
+                .await
+            {
+                tracing::debug!(target: "services", %error, "saved cutover will replicate through sync");
+            }
+        }
+
+        Ok(outcome)
+    }
+}
+
+/// Builds a replacement from the service version read inside the cutover transaction.
+fn prepare_service_slot_cutover(
+    request: &ServiceSlotCutoverRequest<'_>,
+    current: &ServiceSpecValue,
+) -> (ServiceSlotCutover, Option<ServiceSpecValue>) {
+    let stale = |reason| ServiceSlotCutover::Stale {
+        current_task_id: None,
+        reason,
+    };
+    if current.manifest_id != request.manifest_id {
+        return (stale(ServiceSlotCutoverStaleReason::ManifestAdvanced), None);
+    }
+    if !should_reconcile_status(current.status()) {
+        return (stale(ServiceSlotCutoverStaleReason::ServiceInactive), None);
+    }
+
+    let Some(slot_index) = service_slot_index(current, request.template_name, request.replica)
+    else {
+        return (stale(ServiceSlotCutoverStaleReason::SlotMissing), None);
+    };
+
+    match service_slot_cutover_decision(
+        current.assigned_replica_id(slot_index),
+        request.previous_task_id,
+        request.replacement_task_id,
+    ) {
+        ServiceSlotCutoverDecision::AlreadyApplied => return (ServiceSlotCutover::Applied, None),
+        ServiceSlotCutoverDecision::Stale {
+            current_task_id,
+            reason,
+        } => {
+            return (
+                ServiceSlotCutover::Stale {
                     current_task_id,
                     reason,
-                });
-            }
-            ServiceSlotCutoverDecision::Apply => {}
+                },
+                None,
+            );
         }
-
-        if !current.replace_assigned_replica_id(slot_index, replacement_task_id) {
-            return Err(anyhow!(
-                "service '{}' slot '{}' replica {} lost its desired task id during cutover",
-                current.service_name,
-                template_name,
-                replica
-            ));
-        }
-        current.phase_version = current.phase_version.saturating_add(1);
-        current.touch();
-        self.apply_upsert(current.clone()).await?;
-        self.broadcast(ServiceEvent::Upsert(current)).await?;
-        Ok(ServiceSlotCutover::Applied)
+        ServiceSlotCutoverDecision::Apply => {}
     }
+
+    let mut next = current.clone();
+    if !next.replace_assigned_replica_id(slot_index, request.replacement_task_id) {
+        return (stale(ServiceSlotCutoverStaleReason::SlotMissing), None);
+    }
+    next.phase_version = next.phase_version.saturating_add(1);
+    next.touch();
+
+    (ServiceSlotCutover::Applied, Some(next))
 }
 
 /// Classifies the current slot owner before a replacement mutates service state.

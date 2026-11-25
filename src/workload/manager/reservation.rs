@@ -13,6 +13,7 @@ use uuid::Uuid;
 
 use tokio::time::sleep;
 
+use crate::cluster::ClusterViewId;
 use crate::network::types::NetworkServiceDependencyRequirement;
 use crate::scheduler::digest::{SchedulerDigestValue, read_scheduler_digest};
 use crate::scheduler::{
@@ -1584,15 +1585,22 @@ impl WorkloadManager {
     /// Creates task specs for remote placements and persists them locally.
     pub(super) async fn materialize_remote_specs(
         &self,
+        view: ClusterViewId,
         plans: &[PreparedRemoteStartPlan],
     ) -> Result<Vec<(usize, WorkloadSpec)>, ExecutionError> {
-        self.materialize_remote_specs_with_admission(plans, None, WorkloadAdmissionState::None)
-            .await
+        self.materialize_remote_specs_with_admission(
+            view,
+            plans,
+            None,
+            WorkloadAdmissionState::None,
+        )
+        .await
     }
 
     /// Creates remote task specs with the requested admission barrier metadata.
     pub(super) async fn materialize_remote_specs_with_admission(
         &self,
+        view: ClusterViewId,
         plans: &[PreparedRemoteStartPlan],
         admission_group_id: Option<Uuid>,
         admission_state: WorkloadAdmissionState,
@@ -1604,6 +1612,13 @@ impl WorkloadManager {
         let mut results: Vec<(usize, WorkloadSpec)> = Vec::new();
 
         for plan in plans {
+            if self.core.registry.node_is_out_of_view(plan.peer_id) {
+                return Err(ExecutionError::Retry(anyhow::anyhow!(
+                    "remote placement target {} is outside cluster view {view}",
+                    plan.peer_id
+                )));
+            }
+
             let slot_ids = plan.slot_ids.clone();
             if slot_ids.is_empty() {
                 return Err(ExecutionError::Fatal(anyhow::anyhow!(
@@ -1670,13 +1685,20 @@ impl WorkloadManager {
         }
 
         let specs: Vec<WorkloadSpec> = results.iter().map(|(_, spec)| spec.clone()).collect();
-        if let Err(err) = self.persist_specs_batch(&specs).await {
-            return Err(ExecutionError::Fatal(
-                err.context("failed to persist remote task specs for batch"),
-            ));
+        if let Err(err) = self.persist_specs_batch_in_view(&specs, Some(view)).await {
+            // The saved view can pause or change while this batch waits to write.
+            let view_write_blocked = err
+                .chain()
+                .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+                .any(|error| error.kind() == std::io::ErrorKind::WouldBlock);
+            let error = err.context("failed to persist remote task specs for batch");
+            if view_write_blocked {
+                return Err(ExecutionError::Retry(error));
+            }
+            return Err(ExecutionError::Fatal(error));
         }
 
-        self.deliver_remote_assignment_batches(&results).await;
+        self.deliver_remote_assignment_batches(view, &results).await;
 
         Ok(results)
     }
@@ -1686,7 +1708,11 @@ impl WorkloadManager {
     /// The owner has already persisted the rows locally before this runs, so failed direct delivery
     /// leaves MST workload sync as the repair path instead of reintroducing global assignment
     /// gossip.
-    async fn deliver_remote_assignment_batches(&self, results: &[(usize, WorkloadSpec)]) {
+    async fn deliver_remote_assignment_batches(
+        &self,
+        view: ClusterViewId,
+        results: &[(usize, WorkloadSpec)],
+    ) {
         let mut grouped: HashMap<Uuid, Vec<WorkloadSpec>> = HashMap::new();
         for (_, spec) in results {
             if spec.node_id == self.local_node_id {
@@ -1715,7 +1741,12 @@ impl WorkloadManager {
                 };
                 let specs = &grouped[&peer_id];
                 crate::observability::metrics::record_remote_assignment_peer(specs.len());
-                inflight.push(self.deliver_remote_assignment_peer(peer_id, specs, batch_started));
+                inflight.push(self.deliver_remote_assignment_peer(
+                    view,
+                    peer_id,
+                    specs,
+                    batch_started,
+                ));
             }
 
             let Some((peer_id, assignments, result)) = inflight.next().await else {
@@ -1739,6 +1770,7 @@ impl WorkloadManager {
     /// Sends one target-node assignment batch while recording bounded-window timing.
     async fn deliver_remote_assignment_peer(
         &self,
+        view: ClusterViewId,
         peer_id: Uuid,
         specs: &[WorkloadSpec],
         batch_started: Instant,
@@ -1747,7 +1779,9 @@ impl WorkloadManager {
             batch_started.elapsed(),
         );
         let started = Instant::now();
-        let result = self.deliver_remote_assignment_batch(peer_id, specs).await;
+        let result = self
+            .deliver_remote_assignment_batch(view, peer_id, specs)
+            .await;
         crate::observability::metrics::record_remote_assignment_latency(
             remote_assignment_result_label(&result),
             started.elapsed(),
@@ -1758,6 +1792,7 @@ impl WorkloadManager {
     /// Sends one target-node assignment batch through the workload RPC hot path.
     async fn deliver_remote_assignment_batch(
         &self,
+        view: ClusterViewId,
         peer_id: Uuid,
         specs: &[WorkloadSpec],
     ) -> Result<(), anyhow::Error> {
@@ -1769,6 +1804,7 @@ impl WorkloadManager {
         let mut apply_req = workload_client.apply_assignments_request();
         {
             let mut request = apply_req.get().init_request();
+            view.write_capnp(request.reborrow().init_view());
             request.set_coordinator_node_id(self.local_node_id.as_bytes());
             request.set_target_node_id(peer_id.as_bytes());
             let mut spec_list = request.reborrow().init_specs(specs.len() as u32);

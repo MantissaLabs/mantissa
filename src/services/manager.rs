@@ -1,3 +1,4 @@
+use crate::cluster::ClusterViewId;
 use crate::gossip::Message;
 use crate::network::controller::NetworkController;
 use crate::network::registry::NetworkRegistry;
@@ -201,6 +202,7 @@ struct ServiceReconcileInputs {
     service_clock: u64,
     workload_clock: u64,
     peer_clock: u64,
+    view_revision: u64,
     eligible_nodes: Vec<Uuid>,
 }
 
@@ -615,8 +617,8 @@ impl ServiceController {
                 }
                 message = self.gossip_rx.recv() => {
                     let Ok(message) = message else { break; };
-                    if let Message::Service { event, .. } = message
-                        && let Err(err) = self.handle_event(*event).await {
+                    if let Message::Service { event, view, .. } = message
+                        && let Err(err) = self.handle_event(view, *event).await {
                             tracing::warn!(
                                 target: "services",
                                 "failed to apply service gossip event: {err}"
@@ -845,28 +847,44 @@ impl ServiceController {
         Ok(rows)
     }
 
-    async fn handle_event(&self, event: ServiceEvent) -> anyhow::Result<()> {
+    async fn handle_event(&self, view: ClusterViewId, event: ServiceEvent) -> anyhow::Result<()> {
+        if self.cluster_registry.cluster_view().active_view() != view {
+            return Ok(());
+        }
+
         match event {
             ServiceEvent::Upsert(spec) => {
                 let service_id = spec.id;
-                self.apply_upsert(spec).await?;
+                self.apply_upsert_in_view(spec, Some(view)).await?;
                 self.maybe_spawn_generation_execution_for_service(service_id)
                     .await;
             }
             ServiceEvent::Remove(mut spec) => {
                 spec.set_status(ServiceStatus::Stopped);
-                self.apply_upsert(spec).await?;
+                self.apply_upsert_in_view(spec, Some(view)).await?;
             }
         }
         Ok(())
     }
 
+    /// Queues the current service state for peers in the active view.
     async fn broadcast(&self, event: ServiceEvent) -> anyhow::Result<()> {
+        let view = self.cluster_registry.cluster_view().active_view();
+        self.broadcast_in_view(view, event).await
+    }
+
+    /// Keeps the authorizing view attached to a service update until it is sent.
+    async fn broadcast_in_view(
+        &self,
+        view: ClusterViewId,
+        event: ServiceEvent,
+    ) -> anyhow::Result<()> {
         let id = Uuid::new_v4();
         self.gossip_tx
             .send(Message::Service {
                 id,
                 event: Box::new(event),
+                view,
             })
             .await
             .map_err(|e| anyhow::anyhow!("failed to enqueue service gossip: {e}"))
@@ -875,6 +893,7 @@ impl ServiceController {
     /// Checks services when replicated inputs change or the periodic safety sweep becomes due.
     async fn reconcile_services(&self, force: bool) -> anyhow::Result<()> {
         let due_reconcile_deadline = self.has_due_reconcile_deadline().await;
+        let view = self.cluster_registry.cluster_view().installation();
         let health_snapshot = Arc::new(self.health_monitor.snapshot());
         let eligible_nodes =
             Arc::new(self.collect_eligible_nodes_from_snapshot(health_snapshot.as_ref()));
@@ -882,6 +901,7 @@ impl ServiceController {
             service_clock: self.registry.change_clock(),
             workload_clock: self.workload_manager.workload_change_clock(),
             peer_clock: self.cluster_registry.peer_store_change_clock(),
+            view_revision: self.reconcile_trigger.current_view_revision(),
             eligible_nodes: eligible_nodes.as_ref().clone(),
         };
         if !service_reconcile_scan_due(
@@ -933,6 +953,7 @@ impl ServiceController {
                 let _service_guard = service_guard;
                 if let Err(err) = controller
                     .reconcile_service(
+                        view,
                         spec,
                         inventory.as_ref(),
                         health_snapshot.as_ref(),
@@ -1116,27 +1137,50 @@ impl ServiceController {
         Ok(())
     }
 
+    /// Applies a service change made by this controller.
     async fn apply_upsert(&self, spec: ServiceSpecValue) -> anyhow::Result<()> {
-        let current = self.registry.get(spec.id)?;
-        if !should_accept_update(current.as_ref(), &spec) {
-            tracing::debug!(
-                target: "services",
-                "ignoring service update for '{}'", spec.service_name
-            );
-            return Ok(());
-        }
+        self.apply_upsert_in_view(spec, None).await
+    }
 
-        let should_stop = should_stop_tasks(current.as_ref(), &spec);
-        let spec_clone = spec.clone();
+    /// Saves a service update against the latest row and checks the view of queued peer updates.
+    async fn apply_upsert_in_view(
+        &self,
+        spec: ServiceSpecValue,
+        view: Option<ClusterViewId>,
+    ) -> anyhow::Result<()> {
+        let mut previous = None;
+        let write = self
+            .registry
+            .update_in_view(spec.id, view, |current| {
+                if !should_accept_update(current.as_ref(), &spec) {
+                    return None;
+                }
 
-        self.registry.upsert(spec).await?;
-        self.schedule_ingress_pool_network_reconcile(current.as_ref(), &spec_clone)
+                previous = current;
+                Some(spec.clone())
+            })
             .await;
 
-        if should_stop {
+        match write {
+            Ok(false) => return Ok(()),
+            Ok(true) => {}
+            Err(error) => {
+                if matches!(&*error, mantissa_store::error::Error::Io(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock)
+                {
+                    return Ok(());
+                }
+                return Err(anyhow::Error::new(*error).context("save service update"));
+            }
+        }
+
+        self.schedule_ingress_pool_network_reconcile(previous.as_ref(), &spec)
+            .await;
+
+        if should_stop_tasks(previous.as_ref(), &spec) {
             let controller = self.clone();
             tokio::task::spawn_local(async move {
-                controller.stop_tasks(&spec_clone).await;
+                controller.stop_tasks(&spec).await;
             });
         }
 

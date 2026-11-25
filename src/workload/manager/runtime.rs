@@ -428,8 +428,8 @@ impl WorkloadManager {
                 message = self.core.rx.recv() => {
                     let Ok(message) = message else { break; };
                     match message {
-                        Message::Workload { event, .. } => {
-                            if let Err(e) = self.handle_event(event).await {
+                        Message::Workload { event, view, .. } => {
+                            if let Err(e) = self.apply_workload_gossip(event, view).await {
                                 tracing::error!(target: "task", "failed to handle task event: {e}");
                             }
                         }
@@ -441,8 +441,31 @@ impl WorkloadManager {
         }
     }
 
-    /// Handles a gossip event by updating local state and reconciling as needed.
+    /// Discards queued gossip from an old view before it can change local workload state.
+    pub(super) async fn apply_workload_gossip(
+        &self,
+        event: WorkloadEvent,
+        view: Option<crate::cluster::ClusterViewId>,
+    ) -> Result<(), anyhow::Error> {
+        if view.is_some_and(|view| view != self.core.registry.cluster_view().active_view()) {
+            return Ok(());
+        }
+
+        self.handle_event_in_view(event, view).await
+    }
+
+    /// Lets tests apply an unscoped local event without going through gossip.
+    #[cfg(test)]
     pub(super) async fn handle_event(&self, event: WorkloadEvent) -> Result<(), anyhow::Error> {
+        self.handle_event_in_view(event, None).await
+    }
+
+    /// Applies an update only while its original view still authorizes its durable write.
+    pub(super) async fn handle_event_in_view(
+        &self,
+        event: WorkloadEvent,
+        assignment_view: Option<crate::cluster::ClusterViewId>,
+    ) -> Result<(), anyhow::Error> {
         match event {
             WorkloadEvent::UpsertSpec(spec_box) => {
                 let spec = *spec_box;
@@ -504,7 +527,8 @@ impl WorkloadManager {
                 }
                 let persisted_spec = value_to_spec(spec.id, persisted.clone());
                 let belongs = persisted_spec.node_id == self.local_node_id;
-                self.persist_value(spec.id, &persisted).await?;
+                self.persist_value_in_view(spec.id, &persisted, assignment_view)
+                    .await?;
 
                 if belongs {
                     let Some(reconcile_guard) = self.try_begin_reconcile(persisted_spec.id).await
@@ -572,7 +596,8 @@ impl WorkloadManager {
                 let persisted = merge_status_into_value(current.as_ref(), &status);
                 let persisted_spec = value_to_spec(status.id, persisted.clone());
                 let belongs = persisted_spec.node_id == self.local_node_id;
-                self.persist_value(status.id, &persisted).await?;
+                self.persist_value_in_view(status.id, &persisted, assignment_view)
+                    .await?;
 
                 if belongs {
                     let Some(reconcile_guard) = self.try_begin_reconcile(persisted_spec.id).await
@@ -627,14 +652,12 @@ impl WorkloadManager {
                     return Ok(());
                 }
 
-                self.core
-                    .store
-                    .upsert(
-                        &UuidKey::from(record.id),
-                        WorkloadStoreValue::from(record.clone()),
-                    )
-                    .await
-                    .map_err(|e| anyhow::anyhow!("admission group upsert failed: {e}"))?;
+                self.persist_workload_record_in_view(
+                    record.id,
+                    WorkloadStoreValue::from(record.clone()),
+                    assignment_view,
+                )
+                .await?;
 
                 if record.phase.allows_adoption() || record.phase.requires_abort() {
                     for task_id in record.workload_ids.iter().copied() {
@@ -666,8 +689,6 @@ impl WorkloadManager {
             WorkloadEvent::UpsertServiceProgress(record_box) => {
                 let record = *record_box;
                 if self.should_ignore_stale_service_progress(&record).await {
-                    self.remove_stale_service_progress_records(vec![record.id])
-                        .await?;
                     return Ok(());
                 }
 
@@ -708,14 +729,12 @@ impl WorkloadManager {
                     }
                 }
 
-                self.core
-                    .store
-                    .upsert(
-                        &UuidKey::from(record.id),
-                        WorkloadStoreValue::from(record.clone()),
-                    )
-                    .await
-                    .map_err(|e| anyhow::anyhow!("service progress upsert failed: {e}"))?;
+                self.persist_workload_record_in_view(
+                    record.id,
+                    WorkloadStoreValue::from(record.clone()),
+                    assignment_view,
+                )
+                .await?;
 
                 self.remember_service_progress_epoch(&record).await;
 

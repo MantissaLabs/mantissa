@@ -5,7 +5,7 @@
 //! CRDT rows this node is missing.
 
 use super::encoding::{self, DomainDeltaRequest, RemoteDomainRangeSummary, RemoteDomainRoot};
-use super::{ALL_DOMAINS, SyncStores};
+use super::{ALL_DOMAINS, SyncStores, is_cluster_wide_domain};
 use crate::cluster::{ClusterViewId, RootSchemaState};
 use crate::store::replicated::registry::{EncodedRegisters, EncodedTombstones};
 use crate::sync::gc_progress::SyncGcProgress;
@@ -249,21 +249,32 @@ impl DeltaSinkImpl {
         }
     }
 
-    /// Applies one decoded delta chunk to the store selected by the chunk domain.
+    /// Sends the scope to the transaction so a delayed chunk cannot change the next view.
     async fn apply_decoded_chunk(
         &self,
         domain: Domain,
         registers: EncodedRegisters,
         tombstones: EncodedTombstones,
     ) -> Result<(), capnp::Error> {
+        let view = shared_database_write_view(domain, self.expected_scope.cluster_view);
         self.stores
             .require(domain)
             .map_err(to_capnp)?
             .store
-            .apply_delta_encoded(registers, tombstones)
+            .apply_delta_encoded(registers, tombstones, view)
             .await
             .map_err(to_capnp)
     }
+}
+
+/// Requires the saved view for operational data in the shared state database.
+/// The registry catalog already uses a separate database for each view.
+fn shared_database_write_view(domain: Domain, view: ClusterViewId) -> Option<ClusterViewId> {
+    if is_cluster_wide_domain(domain) || domain == Domain::RegistryCatalog {
+        return None;
+    }
+
+    Some(view)
 }
 
 impl delta_sink::Server for DeltaSinkImpl {
@@ -470,13 +481,16 @@ async fn find_domains_with_different_roots(
             .iter()
             .find(|candidate| candidate.domain == *domain);
 
-        // Prune-frontier propagation is attached to roots because equal roots are the moment when
-        // peers can safely learn each other's tombstone GC progress.
+        // Apply the peer's pruning cutoffs before comparing roots. Pruning can change the local root.
         if let Some(remote_root) = remote_root
             && !remote_root.prune_frontiers.is_empty()
         {
             stores
-                .apply_tombstone_prune_frontiers(*domain, remote_root.prune_frontiers.clone())
+                .apply_tombstone_prune_frontiers(
+                    *domain,
+                    remote_root.prune_frontiers.clone(),
+                    shared_database_write_view(*domain, scope.cluster_view),
+                )
                 .await
                 .map_err(to_capnp)?;
         }
@@ -870,13 +884,165 @@ mod tests {
         run_delta_request_batches, should_notify_master_key_replication,
         should_notify_network_attachment_sync, should_notify_network_demand_sync,
     };
+    use crate::cluster::root_schema::SUPPORTED_ROOT_SCHEMA_VERSION;
     use crate::cluster::{ClusterId, ClusterViewId};
+    use crate::services::types::ServiceSpecValue;
+    use crate::store::replicated::cluster_views::ClusterViewStore;
+    use crate::store::replicated::registry::ReplicatedDomainStore;
+    use crate::store::replicated::services::open_service_store;
     use crate::sync::{SyncGcProgress, SyncTraceContext};
     use capnp_rpc::new_client;
     use mantissa_protocol::sync::{Domain, delta_sink, sync};
+    use mantissa_store::database::Database;
+    use mantissa_store::uuid_key::UuidKey;
     use mantissa_store::{PageDigestRange, RowDigest};
     use std::cell::{Cell, RefCell};
     use std::rc::Rc;
+    use std::sync::Arc;
+    use uuid::Uuid;
+
+    /// A chunk queued before pruning must not restore parent assignments during or after a split.
+    #[tokio::test]
+    async fn service_delta_waiting_to_write_is_rejected_during_split() {
+        let directory = tempfile::tempdir().expect("create service store directory");
+
+        // Export a real service row from the parent so the delayed chunk has something to install.
+        let source_db =
+            Database::create(directory.path().join("source.redb")).expect("open source database");
+        let child_db = Arc::new(
+            Database::create(directory.path().join("child.redb")).expect("open child database"),
+        );
+        let source = open_service_store(Arc::new(source_db), Uuid::new_v4())
+            .expect("open source service store");
+        let views = ClusterViewStore::new(child_db.clone(), Uuid::new_v4())
+            .expect("open saved cluster view");
+        let child = open_service_store(child_db, Uuid::new_v4()).expect("open child service store");
+        let service = ServiceSpecValue::new(
+            Uuid::new_v4(),
+            "parent-deployment",
+            "backend",
+            Vec::new(),
+            Vec::new(),
+        );
+        let service_key = UuidKey::from(service.id);
+        source
+            .upsert(&service_key, service)
+            .await
+            .expect("save parent service");
+        let ranges = source
+            .page_range_summary()
+            .await
+            .expect("read parent ranges");
+        let (registers, tombstones) = source
+            .export_delta_encoded(&ranges, &[], SUPPORTED_ROOT_SCHEMA_VERSION)
+            .await
+            .expect("export parent service rows");
+        assert_eq!(
+            registers.len(),
+            1,
+            "the chunk would install the parent service"
+        );
+
+        let parent = ClusterViewId::legacy_default();
+        let split = Uuid::new_v4();
+
+        // Hold the writer and poll once to put the sync chunk behind it without relying on timing.
+        let writer = child.begin_delta_apply().await;
+        let mut apply = child.apply_delta_encoded(registers.clone(), tombstones, Some(parent));
+        assert!(
+            futures::poll!(apply.as_mut()).is_pending(),
+            "the chunk waits for the writer"
+        );
+
+        // Pause parent writes before releasing the chunk. The view ID still matches at this point.
+        views
+            .pause_split_view_writes(parent, split)
+            .expect("pause parent writes before pruning");
+        drop(writer);
+
+        let error = apply
+            .await
+            .expect_err("reject a chunk while the parent view is paused");
+        assert!(
+            error.to_string().contains("paused during a split"),
+            "{error}"
+        );
+
+        // The same parent chunk must also fail once the child replaces the parent.
+        let child_view = ClusterViewId::new(ClusterId::from_uuid(Uuid::new_v4()), parent.epoch + 1);
+        views
+            .install_cluster_transition(split, child_view, &[parent], &Default::default())
+            .expect("install the child view");
+        let error = child
+            .apply_delta_encoded(registers.clone(), Vec::new(), Some(parent))
+            .await
+            .expect_err("reject a chunk from the previous view");
+        assert!(
+            error.to_string().contains("local cluster view changed"),
+            "{error}"
+        );
+        assert!(
+            child
+                .get_snapshot(&service_key)
+                .expect("read child service store")
+                .is_none()
+        );
+
+        // A chunk authorized by the child can still write.
+        child
+            .apply_delta_encoded(registers, Vec::new(), Some(child_view))
+            .await
+            .expect("resume sync in the child view");
+    }
+
+    /// A delayed root response must not erase a deletion or advance its prune sequence.
+    #[tokio::test]
+    async fn split_rejects_old_view_tombstone_prune_frontiers() {
+        let directory = tempfile::tempdir().expect("create service store directory");
+        let db = Arc::new(
+            Database::create(directory.path().join("state.redb")).expect("open state database"),
+        );
+        let actor = Uuid::new_v4();
+        let views = ClusterViewStore::new(db.clone(), actor).expect("open saved cluster view");
+        let store = open_service_store(db, actor).expect("open service store");
+        let key = UuidKey::from(Uuid::new_v4());
+
+        // Give a parent peer a cutoff that would remove this deletion locally.
+        let sequence = store.remove(&key).await.expect("save tombstone");
+        let parent = ClusterViewId::legacy_default();
+        let child = ClusterViewId::new(ClusterId::from_uuid(Uuid::new_v4()), parent.epoch + 1);
+        let frontiers = vec![(actor.as_bytes().to_vec(), sequence)];
+        views
+            .install_cluster_transition(Uuid::new_v4(), child, &[parent], &Default::default())
+            .expect("install the child view");
+
+        ReplicatedDomainStore::apply_tombstone_prune_frontiers(
+            store.as_ref(),
+            frontiers.clone(),
+            Some(parent),
+        )
+        .await
+        .expect_err("reject pruning authorized by the old view");
+
+        // Rejecting a cutoff must preserve both the deletion and the saved pruning state.
+        assert!(store.has_tombstone(&key).expect("read tombstone"));
+        assert!(
+            store
+                .load_tombstone_prune_frontiers()
+                .expect("read prune frontiers")
+                .is_empty()
+        );
+
+        // The same cutoff is valid when it comes from the active child.
+        let removed = ReplicatedDomainStore::apply_tombstone_prune_frontiers(
+            store.as_ref(),
+            frontiers,
+            Some(child),
+        )
+        .await
+        .expect("apply a frontier from the current view");
+        assert_eq!(removed, 1);
+    }
 
     /// Test sink that records completion of one phase-three stream.
     struct TrackedDeltaSink {

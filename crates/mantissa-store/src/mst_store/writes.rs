@@ -3,6 +3,7 @@
 use super::tombstones::tombstone_index_key;
 use super::{CrdtMstStore, Entry, into_store_error};
 use crate::adapter::RegAdapter;
+use crate::database::WriteTransaction;
 use crate::table_set::TableSet;
 use merkle_search_tree::digest::Hasher as MstHasher;
 use redb::ReadableTable;
@@ -36,10 +37,25 @@ where
     where
         F: FnOnce(Option<&C::Snapshot>) -> Option<C::Value>,
     {
+        self.update_value_checked(k, update, |_| Ok(())).await
+    }
+
+    /// Checks the caller's durable precondition in the transaction that saves the update.
+    pub async fn update_value_checked<F>(
+        &self,
+        k: &C::Key,
+        update: F,
+        check: impl FnOnce(&WriteTransaction<'_>) -> std::io::Result<()>,
+    ) -> crate::Result<bool>
+    where
+        F: FnOnce(Option<&C::Snapshot>) -> Option<C::Value>,
+    {
         let _write_guard = self.write_lock.lock().await;
         self.ensure_mst_matches_storage().await?;
         let new_reg = {
             let w = self.begin_write()?;
+            check(&w).map_err(into_store_error)?;
+
             let kb = Self::encode_key(k);
             let new_reg = {
                 let mut values = w.open_table(T::values()).map_err(into_store_error)?;
@@ -109,7 +125,22 @@ where
     /// Writes a whole batch only when every entry passes a check against its latest value.
     ///
     /// Returning `false` from `should_write` rejects the whole batch. No row or MST root changes.
-    pub async fn upsert_many_if<I, F>(&self, entries: I, mut should_write: F) -> crate::Result<bool>
+    pub async fn upsert_many_if<I, F>(&self, entries: I, should_write: F) -> crate::Result<bool>
+    where
+        I: IntoIterator<Item = (C::Key, C::Value)>,
+        F: FnMut(&C::Key, Option<&C::Snapshot>, &C::Value) -> bool,
+    {
+        self.upsert_many_if_checked(entries, should_write, |_| Ok(()))
+            .await
+    }
+
+    /// Checks a durable precondition once before applying any row in an all-or-nothing batch.
+    pub async fn upsert_many_if_checked<I, F>(
+        &self,
+        entries: I,
+        mut should_write: F,
+        check: impl FnOnce(&WriteTransaction<'_>) -> std::io::Result<()>,
+    ) -> crate::Result<bool>
     where
         I: IntoIterator<Item = (C::Key, C::Value)>,
         F: FnMut(&C::Key, Option<&C::Snapshot>, &C::Value) -> bool,
@@ -127,6 +158,8 @@ where
         let mut merged: Vec<(C::Key, C::Reg)> = Vec::with_capacity(requested.len());
         {
             let w = self.begin_write()?;
+            check(&w).map_err(into_store_error)?;
+
             {
                 let mut values = w.open_table(T::values()).map_err(into_store_error)?;
                 let mut tombs = w.open_table(T::tombs()).map_err(into_store_error)?;

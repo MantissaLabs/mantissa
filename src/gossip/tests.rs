@@ -244,12 +244,15 @@ fn coalesce_pending_messages_keeps_newest_task_upsert() {
         last_terminal_observed_launch: None,
     };
 
+    // Both updates use the same view key. Queue the older update last to check version ordering.
     let pending = vec![
         Message::Workload {
+            view: None,
             id: Uuid::new_v4(),
             event: WorkloadEvent::UpsertSpec(Box::new(newer.clone())),
         },
         Message::Workload {
+            view: None,
             id: Uuid::new_v4(),
             event: WorkloadEvent::UpsertSpec(Box::new(stale)),
         },
@@ -321,12 +324,15 @@ fn coalesce_pending_messages_prefers_task_remove() {
         last_terminal_observed_launch: None,
     };
 
+    // Use the same view key to check that a removal takes precedence over the pending upsert.
     let pending = vec![
         Message::Workload {
+            view: None,
             id: Uuid::new_v4(),
             event: WorkloadEvent::UpsertSpec(Box::new(upsert)),
         },
         Message::Workload {
+            view: None,
             id: Uuid::new_v4(),
             event: WorkloadEvent::Remove {
                 id: task_id,
@@ -412,11 +418,13 @@ fn coalesce_pending_messages_collapses_many_task_phase_updates() {
             last_terminal_observed_launch: None,
         };
         pending.push(Message::Workload {
+            view: None,
             id: Uuid::new_v4(),
             event: WorkloadEvent::UpsertSpec(Box::new(spec)),
         });
     }
 
+    // An unrelated message must survive when updates to the task are combined.
     pending.push(Message::Void { id: Uuid::new_v4() });
 
     let (coalesced, dropped) = coalesce_pending_messages(pending);

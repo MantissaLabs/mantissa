@@ -5,7 +5,8 @@
 //! service flow visible.
 
 use super::{
-    ALL_DOMAINS, SyncStores, delta_chunk_max, delta_chunk_target_bytes, encoding, to_capnp,
+    ALL_DOMAINS, SyncStores, delta_chunk_max, delta_chunk_target_bytes, encoding,
+    is_cluster_wide_domain, to_capnp,
 };
 use crate::cluster::{ClusterViewId, ClusterViewState, RootSchemaState};
 use crate::store::replicated::registry::{
@@ -170,9 +171,27 @@ impl SyncService {
             scope.active_view,
             scope.root_schema_version,
             sink,
-            || store.domain != Domain::RegistryCatalog || self.can_read_catalog(scope.active_view),
+            || self.validate_delta_stream_scope(store.domain, scope.active_view),
         )
         .await
+    }
+
+    /// Rechecks the view while streaming because the node can change views between chunks.
+    fn validate_delta_stream_scope(
+        &self,
+        domain: Domain,
+        view: ClusterViewId,
+    ) -> Result<(), capnp::Error> {
+        if !is_cluster_wide_domain(domain) {
+            self.require_active_view(view)?;
+        }
+        if domain == Domain::RegistryCatalog && !self.can_read_catalog(view) {
+            return Err(capnp::Error::failed(
+                "registry catalog requires active view membership".into(),
+            ));
+        }
+
+        Ok(())
     }
 }
 
@@ -497,7 +516,7 @@ async fn send_chunks(
     cluster_view: ClusterViewId,
     root_schema_version: u32,
     sink: &delta_sink::Client,
-    authorized: impl Fn() -> bool,
+    validate_scope: impl Fn() -> Result<(), capnp::Error>,
 ) -> Result<bool, capnp::Error> {
     // Read the knobs once per domain. That keeps all chunks from one export using the same limits.
     let chunk_max = delta_chunk_max();
@@ -511,11 +530,7 @@ async fn send_chunks(
     let mut remaining_tombstones = encoded_tombstones.as_slice();
 
     while !remaining_registers.is_empty() || !remaining_tombstones.is_empty() {
-        if !authorized() {
-            return Err(capnp::Error::failed(
-                "registry catalog requires active view membership".into(),
-            ));
-        }
+        validate_scope()?;
         let plan = plan_delta_chunk_prefix(
             remaining_registers,
             remaining_tombstones,

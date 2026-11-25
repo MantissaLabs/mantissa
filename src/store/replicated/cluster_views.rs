@@ -6,7 +6,7 @@ use mantissa_protocol::topology::{
 };
 use mantissa_store::adapter::StoreMvRegAdapterSorted;
 use mantissa_store::codec::StoreValueCodec;
-use mantissa_store::database::Database;
+use mantissa_store::database::{Database, WriteTransaction};
 use mantissa_store::hash::XXHash128;
 use mantissa_store::mst_store::CrdtMstStore;
 use mantissa_store::mvreg::MvRegSnapshot;
@@ -38,6 +38,9 @@ const T_PENDING_VIEW_RETIREMENTS: TableDefinition<&'static [u8], &'static [u8]> 
 
 /// Stable key used for the single active-view row.
 const ACTIVE_VIEW_KEY: &str = "active";
+
+/// Local record of the split that paused writes before pruning the parent view.
+const PAUSED_WRITES_KEY: &str = "paused_writes";
 
 /// Cluster-view domain tables replicated through anti-entropy.
 pub struct ClusterViewDomainTables;
@@ -387,6 +390,17 @@ fn decode_active_cluster_view(bytes: &[u8]) -> io::Result<ClusterViewId> {
     ClusterViewId::from_capnp(view).map_err(io::Error::other)
 }
 
+/// Reads the saved view from the caller's transaction so checks and mutations share a snapshot.
+fn read_active_view(
+    table: &impl ReadableTable<&'static str, &'static [u8]>,
+) -> io::Result<Option<ClusterViewId>> {
+    table
+        .get(ACTIVE_VIEW_KEY)
+        .map_err(into_io)?
+        .map(|payload| decode_active_cluster_view(payload.value()))
+        .transpose()
+}
+
 /// Encodes out-of-view node UUIDs in stable byte order for the local singleton row.
 fn encode_out_of_view_node_ids(node_ids: &HashSet<Uuid>) -> Vec<u8> {
     let mut node_ids = node_ids.iter().copied().collect::<Vec<_>>();
@@ -498,10 +512,7 @@ impl ClusterViewStore {
     pub fn read_persisted_cluster_view(&self) -> io::Result<PersistedClusterView> {
         with_read_tx(&self.db, |tx| {
             let active_views = tx.open_table(T_ACTIVE_CLUSTER_VIEW).map_err(into_io)?;
-            let active_view = match active_views.get(ACTIVE_VIEW_KEY).map_err(into_io)? {
-                Some(payload) => Some(decode_active_cluster_view(payload.value())?),
-                None => None,
-            };
+            let active_view = read_active_view(&active_views)?;
             let out_of_view_nodes = tx.open_table(T_OUT_OF_VIEW_NODES).map_err(into_io)?;
             let out_of_view_node_ids =
                 match out_of_view_nodes.get(ACTIVE_VIEW_KEY).map_err(into_io)? {
@@ -512,6 +523,89 @@ impl ClusterViewStore {
                 active_view,
                 out_of_view_node_ids,
             })
+        })
+    }
+
+    /// Accepts a view-scoped mutation only while this transaction can still write for that view.
+    pub(crate) fn require_write_view(
+        tx: &WriteTransaction<'_>,
+        expected: ClusterViewId,
+    ) -> io::Result<()> {
+        let views = tx.open_table(T_ACTIVE_CLUSTER_VIEW).map_err(into_io)?;
+        if views.get(PAUSED_WRITES_KEY).map_err(into_io)?.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!("writes for cluster view {expected} are paused during a split"),
+            ));
+        }
+
+        let active = read_active_view(&views)?.unwrap_or_else(ClusterViewId::legacy_default);
+        if active != expected {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!("local cluster view changed from {expected} to {active}"),
+            ));
+        }
+
+        Ok(())
+    }
+
+    /// Stops parent-view writes before split participants prune rows that must stay absent.
+    pub(crate) fn pause_split_view_writes(
+        &self,
+        parent: ClusterViewId,
+        operation: Uuid,
+    ) -> io::Result<()> {
+        with_write_tx(&self.db, |tx| {
+            let mut views = tx.open_table(T_ACTIVE_CLUSTER_VIEW).map_err(into_io)?;
+            let active = read_active_view(&views)?.unwrap_or_else(ClusterViewId::legacy_default);
+            if active != parent {
+                return Err(io::Error::other(format!(
+                    "cannot pause split writes for {parent} while {active} is active"
+                )));
+            }
+
+            if let Some(paused) = views.get(PAUSED_WRITES_KEY).map_err(into_io)? {
+                if paused.value() == operation.as_bytes() {
+                    return Ok(());
+                }
+                return Err(io::Error::other(
+                    "a different split already paused view writes",
+                ));
+            }
+
+            views
+                .insert(PAUSED_WRITES_KEY, operation.as_bytes().as_slice())
+                .map_err(into_io)?;
+            Ok(())
+        })
+    }
+
+    /// Identifies the split whose local pruning still needs to finish or be cancelled.
+    pub(crate) fn split_with_paused_view_writes(&self) -> io::Result<Option<Uuid>> {
+        with_read_tx(&self.db, |tx| {
+            let views = tx.open_table(T_ACTIVE_CLUSTER_VIEW).map_err(into_io)?;
+            views
+                .get(PAUSED_WRITES_KEY)
+                .map_err(into_io)?
+                .map(|paused| Uuid::from_slice(paused.value()).map_err(into_io))
+                .transpose()
+        })
+    }
+
+    /// Lets sync restore the parent from its peers if the split was aborted after local pruning.
+    pub(crate) fn resume_aborted_split_view_writes(&self, operation: Uuid) -> io::Result<()> {
+        with_write_tx(&self.db, |tx| {
+            let mut views = tx.open_table(T_ACTIVE_CLUSTER_VIEW).map_err(into_io)?;
+            let paused_by_operation = views
+                .get(PAUSED_WRITES_KEY)
+                .map_err(into_io)?
+                .is_some_and(|paused| paused.value() == operation.as_bytes());
+            if paused_by_operation {
+                views.remove(PAUSED_WRITES_KEY).map_err(into_io)?;
+            }
+
+            Ok(())
         })
     }
 
@@ -595,10 +689,23 @@ impl ClusterViewStore {
 
         with_write_tx(&self.db, |tx| {
             {
-                let mut table = tx.open_table(T_ACTIVE_CLUSTER_VIEW).map_err(into_io)?;
-                table
+                let mut views = tx.open_table(T_ACTIVE_CLUSTER_VIEW).map_err(into_io)?;
+
+                // Only the split that pruned this node's rows can install a view and unpause it.
+                let paused_by_another_split = views
+                    .get(PAUSED_WRITES_KEY)
+                    .map_err(into_io)?
+                    .is_some_and(|paused| operation_payload.as_deref() != Some(paused.value()));
+                if paused_by_another_split {
+                    return Err(io::Error::other(
+                        "a different split already paused view writes",
+                    ));
+                }
+
+                views
                     .insert(ACTIVE_VIEW_KEY, payload.as_slice())
                     .map_err(into_io)?;
+                views.remove(PAUSED_WRITES_KEY).map_err(into_io)?;
             }
             {
                 let mut transition = tx
@@ -949,6 +1056,72 @@ mod tests {
         let encoded = encode_active_cluster_view(view).expect("encode active cluster view");
         let decoded = decode_active_cluster_view(&encoded).expect("decode active cluster view");
         assert_eq!(decoded, view);
+    }
+
+    /// A restart must keep the parent protected until the same split finishes or aborts.
+    #[test]
+    fn split_write_pause_survives_database_reopen() {
+        let directory = tempdir().expect("create cluster-view directory");
+        let path = directory.path().join("state.redb");
+        let actor = Uuid::new_v4();
+        let parent = ClusterViewId::legacy_default();
+        let child = ClusterViewId::new(ClusterId::from_uuid(Uuid::new_v4()), parent.epoch + 1);
+        let split = Uuid::new_v4();
+
+        {
+            let db = Arc::new(Database::create(&path).expect("create state database"));
+            let views = ClusterViewStore::new(db, actor).expect("open cluster-view store");
+            views
+                .pause_split_view_writes(parent, split)
+                .expect("pause parent writes");
+        }
+
+        // Reopen the database and check that the parent is still blocked.
+        let db = Arc::new(Database::open(path).expect("reopen state database"));
+        let views = ClusterViewStore::new(db.clone(), actor).expect("restore cluster-view store");
+        assert_eq!(
+            views.split_with_paused_view_writes().expect("read pause"),
+            Some(split)
+        );
+        assert!(with_write_tx(&db, |tx| ClusterViewStore::require_write_view(tx, parent)).is_err());
+
+        // An unrelated operation cannot replace the view or cancel the pause.
+        let other_split = Uuid::new_v4();
+        assert!(
+            views
+                .install_cluster_transition(other_split, child, &[parent], &HashSet::new())
+                .is_err()
+        );
+        views
+            .resume_aborted_split_view_writes(other_split)
+            .expect("ignore another operation");
+        assert_eq!(
+            views.split_with_paused_view_writes().expect("read pause"),
+            Some(split)
+        );
+
+        // Aborting the split that owns the pause restores parent writes.
+        views
+            .resume_aborted_split_view_writes(split)
+            .expect("resume the parent after abort");
+        with_write_tx(&db, |tx| ClusterViewStore::require_write_view(tx, parent))
+            .expect("allow parent writes after abort");
+
+        // Completing that split clears the pause as part of installing the child.
+        views
+            .pause_split_view_writes(parent, split)
+            .expect("pause parent writes again");
+        views
+            .install_cluster_transition(split, child, &[parent], &HashSet::new())
+            .expect("install the child and clear the pause together");
+        assert_eq!(
+            views
+                .split_with_paused_view_writes()
+                .expect("read cleared pause"),
+            None
+        );
+        with_write_tx(&db, |tx| ClusterViewStore::require_write_view(tx, child))
+            .expect("allow child writes after installation");
     }
 
     /// Active-view installation must durably preserve unfinished view retirement work.

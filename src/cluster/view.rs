@@ -122,6 +122,14 @@ impl fmt::Display for ClusterViewId {
 struct CurrentClusterView {
     active_view: ClusterViewId,
     out_of_view_node_ids: Arc<HashSet<Uuid>>,
+    installation: u64,
+}
+
+/// Identifies one local installation, including merges that keep the same view ID.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ClusterViewInstallation {
+    pub(crate) view: ClusterViewId,
+    installation: u64,
 }
 
 /// Mutable process-local state used to scope cluster work and peer traffic.
@@ -146,6 +154,7 @@ impl ClusterViewState {
             current: Arc::new(ArcSwap::from_pointee(CurrentClusterView {
                 active_view,
                 out_of_view_node_ids: Arc::new(out_of_view_node_ids),
+                installation: 0,
             })),
             install_lock: Arc::new(RwLock::new(())),
         }
@@ -159,6 +168,15 @@ impl ClusterViewState {
     /// Returns the currently active cluster view.
     pub fn active_view(&self) -> ClusterViewId {
         self.current.load().active_view
+    }
+
+    /// Captures the view and its local installation together for work that may wait.
+    pub(crate) fn installation(&self) -> ClusterViewInstallation {
+        let current = self.current.load();
+        ClusterViewInstallation {
+            view: current.active_view,
+            installation: current.installation,
+        }
     }
 
     /// Returns whether one node may participate in work for the active view.
@@ -197,10 +215,12 @@ impl ClusterViewState {
         out_of_view_node_ids: HashSet<Uuid>,
     ) -> ClusterViewId {
         let _guard = self.install_lock.write();
+        let installation = self.current.load().installation.wrapping_add(1);
         self.current
             .swap(Arc::new(CurrentClusterView {
                 active_view,
                 out_of_view_node_ids: Arc::new(out_of_view_node_ids),
+                installation,
             }))
             .active_view
     }

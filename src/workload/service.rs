@@ -1,3 +1,4 @@
+use crate::cluster::ClusterViewId;
 use crate::network::types::NetworkServiceDependencyRequirement;
 use crate::workload::capnp_codec::{
     decode_env_vars, decode_placement_policy, decode_port_bindings, decode_secret_files,
@@ -87,19 +88,20 @@ impl workload::Server for WorkloadService {
         Ok(())
     }
 
-    /// Applies one owner-built assignment batch to this target node.
+    /// Applies a remote assignment only after the target has installed the coordinator's view.
     async fn apply_assignments(
         self: Rc<Self>,
         params: workload::ApplyAssignmentsParams,
         mut results: workload::ApplyAssignmentsResults,
     ) -> Result<(), Error> {
         let request = params.get()?.get_request()?;
+        let view = ClusterViewId::from_capnp(request.get_view()?).map_err(Error::failed)?;
         let (coordinator_node_id, target_node_id, specs) = read_assignment_batch_request(&request)?;
         let applied = self
             .manager
-            .apply_target_assignment_batch(coordinator_node_id, target_node_id, specs)
+            .apply_target_assignment_batch(view, coordinator_node_id, target_node_id, specs)
             .await
-            .map_err(|err| Error::failed(err.to_string()))?;
+            .map_err(|err| Error::failed(format!("{err:#}")))?;
 
         results.get().init_response().set_applied(applied as u64);
         Ok(())

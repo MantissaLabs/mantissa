@@ -1,5 +1,7 @@
+use crate::cluster::ClusterViewId;
 use crate::services::ordering::compare_service_specs;
 use crate::services::types::{ServiceSpecValue, compute_service_id};
+use crate::store::replicated::cluster_views::ClusterViewStore;
 use crate::store::replicated::services::ServiceStore;
 use anyhow::{Result, anyhow};
 use mantissa_store::uuid_key::UuidKey;
@@ -27,6 +29,30 @@ impl ServiceRegistry {
             .await
             .map_err(|e| anyhow!("service upsert failed: {e}"))?;
         Ok(())
+    }
+
+    /// Updates the latest service assignment only while its original view permits the write.
+    pub(super) async fn update_in_view(
+        &self,
+        id: Uuid,
+        view: Option<ClusterViewId>,
+        update: impl FnOnce(Option<ServiceSpecValue>) -> Option<ServiceSpecValue>,
+    ) -> mantissa_store::Result<bool> {
+        self.store
+            .update_value_checked(
+                &UuidKey::from(id),
+                |snapshot| {
+                    let current =
+                        snapshot.and_then(|snapshot| select_best_service_spec(snapshot.as_slice()));
+                    update(current)
+                },
+                |tx| {
+                    view.map_or(Ok(()), |view| {
+                        ClusterViewStore::require_write_view(tx, view)
+                    })
+                },
+            )
+            .await
     }
 
     #[allow(dead_code)]

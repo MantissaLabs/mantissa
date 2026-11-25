@@ -683,6 +683,11 @@ impl Topology {
     /// This loop uses unscoped sessions and deterministic fanout sweep to guarantee every known
     /// peer is eventually covered even in very large split topologies.
     pub async fn periodic_global_metadata_sync_tick(&self) {
+        // Local pruning can resume even if this node has no peers to sync with.
+        if let Err(error) = self.retry_paused_split().await {
+            warn!(target: "cluster_view", "failed to resume paused split: {error}");
+        }
+
         if !self.local_allows_outbound_cluster_traffic() {
             return;
         }

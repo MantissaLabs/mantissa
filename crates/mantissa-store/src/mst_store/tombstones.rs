@@ -6,6 +6,7 @@
 use super::{CrdtMstStore, Entry, TombstonePruneFrontiers, into_store_error, now_unix_ms};
 use crate::adapter::RegAdapter;
 use crate::codec::TombstoneRecord;
+use crate::database::WriteTransaction;
 use crate::error::Error;
 use crate::table_set::{TableSet, TombstoneIndexKey};
 use merkle_search_tree::digest::Hasher as MstHasher;
@@ -154,6 +155,16 @@ where
         &self,
         frontiers: TombstonePruneFrontiers,
     ) -> crate::Result<usize> {
+        self.apply_tombstone_prune_frontiers_checked(frontiers, |_| Ok(()))
+            .await
+    }
+
+    /// Checks that the peer's pruning decision still applies before removing tombstones in Redb.
+    pub async fn apply_tombstone_prune_frontiers_checked(
+        &self,
+        frontiers: TombstonePruneFrontiers,
+        check: impl FnOnce(&WriteTransaction<'_>) -> io::Result<()>,
+    ) -> crate::Result<usize> {
         let mut frontier_by_origin: HashMap<Vec<u8>, u64> = HashMap::new();
         for (origin_actor, sequence) in frontiers {
             if sequence == 0 {
@@ -204,6 +215,8 @@ where
         };
 
         let w = self.begin_write()?;
+        check(&w).map_err(into_store_error)?;
+
         let mut pruned = 0usize;
         {
             let mut tombs = w.open_table(T::tombs()).map_err(into_store_error)?;

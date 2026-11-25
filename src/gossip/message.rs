@@ -1,4 +1,5 @@
 use crate::agents::types::AgentEvent;
+use crate::cluster::ClusterViewId;
 use crate::jobs::types::JobEvent;
 use crate::network::types::NetworkEvent;
 use crate::scheduler::digest::SchedulerDigestEvent;
@@ -22,6 +23,8 @@ pub enum Message {
     Workload {
         id: Uuid,
         event: WorkloadEvent,
+        /// The view that produced the event. Global task removals can cross views.
+        view: Option<ClusterViewId>,
     },
     Job {
         id: Uuid,
@@ -34,6 +37,8 @@ pub enum Message {
     Service {
         id: Uuid,
         event: Box<ServiceEvent>,
+        /// The view that produced the update, even if the sender has since changed views.
+        view: ClusterViewId,
     },
     Network {
         id: Uuid,

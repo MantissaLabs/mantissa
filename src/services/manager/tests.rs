@@ -29,6 +29,133 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use tempfile::TempDir;
 
+/// A repair that waited for traffic readiness in the parent cannot claim a slot in the child.
+#[tokio::test]
+async fn split_rejects_delayed_service_slot_cutover() {
+    use super::deployment::{ServiceSlotCutover, ServiceSlotCutoverRequest};
+    use crate::cluster::{ClusterId, ClusterViewId};
+    use crate::runtime::set::RuntimeSet;
+    use crate::runtime::testing::{IN_MEMORY_RUNTIME_BACKEND_KIND, new_in_memory_runtime_backend};
+    use crate::server::headless::{HeadlessConfig, HeadlessNode};
+
+    tokio::task::LocalSet::new()
+        .run_until(Box::pin(async {
+            let node = HeadlessNode::new_with_config(HeadlessConfig {
+                runtime_set: Some(RuntimeSet::singleton(
+                    IN_MEMORY_RUNTIME_BACKEND_KIND,
+                    new_in_memory_runtime_backend(),
+                )),
+                ..HeadlessConfig::default()
+            })
+            .await
+            .expect("start service controller");
+            let controller = &node.controllers.services;
+            let parent_installation = controller.cluster_registry.cluster_view().installation();
+            let parent = parent_installation.view;
+            let child = ClusterViewId::new(ClusterId::from_uuid(Uuid::new_v4()), parent.epoch + 1);
+            let previous = Uuid::new_v4();
+            let replacement = Uuid::new_v4();
+            let service = ServiceSpecValue::new(
+                Uuid::new_v4(),
+                "split-cutover",
+                "split-cutover",
+                vec![make_public_template("web", 0, None, None)],
+                vec![previous],
+            );
+            controller
+                .registry
+                .upsert(service.clone())
+                .await
+                .expect("save original assignment");
+
+            // Use the same replacement request throughout to isolate changes in the view.
+            let cutover = |installation| ServiceSlotCutoverRequest {
+                installation,
+                service_id: service.id,
+                manifest_id: service.manifest_id,
+                template_name: "web",
+                replica: 1,
+                previous_task_id: previous,
+                replacement_task_id: replacement,
+            };
+            let operation = Uuid::new_v4();
+            node.stores
+                .cluster_view
+                .pause_split_view_writes(parent, operation)
+                .expect("pause parent writes");
+
+            // The saved pause blocks the replacement while the in-memory view is still the parent.
+            let paused = controller
+                .swap_service_slot_task_id_for_cutover(cutover(parent_installation))
+                .await
+                .expect("check paused cutover");
+            assert_eq!(paused, ServiceSlotCutover::ViewChanged);
+
+            // Install the child and deliver a cutover and gossip update that began in the parent.
+            node.stores
+                .cluster_view
+                .install_cluster_transition(operation, child, &[parent], &HashSet::new())
+                .expect("install child view");
+            node.controllers
+                .topology
+                .install_cluster_view(child, HashSet::new());
+
+            let stale = controller
+                .swap_service_slot_task_id_for_cutover(cutover(parent_installation))
+                .await
+                .expect("check delayed cutover");
+            assert_eq!(stale, ServiceSlotCutover::ViewChanged);
+
+            let mut delayed = service.clone();
+            delayed.set_replica_ids(vec![replacement]);
+            delayed.phase_version += 1;
+            controller
+                .handle_event(parent, ServiceEvent::Upsert(delayed))
+                .await
+                .expect("discard a queued parent service update");
+
+            // Neither parent update may replace the original assignment or advance its version.
+            let saved = controller
+                .registry
+                .get(service.id)
+                .expect("read assignment")
+                .expect("service");
+            assert_eq!(saved.assigned_replica_ids(), vec![previous]);
+            assert_eq!(saved.phase_version, service.phase_version);
+
+            // A merge can keep the destination view ID. The old repair still belongs to the previous installation.
+            let before_merge = controller.cluster_registry.cluster_view().installation();
+            node.stores
+                .cluster_view
+                .install_cluster_transition(Uuid::new_v4(), child, &[], &HashSet::new())
+                .expect("save a merge that keeps the destination view ID");
+            node.controllers
+                .topology
+                .install_cluster_view(child, HashSet::new());
+
+            let stale = controller
+                .swap_service_slot_task_id_for_cutover(cutover(before_merge))
+                .await
+                .expect("check a delayed cutover after merge");
+            assert_eq!(stale, ServiceSlotCutover::ViewChanged);
+
+            // A repair started after the merge can claim the same slot.
+            let after_merge = controller.cluster_registry.cluster_view().installation();
+            let accepted = controller
+                .swap_service_slot_task_id_for_cutover(cutover(after_merge))
+                .await
+                .expect("save a child cutover");
+            assert_eq!(accepted, ServiceSlotCutover::Applied);
+            let saved = controller
+                .registry
+                .get(service.id)
+                .expect("read replacement")
+                .expect("service");
+            assert_eq!(saved.assigned_replica_ids(), vec![replacement]);
+        }))
+        .await;
+}
+
 /// Identical periodic inputs skip full placement work until the bounded safety sweep.
 #[test]
 fn service_reconcile_scan_is_change_driven_and_bounded() {
@@ -37,6 +164,7 @@ fn service_reconcile_scan_is_change_driven_and_bounded() {
         service_clock: 1,
         workload_clock: 2,
         peer_clock: 3,
+        view_revision: 0,
         eligible_nodes: vec![Uuid::from_bytes([1; 16])],
     };
     let mut previous = None;

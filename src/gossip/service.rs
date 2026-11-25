@@ -243,7 +243,17 @@ impl gossip::Server for Gossip {
                 }
                 Workload(Ok(reader)) => match workload_service::read_event(reader) {
                     Ok(event) => {
-                        let message = Message::Workload { id, event };
+                        // Keep the original view on updates when this node forwards them.
+                        let workload_view = if gossip_plane.allows_cross_view() {
+                            None
+                        } else {
+                            Some(message_view)
+                        };
+                        let message = Message::Workload {
+                            id,
+                            event,
+                            view: workload_view,
+                        };
                         if should_relay_inbound_message(relay_inbound, &message) {
                             forward_inbound_message(
                                 &self.chans.outbound_events,
@@ -312,6 +322,7 @@ impl gossip::Server for Gossip {
                         let message = Message::Service {
                             id,
                             event: Box::new(event),
+                            view: message_view,
                         };
                         if should_relay_inbound_message(relay_inbound, &message) {
                             forward_inbound_message(

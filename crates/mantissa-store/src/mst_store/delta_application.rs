@@ -8,6 +8,7 @@ use super::{
     CrdtMstStore, Entry, Registers, RegistersAndTombs, Tombstones, into_store_error, now_unix_ms,
 };
 use crate::adapter::RegAdapter;
+use crate::database::WriteTransaction;
 use crate::table_set::TableSet;
 use merkle_search_tree::digest::Hasher as MstHasher;
 use redb::ReadableTable;
@@ -170,7 +171,7 @@ where
         regs: Registers<C::Key, C::Reg>,
         tombs: Tombstones<C::Key>,
     ) -> io::Result<()> {
-        let _ = self.merge_and_commit_delta(regs, tombs)?;
+        let _ = self.merge_and_commit_delta(regs, tombs, |_| Ok(()))?;
 
         Ok(())
     }
@@ -184,11 +185,22 @@ where
         regs: Registers<C::Key, C::Reg>,
         tombs: Tombstones<C::Key>,
     ) -> io::Result<()> {
+        self.apply_delta_chunk_checked(regs, tombs, |_| Ok(()))
+            .await
+    }
+
+    /// Checks the caller's durable precondition before merging rows and tombstones in Redb.
+    pub async fn apply_delta_chunk_checked(
+        &self,
+        regs: Registers<C::Key, C::Reg>,
+        tombs: Tombstones<C::Key>,
+        check: impl FnOnce(&WriteTransaction<'_>) -> io::Result<()>,
+    ) -> io::Result<()> {
         let _write_guard = self.write_lock.lock().await;
         self.recover_database().await?;
         let mst_was_current = self.mst_matches_storage();
 
-        let ((merged_regs, merged_tombs), _) = self.merge_and_commit_delta(regs, tombs)?;
+        let ((merged_regs, merged_tombs), _) = self.merge_and_commit_delta(regs, tombs, check)?;
 
         if !mst_was_current {
             return Ok(());
@@ -220,6 +232,7 @@ where
         &self,
         regs: Registers<C::Key, C::Reg>,
         tombs: Tombstones<C::Key>,
+        check: impl FnOnce(&WriteTransaction<'_>) -> io::Result<()>,
     ) -> io::Result<DeltaMergeResult<C::Key, C::Reg>> {
         let tomb_keys_in_chunk: HashSet<C::Key> = if self.preserve_local_tombs && !regs.is_empty() {
             tombs.iter().map(|(key, _)| key.clone()).collect()
@@ -232,6 +245,8 @@ where
         let mut changed = false;
 
         let w = self.begin_write()?;
+        check(&w)?;
+
         {
             let mut values = w.open_table(T::values()).map_err(into_store_error)?;
             let mut tomb_table = w.open_table(T::tombs()).map_err(into_store_error)?;

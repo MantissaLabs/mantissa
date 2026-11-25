@@ -840,6 +840,9 @@ struct WorkloadAssignmentBatchRequest {
 
   specs @2 :List(WorkloadSpec);
   # Full workload assignment rows to persist on the target node.
+
+  view @3 :TopologySchema.ClusterViewId;
+  # The target must have installed this view before it can start the assigned workloads.
 }
 
 struct WorkloadAssignmentBatchResponse {

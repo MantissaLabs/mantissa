@@ -12,6 +12,7 @@ use tokio::time::{Instant, sleep, timeout};
 use tracing::{debug, warn};
 use uuid::Uuid;
 
+use crate::cluster::ClusterViewId;
 use crate::gossip::Message;
 use crate::network::types::{NetworkAttachmentState, NetworkAttachmentValue};
 use crate::runtime::set::RuntimeDiscoveredInstance;
@@ -25,6 +26,7 @@ use crate::scheduler::{
 };
 use crate::services::types::compute_service_id;
 use crate::store::local::runtime::WorkloadRestart;
+use crate::store::replicated::cluster_views::ClusterViewStore;
 use crate::volumes::VolumeAccessError;
 use crate::workload::model::{
     ExecutionPlatform, ServiceGenerationProgressRecord, WorkloadAdmissionGroupPhase,
@@ -1057,20 +1059,38 @@ impl WorkloadManager {
         task_id: Uuid,
         value: &WorkloadValue,
     ) -> Result<(), anyhow::Error> {
+        self.persist_value_in_view(task_id, value, None).await
+    }
+
+    /// Checks the target's saved view before a direct assignment changes the workload row.
+    pub(super) async fn persist_value_in_view(
+        &self,
+        task_id: Uuid,
+        value: &WorkloadValue,
+        assignment_view: Option<ClusterViewId>,
+    ) -> Result<(), anyhow::Error> {
         let mut removed_through_epoch = None;
         let changed = self
             .core
             .store
-            .update_value(&UuidKey::from(task_id), |snapshot| {
-                removed_through_epoch =
-                    snapshot.and_then(|snapshot| select_removed_task_epoch(snapshot.as_slice()));
-                if removed_through_epoch.is_some_and(|removed| value.task_epoch <= removed) {
-                    return None;
-                }
-                Some(WorkloadStoreValue::from(value.clone()))
-            })
+            .update_value_checked(
+                &UuidKey::from(task_id),
+                |snapshot| {
+                    removed_through_epoch = snapshot
+                        .and_then(|snapshot| select_removed_task_epoch(snapshot.as_slice()));
+                    if removed_through_epoch.is_some_and(|removed| value.task_epoch <= removed) {
+                        return None;
+                    }
+                    Some(WorkloadStoreValue::from(value.clone()))
+                },
+                |tx| {
+                    assignment_view.map_or(Ok(()), |view| {
+                        ClusterViewStore::require_write_view(tx, view)
+                    })
+                },
+            )
             .await
-            .map_err(|e| anyhow::anyhow!("task upsert failed: {e}"))?;
+            .map_err(|error| anyhow::Error::new(*error).context("task upsert failed"))?;
 
         if !changed && let Some(removed_epoch) = removed_through_epoch {
             return Err(anyhow!(
@@ -1078,6 +1098,30 @@ impl WorkloadManager {
                 value.task_epoch
             ));
         }
+
+        Ok(())
+    }
+
+    /// Saves workload coordination metadata under the same view check as task rows.
+    pub(super) async fn persist_workload_record_in_view(
+        &self,
+        id: Uuid,
+        value: WorkloadStoreValue,
+        view: Option<ClusterViewId>,
+    ) -> Result<(), anyhow::Error> {
+        self.core
+            .store
+            .update_value_checked(
+                &UuidKey::from(id),
+                |_| Some(value),
+                |tx| {
+                    view.map_or(Ok(()), |view| {
+                        ClusterViewStore::require_write_view(tx, view)
+                    })
+                },
+            )
+            .await
+            .map_err(|error| anyhow::Error::new(*error).context("save workload metadata"))?;
 
         Ok(())
     }
@@ -1132,6 +1176,15 @@ impl WorkloadManager {
         &self,
         specs: &[WorkloadSpec],
     ) -> Result<(), anyhow::Error> {
+        self.persist_specs_batch_in_view(specs, None).await
+    }
+
+    /// Checks the coordinator's saved view before publishing any row for remote assignments.
+    pub(super) async fn persist_specs_batch_in_view(
+        &self,
+        specs: &[WorkloadSpec],
+        assignment_view: Option<ClusterViewId>,
+    ) -> Result<(), anyhow::Error> {
         if specs.is_empty() {
             return Ok(());
         }
@@ -1150,20 +1203,30 @@ impl WorkloadManager {
         let accepted = self
             .core
             .store
-            .upsert_many_if(entries, |_, snapshot, value| {
-                let Some(value) = value.workload() else {
-                    return true;
-                };
-                let removed_epoch =
-                    snapshot.and_then(|snapshot| select_removed_task_epoch(snapshot.as_slice()));
-                if removed_epoch.is_some_and(|removed| value.task_epoch <= removed) {
-                    rejected = Some((value.id, value.task_epoch, removed_epoch.unwrap_or(0)));
-                    return false;
-                }
-                true
-            })
+            .upsert_many_if_checked(
+                entries,
+                |_, snapshot, value| {
+                    let Some(value) = value.workload() else {
+                        return true;
+                    };
+                    let removed_epoch = snapshot
+                        .and_then(|snapshot| select_removed_task_epoch(snapshot.as_slice()));
+                    if let Some(removed_epoch) = removed_epoch
+                        && value.task_epoch <= removed_epoch
+                    {
+                        rejected = Some((value.id, value.task_epoch, removed_epoch));
+                        return false;
+                    }
+                    true
+                },
+                |tx| {
+                    assignment_view.map_or(Ok(()), |view| {
+                        ClusterViewStore::require_write_view(tx, view)
+                    })
+                },
+            )
             .await
-            .map_err(|e| anyhow::anyhow!("task batch upsert failed: {e}"))?;
+            .map_err(|error| anyhow::Error::new(*error).context("task batch upsert failed"))?;
 
         if !accepted && let Some((task_id, task_epoch, removed_epoch)) = rejected {
             return Err(anyhow!(
@@ -1903,12 +1966,13 @@ impl WorkloadManager {
             propagation.as_str(),
         );
 
-        let task_id = workload_event_id(&event);
+        let view = self.core.registry.cluster_view().active_view();
+        let task_in_view = (workload_event_id(&event), view);
         let mut dirty = self.local_state.dirty_gossip_workloads.lock().await;
-        match dirty.get_mut(&task_id) {
+        match dirty.get_mut(&task_in_view) {
             Some(current) => current.merge(event),
             None => {
-                dirty.insert(task_id, super::DirtyWorkloadGossipRecord::new(event));
+                dirty.insert(task_in_view, super::DirtyWorkloadGossipRecord::new(event));
             }
         }
         drop(dirty);
@@ -1988,11 +2052,22 @@ impl WorkloadManager {
         let mut emitted_count = 0usize;
         let mut retained_count = 0usize;
         let mut retained = HashMap::new();
-        for (task_id, mut record) in pending {
+        let active_view = self.core.registry.cluster_view().active_view();
+        for (task_in_view, mut record) in pending {
+            let (_, queued_view) = task_in_view;
+            let queued_in_active_view = queued_view == active_view;
+
+            // Old updates can recreate rows pruned by a split. Removals still reach all views.
             for event in record.events() {
+                let is_removal = matches!(event, WorkloadEvent::Remove { .. });
+                if !is_removal && !queued_in_active_view {
+                    continue;
+                }
+
                 let message = Message::Workload {
                     id: Uuid::new_v4(),
                     event,
+                    view: if is_removal { None } else { Some(queued_view) },
                 };
                 self.tx()
                     .send(message)
@@ -2000,9 +2075,15 @@ impl WorkloadManager {
                     .map_err(|e| anyhow::anyhow!("failed to flush workload gossip: {e}"))?;
                 emitted_count += 1;
             }
+
+            let latest_is_removal = matches!(record.latest, WorkloadEvent::Remove { .. });
+            if !queued_in_active_view && !latest_is_removal {
+                continue;
+            }
+
             if record.retain_after_flush() {
                 retained_count += 1;
-                retained.insert(task_id, record);
+                retained.insert(task_in_view, record);
             }
         }
 
@@ -2013,8 +2094,8 @@ impl WorkloadManager {
         );
 
         let mut dirty = self.local_state.dirty_gossip_workloads.lock().await;
-        for (task_id, record) in retained {
-            dirty.entry(task_id).or_insert(record);
+        for (task_in_view, record) in retained {
+            dirty.entry(task_in_view).or_insert(record);
         }
 
         Ok(!dirty.is_empty())

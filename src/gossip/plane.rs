@@ -107,6 +107,7 @@ mod tests {
     fn task_removals_use_the_global_plane() {
         let task_id = Uuid::new_v4();
         let message = Message::Workload {
+            view: None,
             id: Uuid::new_v4(),
             event: crate::workload::model::WorkloadEvent::Remove {
                 id: task_id,
@@ -120,6 +121,7 @@ mod tests {
         );
         assert!(should_relay_inbound_message(false, &message));
 
+        // Check wire classification too. The receiver selects the gossip plane before decoding.
         let mut wire = capnp::message::Builder::new_default();
         let mut wire_message = wire.init_root::<gossip::gossip_message::Builder<'_>>();
         wire_message

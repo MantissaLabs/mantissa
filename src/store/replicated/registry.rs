@@ -9,7 +9,7 @@ use super::registry_catalog::{CatalogError, RegistryCatalog};
 use crate::cluster::ClusterViewId;
 use crate::store::replicated::agents::AgentStore;
 use crate::store::replicated::cluster_operations::ClusterOperationDomainStore;
-use crate::store::replicated::cluster_views::ClusterViewDomainStore;
+use crate::store::replicated::cluster_views::{ClusterViewDomainStore, ClusterViewStore};
 use crate::store::replicated::ingress::IngressPoolStore;
 use crate::store::replicated::jobs::JobStore;
 use crate::store::replicated::networks::{
@@ -171,6 +171,7 @@ pub trait ReplicatedDomainStore: Send + Sync {
     fn apply_tombstone_prune_frontiers<'a>(
         &'a self,
         frontiers: TombstonePruneFrontiers,
+        view: Option<ClusterViewId>,
     ) -> StoreFuture<'a, mantissa_store::Result<usize>>;
 
     /// Exports and encodes deltas for the requested MST page ranges.
@@ -181,11 +182,12 @@ pub trait ReplicatedDomainStore: Send + Sync {
         root_schema_version: u32,
     ) -> StoreFuture<'a, mantissa_store::Result<(EncodedRegisters, EncodedTombstones)>>;
 
-    /// Decodes and applies one incoming sync delta to this store.
+    /// Applies one incoming sync delta while its view still permits the durable write.
     fn apply_delta_encoded<'a>(
         &'a self,
         registers: EncodedRegisters,
         tombstones: EncodedTombstones,
+        view: Option<ClusterViewId>,
     ) -> StoreFuture<'a, mantissa_store::Result<()>>;
 
     /// Runs tombstone GC on this store using a caller-provided safety barrier.
@@ -271,13 +273,19 @@ where
         CrdtMstStore::<C, H, T>::load_tombstone_prune_frontiers(self)
     }
 
-    /// Applies peer tombstone prune frontiers to this store.
+    /// Checks the saved view before a peer's pruning decision can remove tombstones.
     fn apply_tombstone_prune_frontiers<'a>(
         &'a self,
         frontiers: TombstonePruneFrontiers,
+        view: Option<ClusterViewId>,
     ) -> StoreFuture<'a, mantissa_store::Result<usize>> {
         Box::pin(async move {
-            CrdtMstStore::<C, H, T>::apply_tombstone_prune_frontiers(self, frontiers).await
+            self.apply_tombstone_prune_frontiers_checked(frontiers, |tx| {
+                view.map_or(Ok(()), |view| {
+                    ClusterViewStore::require_write_view(tx, view)
+                })
+            })
+            .await
         })
     }
 
@@ -302,18 +310,23 @@ where
         })
     }
 
-    /// Decodes and applies one incoming sync delta to this store.
+    /// Checks the saved view in the same transaction that merges the peer's rows.
     fn apply_delta_encoded<'a>(
         &'a self,
         registers: EncodedRegisters,
         tombstones: EncodedTombstones,
+        view: Option<ClusterViewId>,
     ) -> StoreFuture<'a, mantissa_store::Result<()>> {
         let decoded = decode_delta::<C>(registers, tombstones);
         Box::pin(async move {
             let (registers, tombstones) = decoded?;
-            CrdtMstStore::<C, H, T>::apply_delta_chunk_update_mst(self, registers, tombstones)
-                .await
-                .map_err(|error| Box::new(StoreError::from(error)))
+            self.apply_delta_chunk_checked(registers, tombstones, |tx| {
+                view.map_or(Ok(()), |view| {
+                    ClusterViewStore::require_write_view(tx, view)
+                })
+            })
+            .await
+            .map_err(|error| Box::new(StoreError::from(error)))
         })
     }
 
@@ -484,10 +497,11 @@ impl ReplicatedStoreRegistry {
         &self,
         domain: Domain,
         frontiers: TombstonePruneFrontiers,
+        view: Option<ClusterViewId>,
     ) -> mantissa_store::Result<usize> {
         self.require(domain)?
             .store
-            .apply_tombstone_prune_frontiers(frontiers)
+            .apply_tombstone_prune_frontiers(frontiers, view)
             .await
     }
 

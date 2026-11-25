@@ -56,13 +56,15 @@ pub(crate) enum OutboundControl {
 /// avoid propagating stale shortlist metadata.
 pub(super) fn coalesce_pending_messages(pending: Vec<Message>) -> (Vec<Message>, usize) {
     let mut coalesced = Vec::with_capacity(pending.len());
-    let mut task_positions: HashMap<Uuid, usize> = HashMap::new();
+    let mut task_positions = HashMap::new();
     let mut scheduler_digest_positions: HashMap<Uuid, usize> = HashMap::new();
     let mut dropped = 0usize;
 
     for message in pending {
-        if let Some(task_id) = workload_message_id(&message) {
-            if let Some(position) = task_positions.get(&task_id).copied() {
+        if let Message::Workload { event, view, .. } = &message {
+            // A queued update from the parent must not replace one from the child.
+            let task_in_view = (workload_event_id(event), *view);
+            if let Some(position) = task_positions.get(&task_in_view).copied() {
                 if should_replace_workload_message(&coalesced[position], &message) {
                     coalesced[position] = message;
                 }
@@ -70,7 +72,7 @@ pub(super) fn coalesce_pending_messages(pending: Vec<Message>) -> (Vec<Message>,
                 continue;
             }
 
-            task_positions.insert(task_id, coalesced.len());
+            task_positions.insert(task_in_view, coalesced.len());
             coalesced.push(message);
             continue;
         }
@@ -93,15 +95,6 @@ pub(super) fn coalesce_pending_messages(pending: Vec<Message>) -> (Vec<Message>,
     }
 
     (coalesced, dropped)
-}
-
-/// Returns the logical workload identifier for one gossip message when it
-/// carries a workload event.
-fn workload_message_id(message: &Message) -> Option<Uuid> {
-    match message {
-        Message::Workload { event, .. } => Some(workload_event_id(event)),
-        _ => None,
-    }
 }
 
 /// Returns the logical node identifier for one scheduler digest gossip message.
@@ -567,7 +560,16 @@ where
     for (idx, &msg) in messages.iter().enumerate() {
         let mut builder = msgs.reborrow().get(idx as u32);
         builder.set_id(msg.id().as_bytes());
-        cluster_view.write_capnp(builder.reborrow().init_view());
+
+        // The sender may have changed views since it queued or received this update.
+        let message_view = match msg {
+            Message::Workload {
+                view: Some(view), ..
+            }
+            | Message::Service { view, .. } => *view,
+            _ => cluster_view,
+        };
+        message_view.write_capnp(builder.reborrow().init_view());
 
         match msg {
             Message::Void { .. } => {

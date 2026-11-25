@@ -796,8 +796,13 @@ impl Registry {
     }
 
     /// Returns whether one node is assigned outside the active cluster view.
-    fn node_is_out_of_view(&self, node_id: Uuid) -> bool {
+    pub(crate) fn node_is_out_of_view(&self, node_id: Uuid) -> bool {
         !self.cluster_view.includes_node(&node_id)
+    }
+
+    /// Shares the scheduling view so peer workload assignments can be checked at their write.
+    pub(crate) fn cluster_view(&self) -> &ClusterViewState {
+        &self.cluster_view
     }
 
     /// Returns the nodes assigned outside this registry's active cluster view.

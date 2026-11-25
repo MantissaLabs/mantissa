@@ -1158,7 +1158,7 @@ async fn persist_test_admission_group(
         updated_at: now,
     };
     manager
-        .persist_admission_group_record(&record)
+        .persist_admission_group_record(&record, None)
         .await
         .expect("persist test admission group");
     record
@@ -1910,8 +1910,10 @@ async fn apply_target_assignment_batch_persists_target_rows_without_gossip() {
             spec.admission_group_id = Some(Uuid::new_v4());
             spec.admission_state = WorkloadAdmissionState::PendingGroup;
 
+            // Deliver a pending group assignment directly to the node that will run it.
             let applied = manager
                 .apply_target_assignment_batch(
+                    manager.core.registry.cluster_view().active_view(),
                     coordinator_node_id,
                     manager.local_node_id,
                     vec![spec.clone()],
@@ -1919,6 +1921,7 @@ async fn apply_target_assignment_batch_persists_target_rows_without_gossip() {
                 .await
                 .expect("apply assignment batch");
 
+            // The assignment must survive with its lease and pending state intact without gossip.
             assert_eq!(applied, 1);
             let persisted = manager.load_spec(spec.id).await.expect("load applied spec");
             assert_eq!(persisted.id, spec.id);
@@ -1944,7 +1947,12 @@ async fn apply_target_assignment_batch_rejects_foreign_target_rows() {
     spec.node_id = Uuid::new_v4();
 
     let err = manager
-        .apply_target_assignment_batch(coordinator_node_id, manager.local_node_id, vec![spec])
+        .apply_target_assignment_batch(
+            manager.core.registry.cluster_view().active_view(),
+            coordinator_node_id,
+            manager.local_node_id,
+            vec![spec],
+        )
         .await
         .expect_err("foreign assignment should be rejected");
 
@@ -1952,6 +1960,215 @@ async fn apply_target_assignment_batch_rejects_foreign_target_rows() {
         err.to_string().contains("but local node is"),
         "unexpected error: {err:#}"
     );
+}
+
+/// An update queued in the parent cannot restore a workload purged during the split.
+#[tokio::test]
+async fn split_discards_queued_parent_workload_gossip() {
+    use crate::cluster::ClusterId;
+    use crate::store::replicated::cluster_views::ClusterViewStore;
+
+    let (database, _directory) = temp_db("gossip-split");
+    let (manager, _scheduler, _runtime, _network_registry) =
+        setup_manager_with_workload_database(None, None, Some(database.clone())).await;
+    let views = ClusterViewStore::new(database, manager.local_node_id).expect("open saved view");
+    let view_state = manager.core.registry.cluster_view();
+    let parent = view_state.active_view();
+    let child = ClusterViewId::new(ClusterId::from_uuid(Uuid::new_v4()), parent.epoch + 1);
+    let operation = Uuid::new_v4();
+    let mut spec = test_task_spec(&manager, "parent-workload");
+    spec.node_id = Uuid::new_v4();
+    manager
+        .persist_spec(&spec)
+        .await
+        .expect("save parent workload");
+    let queued = WorkloadEvent::UpsertSpec(Box::new(spec.clone()));
+    let queued_status = WorkloadEvent::UpsertStatus(Box::new(spec_to_status(&spec)));
+
+    // Pause writes and prune the other child's task while the parent is still active in memory.
+    views
+        .pause_split_view_writes(parent, operation)
+        .expect("pause before pruning");
+    manager
+        .core
+        .store
+        .purge_local(&UuidKey::from(spec.id))
+        .await
+        .expect("prune workload");
+
+    // A queued status reaches the database check during pruning and must fail there.
+    manager
+        .apply_workload_gossip(queued_status, Some(parent))
+        .await
+        .expect_err("reject parent status during pruning");
+    views
+        .install_cluster_transition(operation, child, &[parent], &HashSet::from([spec.node_id]))
+        .expect("install child");
+    view_state.install(child, HashSet::from([spec.node_id]));
+
+    // After the child is installed, a queued definition is ignored and the pruned row stays absent.
+    manager
+        .apply_workload_gossip(queued, Some(parent))
+        .await
+        .expect("discard old queued definition");
+    assert!(
+        manager
+            .try_load_spec(spec.id)
+            .await
+            .expect("read pruned workload")
+            .is_none()
+    );
+}
+
+/// Committing a prepared group in a later view must not recreate its remote workload rows.
+#[tokio::test]
+async fn split_rejects_late_group_commit_after_pruning() {
+    use crate::cluster::ClusterId;
+    use crate::store::replicated::cluster_views::ClusterViewStore;
+
+    let (database, _directory) = temp_db("gang-split");
+    let (manager, _scheduler, _runtime, _network_registry) =
+        setup_manager_with_workload_database(None, None, Some(database.clone())).await;
+    let views = ClusterViewStore::new(database, manager.local_node_id).expect("open saved view");
+    let parent = manager.core.registry.cluster_view().active_view();
+    let child = ClusterViewId::new(ClusterId::from_uuid(Uuid::new_v4()), parent.epoch + 1);
+    let mut pending = test_task_spec(&manager, "prepared-group");
+    pending.node_id = Uuid::new_v4();
+    pending.admission_group_id = Some(Uuid::new_v4());
+    pending.admission_state = WorkloadAdmissionState::PendingGroup;
+    manager
+        .persist_spec(&pending)
+        .await
+        .expect("save prepared workload");
+
+    // The split moves the pending workload's target to the other child and prunes its local row.
+    let operation = Uuid::new_v4();
+    views
+        .pause_split_view_writes(parent, operation)
+        .expect("pause before pruning");
+    manager
+        .core
+        .store
+        .purge_local(&UuidKey::from(pending.id))
+        .await
+        .expect("prune workload");
+    views
+        .install_cluster_transition(
+            operation,
+            child,
+            &[parent],
+            &HashSet::from([pending.node_id]),
+        )
+        .expect("install child");
+    manager
+        .core
+        .registry
+        .cluster_view()
+        .install(child, HashSet::from([pending.node_id]));
+
+    // The coordinator still has the prepared spec in memory. Its late commit must not recreate the row.
+    let mut group = [(0, pending.clone())];
+    let error = manager
+        .mark_group_specs_committed(parent, &mut group)
+        .await
+        .expect_err("reject parent group commit");
+    assert!(format!("{error:#}").contains("local cluster view changed"));
+    assert!(
+        manager
+            .try_load_spec(pending.id)
+            .await
+            .expect("read pruned workload")
+            .is_none()
+    );
+}
+
+/// A target in the parent view must wait to accept a replacement from the child view.
+#[tokio::test]
+async fn apply_target_assignment_batch_waits_for_the_child_view() {
+    use crate::cluster::{ClusterId, ClusterViewId};
+    use crate::store::replicated::cluster_views::ClusterViewStore;
+    use crate::workload::service::write_spec;
+
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (database, _directory) = temp_db("assignment-view");
+            let views = ClusterViewStore::new(database.clone(), Uuid::new_v4())
+                .expect("open saved cluster view");
+            let (manager, _scheduler, _runtime, _network_registry) =
+                setup_manager_with_workload_database(None, None, Some(database)).await;
+            let view_state = manager.core.registry.cluster_view();
+            let child = ClusterViewId::new(
+                ClusterId::from_uuid(Uuid::new_v4()),
+                view_state.active_view().epoch + 1,
+            );
+            let coordinator = Uuid::new_v4();
+            let mut spec = test_task_spec(&manager, "child-replacement");
+            spec.admission_group_id = Some(Uuid::new_v4());
+            spec.admission_state = WorkloadAdmissionState::PendingGroup;
+            let client: mantissa_protocol::workload::workload::Client =
+                new_client(WorkloadService::new(manager.clone()));
+
+            // Send the same child assignment over RPC at each point in the view change.
+            let send_assignment = || {
+                let mut rpc = client.apply_assignments_request();
+                let mut request = rpc.get().init_request();
+                request.set_coordinator_node_id(coordinator.as_bytes());
+                request.set_target_node_id(manager.local_node_id.as_bytes());
+                child.write_capnp(request.reborrow().init_view());
+                write_spec(request.init_specs(1).get(0), &spec);
+                rpc.send().promise
+            };
+
+            // The target still reports the parent view and must reject the child assignment.
+            let error = send_assignment()
+                .await
+                .err()
+                .expect("reject an assignment from the child while still in the parent view");
+
+            assert!(
+                error.to_string().contains("does not match the target view"),
+                "{error}"
+            );
+            assert!(
+                manager.load_spec(spec.id).await.is_err(),
+                "the parent must have no replacement row"
+            );
+
+            // Even if the in-memory view matches, the saved view must agree before writing any rows.
+            view_state.install(child, Default::default());
+            let error = send_assignment()
+                .await
+                .err()
+                .expect("reject the assignment until the child view is durable");
+            assert!(
+                error.to_string().contains("local cluster view changed"),
+                "{error}"
+            );
+            assert!(manager.load_spec(spec.id).await.is_err());
+
+            // Once both views match, the same RPC must save the assignment.
+            views.write_active_view(child).expect("save the child view");
+            let response = send_assignment()
+                .await
+                .expect("apply the same assignment after installing the child view");
+            let applied = response
+                .get()
+                .expect("read assignment response")
+                .get_response()
+                .expect("read applied rows")
+                .get_applied();
+
+            assert_eq!(applied, 1);
+            assert_eq!(
+                manager
+                    .load_spec(spec.id)
+                    .await
+                    .expect("load the child replacement")
+                    .id,
+                spec.id
+            );
+        })
+        .await;
 }
 
 #[tokio::test]
@@ -2145,7 +2362,9 @@ async fn materialize_remote_specs_persists_for_sync_repair_without_gossip() {
         owner: None,
     };
 
-    let specs = match manager.materialize_remote_specs(&[plan]).await {
+    // Save the remote assignment in the coordinator's view so sync can deliver it later.
+    let view = manager.core.registry.cluster_view().active_view();
+    let specs = match manager.materialize_remote_specs(view, &[plan]).await {
         Ok(specs) => specs,
         Err(ExecutionError::Retry(err)) | Err(ExecutionError::Fatal(err)) => {
             panic!("materialize remote spec: {err:#}")
@@ -2160,6 +2379,8 @@ async fn materialize_remote_specs_persists_for_sync_repair_without_gossip() {
         materialized.lease_coordinator_node_id,
         Some(manager.local_node_id)
     );
+
+    // The coordinator keeps a durable row and does not broadcast the pending assignment as gossip.
     let persisted = manager
         .load_spec(task_id)
         .await

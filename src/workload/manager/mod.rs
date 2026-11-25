@@ -1,3 +1,4 @@
+use crate::cluster::ClusterViewId;
 use crate::gossip::Message;
 use crate::network::attachment::{AttachmentProvisioner, AttachmentProvisionerApi};
 use crate::network::controller::NetworkController;
@@ -539,8 +540,9 @@ struct WorkloadManagerLocalState {
     inflight_reconciles: Arc<AsyncMutex<HashSet<Uuid>>>,
     // Recent retryable remote prepare failures used to deprioritize stale peers locally.
     remote_prepare_feedback: RemotePrepareFeedbackRegistry,
-    // Per-workload dirty gossip buffer collapsed before updates enter the shared gossip queue.
-    dirty_gossip_workloads: Arc<AsyncMutex<HashMap<Uuid, DirtyWorkloadGossipRecord>>>,
+    // Combines updates for the same task and view before flushing them to the gossip queue.
+    dirty_gossip_workloads:
+        Arc<AsyncMutex<HashMap<(Uuid, ClusterViewId), DirtyWorkloadGossipRecord>>>,
     // Wake signal used by the runtime loop to flush dirty workload gossip promptly.
     dirty_gossip_notify: Arc<Notify>,
 }
@@ -1406,6 +1408,7 @@ impl WorkloadManager {
         let mut last_retry_error: Option<anyhow::Error> = None;
 
         while attempt < WORKLOAD_START_MAX_ATTEMPTS {
+            let view = self.core.registry.cluster_view().active_view();
             let assignment = match self.compute_assignment(&intents).await {
                 Ok(assignment) => assignment,
                 Err(err) => return Err(gang_planning_error(err, &request_summary)),
@@ -1537,6 +1540,7 @@ impl WorkloadManager {
 
             let remote_specs = match self
                 .materialize_remote_specs_with_admission(
+                    view,
                     &prepared_remote_plans,
                     Some(attempt_id),
                     WorkloadAdmissionState::PendingGroup,
@@ -1649,6 +1653,7 @@ impl WorkloadManager {
                     &admission_record,
                     WorkloadAdmissionGroupPhase::CommitDecided,
                     None,
+                    Some(view),
                 )
                 .await
             {
@@ -1674,7 +1679,7 @@ impl WorkloadManager {
 
             let mut committed_remote_specs = remote_specs;
             if let Err(err) = self
-                .mark_group_specs_committed(&mut committed_remote_specs)
+                .mark_group_specs_committed(view, &mut committed_remote_specs)
                 .await
             {
                 self.abort_admission_group_record(
@@ -1721,7 +1726,7 @@ impl WorkloadManager {
                 committed_local_specs.push((index, spec.clone()));
             }
             if let Err(err) = self
-                .mark_group_specs_committed(&mut committed_local_specs)
+                .mark_group_specs_committed(view, &mut committed_local_specs)
                 .await
             {
                 self.abort_admission_group_record(
@@ -1768,6 +1773,7 @@ impl WorkloadManager {
                             &committed_admission_record,
                             WorkloadAdmissionGroupPhase::Completed,
                             None,
+                            Some(view),
                         )
                         .await
                     {
@@ -1846,9 +1852,10 @@ impl WorkloadManager {
         self.remove_group_specs(local_specs.iter()).await;
     }
 
-    /// Marks pending group specs as committed and clears task-local lease metadata.
+    /// Publishes committed group rows only in the view that prepared their reservations.
     async fn mark_group_specs_committed(
         &self,
+        view: ClusterViewId,
         specs: &mut [(usize, WorkloadSpec)],
     ) -> Result<(), anyhow::Error> {
         for (_, spec) in specs.iter_mut() {
@@ -1859,11 +1866,14 @@ impl WorkloadManager {
         }
 
         let committed: Vec<WorkloadSpec> = specs.iter().map(|(_, spec)| spec.clone()).collect();
-        self.persist_specs_batch(&committed)
+        self.persist_specs_batch_in_view(&committed, Some(view))
             .await
             .context("failed to mark gang workload specs committed")?;
 
         for spec in committed {
+            if self.core.registry.cluster_view().active_view() != view {
+                break;
+            }
             if let Err(err) = self
                 .enqueue_gossip_best_effort(WorkloadEvent::UpsertSpec(Box::new(spec.clone())))
                 .await
@@ -1879,19 +1889,22 @@ impl WorkloadManager {
         Ok(())
     }
 
-    /// Persists one admission group decision record in the workload replication domain.
+    /// Saves and publishes a gang decision under the view that prepared its reservations.
     async fn persist_admission_group_record(
         &self,
         record: &WorkloadAdmissionGroupRecord,
+        view: Option<ClusterViewId>,
     ) -> Result<(), anyhow::Error> {
-        self.core
-            .store
-            .upsert(
-                &UuidKey::from(record.id),
-                WorkloadStoreValue::from(record.clone()),
-            )
-            .await
-            .map_err(|e| anyhow!("admission group upsert failed: {e}"))?;
+        self.persist_workload_record_in_view(
+            record.id,
+            WorkloadStoreValue::from(record.clone()),
+            view,
+        )
+        .await?;
+
+        if view.is_some_and(|view| view != self.core.registry.cluster_view().active_view()) {
+            return Ok(());
+        }
 
         if let Err(err) = self
             .enqueue_gossip_best_effort(WorkloadEvent::UpsertAdmissionGroup(Box::new(
@@ -1966,7 +1979,7 @@ impl WorkloadManager {
             created_at: now.to_rfc3339(),
             updated_at: now.to_rfc3339(),
         };
-        self.persist_admission_group_record(&record).await?;
+        self.persist_admission_group_record(&record, None).await?;
         Ok(record)
     }
 
@@ -1976,12 +1989,13 @@ impl WorkloadManager {
         record: &WorkloadAdmissionGroupRecord,
         phase: WorkloadAdmissionGroupPhase,
         reason: Option<String>,
+        view: Option<ClusterViewId>,
     ) -> Result<WorkloadAdmissionGroupRecord, anyhow::Error> {
         let mut next = record.clone();
         next.phase = phase;
         next.reason = reason.filter(|value| !value.trim().is_empty());
         next.updated_at = Utc::now().to_rfc3339();
-        self.persist_admission_group_record(&next).await?;
+        self.persist_admission_group_record(&next, view).await?;
         Ok(next)
     }
 
@@ -1996,6 +2010,7 @@ impl WorkloadManager {
                 record,
                 WorkloadAdmissionGroupPhase::AbortDecided,
                 Some(reason.into()),
+                None,
             )
             .await
         {
@@ -2053,6 +2068,7 @@ impl WorkloadManager {
             .unwrap_or_else(|| scheduling_retry_max_attempts_for_intents(&intents));
 
         while attempt < WORKLOAD_START_MAX_ATTEMPTS {
+            let view = self.core.registry.cluster_view().active_view();
             let assignment = match self.compute_assignment(&intents).await {
                 Ok(plan) => {
                     scheduling_retry_attempts = 0;
@@ -2182,7 +2198,10 @@ impl WorkloadManager {
                 }
             };
 
-            let remote_specs = match self.materialize_remote_specs(&prepared_remote_plans).await {
+            let remote_specs = match self
+                .materialize_remote_specs(view, &prepared_remote_plans)
+                .await
+            {
                 Ok(specs) => specs,
                 Err(ExecutionError::Retry(err)) => {
                     debug!(
@@ -2328,10 +2347,24 @@ impl WorkloadManager {
     /// waiting for global workload gossip.
     pub(crate) async fn apply_target_assignment_batch(
         &self,
+        view: ClusterViewId,
         coordinator_node_id: Uuid,
         target_node_id: Uuid,
         specs: Vec<WorkloadSpec>,
     ) -> Result<usize, anyhow::Error> {
+        let active_view = self.core.registry.cluster_view().active_view();
+        if view != active_view {
+            return Err(anyhow!(
+                "workload assignment view {view} does not match the target view {active_view}"
+            ));
+        }
+
+        if self.core.registry.node_is_out_of_view(coordinator_node_id) {
+            return Err(anyhow!(
+                "workload assignment coordinator {coordinator_node_id} is outside view {view}"
+            ));
+        }
+
         if target_node_id != self.local_node_id {
             return Err(anyhow!(
                 "assignment batch targets node {target_node_id}, but local node is {}",
@@ -2363,7 +2396,7 @@ impl WorkloadManager {
 
         let applied = specs.len();
         for spec in specs {
-            self.handle_event(WorkloadEvent::UpsertSpec(Box::new(spec)))
+            self.handle_event_in_view(WorkloadEvent::UpsertSpec(Box::new(spec)), Some(view))
                 .await?;
         }
 

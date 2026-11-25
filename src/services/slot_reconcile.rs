@@ -1,4 +1,6 @@
-use super::deployment::{ServiceSlotCutover, task_cutover_was_cancelled};
+use super::deployment::{
+    ServiceSlotCutover, ServiceSlotCutoverRequest, task_cutover_was_cancelled,
+};
 use super::inventory::{ServiceReplicaSnapshot, TaskInventory};
 use super::placement::{
     SlotTargetContext, build_placement_preference_inventory, compute_effective_slot_targets,
@@ -13,6 +15,7 @@ use super::{
     SERVICE_DEPLOYING_SLOT_VISIBILITY_GRACE_SECS, SERVICE_SLOT_CUTOVER_TIMEOUT,
     SERVICE_SLOT_MISSING_GRACE_SECS, ServiceController,
 };
+use crate::cluster::view::ClusterViewInstallation;
 use crate::services::ownership::{
     ReplicaSlot, SlotKey, build_replica_slots, select_generation_owner, select_slot_owner,
     select_task_owner,
@@ -28,6 +31,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
 
 struct SlotReconcileEnv<'a> {
+    view_installation: ClusterViewInstallation,
     inventory: &'a TaskInventory,
     health_snapshot: &'a HashMap<Uuid, HealthStatus>,
     slot_targets: &'a HashMap<SlotKey, Uuid>,
@@ -38,6 +42,7 @@ struct SlotReconcileEnv<'a> {
 
 /// Immutable inputs shared by the repair and healthy reconciliation paths for one slot.
 struct SlotReconcileContext<'a> {
+    view_installation: ClusterViewInstallation,
     spec: &'a ServiceSpecValue,
     slot: &'a ReplicaSlot,
     assigned_task_id: Uuid,
@@ -259,12 +264,13 @@ impl ServiceController {
     /// Reconciles each replica slot owned by this node so rescheduling is distributed per-slot.
     pub(super) async fn reconcile_service(
         &self,
+        view_installation: ClusterViewInstallation,
         spec: ServiceSpecValue,
         inventory: &TaskInventory,
         health_snapshot: &HashMap<Uuid, HealthStatus>,
         eligible_nodes: &[Uuid],
     ) -> anyhow::Result<()> {
-        if eligible_nodes.is_empty() {
+        if eligible_nodes.is_empty() || !self.slot_view_is_current(view_installation) {
             return Ok(());
         }
 
@@ -297,6 +303,10 @@ impl ServiceController {
             network_registry: &self.network_registry,
             volume_registry: &self.volume_registry,
         })?;
+        if !self.slot_view_is_current(view_installation) {
+            return Ok(());
+        }
+
         let desired_ids: HashSet<Uuid> = slots.iter().filter_map(|slot| slot.replica_id).collect();
         let service_tasks = inventory.service_task_snapshot(&spec.service_name, desired_ids);
         let service_degraded = slots.iter().any(|slot| {
@@ -332,6 +342,10 @@ impl ServiceController {
         let generation_owner = select_generation_owner(spec.id, spec.service_epoch, eligible_nodes);
 
         for slot in slots {
+            if !self.slot_view_is_current(view_installation) {
+                break;
+            }
+
             let Some(task_id) = slot.replica_id else {
                 tracing::warn!(
                     target: "services",
@@ -365,6 +379,7 @@ impl ServiceController {
                     &slot,
                     task_id,
                     SlotReconcileEnv {
+                        view_installation,
                         inventory,
                         health_snapshot,
                         slot_targets: &slot_targets,
@@ -409,6 +424,9 @@ impl ServiceController {
 
         for task in service_tasks.observed_tasks() {
             if service_tasks.is_desired(task.id) {
+                continue;
+            }
+            if self.cluster_registry.node_is_out_of_view(task.node_id) {
                 continue;
             }
 
@@ -580,6 +598,7 @@ impl ServiceController {
             };
 
         let context = SlotReconcileContext {
+            view_installation: env.view_installation,
             spec,
             slot,
             assigned_task_id: task_id,
@@ -592,13 +611,7 @@ impl ServiceController {
             owns_rebalance: env.owns_rebalance,
         };
         let handoff_candidates = self
-            .collect_slot_handoff_candidates(
-                spec,
-                slot,
-                task_id,
-                env.inventory,
-                env.health_snapshot,
-            )
+            .collect_slot_handoff_candidates(&context, env.inventory)
             .await;
 
         match disposition {
@@ -683,17 +696,14 @@ impl ServiceController {
             if !context.owns_rebalance {
                 return Ok(());
             }
-            self.resume_slot_handoff(
-                context.spec,
-                context.slot,
+            self.complete_slot_handoff(
+                context,
                 SlotReplacement {
                     previous_task_id: context.assigned_task_id,
                     replacement_task_id: candidate.task_id,
                     replacement_node_id: candidate.node_id,
                 },
                 handoff_candidates,
-                context.health_snapshot,
-                context.key,
             )
             .await?;
             return Ok(());
@@ -746,15 +756,7 @@ impl ServiceController {
             return Ok(());
         }
 
-        self.start_slot_task(
-            context.spec,
-            context.slot,
-            context.assigned_task_id,
-            context.preferred_node,
-            context.health_snapshot,
-            context.key,
-        )
-        .await
+        self.start_slot_task(context).await
     }
 
     /// Returns true once the selected repair delay has elapsed, logging exceptional bypasses.
@@ -848,17 +850,14 @@ impl ServiceController {
             if !context.owns_rebalance {
                 return Ok(());
             }
-            self.resume_slot_handoff(
-                context.spec,
-                context.slot,
+            self.complete_slot_handoff(
+                context,
                 SlotReplacement {
                     previous_task_id: context.assigned_task_id,
                     replacement_task_id: candidate.task_id,
                     replacement_node_id: candidate.node_id,
                 },
                 &handoff_candidates,
-                context.health_snapshot,
-                context.key,
             )
             .await?;
             self.set_rebalance_cooldown(context.key).await;
@@ -870,8 +869,7 @@ impl ServiceController {
             return Ok(());
         }
 
-        // Missing slots are healed by their slot owners above. Healthy slots are moved only by the
-        // generation owner because each cutover rewrites the shared service assignment row.
+        // Only the generation owner moves healthy slots because cutover saves the full assignment.
         let service_can_rebalance = context.spec.status() == ServiceStatus::Running
             && context.owns_rebalance
             && context.slot.template.replicas > 1
@@ -900,26 +898,17 @@ impl ServiceController {
             return Ok(());
         }
 
-        self.move_slot_task(
-            context.spec,
-            context.slot,
-            task,
-            context.desired_node,
-            context.health_snapshot,
-            context.key,
-        )
-        .await
+        self.move_slot_task(context, task).await
     }
 
-    /// Collects valid handoffs and retires only candidates proven obsolete by replicated state.
+    /// Collects valid handoffs and stops replacements that can no longer claim the slot.
     async fn collect_slot_handoff_candidates(
         &self,
-        spec: &ServiceSpecValue,
-        slot: &ReplicaSlot,
-        current_task_id: Uuid,
+        context: &SlotReconcileContext<'_>,
         inventory: &TaskInventory,
-        health_snapshot: &HashMap<Uuid, HealthStatus>,
     ) -> Vec<SlotHandoffCandidate> {
+        let spec = context.spec;
+        let slot = context.slot;
         let mut candidates = Vec::new();
         for task in inventory.service_slot_tasks(
             &spec.service_name,
@@ -927,7 +916,10 @@ impl ServiceController {
             &slot.template.name,
             slot.replica,
         ) {
-            if task.id == current_task_id || !task_state_healthy(&task.state) {
+            if task.id == context.assigned_task_id || !task_state_healthy(&task.state) {
+                continue;
+            }
+            if self.cluster_registry.node_is_out_of_view(task.node_id) {
                 continue;
             }
             let Some(metadata) = task.service_owner() else {
@@ -936,7 +928,7 @@ impl ServiceController {
             let Some(handoff) = metadata.handoff.as_ref() else {
                 continue;
             };
-            if handoff.previous_task_id != current_task_id {
+            if handoff.previous_task_id != context.assigned_task_id {
                 self.abort_replacement_task_best_effort(
                     &spec.service_name,
                     task.id,
@@ -953,7 +945,7 @@ impl ServiceController {
                 || service_task_owner_unavailable_for_cleanup(
                     task.node_id,
                     self.local_node_id,
-                    health_snapshot,
+                    context.health_snapshot,
                     owner_active_cluster_member,
                 )
             {
@@ -974,54 +966,60 @@ impl ServiceController {
         candidates
     }
 
-    /// Resumes one observed handoff and lets the service slot update settle concurrent candidates.
-    async fn resume_slot_handoff(
+    /// Waits for a replacement to become ready before assigning it and stopping losing candidates.
+    async fn complete_slot_handoff(
         &self,
-        spec: &ServiceSpecValue,
-        slot: &ReplicaSlot,
+        context: &SlotReconcileContext<'_>,
         replacement: SlotReplacement,
         candidates: &[SlotHandoffCandidate],
-        health_snapshot: &HashMap<Uuid, HealthStatus>,
-        key: &SlotKey,
     ) -> anyhow::Result<()> {
-        if spec.status() == ServiceStatus::Running
-            && let Err(err) = self
+        let spec = context.spec;
+        if !self.slot_view_is_current(context.view_installation) {
+            return Ok(());
+        }
+
+        if spec.status() == ServiceStatus::Running {
+            let traffic_ready = self
                 .publish_task_traffic_for_cutover(
                     &spec.service_name,
                     replacement.replacement_task_id,
                     replacement.replacement_node_id,
                     SERVICE_SLOT_CUTOVER_TIMEOUT,
                 )
-                .await
-        {
-            self.abort_replacement_task_best_effort(
-                &spec.service_name,
-                replacement.replacement_task_id,
-                "adopted replacement never became traffic-ready",
-            )
-            .await;
-            return Err(err);
+                .await;
+
+            if let Err(error) = traffic_ready {
+                if self.slot_view_is_current(context.view_installation) {
+                    self.abort_replacement_task_best_effort(
+                        &spec.service_name,
+                        replacement.replacement_task_id,
+                        "replacement never became traffic-ready",
+                    )
+                    .await;
+                }
+                return Err(error);
+            }
         }
 
-        if self
+        let replacement_claimed_slot = self
             .settle_slot_replacement(
-                spec,
-                slot,
+                context,
                 replacement,
-                health_snapshot,
-                key,
-                "adopted replacement could not claim service slot",
+                "replacement could not claim service slot",
             )
-            .await?
-        {
-            self.abort_slot_handoff_candidates(
-                &spec.service_name,
-                candidates,
-                Some(replacement.replacement_task_id),
-                "concurrent replacement lost service slot cutover",
-            )
-            .await;
+            .await?;
+        if !replacement_claimed_slot || !self.slot_view_is_current(context.view_installation) {
+            return Ok(());
         }
+
+        self.abort_slot_handoff_candidates(
+            &spec.service_name,
+            candidates,
+            Some(replacement.replacement_task_id),
+            "concurrent replacement lost service slot cutover",
+        )
+        .await;
+
         Ok(())
     }
 
@@ -1043,15 +1041,15 @@ impl ServiceController {
     }
 
     /// Starts or restarts a replica slot on the preferred node, falling back only when safe.
-    async fn start_slot_task(
-        &self,
-        spec: &ServiceSpecValue,
-        slot: &ReplicaSlot,
-        task_id: Uuid,
-        preferred_node: Option<Uuid>,
-        health_snapshot: &HashMap<Uuid, HealthStatus>,
-        key: &SlotKey,
-    ) -> anyhow::Result<()> {
+    async fn start_slot_task(&self, context: &SlotReconcileContext<'_>) -> anyhow::Result<()> {
+        if !self.slot_view_is_current(context.view_installation) {
+            return Ok(());
+        }
+
+        let spec = context.spec;
+        let slot = context.slot;
+        let task_id = context.assigned_task_id;
+        let preferred_node = context.preferred_node;
         let requires_pinned_target =
             mounted_volumes_require_pinned_target(&self.volume_registry, &slot.template.volumes)?;
         if preferred_node.is_none() && requires_pinned_target {
@@ -1085,61 +1083,35 @@ impl ServiceController {
                             specs.len()
                         );
                     }
-                    if spec.status() == ServiceStatus::Running
-                        && let Err(err) = self
-                            .publish_task_traffic_for_cutover(
-                                &spec.service_name,
-                                replacement_task_id,
-                                preferred_node,
-                                SERVICE_SLOT_CUTOVER_TIMEOUT,
-                            )
-                            .await
-                    {
-                        self.abort_replacement_task_best_effort(
-                            &spec.service_name,
-                            replacement_task_id,
-                            "preferred replacement never became traffic-ready",
-                        )
-                        .await;
-                        return Err(err);
-                    }
-                    if !self
-                        .settle_slot_replacement(
-                            spec,
-                            slot,
+                    return self
+                        .complete_slot_handoff(
+                            context,
                             SlotReplacement {
                                 previous_task_id: task_id,
                                 replacement_task_id,
                                 replacement_node_id: preferred_node,
                             },
-                            health_snapshot,
-                            key,
-                            "preferred replacement could not claim service slot",
+                            &[],
                         )
-                        .await?
-                    {
-                        return Ok(());
-                    }
-                    return Ok(());
+                        .await;
                 }
                 Err(err) => {
                     if requires_pinned_target {
                         if is_volume_unavailable_error(&err) {
-                            let _ = self
+                            let applied = self
                                 .settle_slot_replacement(
-                                    spec,
-                                    slot,
+                                    context,
                                     SlotReplacement {
                                         previous_task_id: task_id,
                                         replacement_task_id,
                                         replacement_node_id: preferred_node,
                                     },
-                                    health_snapshot,
-                                    key,
                                     "volume-blocked replacement could not claim service slot",
                                 )
                                 .await?;
-                            self.mark_service_volume_unavailable(spec).await?;
+                            if applied {
+                                self.mark_service_volume_unavailable(spec).await?;
+                            }
                             return Ok(());
                         }
                         return Err(err);
@@ -1155,7 +1127,7 @@ impl ServiceController {
             }
         }
 
-        if requires_pinned_target {
+        if requires_pinned_target || !self.slot_view_is_current(context.view_installation) {
             return Ok(());
         }
 
@@ -1198,42 +1170,16 @@ impl ServiceController {
             ));
         };
 
-        if spec.status() == ServiceStatus::Running
-            && let Err(err) = self
-                .publish_task_traffic_for_cutover(
-                    &spec.service_name,
-                    replacement_task_id,
-                    fallback_node_id,
-                    SERVICE_SLOT_CUTOVER_TIMEOUT,
-                )
-                .await
-        {
-            self.abort_replacement_task_best_effort(
-                &spec.service_name,
+        self.complete_slot_handoff(
+            context,
+            SlotReplacement {
+                previous_task_id: task_id,
                 replacement_task_id,
-                "fallback replacement never became traffic-ready",
-            )
-            .await;
-            return Err(err);
-        }
-        if !self
-            .settle_slot_replacement(
-                spec,
-                slot,
-                SlotReplacement {
-                    previous_task_id: task_id,
-                    replacement_task_id,
-                    replacement_node_id: fallback_node_id,
-                },
-                health_snapshot,
-                key,
-                "fallback replacement could not claim service slot",
-            )
-            .await?
-        {
-            return Ok(());
-        }
-        Ok(())
+                replacement_node_id: fallback_node_id,
+            },
+            &[],
+        )
+        .await
     }
 
     /// Marks the current service generation as blocked on node-local volume availability.
@@ -1284,13 +1230,16 @@ impl ServiceController {
     /// withdrawing and stopping the superseded task.
     async fn move_slot_task(
         &self,
-        spec: &ServiceSpecValue,
-        slot: &ReplicaSlot,
+        context: &SlotReconcileContext<'_>,
         task: &WorkloadSpec,
-        preferred_node: Uuid,
-        health_snapshot: &HashMap<Uuid, HealthStatus>,
-        key: &SlotKey,
     ) -> anyhow::Result<()> {
+        if !self.slot_view_is_current(context.view_installation) {
+            return Ok(());
+        }
+
+        let spec = context.spec;
+        let slot = context.slot;
+        let preferred_node = context.desired_node;
         let replacement_task_id = Uuid::new_v4();
         let request = slot.template.replica_handoff_start_request(
             &spec.service_name,
@@ -1322,33 +1271,31 @@ impl ServiceController {
             )
             .await
         {
-            self.abort_replacement_task_best_effort(
-                &spec.service_name,
-                replacement_task_id,
-                "rebalance replacement never became traffic-ready",
-            )
-            .await;
+            if self.slot_view_is_current(context.view_installation) {
+                self.abort_replacement_task_best_effort(
+                    &spec.service_name,
+                    replacement_task_id,
+                    "rebalance replacement never became traffic-ready",
+                )
+                .await;
+            }
             return Err(err);
         }
-        if !self
+        let replacement_claimed_slot = self
             .settle_slot_replacement(
-                spec,
-                slot,
+                context,
                 SlotReplacement {
                     previous_task_id: task.id,
                     replacement_task_id,
                     replacement_node_id: preferred_node,
                 },
-                health_snapshot,
-                key,
                 "rebalance replacement could not claim service slot",
             )
-            .await?
-        {
-            self.set_rebalance_cooldown(key).await;
+            .await?;
+        self.set_rebalance_cooldown(context.key).await;
+        if !replacement_claimed_slot {
             return Ok(());
         }
-        self.set_rebalance_cooldown(key).await;
 
         tracing::debug!(
             target: "services",
@@ -1368,43 +1315,50 @@ impl ServiceController {
     /// Settles a start-first slot replacement and returns true when this replacement won.
     async fn settle_slot_replacement(
         &self,
-        spec: &ServiceSpecValue,
-        slot: &ReplicaSlot,
+        context: &SlotReconcileContext<'_>,
         replacement: SlotReplacement,
-        health_snapshot: &HashMap<Uuid, HealthStatus>,
-        key: &SlotKey,
         abort_context: &str,
     ) -> anyhow::Result<bool> {
+        let spec = context.spec;
+        let slot = context.slot;
         let outcome = match self
-            .swap_service_slot_task_id_for_cutover(
-                spec.id,
-                spec.manifest_id,
-                &slot.template.name,
-                slot.replica,
-                replacement.previous_task_id,
-                replacement.replacement_task_id,
-            )
+            .swap_service_slot_task_id_for_cutover(ServiceSlotCutoverRequest {
+                installation: context.view_installation,
+                service_id: spec.id,
+                manifest_id: spec.manifest_id,
+                template_name: &slot.template.name,
+                replica: slot.replica,
+                previous_task_id: replacement.previous_task_id,
+                replacement_task_id: replacement.replacement_task_id,
+            })
             .await
         {
             Ok(outcome) => outcome,
             Err(err) => {
-                self.abort_replacement_task_best_effort(
-                    &spec.service_name,
-                    replacement.replacement_task_id,
-                    abort_context,
-                )
-                .await;
+                if self.slot_view_is_current(context.view_installation) {
+                    self.abort_replacement_task_best_effort(
+                        &spec.service_name,
+                        replacement.replacement_task_id,
+                        abort_context,
+                    )
+                    .await;
+                }
                 return Err(err);
             }
         };
 
+        if !self.slot_view_is_current(context.view_installation) {
+            return Ok(false);
+        }
+
         match outcome {
+            ServiceSlotCutover::ViewChanged => Ok(false),
             ServiceSlotCutover::Applied => {
-                self.clear_slot_missing(key).await;
+                self.clear_slot_missing(context.key).await;
                 self.withdraw_and_stop_superseded_task_best_effort(
                     &spec.service_name,
                     replacement.previous_task_id,
-                    health_snapshot,
+                    context.health_snapshot,
                 )
                 .await;
                 Ok(true)
@@ -1430,10 +1384,16 @@ impl ServiceController {
                     "stale replacement lost service slot cutover race",
                 )
                 .await;
-                self.clear_slot_missing(key).await;
+                self.clear_slot_missing(context.key).await;
                 Ok(false)
             }
         }
+    }
+
+    /// Checks whether a repair still belongs to the current installation of the view.
+    /// A merge can install the same view ID with different assignments.
+    fn slot_view_is_current(&self, installation: ClusterViewInstallation) -> bool {
+        self.cluster_registry.cluster_view().installation() == installation
     }
 
     /// Stops a failed replacement task that never became the desired slot owner.
@@ -1566,6 +1526,13 @@ impl ServiceController {
         {
             return;
         }
+
+        // Split pruning is local. A task outside this view can still be running in its child
+        // cluster, and a terminal row saved here would take effect when the views merge again.
+        if self.cluster_registry.node_is_out_of_view(spec.node_id) {
+            return;
+        }
+
         let owner_active_cluster_member = self
             .cluster_registry
             .peer_active_in_local_view(spec.node_id);
