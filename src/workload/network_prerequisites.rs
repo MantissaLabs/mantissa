@@ -76,6 +76,7 @@ impl WorkloadNetworkPrerequisites {
             return Ok(());
         }
 
+        let view = self.cluster_registry.cluster_view().active_view();
         let existing = self.network_registry.list_specs()?;
         let existing_by_name: HashMap<String, NetworkSpecValue> = existing
             .iter()
@@ -113,11 +114,14 @@ impl WorkloadNetworkPrerequisites {
             }
 
             spec.set_status(NetworkStatus::Ready);
-            self.network_registry.upsert_spec(spec.clone()).await?;
+            self.network_registry
+                .upsert_spec_in_view(spec.clone(), Some(view))
+                .await?;
             self.gossip_tx
                 .send(Message::Network {
                     id: Uuid::new_v4(),
                     event: NetworkEvent::Upsert(spec.clone()),
+                    view,
                 })
                 .await
                 .map_err(|err| anyhow!("failed to broadcast network upsert: {err}"))?;

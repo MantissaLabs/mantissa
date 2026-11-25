@@ -1,3 +1,4 @@
+use crate::cluster::ClusterViewId;
 use crate::network::allocator::{AttachmentAllocation, allocate_overlay_address_avoiding};
 use crate::network::defaults::{
     CidrBlock, CidrOverlapIndex, DefaultNetworkIpFamily, default_network_subnet_with_conflict_check,
@@ -6,10 +7,11 @@ use crate::network::types::{
     NetworkAttachmentState, NetworkAttachmentValue, NetworkPeerStateValue, NetworkSpecValue,
     compute_network_peer_state_id,
 };
+use crate::store::replicated::cluster_views::ClusterViewStore;
 use crate::store::replicated::networks::{
     NetworkAttachmentStore, NetworkPeerStore, NetworkSpecStore,
 };
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use chrono::{DateTime, Utc};
 use mantissa_store::uuid_key::UuidKey;
 use parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -691,13 +693,31 @@ impl NetworkRegistry {
     }
 
     /// Upsert a network specification into the replicated store.
-    pub async fn upsert_spec(&self, mut value: NetworkSpecValue) -> Result<()> {
+    pub async fn upsert_spec(&self, value: NetworkSpecValue) -> Result<()> {
+        self.upsert_spec_in_view(value, None).await
+    }
+
+    /// Checks the origin view in the write transaction so delayed gossip cannot change a child view.
+    pub(crate) async fn upsert_spec_in_view(
+        &self,
+        mut value: NetworkSpecValue,
+        view: Option<ClusterViewId>,
+    ) -> Result<()> {
         value.touch();
         let previous_generation = self.specs.change_clock();
         self.specs
-            .upsert(&UuidKey::from(value.id), value.clone())
+            .update_value_checked(
+                &UuidKey::from(value.id),
+                |_| Some(value.clone()),
+                |tx| {
+                    view.map_or(Ok(()), |view| {
+                        ClusterViewStore::require_write_view(tx, view)
+                    })
+                },
+            )
             .await
-            .map_err(|e| anyhow!("network spec upsert failed: {e}"))?;
+            .map_err(|error| anyhow::Error::new(*error))
+            .context("save network specification")?;
         let generation = self.specs.change_clock();
         self.write_through_spec_upsert_cache(value, previous_generation, generation);
         Ok(())
@@ -834,13 +854,31 @@ impl NetworkRegistry {
     }
 
     /// Upsert a peer state entry tracking reconciliation of a network on a peer.
-    pub async fn upsert_peer_state(&self, mut value: NetworkPeerStateValue) -> Result<()> {
+    pub async fn upsert_peer_state(&self, value: NetworkPeerStateValue) -> Result<()> {
+        self.upsert_peer_state_in_view(value, None).await
+    }
+
+    /// Saves peer gossip only while its view can write, so it cannot restore a pruned peer row.
+    pub(super) async fn upsert_peer_state_in_view(
+        &self,
+        mut value: NetworkPeerStateValue,
+        view: Option<ClusterViewId>,
+    ) -> Result<()> {
         value.touch();
         let previous_generation = self.peers.change_clock();
         self.peers
-            .upsert(&UuidKey::from(value.id), value.clone())
+            .update_value_checked(
+                &UuidKey::from(value.id),
+                |_| Some(value.clone()),
+                |tx| {
+                    view.map_or(Ok(()), |view| {
+                        ClusterViewStore::require_write_view(tx, view)
+                    })
+                },
+            )
             .await
-            .map_err(|e| anyhow!("network peer state upsert failed: {e}"))?;
+            .map_err(|error| anyhow::Error::new(*error))
+            .context("save network peer state")?;
         let generation = self.peers.change_clock();
         self.update_peer_cache_after_single_write(previous_generation, generation, |cache| {
             cache.apply_peer_state_upsert(value)
@@ -851,11 +889,25 @@ impl NetworkRegistry {
     /// Remove a single peer state entry.
     #[allow(dead_code)]
     pub async fn remove_peer_state(&self, peer_state_id: Uuid) -> Result<()> {
+        self.remove_peer_state_in_view(peer_state_id, None).await
+    }
+
+    /// Rejects delayed removals before they can write a tombstone in the wrong view.
+    pub(super) async fn remove_peer_state_in_view(
+        &self,
+        peer_state_id: Uuid,
+        view: Option<ClusterViewId>,
+    ) -> Result<()> {
         let previous_generation = self.peers.change_clock();
         self.peers
-            .remove(&UuidKey::from(peer_state_id))
+            .remove_checked(&UuidKey::from(peer_state_id), |tx| {
+                view.map_or(Ok(()), |view| {
+                    ClusterViewStore::require_write_view(tx, view)
+                })
+            })
             .await
-            .map_err(|e| anyhow!("network peer state remove failed: {e}"))?;
+            .map_err(|error| anyhow::Error::new(*error))
+            .context("remove network peer state")?;
         let generation = self.peers.change_clock();
         self.update_peer_cache_after_single_write(previous_generation, generation, |cache| {
             cache.apply_peer_state_remove(peer_state_id)

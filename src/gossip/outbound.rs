@@ -561,15 +561,8 @@ where
         let mut builder = msgs.reborrow().get(idx as u32);
         builder.set_id(msg.id().as_bytes());
 
-        // The sender may have changed views since it queued or received this update.
-        let message_view = match msg {
-            Message::Workload {
-                view: Some(view), ..
-            }
-            | Message::Service { view, .. } => *view,
-            _ => cluster_view,
-        };
-        message_view.write_capnp(builder.reborrow().init_view());
+        msg.view_for_send(cluster_view)
+            .write_capnp(builder.reborrow().init_view());
 
         match msg {
             Message::Void { .. } => {

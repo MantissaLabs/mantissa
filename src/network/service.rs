@@ -569,6 +569,7 @@ impl networks::Server for NetworksRpc {
     ) -> Result<(), Error> {
         self.topology
             .ensure_no_active_cluster_operation("create or update networks")?;
+        let view = self.topology.active_cluster_view();
 
         let request = params.get()?;
         let spec_reader = request.get_spec()?;
@@ -653,12 +654,12 @@ impl networks::Server for NetworksRpc {
         }
 
         self.registry
-            .upsert_spec(spec_value.clone())
+            .upsert_spec_in_view(spec_value.clone(), Some(view))
             .await
             .map_err(to_capnp)?;
 
         self.gossiper
-            .broadcast(NetworkEvent::Upsert(spec_value.clone()))
+            .broadcast(view, NetworkEvent::Upsert(spec_value.clone()))
             .await
             .map_err(|e| Error::failed(e.to_string()))?;
 
@@ -678,6 +679,7 @@ impl networks::Server for NetworksRpc {
     ) -> Result<(), Error> {
         self.topology
             .ensure_no_active_cluster_operation("delete networks")?;
+        let view = self.topology.active_cluster_view();
 
         let ids_reader = params.get()?.get_ids()?;
         let mut ids = Vec::with_capacity(ids_reader.len() as usize);
@@ -691,9 +693,12 @@ impl networks::Server for NetworksRpc {
             if let Some(mut spec) = self.registry.get_spec(uuid).map_err(to_capnp)? {
                 spec.mark_deleted();
                 let spec_clone = spec.clone();
-                self.registry.upsert_spec(spec).await.map_err(to_capnp)?;
+                self.registry
+                    .upsert_spec_in_view(spec, Some(view))
+                    .await
+                    .map_err(to_capnp)?;
                 self.gossiper
-                    .broadcast(NetworkEvent::Upsert(spec_clone))
+                    .broadcast(view, NetworkEvent::Upsert(spec_clone))
                     .await
                     .map_err(|e| Error::failed(e.to_string()))?;
                 self.controller.schedule_spec_change(uuid).await;

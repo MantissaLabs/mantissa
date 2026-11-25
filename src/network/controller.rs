@@ -1,3 +1,4 @@
+use crate::cluster::ClusterViewId;
 use crate::config;
 use crate::gossip::Message;
 use crate::ingress::registry::IngressPoolRegistry;
@@ -759,6 +760,7 @@ impl NetworkController {
 
     /// Tombstone network runtime rows owned by a peer that left the cluster.
     pub async fn retire_left_peer_runtime_state(&self, peer_id: Uuid) -> Result<(usize, usize)> {
+        let view = self.inner.cluster_registry.cluster_view().active_view();
         let peer_states = self
             .inner
             .registry
@@ -791,7 +793,8 @@ impl NetworkController {
                         state.id, peer_id
                     )
                 })?;
-            self.send_event(NetworkEvent::PeerRemove(state.id)).await;
+            self.send_event(view, NetworkEvent::PeerRemove(state.id))
+                .await;
             removed_peer_states = removed_peer_states.saturating_add(1);
         }
 
@@ -833,12 +836,13 @@ impl NetworkController {
     }
 
     /// Publish a network event onto the gossip plane so peers converge replicated network state.
-    async fn send_event(&self, event: NetworkEvent) {
+    async fn send_event(&self, view: ClusterViewId, event: NetworkEvent) {
         let tx = self.inner.gossip_tx.clone();
         if let Err(err) = tx
             .send(Message::Network {
                 id: Uuid::new_v4(),
                 event,
+                view,
             })
             .await
         {
@@ -2072,6 +2076,7 @@ impl NetworkController {
         }
 
         if spec_changed {
+            let view = self.inner.cluster_registry.cluster_view().active_view();
             let Some(saved) = self
                 .inner
                 .registry
@@ -2084,7 +2089,8 @@ impl NetworkController {
             };
 
             spec = saved;
-            self.send_event(NetworkEvent::Upsert(spec.clone())).await;
+            self.send_event(view, NetworkEvent::Upsert(spec.clone()))
+                .await;
         }
 
         let interface_ctx = self.build_interface_context(&plan)?;
@@ -2524,6 +2530,7 @@ impl NetworkController {
 
     /// Remove replicated attachment, peer, and in-memory forwarding state for a deleted network.
     async fn cleanup_network_state(&self, network_id: Uuid) -> Result<()> {
+        let view = self.inner.cluster_registry.cluster_view().active_view();
         self.inner
             .registry
             .remove_attachments_for_network(network_id)
@@ -2538,7 +2545,8 @@ impl NetworkController {
 
         for state in peer_states {
             let _ = self.inner.registry.remove_peer_state(state.id).await;
-            self.send_event(NetworkEvent::PeerRemove(state.id)).await;
+            self.send_event(view, NetworkEvent::PeerRemove(state.id))
+                .await;
         }
 
         {
@@ -2759,13 +2767,14 @@ impl NetworkController {
         );
         state.touch();
 
+        let view = self.inner.cluster_registry.cluster_view().active_view();
         self.inner
             .registry
             .upsert_peer_state(state.clone())
             .await
             .context("persist peer state ready")?;
 
-        self.send_event(NetworkEvent::PeerUpsert(state)).await;
+        self.send_event(view, NetworkEvent::PeerUpsert(state)).await;
         Ok(())
     }
 
@@ -2776,6 +2785,7 @@ impl NetworkController {
             return Ok(());
         }
 
+        let view = self.inner.cluster_registry.cluster_view().active_view();
         let Some(saved) = self
             .inner
             .registry
@@ -2787,7 +2797,7 @@ impl NetworkController {
             return Ok(());
         };
 
-        self.send_event(NetworkEvent::Upsert(saved)).await;
+        self.send_event(view, NetworkEvent::Upsert(saved)).await;
         Ok(())
     }
 
@@ -2829,12 +2839,13 @@ impl NetworkController {
         );
         state.touch();
 
+        let view = self.inner.cluster_registry.cluster_view().active_view();
         self.inner
             .registry
             .upsert_peer_state(state.clone())
             .await
             .context("persist peer state configuring")?;
-        self.send_event(NetworkEvent::PeerUpsert(state)).await;
+        self.send_event(view, NetworkEvent::PeerUpsert(state)).await;
         Ok(true)
     }
 
@@ -2900,17 +2911,19 @@ impl NetworkController {
         );
         state.touch();
 
+        let view = self.inner.cluster_registry.cluster_view().active_view();
         self.inner
             .registry
             .upsert_peer_state(state.clone())
             .await
             .context("persist peer state removing")?;
-        self.send_event(NetworkEvent::PeerUpsert(state)).await;
+        self.send_event(view, NetworkEvent::PeerUpsert(state)).await;
         Ok(true)
     }
 
     /// Remove this node's peer-state row after local dataplane teardown completes.
     async fn remove_local_peer_state(&self, network_id: Uuid) -> Result<()> {
+        let view = self.inner.cluster_registry.cluster_view().active_view();
         let peer_state_id = self
             .inner
             .registry
@@ -2920,7 +2933,7 @@ impl NetworkController {
             .remove_peer_state(peer_state_id)
             .await
             .context("remove local peer state")?;
-        self.send_event(NetworkEvent::PeerRemove(peer_state_id))
+        self.send_event(view, NetworkEvent::PeerRemove(peer_state_id))
             .await;
         Ok(())
     }
@@ -2958,12 +2971,13 @@ impl NetworkController {
         );
         state.touch();
 
+        let view = self.inner.cluster_registry.cluster_view().active_view();
         self.inner
             .registry
             .upsert_peer_state(state.clone())
             .await
             .context("persist peer state error")?;
-        self.send_event(NetworkEvent::PeerUpsert(state)).await;
+        self.send_event(view, NetworkEvent::PeerUpsert(state)).await;
         Ok(())
     }
 

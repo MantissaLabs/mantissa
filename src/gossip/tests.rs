@@ -134,15 +134,20 @@ fn message_for_forwarding_strips_join_client_capability() {
     }
 }
 
-/// Network metadata is low-volume and should relay epidemically for fast peer convergence.
+/// A relay can forward a queued network update without adopting it into the new view.
 #[test]
-fn network_gossip_relays_without_generic_relay_flag() {
+fn network_gossip_relay_preserves_its_origin_view() {
+    let parent = ClusterViewId::legacy_default();
+    let child = ClusterViewId::new(ClusterId::from_uuid(Uuid::new_v4()), 1);
     let message = Message::Network {
         id: Uuid::new_v4(),
         event: NetworkEvent::PeerRemove(Uuid::new_v4()),
+        view: parent,
     };
 
     assert!(should_relay_inbound_message(false, &message));
+    let forwarded = message_for_forwarding(&message).expect("forwarded network update");
+    assert_eq!(forwarded.view_for_send(child), parent);
 }
 
 /// Task coalescing should keep the causally newest upsert and drop stale updates.

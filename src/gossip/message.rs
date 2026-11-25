@@ -43,6 +43,8 @@ pub enum Message {
     Network {
         id: Uuid,
         event: NetworkEvent,
+        /// The view where the update was made, even after forwarding or a split.
+        view: ClusterViewId,
     },
     Secret {
         id: Uuid,
@@ -66,6 +68,18 @@ pub enum Message {
 }
 
 impl Message {
+    /// Preserves the origin view for updates that may already be queued when a split occurs.
+    pub(super) fn view_for_send(&self, active_view: ClusterViewId) -> ClusterViewId {
+        match self {
+            Message::Workload {
+                view: Some(view), ..
+            }
+            | Message::Service { view, .. }
+            | Message::Network { view, .. } => *view,
+            _ => active_view,
+        }
+    }
+
     /// Returns the stable gossip identifier attached to this message.
     pub fn id(&self) -> Uuid {
         match self {

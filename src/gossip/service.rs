@@ -341,7 +341,11 @@ impl gossip::Server for Gossip {
                 }
                 Network(Ok(reader)) => match read_network_event(reader) {
                     Ok(event) => {
-                        let message = Message::Network { id, event };
+                        let message = Message::Network {
+                            id,
+                            event,
+                            view: message_view,
+                        };
                         if should_relay_inbound_message(relay_inbound, &message) {
                             forward_inbound_message(
                                 &self.chans.outbound_events,

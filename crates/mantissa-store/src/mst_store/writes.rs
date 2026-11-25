@@ -217,6 +217,15 @@ where
     ///
     /// A stale tree is repaired by indexed reads so cleanup can remove unreadable registers first.
     pub async fn remove(&self, k: &C::Key) -> crate::Result<u64> {
+        self.remove_checked(k, |_| Ok(())).await
+    }
+
+    /// Checks the caller's durable precondition before saving or reusing a tombstone.
+    pub async fn remove_checked(
+        &self,
+        k: &C::Key,
+        check: impl FnOnce(&WriteTransaction<'_>) -> std::io::Result<()>,
+    ) -> crate::Result<u64> {
         let _write_guard = self.write_lock.lock().await;
         self.recover_database().await?;
         let mst_was_current = self.mst_matches_storage();
@@ -245,6 +254,7 @@ where
         if let Some(tombstone) = already_tombstoned {
             // Retried deletion must keep the stored tombstone sequence in the tree.
             let w = self.begin_write()?;
+            check(&w).map_err(into_store_error)?;
             if needs_value_drop {
                 let mut values = w.open_table(T::values()).map_err(into_store_error)?;
                 let _ = values
@@ -267,6 +277,7 @@ where
         // in TombstoneRecord so later GC/prune logic can reason about exactly
         // which actor generated a delete marker.
         let w = self.begin_write()?;
+        check(&w).map_err(into_store_error)?;
 
         let sequence = {
             let mut meta = w.open_table(T::meta()).map_err(into_store_error)?;
