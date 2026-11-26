@@ -24,6 +24,7 @@ use crate::services::types::{ServiceSpecValue, ServiceStatus};
 use crate::workload::model::{WorkloadPhase, WorkloadSpec};
 use anyhow::anyhow;
 use mantissa_health::Status as HealthStatus;
+use std::cell::LazyCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -333,8 +334,14 @@ impl ServiceController {
             self.restore_volume_available_service(&spec).await?;
         }
 
-        self.reconcile_extra_tasks(&spec, &service_tasks, eligible_nodes, health_snapshot)
-            .await;
+        self.reconcile_extra_tasks(
+            view_installation,
+            &spec,
+            &service_tasks,
+            eligible_nodes,
+            health_snapshot,
+        )
+        .await;
 
         // Slot owners can start repairs in parallel. Only the generation owner can assign those
         // replacements, because each update saves the full list of replicas for the service.
@@ -417,28 +424,33 @@ impl ServiceController {
     /// Stops superseded tasks and retries attachment cleanup after their owners become unavailable.
     async fn reconcile_extra_tasks(
         &self,
+        view_installation: ClusterViewInstallation,
         spec: &ServiceSpecValue,
         service_tasks: &ServiceReplicaSnapshot<'_>,
         eligible_nodes: &[Uuid],
         health_snapshot: &HashMap<Uuid, HealthStatus>,
     ) {
         let mut remote_cleanup_owners = BTreeSet::new();
+        let superseded_task_ids =
+            LazyCell::new(|| service_tasks.confirmed_superseded_task_ids(spec.service_epoch));
 
         for task in service_tasks.observed_tasks() {
             if service_tasks.is_desired(task.id) {
                 continue;
             }
+            if !self.slot_view_is_current(view_installation) {
+                return;
+            }
             if self.cluster_registry.node_is_out_of_view(task.node_id) {
                 continue;
             }
 
-            let task_stopping_or_terminal = matches!(
+            let task_is_terminal = matches!(
                 task.state,
-                WorkloadPhase::Stopping
-                    | WorkloadPhase::Stopped
-                    | WorkloadPhase::Failed
-                    | WorkloadPhase::Exited(_)
+                WorkloadPhase::Stopped | WorkloadPhase::Failed | WorkloadPhase::Exited(_)
             );
+            let task_stopping_or_terminal =
+                task.state == WorkloadPhase::Stopping || task_is_terminal;
             if !task_state_healthy(&task.state) && !task_stopping_or_terminal {
                 if matches!(task.state, WorkloadPhase::VolumeUnavailable)
                     && task_age_allows_cleanup(task, self.timing.cleanup_min_age)
@@ -452,10 +464,32 @@ impl ServiceController {
                 }
                 continue;
             }
-            if !task_age_allows_cleanup(task, self.timing.cleanup_min_age) {
+
+            let owner_active_cluster_member = self
+                .cluster_registry
+                .peer_active_in_local_view(task.node_id);
+            let runtime_owner_unavailable = service_task_owner_unavailable_for_cleanup(
+                task.node_id,
+                self.local_node_id,
+                health_snapshot,
+                owner_active_cluster_member,
+            );
+
+            // An assigned replacement identifies the old task it took over from. Once that
+            // old task's node is down, waiting for the task to age cannot clarify ownership.
+            let can_retire_immediately = runtime_owner_unavailable
+                && matches!(task.state, WorkloadPhase::Running | WorkloadPhase::Stopping)
+                && superseded_task_ids.contains(&task.id);
+            if !can_retire_immediately
+                && !task_age_allows_cleanup(task, self.timing.cleanup_min_age)
+            {
                 continue;
             }
-            if !task_stopping_or_terminal && handoff_requires_slot_reconciliation(spec, task) {
+
+            if !can_retire_immediately
+                && !task_stopping_or_terminal
+                && handoff_requires_slot_reconciliation(spec, task)
+            {
                 let Some(metadata) = task.service_owner() else {
                     continue;
                 };
@@ -472,22 +506,18 @@ impl ServiceController {
                 }
                 continue;
             }
-            let owner_active_cluster_member = self
-                .cluster_registry
-                .peer_active_in_local_view(task.node_id);
-            let runtime_owner_unavailable = service_task_owner_unavailable_for_cleanup(
-                task.node_id,
-                self.local_node_id,
-                health_snapshot,
-                owner_active_cluster_member,
-            );
-            if task_stopping_or_terminal {
+
+            let retry_attachments_only = task_stopping_or_terminal && !can_retire_immediately;
+            if retry_attachments_only {
+                if !runtime_owner_unavailable {
+                    continue;
+                }
+
                 // The service and workload domains can arrive in either order. Keep tasks
                 // from a newer service generation until its assignment becomes visible.
-                if !runtime_owner_unavailable
-                    || task
-                        .service_owner()
-                        .is_some_and(|owner| owner.service_epoch > spec.service_epoch)
+                if task
+                    .service_owner()
+                    .is_some_and(|owner| owner.service_epoch > spec.service_epoch)
                 {
                     continue;
                 }
@@ -522,13 +552,25 @@ impl ServiceController {
                 continue;
             }
 
-            if task_stopping_or_terminal {
+            if can_retire_immediately {
                 self.retire_unavailable_service_task_best_effort(
+                    view_installation,
                     &spec.service_name,
                     task.id,
                     health_snapshot,
                 )
                 .await;
+                continue;
+            }
+
+            if retry_attachments_only {
+                if let Err(error) = self
+                    .workload_manager
+                    .cleanup_retired_service_workload_attachments(task.id)
+                    .await
+                {
+                    tracing::warn!(target: "services", task = %task.id, %error, "failed to remove retired service task attachments");
+                }
                 continue;
             }
 
@@ -549,6 +591,7 @@ impl ServiceController {
                     );
                 }
                 self.retire_unavailable_service_task_best_effort(
+                    view_installation,
                     &spec.service_name,
                     task.id,
                     health_snapshot,
@@ -1401,9 +1444,9 @@ impl ServiceController {
             ServiceSlotCutover::Applied => {
                 self.clear_slot_missing(context.key).await;
                 self.withdraw_and_stop_superseded_task_best_effort(
+                    context.view_installation,
                     &spec.service_name,
                     replacement.previous_task_id,
-                    context.health_snapshot,
                 )
                 .await;
                 Ok(true)
@@ -1448,6 +1491,7 @@ impl ServiceController {
         replacement_task_id: Uuid,
         context: &str,
     ) {
+        let view_installation = self.cluster_registry.cluster_view().installation();
         tracing::debug!(
             target: "diag.service_slot",
             node = %self.local_node_id,
@@ -1478,6 +1522,7 @@ impl ServiceController {
             }
             let health_snapshot = self.health_monitor.snapshot();
             self.retire_unavailable_service_task_best_effort(
+                view_installation,
                 service_name,
                 replacement_task_id,
                 &health_snapshot,
@@ -1489,9 +1534,9 @@ impl ServiceController {
     /// Withdraws service traffic from the old task and requests stop after cutover succeeds.
     async fn withdraw_and_stop_superseded_task_best_effort(
         &self,
+        view_installation: ClusterViewInstallation,
         service_name: &str,
         superseded_task_id: Uuid,
-        health_snapshot: &HashMap<Uuid, HealthStatus>,
     ) {
         if let Err(err) = self
             .workload_manager
@@ -1525,23 +1570,24 @@ impl ServiceController {
                     "failed to stop superseded task after cutover: {err:#}"
                 );
             }
+
+            // The replacement can become ready after the reconciliation pass sampled health.
+            let health_snapshot = self.health_monitor.snapshot();
             self.retire_unavailable_service_task_best_effort(
+                view_installation,
                 service_name,
                 superseded_task_id,
-                health_snapshot,
+                &health_snapshot,
             )
             .await;
         }
     }
 
-    /// Retires one superseded service task directly when its original owner is unavailable.
-    ///
-    /// Fresh task identities keep service handoff correct, but the old workload row can still stay
-    /// visible as `Running` if the original owner is down or has left the cluster. Narrow that case
-    /// to service-owned workloads whose owner cannot accept remote cleanup so cluster-visible task
-    /// listings converge on the replacement tasks.
+    /// Marks a superseded task stopped when its owner can no longer finish stopping it.
+    /// A task outside this view may still be running in another part of the cluster.
     async fn retire_unavailable_service_task_best_effort(
         &self,
+        view_installation: ClusterViewInstallation,
         service_name: &str,
         superseded_task_id: Uuid,
         health_snapshot: &HashMap<Uuid, HealthStatus>,
@@ -1582,7 +1628,9 @@ impl ServiceController {
 
         // Split pruning is local. A task outside this view can still be running in its child
         // cluster, and a terminal row saved here would take effect when the views merge again.
-        if self.cluster_registry.node_is_out_of_view(spec.node_id) {
+        if !self.slot_view_is_current(view_installation)
+            || self.cluster_registry.node_is_out_of_view(spec.node_id)
+        {
             return;
         }
 
@@ -1602,6 +1650,7 @@ impl ServiceController {
             .workload_manager
             .retire_unavailable_service_workload(
                 superseded_task_id,
+                view_installation.view,
                 format!(
                     "service controller retired superseded task after owner node {} became unavailable",
                     spec.node_id
@@ -1753,8 +1802,14 @@ mod tests {
                 .filter_map(|slot| slot.replica_id)
                 .collect();
             let tasks = inventory.service_task_snapshot(&spec.service_name, desired_ids);
-            self.reconcile_extra_tasks(spec, &tasks, eligible_nodes, health_snapshot)
-                .await;
+            self.reconcile_extra_tasks(
+                self.cluster_registry.cluster_view().installation(),
+                spec,
+                &tasks,
+                eligible_nodes,
+                health_snapshot,
+            )
+            .await;
             Ok(())
         }
     }

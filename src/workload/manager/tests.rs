@@ -9115,7 +9115,11 @@ async fn retiring_unavailable_service_workload_removes_remote_attachments() {
         .expect("insert remote-owned attachment");
 
     let retired = manager
-        .retire_unavailable_service_workload(spec.id, "owner left")
+        .retire_unavailable_service_workload(
+            spec.id,
+            manager.core.registry.cluster_view().active_view(),
+            "owner left",
+        )
         .await
         .expect("retire unavailable service workload");
 
@@ -9157,8 +9161,13 @@ struct RetiredServiceAttachmentFixture {
 }
 
 impl RetiredServiceAttachmentFixture {
-    /// Shares the workload manager's dependencies with an unstarted service controller.
+    /// Lets attachment tests retry cleanup immediately after replaying a saved attachment.
     async fn new(state: WorkloadPhase) -> Self {
+        Self::with_cleanup_min_age(state, ChronoDuration::zero()).await
+    }
+
+    /// Shares the workload manager's dependencies with an unstarted service controller.
+    async fn with_cleanup_min_age(state: WorkloadPhase, cleanup_min_age: ChronoDuration) -> Self {
         use crate::network::controller::{NetworkController, NetworkControllerInit};
         use crate::services::ServiceReconcileTrigger;
         use crate::services::{
@@ -9214,8 +9223,7 @@ impl RetiredServiceAttachmentFixture {
             local_node_id: node_id,
             health_monitor: manager.core.registry.health_monitor(),
             reconcile_trigger: ServiceReconcileTrigger::new(),
-            timing: ServiceControllerTiming::production()
-                .with_cleanup_min_age(ChronoDuration::zero()),
+            timing: ServiceControllerTiming::production().with_cleanup_min_age(cleanup_min_age),
         });
 
         let network_id = Uuid::new_v4();
@@ -9293,6 +9301,92 @@ impl RetiredServiceAttachmentFixture {
             self.forwarding_events.try_recv().unwrap(),
             ForwardingEvent::TrafficPublicationChanged { network_id } if network_id == self.attachment.network_id
         ));
+    }
+}
+
+/// An assigned replacement lets survivors finish stopping the old task on a down node.
+#[tokio::test]
+async fn superseded_service_task_on_down_node_retires_before_cleanup_grace() {
+    use mantissa_health::Status as HealthStatus;
+
+    for state in [WorkloadPhase::Running, WorkloadPhase::Stopping] {
+        let cleanup_min_age =
+            crate::services::ServiceControllerTiming::production().cleanup_min_age;
+        let mut fixture =
+            RetiredServiceAttachmentFixture::with_cleanup_min_age(state.clone(), cleanup_min_age)
+                .await;
+        let failed_node = fixture.task.node_id;
+        let survivor = fixture.manager.local_node_id;
+        let mut replacement = fixture.task.clone();
+        replacement.id = Uuid::new_v4();
+        replacement.node_id = survivor;
+        replacement.state = WorkloadPhase::Running;
+        replacement.owner = Some(WorkloadOwner::ServiceReplica(
+            WorkloadServiceMetadata::new("svc", "backend", 1).with_handoff(fixture.task.id),
+        ));
+        fixture.manager.persist_spec(&replacement).await.unwrap();
+
+        // A visible handoff can arrive ahead of the service assignment. Keep the young
+        // task during that gap, even when its owner is known to be down.
+        fixture.reconcile().await;
+        let old_task = fixture
+            .manager
+            .inspect_workload(fixture.task.id)
+            .await
+            .unwrap();
+        assert_eq!(old_task.state, state, "the handoff is not assigned yet");
+
+        // Once assigned, the replacement still cannot authorize retirement while the old
+        // node is only suspected to be down.
+        fixture.service.set_replica_ids(vec![replacement.id]);
+        let health = HashMap::from([(failed_node, HealthStatus::Suspect)]);
+        fixture
+            .controller
+            .reconcile_extra_tasks_from_store(&fixture.service, &[survivor], &health)
+            .await
+            .unwrap();
+        let old_task = fixture
+            .manager
+            .inspect_workload(fixture.task.id)
+            .await
+            .unwrap();
+        assert_eq!(
+            old_task.state, state,
+            "the task owner is only suspected down"
+        );
+
+        // The original node can no longer finish stopping the task. There are no
+        // attachments to retry, so cleanup has to update the saved task state itself.
+        fixture
+            .manager
+            .networking
+            .network_registry
+            .remove_attachment(fixture.attachment.id)
+            .await
+            .unwrap();
+        fixture.reconcile().await;
+
+        let retired = fixture
+            .manager
+            .inspect_workload(fixture.task.id)
+            .await
+            .unwrap();
+        assert_eq!(
+            retired.state,
+            WorkloadPhase::Stopped,
+            "old task was {state:?}"
+        );
+        assert_eq!(retired.phase_version, old_task.phase_version + 1);
+        assert_eq!(
+            fixture
+                .manager
+                .inspect_workload(replacement.id)
+                .await
+                .unwrap()
+                .state,
+            WorkloadPhase::Running,
+            "the assigned replacement must stay running"
+        );
     }
 }
 
@@ -9377,9 +9471,9 @@ async fn retired_service_attachment_replayed_by_sync_is_cleaned_again() {
     assert!(fixture.forwarding_events.try_recv().is_err());
 }
 
-/// Terminal state may arrive before attachment cleanup or survive a cancelled retirement pass.
+/// Attachment retries preserve saved task state when there is no confirmed replacement.
 #[tokio::test]
-async fn retired_service_attachment_cleanup_preserves_terminal_workload_state() {
+async fn retired_service_attachment_cleanup_preserves_workload_state_without_replacement() {
     for state in [
         WorkloadPhase::Stopping,
         WorkloadPhase::Stopped,

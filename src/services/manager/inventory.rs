@@ -100,6 +100,45 @@ impl ServiceReplicaSnapshot<'_> {
         self.desired_ids.contains(&task_id)
     }
 
+    /// Finds tasks explicitly replaced by the saved service assignment. A replacement row can
+    /// arrive before the assignment, so its handoff alone cannot authorize early cleanup.
+    pub(super) fn confirmed_superseded_task_ids(&self, service_epoch: u64) -> HashSet<Uuid> {
+        let mut superseded = HashSet::new();
+
+        for replacement_id in &self.desired_ids {
+            let Some(replacement) = self.inventory.by_id.get(replacement_id) else {
+                continue;
+            };
+            let Some(owner) = replacement.service_owner() else {
+                continue;
+            };
+            if owner.service_name != self.service_name || owner.service_epoch != service_epoch {
+                continue;
+            }
+            let Some(handoff) = &owner.handoff else {
+                continue;
+            };
+            let Some(previous_owner) = self
+                .inventory
+                .by_id
+                .get(&handoff.previous_task_id)
+                .and_then(WorkloadSpec::service_owner)
+            else {
+                continue;
+            };
+
+            if previous_owner.service_name == owner.service_name
+                && previous_owner.service_epoch == owner.service_epoch
+                && previous_owner.template == owner.template
+                && previous_owner.replica == owner.replica
+            {
+                superseded.insert(handoff.previous_task_id);
+            }
+        }
+
+        superseded
+    }
+
     /// Iterates all currently observed tasks that advertise this service metadata.
     pub(super) fn observed_tasks(&self) -> impl Iterator<Item = &WorkloadSpec> {
         self.inventory

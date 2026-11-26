@@ -2893,16 +2893,12 @@ impl WorkloadManager {
         Ok(updated)
     }
 
-    /// Retires an unavailable service workload and retries removal of its network attachments.
-    ///
-    /// Service reconciliation uses this when a superseded service task belongs to a node that
-    /// cannot be asked to stop anymore, such as an explicitly left or health-down peer. The
-    /// replicated workload and attachment rows still need to leave the active views so task,
-    /// discovery, and forwarding state converge on the replacement replicas only.
-    /// Already stopping or terminal workloads keep their state while attachment cleanup is retried.
-    pub async fn retire_unavailable_service_workload(
+    /// Finishes stopping a superseded task whose node can no longer update its task record.
+    /// Saves the stop in the view that authorized cleanup so a concurrent split can reject it.
+    pub(crate) async fn retire_unavailable_service_workload(
         &self,
         id: Uuid,
+        view: ClusterViewId,
         reason: impl Into<String>,
     ) -> Result<WorkloadSpec, anyhow::Error> {
         let spec = self.load_spec(id).await?;
@@ -2919,34 +2915,42 @@ impl WorkloadManager {
 
         if matches!(
             spec.state,
-            WorkloadPhase::Stopping
-                | WorkloadPhase::Stopped
-                | WorkloadPhase::Failed
-                | WorkloadPhase::Exited(_)
+            WorkloadPhase::Stopped | WorkloadPhase::Failed | WorkloadPhase::Exited(_)
         ) {
-            // Retirement can be observed before attachment cleanup finishes, and delayed
-            // replication can restore an older attachment after its first removal.
-            self.teardown_runtime_attachments(id, HashSet::new(), true)
-                .await
-                .with_context(|| {
-                    format!("retire network attachments for unavailable workload {id}")
-                })?;
+            self.cleanup_retired_service_workload_attachments(id)
+                .await?;
             return Ok(spec);
         }
 
-        let mut updated = spec.clone();
+        let mut updated = spec;
         updated.phase_version = updated.phase_version.saturating_add(1);
         updated.state = WorkloadPhase::Stopped;
         updated.phase_reason = Some(reason.into());
         updated.phase_progress = None;
         updated.updated_at = Utc::now().to_rfc3339();
-        self.persist_spec(&updated).await?;
+
+        self.persist_value_in_view(id, &spec_to_value(&updated), Some(view))
+            .await?;
+        self.buffer_gossip_event(
+            WorkloadEvent::UpsertSpec(Box::new(updated.clone())),
+            Some(view),
+        )
+        .await;
+        self.cleanup_retired_service_workload_attachments(id)
+            .await?;
+
+        Ok(updated)
+    }
+
+    /// Removes attachments for an unavailable service task after a stop has been requested.
+    /// Reconciliation can retry this when delayed replication brings back an attachment.
+    pub(crate) async fn cleanup_retired_service_workload_attachments(
+        &self,
+        id: Uuid,
+    ) -> Result<(), anyhow::Error> {
         self.teardown_runtime_attachments(id, HashSet::new(), true)
             .await
-            .with_context(|| format!("retire network attachments for unavailable workload {id}"))?;
-        self.enqueue_gossip(WorkloadEvent::UpsertSpec(Box::new(updated.clone())))
-            .await?;
-        Ok(updated)
+            .with_context(|| format!("retire network attachments for unavailable workload {id}"))
     }
 
     /// Re-drives final local stop cleanup for one workload row that is already in a terminal stop state.

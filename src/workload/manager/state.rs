@@ -1644,9 +1644,10 @@ impl WorkloadManager {
 
         // Progress remains on the normal gossip path. Workload MST sync provides
         // eventual repair without adding another targeted pull for every phase change.
-        self.buffer_gossip_event_unsuppressed(WorkloadEvent::UpsertServiceProgress(Box::new(
-            progress,
-        )))
+        self.buffer_gossip_event_unsuppressed(
+            WorkloadEvent::UpsertServiceProgress(Box::new(progress)),
+            None,
+        )
         .await;
 
         Ok(())
@@ -1955,7 +1956,11 @@ impl WorkloadManager {
     }
 
     /// Records an outbound workload gossip event after caller-side suppression decisions.
-    async fn buffer_gossip_event_unsuppressed(&self, event: WorkloadEvent) {
+    async fn buffer_gossip_event_unsuppressed(
+        &self,
+        event: WorkloadEvent,
+        view: Option<ClusterViewId>,
+    ) {
         let labels = workload_gossip_metric_labels(&event);
         let propagation = event.propagation_class();
         crate::observability::metrics::record_workload_gossip_event(
@@ -1966,7 +1971,7 @@ impl WorkloadManager {
             propagation.as_str(),
         );
 
-        let view = self.core.registry.cluster_view().active_view();
+        let view = view.unwrap_or_else(|| self.core.registry.cluster_view().active_view());
         let task_in_view = (workload_event_id(&event), view);
         let mut dirty = self.local_state.dirty_gossip_workloads.lock().await;
         match dirty.get_mut(&task_in_view) {
@@ -1979,8 +1984,13 @@ impl WorkloadManager {
         self.local_state.dirty_gossip_notify.notify_one();
     }
 
-    /// Records the latest outbound gossip event for one task id inside the local dirty buffer.
-    async fn buffer_gossip_event(&self, event: WorkloadEvent) {
+    /// Records the latest workload event for gossip. A view-scoped write supplies its saved view
+    /// so a split during cleanup cannot label the event as coming from the new view.
+    pub(super) async fn buffer_gossip_event(
+        &self,
+        event: WorkloadEvent,
+        view: Option<ClusterViewId>,
+    ) {
         let labels = workload_gossip_metric_labels(&event);
         let propagation = event.propagation_class();
         if should_suppress_routine_service_gossip(&event) {
@@ -2011,7 +2021,7 @@ impl WorkloadManager {
             );
         }
 
-        self.buffer_gossip_event_unsuppressed(event).await;
+        self.buffer_gossip_event_unsuppressed(event, view).await;
     }
 
     /// Returns sparse detail for blocked or terminal state aggregates.
@@ -2243,7 +2253,7 @@ impl WorkloadManager {
 
     /// Pushes a gossip event into the dispatcher queue.
     pub(super) async fn enqueue_gossip(&self, event: WorkloadEvent) -> Result<(), anyhow::Error> {
-        self.buffer_gossip_event(event).await;
+        self.buffer_gossip_event(event, None).await;
         Ok(())
     }
 
@@ -2252,7 +2262,7 @@ impl WorkloadManager {
         &self,
         event: WorkloadEvent,
     ) -> Result<(), anyhow::Error> {
-        self.buffer_gossip_event(event).await;
+        self.buffer_gossip_event(event, None).await;
         Ok(())
     }
 
