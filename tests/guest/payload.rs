@@ -1,7 +1,7 @@
 use std::env;
 use std::fs;
 use std::io::{self, BufRead, IsTerminal, Read, Write};
-use std::net::{Ipv4Addr, Ipv6Addr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, Ipv6Addr, TcpListener, TcpStream, UdpSocket};
 use std::os::unix::process::CommandExt;
 use std::process::Command;
 use std::time::Duration;
@@ -289,6 +289,22 @@ fn serve_overlay() {
             .kind(),
         io::ErrorKind::TimedOut
     );
+
+    let resolver = env::args()
+        .nth(3)
+        .expect("DNS endpoint reserved by the TAP test");
+    let dns = UdpSocket::bind("0.0.0.0:0").expect("bind DNS probe socket");
+    dns.set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("bound the DNS probe");
+    dns.connect(resolver)
+        .expect("connect to the configured resolver");
+    let query = b"DNS firewall probe";
+    dns.send(query).expect("send the DNS probe");
+    let mut reply = [0; 64];
+    let len = dns
+        .recv(&mut reply)
+        .expect("receive a reply from the current resolver");
+    assert_eq!(&reply[..len], query);
 
     let listener = TcpListener::bind("[::]:18081").expect("bind guest overlay listener");
 

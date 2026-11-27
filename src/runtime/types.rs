@@ -394,6 +394,8 @@ pub struct RuntimeTapTarget {
     pub uid: u32,
     pub egress: Option<crate::config::MicrovmEgressConfig>,
     pub(crate) provisioning: std::sync::Arc<tokio::sync::Mutex<TapProvisioning>>,
+    #[cfg(target_os = "linux")]
+    pub(crate) firewalls: std::sync::Arc<crate::network::attachment::TapFirewallInventory>,
 }
 
 impl PartialEq for RuntimeTapTarget {

@@ -18,6 +18,8 @@ use super::{AttachmentProvisioningRequest, host_iface_name, parse_mac};
 
 mod firewall;
 
+pub(crate) use firewall::TapFirewallInventory;
+
 const GUARD: &str = "tap_guard";
 
 /// Keeps nodes without kernel provisioning or the guard artifact out of TAP placement.
@@ -45,8 +47,8 @@ fn tap_flags(name: &str) -> Result<u32> {
 }
 
 /// Marks the full launch and attachment identity even though Linux link names are short.
-fn owner_alias(attachment: Uuid, target: &RuntimeTapTarget) -> String {
-    format!("mantissa:{attachment}:{}", target.launch_id)
+fn owner_alias(attachment: Uuid, launch: Uuid) -> String {
+    format!("mantissa:{attachment}:{launch}")
 }
 
 /// Associates the BPF link with the launch so it survives daemon exit and remains removable.
@@ -76,7 +78,7 @@ fn matches_owner(
     attachment: Uuid,
     target: &RuntimeTapTarget,
 ) -> Result<bool> {
-    let expected_alias = owner_alias(attachment, target);
+    let expected_alias = owner_alias(attachment, target.launch_id);
     let owned = link
         .attributes
         .iter()
@@ -163,9 +165,10 @@ pub(super) async fn ensure(
             .index;
 
         let mut rename = LinkUnspec::new_with_index(index).name(name.clone()).build();
-        rename
-            .attributes
-            .push(LinkAttribute::IfAlias(owner_alias(attachment, target)));
+        rename.attributes.push(LinkAttribute::IfAlias(owner_alias(
+            attachment,
+            target.launch_id,
+        )));
         handle
             .link()
             .set(rename)
@@ -187,7 +190,7 @@ pub(super) async fn ensure(
             .execute()
             .await?;
         install_guard(request, target, index)?;
-        firewall::ensure(request, target).await?;
+        firewall::ensure(handle, request, target).await?;
     } else {
         ensure!(
             guard_attached(&tap, attachment, target)?,
@@ -361,7 +364,11 @@ pub(crate) async fn verify_owned_tap(
 
 /// Releases the launch's TAP after VMM exit. An unrelated link sharing the short
 /// name remains untouched.
-pub(crate) async fn remove_owned_tap(attachment: Uuid, target: &RuntimeTapTarget) -> Result<()> {
+pub(crate) async fn remove_owned_tap(
+    network: &crate::runtime::types::RuntimeNetworkConfig,
+    target: &RuntimeTapTarget,
+) -> Result<()> {
+    let attachment = network.attachment_id;
     let (connection, handle, _) = rtnetlink::new_connection()?;
     let _connection = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(connection));
     let name = host_iface_name(attachment);
@@ -375,10 +382,20 @@ pub(crate) async fn remove_owned_tap(attachment: Uuid, target: &RuntimeTapTarget
             .execute()
             .await
             .context("remove owned TAP")?;
+    } else {
+        let alias = owner_alias(attachment, target.launch_id);
+        let remaining = firewall::tap_aliases(&handle).await?;
+        ensure!(
+            !remaining.contains(&alias),
+            "cannot remove firewall for TAP {name} while it exists under another name"
+        );
     }
 
-    remove_pin(&guard_pin(attachment, target))?;
-    firewall::remove(attachment, target).await
+    // Once the TAP is down, a failed pin removal must not leave stale guest rules.
+    let pin = remove_pin(&guard_pin(attachment, target));
+    let firewall = firewall::remove(network, target).await;
+
+    pin.and(firewall)
 }
 
 /// Drops only this launch's BPF link, including after an interrupted setup.

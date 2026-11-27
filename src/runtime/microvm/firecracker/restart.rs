@@ -195,7 +195,7 @@ impl FirecrackerRuntimeBackend {
         *instance.tap_provisioning.lock().await = TapProvisioning::Closed;
         for network in &instance.state.networks {
             let target = instance.tap_target(network.config.network_id);
-            crate::network::attachment::remove_owned_tap(network.config.attachment_id, &target)
+            crate::network::attachment::remove_owned_tap(&network.config, &target)
                 .await
                 .map_err(failure)?;
         }

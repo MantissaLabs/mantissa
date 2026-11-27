@@ -13822,6 +13822,8 @@ async fn setup_staged_network_launch() -> (
                 launch_id: network.id,
                 uid: 3000,
                 egress: None,
+                #[cfg(target_os = "linux")]
+                firewalls: Arc::default(),
                 provisioning: Arc::new(tokio::sync::Mutex::new(
                     crate::runtime::types::TapProvisioning::Create,
                 )),

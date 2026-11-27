@@ -1,10 +1,14 @@
 use std::net::{IpAddr, SocketAddr};
 
 use futures::TryStreamExt;
-use rtnetlink::packet_route::neighbour::NeighbourState;
+use nlink::netlink::{
+    Connection, Nftables,
+    nftables::{BaseChain, Chain, Family, FilterHook, Priority, Rule},
+};
+use rtnetlink::packet_route::{link::LinkAttribute, neighbour::NeighbourState};
 use rtnetlink::{Handle, LinkBridge, LinkDummy, LinkUnspec, LinkVeth};
 use tokio::io::AsyncReadExt;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
 use crate::network::attachment::{AttachmentProvisioner, AttachmentProvisioningRequest};
 use crate::network::bpf::{NetworkBpfManager, NetworkInterfaceContext, overlay_bpf_program_specs};
@@ -22,8 +26,8 @@ use super::*;
 const APPLICATION_PORT: u16 = 18081;
 const HOST_CONTROL_PORT: u16 = 18082;
 
-/// Exercises the bridge and VIP paths to a real guest, then distinguishes a
-/// repairable bridge detachment from loss of the VMM's TAP device.
+/// Exercises guest address reuse, host firewall policy, and bridge/VIP forwarding.
+/// A detached bridge port can recover, while a missing TAP ends the launch.
 #[tokio::test]
 async fn firecracker_runtime_configures_taps_and_detects_deleted_link() -> Result<()> {
     if !enabled() || std::env::var_os("MANTISSA_RUN_GUEST_NETWORK_TESTS").is_none() {
@@ -61,7 +65,12 @@ async fn firecracker_runtime_configures_taps_and_detects_deleted_link() -> Resul
     .collect::<Result<Vec<_>>>()?;
     let networks = request.networks.clone();
     let control_endpoint = SocketAddr::new(networks[0].resolver, HOST_CONTROL_PORT);
-    request.command = Some(vec!["serve-overlay".into(), control_endpoint.to_string()]);
+    let dns_endpoint = SocketAddr::new(networks[0].resolver, 53);
+    request.command = Some(vec![
+        "serve-overlay".into(),
+        control_endpoint.to_string(),
+        dns_endpoint.to_string(),
+    ]);
     request.required_features = vec![NETWORK_ATTACHMENTS.into()];
 
     let (connection, handle, _) = rtnetlink::new_connection()?;
@@ -88,11 +97,44 @@ async fn firecracker_runtime_configures_taps_and_detects_deleted_link() -> Resul
         });
     }
 
+    // Leave behind two previous launches with this address and an older DNS resolver.
+    // Recovery can remove the first table immediately. The other still has an owned link.
+    let nft = Connection::<Nftables>::new()?;
+    let (orphan, _) = seed_old_guest_firewall(&nft, &networks[0], Uuid::new_v4()).await?;
+    let old_attachment = Uuid::new_v4();
+    let (retained, old_launch) =
+        seed_old_guest_firewall(&nft, &networks[0], old_attachment).await?;
+    let old_link_name = host_iface_name(old_attachment);
+    handle
+        .link()
+        .add(LinkDummy::new(&old_link_name).build())
+        .execute()
+        .await?;
+    let old_index = link_index(&handle, &old_link_name).await?;
+    let mut old_link_owner = LinkUnspec::new_with_index(old_index).build();
+    old_link_owner
+        .attributes
+        .push(LinkAttribute::IfAlias(format!(
+            "mantissa:{old_attachment}:{old_launch}"
+        )));
+    handle.link().set(old_link_owner).execute().await?;
+    let mut old_link_index = Some(old_index);
+
     let backend = fixture.backend().await;
     let result = async {
         let backend = backend
             .as_ref()
             .map_err(|error| anyhow::anyhow!("{error:#}"))?;
+        let tables = nft.list_tables_in(Family::Inet).await?;
+        ensure!(
+            tables.iter().all(|table| table.name != orphan),
+            "backend recovery kept a firewall table after its launch and link were gone"
+        );
+        ensure!(
+            tables.iter().any(|table| table.name == retained),
+            "backend recovery removed the firewall for a surviving link"
+        );
+
         let runtimes = RuntimeSet::singleton("firecracker", Arc::new(backend.clone()));
         let vm = runtimes.create_instance(request).await?;
         runtimes.prepare_instance(&vm).await?;
@@ -154,13 +196,28 @@ async fn firecracker_runtime_configures_taps_and_detects_deleted_link() -> Resul
                 .network_attachment_target(&vm, network.network_id)
                 .await?
                 .context("VM did not grant its reserved TAP target")?;
-            provisioner
-                .ensure_attachment(&AttachmentProvisioningRequest {
-                    bridge_name: &bridge,
-                    network,
-                    attachment_target: &target,
-                })
-                .await?;
+            let attachment = AttachmentProvisioningRequest {
+                bridge_name: &bridge,
+                network,
+                attachment_target: &target,
+            };
+            if network.network_id == networks[0].network_id {
+                let error = provisioner
+                    .ensure_attachment(&attachment)
+                    .await
+                    .expect_err("the new TAP must wait for the previous owner to go away");
+                ensure!(
+                    format!("{error:#}").contains(&retained),
+                    "address reuse should identify the conflicting table: {error:#}"
+                );
+
+                // Once the previous link is gone, the new TAP can take over the address.
+                let retired = old_link_index.context("old firewall owner link")?;
+                handle.link().del(retired).execute().await?;
+                old_link_index = None;
+            }
+
+            provisioner.ensure_attachment(&attachment).await?;
             prepared_targets.push(target);
 
             let ports = NetworkInterfaceContext::new(network.network_id, bridge, "")
@@ -172,6 +229,13 @@ async fn firecracker_runtime_configures_taps_and_detects_deleted_link() -> Resul
         // Keep a host socket open so the guest must pass the firewall probe
         // before serving any application connections.
         let _host_socket = TcpListener::bind(control_endpoint).await?;
+        let dns = UdpSocket::bind(dns_endpoint).await?;
+        let dns_reply = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+            let mut query = [0; 64];
+            let (len, guest) = dns.recv_from(&mut query).await?;
+            dns.send_to(&query[..len], guest).await
+        }));
+
         runtimes.configure_instance_networks(&vm, &networks).await?;
         runtimes.start_instance(&vm).await?;
 
@@ -182,6 +246,17 @@ async fn firecracker_runtime_configures_taps_and_detects_deleted_link() -> Resul
         for vip in vips {
             check_response(vip).await?;
         }
+        dns_reply.await??;
+
+        let firewall_inventory = crate::network::attachment::TapFirewallInventory::default();
+        firewall_inventory.restore(&Default::default()).await?;
+        ensure!(
+            nft.list_tables_in(Family::Inet)
+                .await?
+                .iter()
+                .all(|table| table.name != retained),
+            "reusing a guest IP should remove the old launch's table"
+        );
 
         let network = &networks[0];
         let index = link_index(&handle, &network.host_interface).await?;
@@ -249,11 +324,51 @@ async fn firecracker_runtime_configures_taps_and_detects_deleted_link() -> Resul
         Err(_) => Ok(()),
     };
 
+    if let Some(index) = old_link_index {
+        handle.link().del(index).execute().await?;
+    }
+    nft.transaction()
+        .destroy_table(&orphan, Family::Inet)
+        .destroy_table(&retained, Family::Inet)
+        .commit(&nft)
+        .await?;
+
     for index in links.into_iter().rev() {
         handle.link().del(index).execute().await?;
     }
 
     result.and(bpf_cleanup).and(cleanup)
+}
+
+/// Installs the input rules left by an old launch so the kernel can enforce the stale DNS policy.
+async fn seed_old_guest_firewall(
+    nft: &Connection<Nftables>,
+    network: &RuntimeNetworkConfig,
+    attachment: Uuid,
+) -> Result<(String, Uuid)> {
+    let launch = Uuid::new_v4();
+    let table = format!("mantissa_tap_{}_{}", attachment.simple(), launch.simple());
+    let input = Chain::new(table.as_str(), "input")?
+        .base(BaseChain::filter(FilterHook::Input, Priority::Filter));
+    let from_guest = Rule::new(table.as_str(), "input")
+        .match_saddr(network.address, 32)
+        .match_iif(&host_access_host_iface_name(network.network_id));
+    let old_dns = "198.18.21.254".parse()?;
+    nft.transaction()
+        .add_table(&table, Family::Inet)
+        .add_chain(input)
+        .add_rule(
+            from_guest
+                .clone()
+                .match_daddr(old_dns, 32)
+                .match_udp_dport(53)
+                .accept(),
+        )
+        .add_rule(from_guest.drop())
+        .commit(nft)
+        .await?;
+
+    Ok((table, launch))
 }
 
 /// Sends host connections through the same TC translation and backend map used by service DNS.

@@ -14,7 +14,7 @@ use crate::runtime::types::{RuntimeAttachmentTarget, RuntimeNetworkConfig};
 mod linux;
 
 #[cfg(target_os = "linux")]
-pub(crate) use linux::{remove_owned_tap, tap_available, verify_owned_tap};
+pub(crate) use linux::{TapFirewallInventory, remove_owned_tap, tap_available, verify_owned_tap};
 
 #[cfg(target_os = "linux")]
 pub use linux::AttachmentProvisioner;

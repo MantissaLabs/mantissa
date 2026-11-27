@@ -29,7 +29,7 @@ use nix::sched::{CloneFlags, setns};
 
 mod tap;
 
-pub(crate) use tap::{remove_owned_tap, tap_available, verify_owned_tap};
+pub(crate) use tap::{TapFirewallInventory, remove_owned_tap, tap_available, verify_owned_tap};
 
 #[derive(Clone)]
 pub struct AttachmentProvisioner {

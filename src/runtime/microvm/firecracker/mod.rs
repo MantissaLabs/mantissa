@@ -13,6 +13,7 @@ use uuid::Uuid;
 
 use crate::config::{MicrovmEgressConfig, MicrovmRuntimeConfig};
 use crate::images::{BootCachePin, ImageService, PreparedBoot};
+use crate::network::attachment::TapFirewallInventory;
 use crate::runtime::records::{
     PreparedImage, RuntimeBlockVolume, RuntimeImage, RuntimeInstanceRecord,
 };
@@ -66,6 +67,7 @@ struct Inner {
     tools: RwLock<Result<Arc<Tools>, String>>,
     images: Arc<ImageService>,
     store: RuntimeInstanceStore,
+    tap_firewalls: Arc<TapFirewallInventory>,
     volumes: Option<Arc<crate::volumes::replicated::ReplicatedVolumeRuntime>>,
     catalog: RwLock<Catalog>,
     operations: Arc<Semaphore>,
@@ -101,6 +103,7 @@ struct Instance {
     guest_unreachable_since: Option<tokio::time::Instant>,
     volume_requests: Vec<RuntimeBlockVolume>,
     tap_provisioning: Arc<Mutex<TapProvisioning>>,
+    tap_firewalls: Arc<TapFirewallInventory>,
     removed: bool,
     _storage: RuntimeStorageReservation,
 }
@@ -112,6 +115,7 @@ impl Instance {
             launch_id: self.record.launch_id,
             uid: self.state.uid,
             provisioning: Arc::clone(&self.tap_provisioning),
+            firewalls: Arc::clone(&self.tap_firewalls),
             egress: self
                 .state
                 .egress
@@ -202,6 +206,7 @@ impl FirecrackerRuntimeBackend {
                 images,
                 volumes,
                 store,
+                tap_firewalls: Arc::default(),
                 catalog: RwLock::new(Catalog {
                     free_uids,
                     free_cids,

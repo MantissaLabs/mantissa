@@ -1,3 +1,5 @@
+use anyhow::Context;
+
 use super::*;
 
 /// Gives a running guest several reconciliation passes to recover its control connection.
@@ -794,6 +796,7 @@ impl FirecrackerRuntimeBackend {
                 guest_unreachable_since: None,
                 volume_requests: Vec::new(),
                 tap_provisioning: Arc::new(Mutex::new(TapProvisioning::Repair)),
+                tap_firewalls: Arc::clone(&self.inner.tap_firewalls),
                 removed: false,
                 _storage: storage,
             };
@@ -840,7 +843,7 @@ impl FirecrackerRuntimeBackend {
             .release_orphaned_applications(&owned_disks)
             .await?;
         self.inner.images.cleanup_rejected_boots().await?;
-
+        let mut firewall_owners = std::collections::HashSet::new();
         for instance in instances {
             let mut instance = instance.lock().await;
 
@@ -859,7 +862,24 @@ impl FirecrackerRuntimeBackend {
                 };
                 self.save(&mut instance, stage)?;
             }
+
+            let stopped =
+                instance.state.stage == Stage::Stopped && instance.record.process.is_none();
+            if instance.removed || stopped {
+                continue;
+            }
+
+            let launch = instance.record.launch_id;
+            for network in &instance.state.networks {
+                firewall_owners.insert((network.config.attachment_id, launch));
+            }
         }
+
+        self.inner
+            .tap_firewalls
+            .restore(&firewall_owners)
+            .await
+            .context("recover TAP firewall ownership")?;
 
         Ok(())
     }

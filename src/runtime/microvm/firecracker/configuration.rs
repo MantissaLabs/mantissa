@@ -267,6 +267,7 @@ impl FirecrackerRuntimeBackend {
             guest_unreachable_since: None,
             volume_requests: request.block_volumes,
             tap_provisioning: Arc::new(Mutex::new(TapProvisioning::Create)),
+            tap_firewalls: Arc::clone(&self.inner.tap_firewalls),
             removed: false,
             _storage: storage,
         };
