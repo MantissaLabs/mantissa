@@ -17,3 +17,7 @@ pub mod service;
 pub mod transition;
 pub mod types;
 pub mod wireguard;
+
+/// UDP destination port for Mantissa VXLAN packets.
+#[cfg(target_os = "linux")]
+const VXLAN_PORT: u16 = 4789;

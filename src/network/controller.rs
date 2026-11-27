@@ -3,6 +3,8 @@ use crate::config;
 use crate::gossip::Message;
 use crate::ingress::registry::IngressPoolRegistry;
 use crate::ingress::types::{IngressPoolSpecValue, select_ingress_pool_nodes};
+#[cfg(target_os = "linux")]
+use crate::network::VXLAN_PORT;
 use crate::network::allocator::{parse_overlay_cidr, resolver_ip_address};
 use crate::network::attachment::{PlatformAttachmentProvisioner, host_iface_name};
 #[cfg(target_os = "linux")]
@@ -54,9 +56,6 @@ const DISCOVERY_RETRY_ATTEMPTS: usize = 10;
 pub(crate) const DEFAULT_MTU: u32 = 1450;
 /// Default MTU for node-local bridge networks when the operator omits an explicit value.
 pub(crate) const DEFAULT_BRIDGE_MTU: u32 = 1500;
-#[cfg(target_os = "linux")]
-/// UDP destination port used by Linux VXLAN devices created for Mantissa overlays.
-const VXLAN_PORT: u16 = 4789;
 /// Minimum interval between expensive WireGuard interface reconciles.
 const WIREGUARD_RECONCILE_DEBOUNCE: Duration = Duration::from_secs(1);
 /// Number of short retries scheduled after WireGuard reconciliation is debounce-skipped.

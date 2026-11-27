@@ -1,4 +1,6 @@
 #[cfg(target_os = "linux")]
+use super::VXLAN_PORT;
+#[cfg(target_os = "linux")]
 use crate::config;
 use crate::registry::Registry;
 #[cfg(target_os = "linux")]
@@ -8,6 +10,11 @@ use anyhow::Context;
 use anyhow::Result;
 #[cfg(target_os = "linux")]
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
+#[cfg(target_os = "linux")]
+use nlink::netlink::{
+    Connection, Nftables,
+    nftables::{BaseChain, Chain, Family, FilterHook, Priority, Rule},
+};
 use std::collections::HashSet;
 #[cfg(target_os = "linux")]
 use std::collections::hash_map::DefaultHasher;
@@ -45,12 +52,12 @@ pub const MANTISSA_WIREGUARD_VXLAN_MTU: u32 = MANTISSA_WIREGUARD_MTU - 70;
 #[cfg(target_os = "linux")]
 const WIREGUARD_FORCE_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 
-/// UDP destination port used by Mantissa VXLAN devices.
-///
-/// We keep this local to the WireGuard module so we can punch firewall holes without depending
-/// on private constants from the network controller.
 #[cfg(target_os = "linux")]
-const MANTISSA_VXLAN_UDP_PORT: u16 = 4789;
+const VXLAN_FIREWALL_TABLE: &str = "mantissa_wireguard_vxlan";
+#[cfg(target_os = "linux")]
+const VXLAN_INGRESS_CHAIN: &str = "ingress";
+#[cfg(target_os = "linux")]
+const VXLAN_INGRESS_RULE: &str = "Require WireGuard for incoming VXLAN";
 
 /// Snapshot of the current WireGuard underlay readiness as seen by the network controller.
 #[derive(Clone, Debug, Default)]
@@ -196,6 +203,11 @@ fn load_local_wireguard_config(self_id: Uuid) -> Result<LocalWireGuardConfig> {
             config::wireguard_port_override(),
         )
         .context("load wireguard listen port")?;
+    anyhow::ensure!(
+        listen_port != VXLAN_PORT,
+        "WireGuard listen port {listen_port} is reserved for VXLAN"
+    );
+
     let tunnel_v6 = mantissa_net::wireguard::wireguard_tunnel_ipv6(self_id);
 
     Ok(LocalWireGuardConfig {
@@ -431,6 +443,13 @@ pub async fn ensure_wireguard_underlay(
     previous: Option<WireGuardUnderlayState>,
 ) -> Result<WireGuardUnderlayState> {
     if !config::wireguard_enabled() {
+        if previous
+            .as_ref()
+            .is_none_or(|state| state.ifname.is_empty() || state.tunnel_ip.is_some())
+        {
+            remove_managed_vxlan_firewall().await?;
+        }
+
         return Ok(inactive_wireguard_state());
     }
 
@@ -446,6 +465,15 @@ pub async fn ensure_wireguard_underlay(
 
     let now = Instant::now();
     let local = load_local_wireguard_config(self_id)?;
+    if config::wireguard_manage_firewall() && config::kernel_network_provisioning_enabled() {
+        ensure_vxlan_ingress_filter(&local.ifname).await?;
+    } else if previous
+        .as_ref()
+        .is_none_or(|state| state.config_hash.is_none())
+    {
+        remove_managed_vxlan_firewall().await?;
+    }
+
     let peer_plan = load_wireguard_peer_plan(registry, self_id, desired_peer_ids)?;
     let (config_hash, last_configured_at) =
         reconcile_wireguard_kernel_state(&local, &peer_plan, previous.as_ref(), now).await?;
@@ -539,6 +567,73 @@ fn build_wireguard_endpoint(advertise: &str, listen_port: u16) -> Option<String>
     Some(format!("{host}:{port}"))
 }
 
+/// Close the wildcard VXLAN socket to traffic that did not arrive through WireGuard.
+#[cfg(target_os = "linux")]
+async fn ensure_vxlan_ingress_filter(ifname: &str) -> Result<()> {
+    let connection = Connection::<Nftables>::new()?;
+    let rules = match connection
+        .list_rules(VXLAN_FIREWALL_TABLE, Family::Inet)
+        .await
+    {
+        Ok(rules) => rules,
+        Err(err) if err.is_not_found() => Vec::new(),
+        Err(err) => return Err(err).context("check the WireGuard VXLAN ingress filter"),
+    };
+    if let [rule] = rules.as_slice() {
+        let expected_chain = rule.chain == VXLAN_INGRESS_CHAIN;
+        let expected_rule = rule.comment_text.as_deref() == Some(VXLAN_INGRESS_RULE);
+        if expected_chain && expected_rule {
+            return Ok(());
+        }
+    }
+
+    let chain = Chain::new(VXLAN_FIREWALL_TABLE, VXLAN_INGRESS_CHAIN)?
+        .base(BaseChain::filter(FilterHook::Input, Priority::Filter));
+    let rule = Rule::new(VXLAN_FIREWALL_TABLE, VXLAN_INGRESS_CHAIN)
+        .match_iif_not(ifname)
+        .match_udp_dport(VXLAN_PORT)
+        .comment(VXLAN_INGRESS_RULE)
+        .drop();
+
+    connection
+        .transaction()
+        .destroy_table(VXLAN_FIREWALL_TABLE, Family::Inet)
+        .add_table(VXLAN_FIREWALL_TABLE, Family::Inet)
+        .add_chain(chain)
+        .add_rule(rule)
+        .commit(&connection)
+        .await
+        .context("enforce WireGuard-only VXLAN ingress")
+}
+
+/// Remove Mantissa's filter when plaintext VXLAN or the operator's firewall takes over.
+#[cfg(target_os = "linux")]
+async fn remove_managed_vxlan_firewall() -> Result<()> {
+    if !config::kernel_network_provisioning_enabled() || unsafe { libc::geteuid() } != 0 {
+        return Ok(());
+    }
+
+    let connection = Connection::<Nftables>::new()?;
+    let tables = match connection.list_tables_in(Family::Inet).await {
+        Ok(tables) => tables,
+        Err(err) if err.is_not_supported() => return Ok(()),
+        Err(err) => return Err(err).context("list host firewall tables"),
+    };
+    if !tables
+        .iter()
+        .any(|table| table.name == VXLAN_FIREWALL_TABLE)
+    {
+        return Ok(());
+    }
+
+    connection
+        .transaction()
+        .destroy_table(VXLAN_FIREWALL_TABLE, Family::Inet)
+        .commit(&connection)
+        .await
+        .context("remove Mantissa's WireGuard VXLAN ingress filter")
+}
+
 /// Ensure the host firewall admits VXLAN-over-WireGuard traffic.
 ///
 /// When Mantissa runs VXLAN over the WireGuard underlay, the kernel sends/receives VXLAN packets
@@ -558,7 +653,7 @@ fn ensure_vxlan_firewall_accept(ifname: &str) -> Result<()> {
         return Ok(());
     }
 
-    let port = MANTISSA_VXLAN_UDP_PORT.to_string();
+    let port = VXLAN_PORT.to_string();
     let spec = [
         "-i",
         ifname,
@@ -578,7 +673,7 @@ fn ensure_vxlan_firewall_accept(ifname: &str) -> Result<()> {
         tracing::debug!(
             target: "network",
             ifname,
-            port = MANTISSA_VXLAN_UDP_PORT,
+            port = VXLAN_PORT,
             "installed ip6tables INPUT accept rule for VXLAN over wireguard"
         );
     }
@@ -602,7 +697,7 @@ fn ensure_vxlan_firewall_accept(ifname: &str) -> Result<()> {
         tracing::debug!(
             target: "network",
             ifname,
-            port = MANTISSA_VXLAN_UDP_PORT,
+            port = VXLAN_PORT,
             "installed ip6tables OUTPUT accept rule for VXLAN over wireguard"
         );
     }

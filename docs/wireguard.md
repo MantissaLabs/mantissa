@@ -144,15 +144,15 @@ Mantissa also caps workload attachment MTU when WireGuard is enabled.
 
 ### Firewall considerations
 
-When VXLAN runs over WireGuard, VXLAN packets are UDP/IPv6 on `mnwg0`, destination port 4789.
+When Mantissa manages the firewall, it allows VXLAN over UDP/IPv6 on
+`mnwg0` and drops incoming UDP/4789 on other interfaces. Mantissa reserves
+UDP/4789 on that host. WireGuard's listen port must be different so peers can
+reach it on the physical network.
 
-Some environments drop IPv6 traffic by default. To avoid "WireGuard looks up but VXLAN is dead",
-the reconciler attempts to insert ip6tables allow rules:
-
-- INPUT: UDP dport 4789 on `mnwg0`
-- OUTPUT: UDP sport 4789 on `mnwg0`
-
-This is best-effort and can be disabled with `MANTISSA_WIREGUARD_NO_FIREWALL=1`.
+If you set `manage_firewall = false` or `MANTISSA_WIREGUARD_NO_FIREWALL=1`,
+configure equivalent rules in your host firewall. Allow UDP/4789 on `mnwg0`
+and drop it on other interfaces. Allow the separate WireGuard listen port
+for your peers.
 
 ## Diagrams
 
@@ -247,7 +247,7 @@ Host namespace
 - `MANTISSA_WIREGUARD_PORT=<u16>`
   - Forces WireGuard listen port.
 - `MANTISSA_WIREGUARD_NO_FIREWALL=1`
-  - Skip ip6tables VXLAN allow rules on `mnwg0`.
+  - Use the operator-managed firewall for VXLAN traffic.
 
 ## Non-Linux behavior
 

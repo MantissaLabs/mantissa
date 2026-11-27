@@ -5,10 +5,14 @@ use crate::common::privileged_networking::{
     PrivilegedTestGuard, create_privileged_node, privileged_networking_enabled,
 };
 use crate::{cleanup_wireguard_interface, require_wireguard_kernel_support, test_peer_value};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use defguard_wireguard_rs::{InterfaceConfiguration, Kernel, WGApi, WireguardInterfaceApi};
 use futures::TryStreamExt;
 use mantissa::network::wireguard::{MANTISSA_WIREGUARD_IFNAME, ensure_wireguard_underlay};
 use mantissa::topology::peers::WireGuardPeerValue;
+use mantissa_net::wireguard::{WireGuardKeys, wireguard_tunnel_ipv6};
 use mantissa_store::uuid_key::UuidKey;
+use nlink::netlink::{Connection, Nftables, nftables::Family};
 use rtnetlink::packet_route::{
     AddressFamily,
     address::AddressHeaderFlags,
@@ -18,12 +22,12 @@ use rtnetlink::packet_route::{
 use rtnetlink::{Handle, IpVersion, LinkUnspec, LinkVeth, RouteMessageBuilder};
 use std::collections::HashSet;
 use std::fs::File;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::fd::AsRawFd;
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use uuid::Uuid;
 
 /// Opens a netlink socket in the calling thread's namespace and drives its replies asynchronously.
@@ -140,8 +144,13 @@ async fn configure_link(handle: &Handle, name: &str, addresses: &[(&str, u8)]) -
     index
 }
 
-/// Creates remote sockets and netlink state in their own namespace to exercise physical routing.
-async fn underlay_listeners(handle: &Handle) -> (UnderlayLink, [TcpListener; 3]) {
+/// Prepare peer sockets and interfaces in a separate namespace with a physical link to the host.
+async fn with_underlay_peer<T, F, Fut>(handle: &Handle, configure_peer: F) -> (UnderlayLink, T)
+where
+    T: Send + 'static,
+    F: FnOnce(Handle) -> Fut + Send + 'static,
+    Fut: Future<Output = T>,
+{
     let suffix = &Uuid::new_v4().simple().to_string()[..8];
     let link = UnderlayLink {
         name: format!("wg-h-{suffix}"),
@@ -175,12 +184,7 @@ async fn underlay_listeners(handle: &Handle) -> (UnderlayLink, [TcpListener; 3])
                     ],
                 )
                 .await;
-                ["192.0.2.10:0", "198.51.100.10:0", "[fd00:feed::10]:0"].map(|address| {
-                    let listener =
-                        std::net::TcpListener::bind(address).expect("remote TCP listener");
-                    listener.set_nonblocking(true).unwrap();
-                    listener
-                })
+                configure_peer(peer_handle).await
             })
     });
 
@@ -222,12 +226,29 @@ async fn underlay_listeners(handle: &Handle) -> (UnderlayLink, [TcpListener; 3])
         .expect("install existing gateway route");
     configure_tx.send(()).unwrap();
 
-    let listeners =
+    let sockets =
         tokio::task::spawn_blocking(move || worker.join().expect("configure peer namespace"))
             .await
-            .unwrap()
-            .map(|listener| TcpListener::from_std(listener).unwrap());
-    (link, listeners)
+            .unwrap();
+
+    (link, sockets)
+}
+
+/// Listen on each physical endpoint used by the route-preservation test.
+async fn underlay_listeners(handle: &Handle) -> (UnderlayLink, [TcpListener; 3]) {
+    let (link, listeners) = with_underlay_peer(handle, |_| async {
+        ["192.0.2.10:0", "198.51.100.10:0", "[fd00:feed::10]:0"].map(|address| {
+            let listener = std::net::TcpListener::bind(address).expect("remote TCP listener");
+            listener.set_nonblocking(true).unwrap();
+            listener
+        })
+    })
+    .await;
+
+    (
+        link,
+        listeners.map(|listener| TcpListener::from_std(listener).unwrap()),
+    )
 }
 
 /// Captures the selected endpoint route while excluding volatile kernel cache counters.
@@ -419,6 +440,179 @@ local_test!(
         );
         assert_eq!(policy_rules(&handle).await, rules);
 
+        cleanup_wireguard_interface().await;
+    }
+);
+
+/// Install the remote WireGuard interface and send probes from both sides of its firewall boundary.
+async fn firewall_probe_sockets(
+    handle: Handle,
+    keys: WireGuardKeys,
+    peer_address: Ipv6Addr,
+    host_address: Ipv6Addr,
+    host_key: [u8; 32],
+    host_port: u16,
+) -> (std::net::UdpSocket, std::net::UdpSocket) {
+    use defguard_wireguard_rs::{key::Key, net::IpAddrMask, peer::Peer};
+
+    let port = crate::REMOTE_WIREGUARD_PORT;
+    let peer_interface = "wg-probe-peer";
+    let mut wgapi = WGApi::<Kernel>::new(peer_interface).unwrap();
+    wgapi.create_interface().unwrap();
+    let mut host = Peer::new(Key::new(host_key));
+    host.set_allowed_ips(vec![IpAddrMask::host(host_address.into())]);
+    host.set_endpoint(&format!("192.0.2.1:{host_port}"))
+        .unwrap();
+    wgapi
+        .configure_interface(&InterfaceConfiguration {
+            name: peer_interface.to_string(),
+            prvkey: STANDARD.encode(keys.to_private_bytes()),
+            addresses: vec![IpAddrMask::host(peer_address.into())],
+            port,
+            peers: vec![host],
+            mtu: Some(1420),
+            fwmark: None,
+        })
+        .unwrap();
+
+    let index = link_index(&handle, peer_interface).await.unwrap().unwrap();
+    handle
+        .route()
+        .add(
+            RouteMessageBuilder::<Ipv6Addr>::new()
+                .destination_prefix(host_address, 128)
+                .output_interface(index)
+                .build(),
+        )
+        .execute()
+        .await
+        .expect("route the host tunnel address through WireGuard");
+
+    let plaintext = std::net::UdpSocket::bind("[fd00:feed::10]:0").unwrap();
+    let encrypted = std::net::UdpSocket::bind(SocketAddr::new(peer_address.into(), 0)).unwrap();
+    plaintext.set_nonblocking(true).unwrap();
+    encrypted.set_nonblocking(true).unwrap();
+
+    (plaintext, encrypted)
+}
+
+local_test!(
+    wireguard_ingress_filter_accepts_tunnel_traffic_and_blocks_plaintext,
+    {
+        if !privileged_networking_enabled("WireGuard ingress") {
+            return;
+        }
+
+        let _config = PrivilegedTestGuard::apply(|config| {
+            config.network.wireguard.enabled = true;
+            config.network.wireguard.manage_firewall = true;
+            config.network.bpf.attach = false;
+            config.network.nodeport.enabled = false;
+            config.network.advertise_addr = Some("127.0.0.1:6578".to_string());
+        });
+        require_wireguard_kernel_support().await;
+        cleanup_wireguard_interface().await;
+
+        let mut node = create_privileged_node().await;
+        node.stop_runtime_background_tasks_for_test().await;
+        let peer_id = Uuid::new_v4();
+        let peer_keys = WireGuardKeys::from_private_bytes([97; 32]);
+        node.stores
+            .peers
+            .upsert(
+                &UuidKey::from(peer_id),
+                test_peer_value(
+                    "192.0.2.10:6578",
+                    WireGuardPeerValue {
+                        public_key: peer_keys.public_bytes(),
+                        port: crate::REMOTE_WIREGUARD_PORT,
+                        enabled: true,
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+        let scope = HashSet::from([peer_id]);
+        let state = ensure_wireguard_underlay(&node.registries.peers, node.id, &scope, None)
+            .await
+            .expect("provision the host WireGuard interface and firewall");
+        let host = node
+            .registries
+            .peers
+            .peer_wireguard(node.id)
+            .expect("publish host WireGuard key");
+        let host_tunnel = wireguard_tunnel_ipv6(node.id);
+        let peer_tunnel = wireguard_tunnel_ipv6(peer_id);
+        let route = netlink_handle().unwrap();
+        let (_underlay, (plaintext, encrypted)) = with_underlay_peer(&route, move |peer_route| {
+            firewall_probe_sockets(
+                peer_route,
+                peer_keys,
+                peer_tunnel,
+                host_tunnel,
+                host.public_key,
+                host.port,
+            )
+        })
+        .await;
+
+        let plaintext = UdpSocket::from_std(plaintext).unwrap();
+        let encrypted = UdpSocket::from_std(encrypted).unwrap();
+
+        // Use a UDP listener on the VXLAN port to distinguish firewall drops from VXLAN parsing.
+        let port = crate::VXLAN_UDP_PORT;
+        let listener = UdpSocket::bind(SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), port))
+            .await
+            .expect("listen on the guarded VXLAN port");
+        let nft = Connection::<Nftables>::new().unwrap();
+        let table = "mantissa_wireguard_vxlan";
+
+        // Remove the filter while the WireGuard device is unchanged, then reconcile it.
+        nft.transaction()
+            .destroy_table(table, Family::Inet)
+            .commit(&nft)
+            .await
+            .unwrap();
+        ensure_wireguard_underlay(&node.registries.peers, node.id, &scope, Some(state))
+            .await
+            .expect("repair the missing ingress filter");
+
+        let payload = b"firewall probe";
+        plaintext
+            .send_to(
+                payload,
+                SocketAddr::new("fd00:feed::1".parse().unwrap(), port),
+            )
+            .await
+            .unwrap();
+        encrypted
+            .send_to(payload, SocketAddr::new(host_tunnel.into(), port))
+            .await
+            .unwrap();
+
+        let mut buffer = [0; 64];
+        let (len, sender) =
+            tokio::time::timeout(Duration::from_secs(5), listener.recv_from(&mut buffer))
+                .await
+                .expect("WireGuard packet should pass the ingress filter")
+                .unwrap();
+        assert_eq!(&buffer[..len], payload);
+        assert_eq!(
+            sender.ip(),
+            IpAddr::V6(peer_tunnel),
+            "only the encrypted peer should reach the listener"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), listener.recv_from(&mut buffer))
+                .await
+                .is_err(),
+            "the physical interface should not deliver a packet to the VXLAN port"
+        );
+        nft.transaction()
+            .destroy_table(table, Family::Inet)
+            .commit(&nft)
+            .await
+            .unwrap();
         cleanup_wireguard_interface().await;
     }
 );
