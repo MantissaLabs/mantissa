@@ -86,11 +86,11 @@ still prompts when attached to a terminal. Inspect it with `mantissa status`,
 stream daemon logs with `mantissa logs -f`, and stop it with
 `mantissa shutdown`.
 
-4. Join a second node (replace `<vm1-ip>` and `<TOKEN>`):
+4. Join the first node from other nodes:
 
 ```bash
 sudo mantissa init
-mantissa join --anchor <vm1-ip>:6578 --join-token <TOKEN>
+mantissa join --anchor lima-mantissa-1.internal:6578 --join-token <TOKEN>
 ```
 
 5. Submit commands on the cluster (_from any node_) and try out the examples:
