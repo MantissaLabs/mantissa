@@ -38,6 +38,9 @@ use mantissa::topology::peers::{
 use mantissa::workload::model::WorkloadStateFilter;
 use mantissa::workload::types::ExecutionSpec;
 use mantissa_store::uuid_key::UuidKey;
+use nix::mount::{MsFlags, mount};
+use nix::sched::{CloneFlags, unshare};
+use rtnetlink::LinkUnspec;
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
@@ -1465,6 +1468,46 @@ async fn assert_vxlan_bpf_hooks(interface: &str, stage: &str) {
     assert_tc_attachment(interface, "egress", stage);
 }
 
+const WIREGUARD_OVERLAY_TEST_CHILD: &str = "MANTISSA_WIREGUARD_OVERLAY_TEST_CHILD";
+
+/// Put the test's fixed WireGuard link and BPF pins outside the host's network and mounts.
+async fn isolate_wireguard_overlay_test() {
+    unshare(CloneFlags::CLONE_NEWNET | CloneFlags::CLONE_NEWNS)
+        .expect("create private network and mount namespaces for the WireGuard test");
+    mount::<str, str, str, str>(None, "/", None, MsFlags::MS_REC | MsFlags::MS_PRIVATE, None)
+        .expect("prevent test mounts from propagating to the host");
+
+    // The inherited sysfs mount still lists the host's network devices.
+    mount(
+        Some("sysfs"),
+        "/sys",
+        Some("sysfs"),
+        MsFlags::empty(),
+        None::<&str>,
+    )
+    .expect("mount sysfs for the test network namespace");
+    mount(
+        Some("bpffs"),
+        "/sys/fs/bpf",
+        Some("bpf"),
+        MsFlags::empty(),
+        None::<&str>,
+    )
+    .expect("mount a private BPF filesystem for the WireGuard test");
+
+    let (connection, netlink, _) = rtnetlink::new_connection().expect("open test netlink socket");
+    tokio::spawn(connection);
+    let loopback = kernel_link_index(&netlink, "lo")
+        .await
+        .expect("find loopback in the test namespace");
+    netlink
+        .link()
+        .set(LinkUnspec::new_with_index(loopback).up().build())
+        .execute()
+        .await
+        .expect("bring up loopback for the test node");
+}
+
 local_test!(
     ebpf_overlay_keeps_wireguard_underlay_and_reattaches_hooks_after_vxlan_replacement,
     {
@@ -1472,9 +1515,31 @@ local_test!(
             return;
         };
 
+        // Run in a separate process so other privileged tests keep their original namespaces.
+        if std::env::var_os(WIREGUARD_OVERLAY_TEST_CHILD).is_none() {
+            let output = Command::new(std::env::current_exe().expect("locate eBPF test binary"))
+                .args([
+                    "--exact",
+                    "ebpf_overlay_keeps_wireguard_underlay_and_reattaches_hooks_after_vxlan_replacement",
+                    "--nocapture",
+                ])
+                .env(WIREGUARD_OVERLAY_TEST_CHILD, "1")
+                .output()
+                .expect("run the isolated WireGuard overlay test");
+            assert!(
+                output.status.success(),
+                "isolated WireGuard overlay test failed with {}\n{}\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
+
+        isolate_wireguard_overlay_test().await;
         assert!(
             !link_exists(MANTISSA_WIREGUARD_IFNAME),
-            "the WireGuard test needs a network namespace without an active Mantissa tunnel"
+            "the private test namespace should start without a WireGuard link"
         );
 
         let _config = PrivilegedTestGuard::apply(|config| {
