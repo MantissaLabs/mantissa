@@ -78,6 +78,22 @@ mod linux {
         attach_point: BpfAttachPoint,
         name: String,
         interface: String,
+        ifindex: Option<i32>,
+    }
+
+    impl DesiredAttachment {
+        /// Record the kernel interface that currently owns the name so a replacement needs
+        /// fresh BPF attachments even when it has the same name.
+        fn new(spec: &BpfProgramSpec, interface: String) -> Self {
+            let ifindex = interface_index(&interface).ok().flatten();
+
+            Self {
+                attach_point: spec.attach_point(),
+                name: spec.name.clone(),
+                interface,
+                ifindex,
+            }
+        }
     }
 
     #[derive(Clone)]
@@ -106,12 +122,19 @@ mod linux {
             self.programs.push(program);
         }
 
-        /// Detach every loaded program associated with this network.
+        /// Detach all programs before rebuilding the network, even if a detach fails.
         fn teardown(mut self) -> Result<()> {
-            for program in self.programs.iter_mut() {
-                program.handle.detach()?;
+            let mut first_error = None;
+            for program in &mut self.programs {
+                if let Err(err) = program.handle.detach() {
+                    first_error.get_or_insert(err);
+                }
             }
-            Ok(())
+
+            match first_error {
+                Some(err) => Err(err),
+                None => Ok(()),
+            }
         }
 
         /// Return whether the live loaded program set exactly matches the desired attachment set.
@@ -120,15 +143,15 @@ mod linux {
             desired: &[DesiredAttachment],
             lb_family: Option<OverlayIpFamily>,
         ) -> bool {
-            self.lb_family == lb_family && self.canonical_specs() == desired
+            self.lb_family == lb_family && self.sorted_attachments() == desired
         }
 
         /// Render loaded programs into sorted attachment descriptors for deterministic comparison.
-        fn canonical_specs(&self) -> Vec<DesiredAttachment> {
+        fn sorted_attachments(&self) -> Vec<DesiredAttachment> {
             let mut attachments: Vec<_> = self
                 .programs
                 .iter()
-                .map(desired_attachment_for_loaded_program)
+                .map(|program| program.attachment.clone())
                 .collect();
             attachments.sort();
             attachments
@@ -136,39 +159,9 @@ mod linux {
     }
 
     struct LoadedProgram {
-        spec: BpfProgramSpec,
-        target: OwnedAttachTarget,
+        attachment: DesiredAttachment,
         _object: BpfObject,
         handle: ProgramHandle,
-    }
-
-    #[derive(Clone, Debug, Eq, PartialEq)]
-    enum OwnedAttachTarget {
-        Xdp {
-            interface: String,
-        },
-        Tc {
-            interface: String,
-            attach_type: TcAttachType,
-        },
-    }
-
-    impl OwnedAttachTarget {
-        /// Borrow an owned target as the lightweight attach target used by loader helpers.
-        fn as_ref(&self) -> AttachTarget<'_> {
-            match self {
-                OwnedAttachTarget::Xdp { interface } => AttachTarget::Xdp {
-                    interface: interface.as_str(),
-                },
-                OwnedAttachTarget::Tc {
-                    interface,
-                    attach_type,
-                } => AttachTarget::Tc {
-                    interface: interface.as_str(),
-                    attach_type: *attach_type,
-                },
-            }
-        }
     }
 
     impl PlatformBpfManager {
@@ -205,12 +198,12 @@ mod linux {
                 return Ok(false);
             }
 
-            self.validate_programs(programs, interfaces)?;
+            let mut canonical_desired = desired_attachments(programs, interfaces);
+            Self::validate_attachments(&canonical_desired)?;
+            canonical_desired.sort();
 
             let network_id = interfaces.network_id();
             let lb_family = load_balancer_map_family(network)?;
-            let mut canonical_desired = desired_attachments(programs, interfaces);
-            canonical_desired.sort();
 
             let guard = self.loaded.lock().await;
             let Some(existing) = guard.get(&network_id) else {
@@ -256,11 +249,11 @@ mod linux {
                 return Ok(());
             }
 
-            self.validate_programs(programs, interfaces)?;
+            let desired = desired_attachments(programs, interfaces);
+            Self::validate_attachments(&desired)?;
 
             let network_id = interfaces.network_id();
             let lb_family = load_balancer_map_family(network)?;
-            let desired = desired_attachments(programs, interfaces);
             let mut canonical_desired = desired.clone();
             canonical_desired.sort();
             let map_pin_path = Self::map_pin_path(network_id);
@@ -428,8 +421,7 @@ mod linux {
                 };
 
                 loaded_network.push(LoadedProgram {
-                    spec: spec.clone(),
-                    target: own_target(attach_target),
+                    attachment: desired_attachment,
                     _object: object,
                     handle,
                 });
@@ -559,18 +551,14 @@ mod linux {
         }
 
         /// Reject duplicate attach-point/interface declarations before touching kernel state.
-        fn validate_programs(
-            &self,
-            programs: &[BpfProgramSpec],
-            interfaces: &NetworkInterfaceContext,
-        ) -> Result<()> {
+        fn validate_attachments(desired: &[DesiredAttachment]) -> Result<()> {
             let mut seen = HashSet::new();
-            for desired in desired_attachments(programs, interfaces) {
-                if !seen.insert((desired.attach_point, desired.interface.clone())) {
+            for attachment in desired {
+                if !seen.insert((attachment.attach_point, &attachment.interface)) {
                     return Err(anyhow!(
                         "multiple programs declared for {} on {}",
-                        desired.attach_point,
-                        desired.interface
+                        attachment.attach_point,
+                        attachment.interface
                     ));
                 }
             }
@@ -638,7 +626,7 @@ mod linux {
             lb_family: Option<OverlayIpFamily>,
         ) -> Result<()> {
             let desired_set: HashSet<_> = desired.iter().cloned().collect();
-            let current_set: HashSet<_> = loaded_network.canonical_specs().into_iter().collect();
+            let current_set: HashSet<_> = loaded_network.sorted_attachments().into_iter().collect();
             let additions: Vec<_> = desired_set.difference(&current_set).cloned().collect();
             let removals: HashSet<_> = current_set.difference(&desired_set).cloned().collect();
 
@@ -652,17 +640,14 @@ mod linux {
 
             let mut retained = Vec::with_capacity(loaded_network.programs.len());
             for mut program in loaded_network.programs.drain(..) {
-                let desired_program = desired_attachment_for_loaded_program(&program);
-                if removals.contains(&desired_program) {
-                    let interface = target_interface(program.target.as_ref()).to_string();
-                    if interface_exists(&interface) {
-                        program.handle.detach().with_context(|| {
-                            format!(
-                                "detach incremental tc program '{}' from {}",
-                                program.spec.name, interface
-                            )
-                        })?;
-                    }
+                if removals.contains(&program.attachment) {
+                    program.handle.detach().with_context(|| {
+                        let attachment = &program.attachment;
+                        format!(
+                            "detach incremental tc program '{}' from {}",
+                            attachment.name, attachment.interface
+                        )
+                    })?;
                 } else {
                     retained.push(program);
                 }
@@ -712,8 +697,7 @@ mod linux {
                 )?;
 
                 attached_programs.push(LoadedProgram {
-                    spec: spec.clone(),
-                    target: own_target(attach_target),
+                    attachment: desired_attachment,
                     _object: object,
                     handle,
                 });
@@ -730,15 +714,6 @@ mod linux {
         }
     }
 
-    /// Convert one loaded program handle back into the desired-attachment shape.
-    fn desired_attachment_for_loaded_program(program: &LoadedProgram) -> DesiredAttachment {
-        DesiredAttachment {
-            attach_point: program.spec.attach_point(),
-            name: program.spec.name.clone(),
-            interface: target_interface(program.target.as_ref()).to_string(),
-        }
-    }
-
     /// Return whether a loaded network can be updated by task-veth attach/detach only.
     fn can_incrementally_reconcile_loaded_network(
         existing: &LoadedNetwork,
@@ -749,7 +724,7 @@ mod linux {
             return false;
         }
 
-        let current: HashSet<_> = existing.canonical_specs().into_iter().collect();
+        let current: HashSet<_> = existing.sorted_attachments().into_iter().collect();
         let desired: HashSet<_> = desired.iter().cloned().collect();
         let removed = current.difference(&desired);
         let added = desired.difference(&current);
@@ -828,16 +803,14 @@ mod linux {
         for spec in ordered_programs {
             let attach_point = spec.attach_point();
             match attach_point {
-                BpfAttachPoint::VxlanXdp => desired.push(DesiredAttachment {
-                    attach_point,
-                    name: spec.name.clone(),
-                    interface: interfaces.vxlan_ifname().to_string(),
-                }),
-                BpfAttachPoint::BridgeXdp => desired.push(DesiredAttachment {
-                    attach_point,
-                    name: spec.name.clone(),
-                    interface: interfaces.bridge_ifname().to_string(),
-                }),
+                BpfAttachPoint::VxlanXdp => desired.push(DesiredAttachment::new(
+                    spec,
+                    interfaces.vxlan_ifname().to_string(),
+                )),
+                BpfAttachPoint::BridgeXdp => desired.push(DesiredAttachment::new(
+                    spec,
+                    interfaces.bridge_ifname().to_string(),
+                )),
                 BpfAttachPoint::BridgeTcIngress | BpfAttachPoint::BridgeTcEgress => {
                     let mut ports = vec![
                         interfaces.vxlan_ifname().to_string(),
@@ -846,13 +819,12 @@ mod linux {
                     ports.extend(interfaces.attachment_host_ifnames().iter().cloned());
                     ports.sort();
                     ports.dedup();
-                    for interface in ports.into_iter().filter(|name| interface_exists(name)) {
-                        desired.push(DesiredAttachment {
-                            attach_point,
-                            name: spec.name.clone(),
-                            interface,
-                        });
-                    }
+                    desired.extend(
+                        ports
+                            .into_iter()
+                            .map(|interface| DesiredAttachment::new(spec, interface))
+                            .filter(|attachment| attachment.ifindex.is_some()),
+                    );
                 }
             }
         }
@@ -877,22 +849,6 @@ mod linux {
         }
     }
 
-    /// Convert a borrowed target into an owned target that can be retained after attach.
-    fn own_target(target: AttachTarget<'_>) -> OwnedAttachTarget {
-        match target {
-            AttachTarget::Xdp { interface } => OwnedAttachTarget::Xdp {
-                interface: interface.to_string(),
-            },
-            AttachTarget::Tc {
-                interface,
-                attach_type,
-            } => OwnedAttachTarget::Tc {
-                interface: interface.to_string(),
-                attach_type,
-            },
-        }
-    }
-
     /// Return the interface name associated with one XDP or TC attach target.
     fn target_interface(target: AttachTarget<'_>) -> &str {
         match target {
@@ -910,12 +866,9 @@ mod linux {
             .with_context(|| format!("configured {name} exceeds the kernel map size limit"))
     }
 
-    /// Check whether a network interface currently exists before trying to attach to it.
+    /// Check whether the optional network interface exists before trying to detach from it.
     fn interface_exists(name: &str) -> bool {
-        match CString::new(name) {
-            Ok(cstr) => unsafe { if_nametoindex(cstr.as_ptr()) != 0 },
-            Err(_) => false,
-        }
+        interface_index(name).ok().flatten().is_some()
     }
 
     /// Order attachments so XDP programs load before bridge TC programs.
@@ -1831,7 +1784,7 @@ mod linux {
     }
 
     impl Detachable for XdpHandle {
-        /// Detach the retained XDP link id from its program before dropping the object.
+        /// Release the XDP link even if deleting the VXLAN already removed the attachment.
         fn detach(&mut self) -> Result<()> {
             if let Some(link_id) = self.link_id.take() {
                 let program = self
@@ -1841,8 +1794,16 @@ mod linux {
                 let xdp: &mut Xdp = program
                     .try_into()
                     .with_context(|| format!("program '{}' is not XDP", self.program_name))?;
-                xdp.detach(link_id)
-                    .with_context(|| format!("detach XDP program '{}'", self.program_name))?;
+                match xdp.detach(link_id) {
+                    Ok(()) => {}
+                    Err(ProgramError::NetlinkError(error))
+                        if error.raw_os_error() == Some(libc::ENODEV) => {}
+                    Err(error) => {
+                        return Err(error).with_context(|| {
+                            format!("detach XDP program '{}'", self.program_name)
+                        });
+                    }
+                }
             }
             Ok(())
         }
@@ -2069,18 +2030,14 @@ mod linux {
 
         #[test]
         fn validate_programs_rejects_duplicate_attach() {
-            let manager = PlatformBpfManager {
-                resolver: ArtifactResolver::new(),
-                loader: Arc::new(NoopProgramLoader),
-                loaded: Arc::new(AsyncMutex::new(HashMap::new())),
-            };
             let ctx = NetworkInterfaceContext::new(Uuid::new_v4(), "lo", "lo");
             let programs = vec![
                 BpfProgramSpec::with_attach_point("dup-a", BpfAttachPoint::VxlanXdp),
                 BpfProgramSpec::with_attach_point("dup-b", BpfAttachPoint::VxlanXdp),
             ];
 
-            let error = manager.validate_programs(&programs, &ctx).unwrap_err();
+            let desired = desired_attachments(&programs, &ctx);
+            let error = PlatformBpfManager::validate_attachments(&desired).unwrap_err();
             assert!(
                 error.to_string().contains("multiple programs"),
                 "expected duplicate attach error, got {error:#}"
@@ -2089,18 +2046,14 @@ mod linux {
 
         #[test]
         fn validate_programs_accepts_distinct_targets() -> Result<()> {
-            let manager = PlatformBpfManager {
-                resolver: ArtifactResolver::new(),
-                loader: Arc::new(NoopProgramLoader),
-                loaded: Arc::new(AsyncMutex::new(HashMap::new())),
-            };
             let ctx = NetworkInterfaceContext::new(Uuid::new_v4(), "lo", "lo");
             let programs = vec![
                 BpfProgramSpec::with_attach_point("ok-vxlan", BpfAttachPoint::VxlanXdp),
                 BpfProgramSpec::with_attach_point("ok-bridge", BpfAttachPoint::BridgeXdp),
             ];
 
-            manager.validate_programs(&programs, &ctx)?;
+            let desired = desired_attachments(&programs, &ctx);
+            PlatformBpfManager::validate_attachments(&desired)?;
             Ok(())
         }
 
@@ -2161,10 +2114,7 @@ mod linux {
 
             let mut loaded_network = LoadedNetwork::new(None);
             loaded_network.push(LoadedProgram {
-                spec,
-                target: OwnedAttachTarget::Xdp {
-                    interface: "vxlan-test".to_string(),
-                },
+                attachment: DesiredAttachment::new(&spec, "vxlan-test".to_string()),
                 _object: BpfObject::File {
                     path: PathBuf::new(),
                 },
@@ -2243,28 +2193,26 @@ mod linux {
         fn task_attachment_delta_can_be_reconciled_incrementally() {
             let mut loaded = LoadedNetwork::new(Some(OverlayIpFamily::Ipv4));
             loaded.push(LoadedProgram {
-                spec: BpfProgramSpec::with_attach_point(
-                    "bridge_tc_ingress",
-                    BpfAttachPoint::BridgeTcIngress,
+                attachment: DesiredAttachment::new(
+                    &BpfProgramSpec::with_attach_point(
+                        "bridge_tc_ingress",
+                        BpfAttachPoint::BridgeTcIngress,
+                    ),
+                    "lo".to_string(),
                 ),
-                target: OwnedAttachTarget::Tc {
-                    interface: "lo".to_string(),
-                    attach_type: TcAttachType::Ingress,
-                },
                 _object: BpfObject::File {
                     path: PathBuf::new(),
                 },
                 handle: Box::new(NoopHandle),
             });
             loaded.push(LoadedProgram {
-                spec: BpfProgramSpec::with_attach_point(
-                    "bridge_tc_ingress",
-                    BpfAttachPoint::BridgeTcIngress,
+                attachment: DesiredAttachment::new(
+                    &BpfProgramSpec::with_attach_point(
+                        "bridge_tc_ingress",
+                        BpfAttachPoint::BridgeTcIngress,
+                    ),
+                    "mnth-stale".to_string(),
                 ),
-                target: OwnedAttachTarget::Tc {
-                    interface: "mnth-stale".to_string(),
-                    attach_type: TcAttachType::Ingress,
-                },
                 _object: BpfObject::File {
                     path: PathBuf::new(),
                 },
@@ -2275,6 +2223,7 @@ mod linux {
                 attach_point: BpfAttachPoint::BridgeTcIngress,
                 name: "bridge_tc_ingress".to_string(),
                 interface: "lo".to_string(),
+                ifindex: interface_index("lo").unwrap(),
             }];
 
             assert!(
@@ -2291,14 +2240,13 @@ mod linux {
         fn non_task_attachment_delta_requires_full_reload() {
             let mut loaded = LoadedNetwork::new(Some(OverlayIpFamily::Ipv4));
             loaded.push(LoadedProgram {
-                spec: BpfProgramSpec::with_attach_point(
-                    "bridge_tc_ingress",
-                    BpfAttachPoint::BridgeTcIngress,
+                attachment: DesiredAttachment::new(
+                    &BpfProgramSpec::with_attach_point(
+                        "bridge_tc_ingress",
+                        BpfAttachPoint::BridgeTcIngress,
+                    ),
+                    "mnhp-demo".to_string(),
                 ),
-                target: OwnedAttachTarget::Tc {
-                    interface: "mnhp-demo".to_string(),
-                    attach_type: TcAttachType::Ingress,
-                },
                 _object: BpfObject::File {
                     path: PathBuf::new(),
                 },

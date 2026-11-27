@@ -6,6 +6,7 @@ mod common;
 use anyhow::Context;
 use aya::Pod;
 use aya::maps::{HashMap as BpfHashMap, Map, MapData};
+use common::convergence::wait_until;
 use common::privileged_networking::{
     PrivilegedBpfArtifacts, PrivilegedTestGuard, command_stdout, create_privileged_network,
     create_privileged_node, delete_privileged_network, interface_addresses_summary,
@@ -14,6 +15,7 @@ use common::privileged_networking::{
     permanent_neighbour_exists, privileged_artifact_dir, privileged_network_interfaces,
     privileged_test_network, privileged_test_subnet, privileged_test_subnet_v6,
 };
+use futures::TryStreamExt;
 use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_proto::rr::{Name, RData, RecordType};
 use mantissa::network::allocator::{OverlayIpFamily, parse_overlay_cidr};
@@ -22,6 +24,7 @@ use mantissa::network::types::{
     NetworkAttachmentDraft, NetworkAttachmentState, NetworkAttachmentValue, NetworkPeerState,
     NetworkPeerStateValue, NetworkRealizationPolicy, NetworkStatus, compute_network_attachment_id,
 };
+use mantissa::network::wireguard::MANTISSA_WIREGUARD_IFNAME;
 use mantissa::runtime::types::RuntimeSupportProfile;
 use mantissa::server::headless::HeadlessNode;
 use mantissa::services::ServiceController;
@@ -30,6 +33,7 @@ use mantissa::services::types::{
 };
 use mantissa::topology::peers::{
     NodeReadiness, PeerLabelState, PeerMembership, PeerSchedulingState, PeerValue,
+    WireGuardPeerValue,
 };
 use mantissa::workload::model::WorkloadStateFilter;
 use mantissa::workload::types::ExecutionSpec;
@@ -1437,6 +1441,178 @@ local_test!(ebpf_overlay_attaches_programs_and_tears_down_cleanly, {
 
     delete_privileged_network(&node, network.id).await;
 });
+
+/// Read a link index so the test can distinguish a replacement from the original device.
+async fn kernel_link_index(handle: &rtnetlink::Handle, interface: &str) -> Option<u32> {
+    let link = handle
+        .link()
+        .get()
+        .match_name(interface.to_string())
+        .execute()
+        .try_next()
+        .await;
+    match link {
+        Ok(link) => link.map(|link| link.header.index),
+        Err(rtnetlink::Error::NetlinkError(err)) if err.raw_code().abs() == libc::ENODEV => None,
+        Err(err) => panic!("look up {interface}: {err}"),
+    }
+}
+
+/// Check the VXLAN hooks in the kernel, independently of the controller's Ready state.
+async fn assert_vxlan_bpf_hooks(interface: &str, stage: &str) {
+    assert_xdp_attachment(interface, stage).await;
+    assert_tc_attachment(interface, "ingress", stage);
+    assert_tc_attachment(interface, "egress", stage);
+}
+
+local_test!(
+    ebpf_overlay_keeps_wireguard_underlay_and_reattaches_hooks_after_vxlan_replacement,
+    {
+        let Some(artifacts) = privileged_ebpf_artifact_dir() else {
+            return;
+        };
+
+        assert!(
+            !link_exists(MANTISSA_WIREGUARD_IFNAME),
+            "the WireGuard test needs a network namespace without an active Mantissa tunnel"
+        );
+
+        let _config = PrivilegedTestGuard::apply(|config| {
+            config.network.wireguard.enabled = true;
+            config.network.wireguard.manage_firewall = false;
+            config.network.bpf.attach = true;
+            artifacts.apply_to(config);
+            config.network.nodeport.enabled = false;
+            config.network.advertise_addr = Some("127.0.0.1:6578".to_string());
+        });
+        let node = create_privileged_node().await;
+        let network = create_privileged_network(
+            &node,
+            privileged_on_demand_test_network(
+                "ebpf-vxlan-repair",
+                "encrypted overlay with same-name VXLAN repair",
+                &privileged_test_subnet(),
+                1450,
+            ),
+            NetworkStatus::Ready,
+        )
+        .await;
+        let [vxlan, ..] = privileged_network_interfaces(network.id);
+        let (connection, netlink, _) =
+            rtnetlink::new_connection().expect("open test netlink socket");
+        tokio::spawn(connection);
+
+        // A cold workload start and background reconciliation can both try to create this overlay.
+        assert!(
+            !link_exists(&vxlan),
+            "the on-demand overlay should start without a VXLAN link"
+        );
+        let network_ids = [network.id];
+        let controller = &node.controllers.networks;
+        let (first, second) = tokio::join!(
+            controller.ensure_networks_ready_for_local_use(&network_ids),
+            controller.ensure_networks_ready_for_local_use(&network_ids),
+        );
+        first.expect("first admission should realize the overlay");
+        second.expect("concurrent admission should use the same overlay");
+
+        let original_index = kernel_link_index(&netlink, &vxlan)
+            .await
+            .expect("initial VXLAN link");
+        let details = command_stdout("ip", &["-d", "link", "show", "dev", &vxlan]);
+        assert!(
+            details.contains(&format!("dev {MANTISSA_WIREGUARD_IFNAME}")),
+            "the first VXLAN link should use WireGuard before any remote peer participates: {details}"
+        );
+        assert_vxlan_bpf_hooks(&vxlan, "first VXLAN link").await;
+
+        // A peer joining this overlay should add encrypted forwarding without replacing the link.
+        let peer_id = Uuid::new_v4();
+        let mut peer =
+            privileged_remote_peer_value(peer_id, "192.0.2.20:6578", "remote-wireguard-peer");
+        peer.wireguard = Some(WireGuardPeerValue {
+            public_key: [7; 32],
+            port: 51820,
+            enabled: true,
+        });
+        node.stores
+            .peers
+            .upsert(&UuidKey::from(peer_id), peer)
+            .await
+            .expect("save remote WireGuard peer");
+        node.registries
+            .networks
+            .upsert_peer_state(NetworkPeerStateValue::new(
+                network.id,
+                peer_id,
+                "remote-wireguard-peer",
+                NetworkPeerState::Ready,
+                None,
+            ))
+            .await
+            .expect("mark the remote peer ready on the overlay");
+        controller.schedule_spec_change(network.id).await;
+
+        let tunnel = mantissa_net::wireguard::wireguard_tunnel_ipv6(peer_id).to_string();
+        assert!(
+            wait_until(
+                Duration::from_secs(15),
+                Duration::from_millis(100),
+                || async { vxlan_fdb_dump(&vxlan).contains(&tunnel) }
+            )
+            .await,
+            "the VXLAN should gain a forwarding entry for the new peer's WireGuard address {tunnel}"
+        );
+        assert_eq!(
+            kernel_link_index(&netlink, &vxlan).await,
+            Some(original_index)
+        );
+
+        // Deleting the kernel device removes its hooks. The controller still knows the same name.
+        netlink
+            .link()
+            .del(original_index)
+            .execute()
+            .await
+            .expect("delete the original VXLAN link");
+        controller.schedule_spec_change(network.id).await;
+        assert!(
+            wait_until(
+                Duration::from_secs(15),
+                Duration::from_millis(100),
+                || async {
+                    let index = kernel_link_index(&netlink, &vxlan).await;
+                    index.is_some() && index != Some(original_index)
+                }
+            )
+            .await,
+            "reconciliation should recreate {vxlan} with a new kernel index"
+        );
+        controller
+            .ensure_networks_ready_for_local_use(&network_ids)
+            .await
+            .expect("wait for the replacement dataplane");
+        assert_vxlan_bpf_hooks(&vxlan, "replacement VXLAN link").await;
+        assert!(
+            vxlan_fdb_dump(&vxlan).contains(&tunnel),
+            "the replacement VXLAN needs the peer's forwarding entry"
+        );
+
+        delete_privileged_network(&node, network.id).await;
+        node.shutdown()
+            .await
+            .expect("shut down the privileged networking node");
+        let wireguard_index = kernel_link_index(&netlink, MANTISSA_WIREGUARD_IFNAME)
+            .await
+            .expect("WireGuard underlay should live until host cleanup");
+        netlink
+            .link()
+            .del(wireguard_index)
+            .execute()
+            .await
+            .expect("remove the test WireGuard link");
+    }
+);
 
 // This is intentionally a survivor-side dataplane test, not a literal three-node privileged
 // cluster. The privileged Rust harness runs all nodes in one Linux network namespace, so multiple

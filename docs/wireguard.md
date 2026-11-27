@@ -13,7 +13,7 @@ If you want to follow along in the code, the primary entry points are:
 ## Goals and scope
 
 - Encrypt the VXLAN underlay traffic between nodes.
-- Stay best-effort: if a node cannot provision WireGuard, it should still participate in the control plane and fall back to plaintext VXLAN.
+- Keep the control plane available if a node cannot provision WireGuard. Encrypted VXLAN networks wait for the tunnel.
 - Avoid per-node configuration by deriving tunnel addresses from node IDs and gossiping WireGuard keys + ports.
 
 Non-goals:
@@ -24,8 +24,8 @@ Non-goals:
 ## Quick mental model
 
 1. Topology advertises each node's WireGuard public key, listen port, and enabled state through the peers CRDT.
-2. Each node builds a full-mesh WireGuard interface (`mnwg0`) from that CRDT data.
-3. Once all peers have advertised and enabled WireGuard, the network controller switches VXLAN to use `mnwg0` as the underlay (IPv6 tunnel addresses).
+2. Each node configures its local WireGuard interface (`mnwg0`). Mantissa creates VXLAN on that interface as soon as it has its tunnel IPv6 address.
+3. Mantissa waits for the peers that share an overlay to enable WireGuard before adding remote forwarding and marking the local network ready. Peer changes leave the VXLAN interface in place.
 
 ## Data model
 
@@ -50,7 +50,6 @@ Files:
 
 - `wireguard.key`: 32-byte raw private key (public key derived).
 - `wireguard.port`: persisted UDP listen port.
-- `wireguard.underlay`: marker file for "prefer WireGuard underlay".
 
 Permissions are tightened if running as root (group ownership is set to the mantissa group).
 
@@ -89,7 +88,7 @@ When a node starts (and when it joins), it advertises WireGuard metadata if:
 - `MANTISSA_WIREGUARD_DISABLE` is not set, and
 - The node is running as root.
 
-The node sets `enabled = false` at this stage. That avoids switching the VXLAN underlay before the kernel interface is actually configured.
+The node sets `enabled = false` at this stage. This lets other nodes know the local tunnel is still being configured.
 
 Relevant code paths:
 
@@ -118,37 +117,30 @@ The network controller periodically reconciles WireGuard underlay state:
 3. Build peer endpoints from the peers CRDT.
 4. Configure the kernel WireGuard interface `mnwg0`.
 5. Update local peer entry with `enabled = true`.
-6. Decide whether the cluster is ready to switch the VXLAN underlay.
+6. Check whether peers sharing local VXLAN networks are ready for encrypted traffic.
 
 Relevant code:
 
 - `ensure_wireguard_underlay` in `src/network/wireguard.rs`
 
-#### Cluster readiness gates
+#### VXLAN readiness
 
-The underlay is considered *ready* only when:
+With WireGuard enabled, Mantissa waits for `mnwg0` to have its IPv6 tunnel address
+before creating VXLAN. A node can realize a local overlay without any remote peers.
+When peers share the overlay, Mantissa waits for their WireGuard advertisements
+and installs their tunnel routes before marking the network ready.
 
-- All peers are advertising WireGuard metadata, and
-- All peers have `enabled = true`, and
-- The local node has successfully published its `enabled` state.
-
-The controller only activates the underlay once the cluster is ready (or when there are no peers).
-
-### Underlay selection for VXLAN
-
-When the WireGuard underlay is active, the network controller:
-
-- Forces the VXLAN device to use `mnwg0` as the underlay interface.
-- Uses the local tunnel IPv6 as the VXLAN source address.
-- Programs FDB entries pointing to peers' tunnel IPv6 addresses.
-- Caps MTU to `MANTISSA_WIREGUARD_VXLAN_MTU` (1350).
+VXLAN uses the local tunnel IPv6 address as its source and caps its MTU at
+`MANTISSA_WIREGUARD_VXLAN_MTU` (1350). Forwarding entries use peers' tunnel
+IPv6 addresses. With WireGuard disabled, Mantissa uses the host's physical network
+for VXLAN.
 
 Relevant code:
 
 - `apply_wireguard_overrides` and `peer_ip_for_node` in `src/network/controller.rs`
 - `program_fdb_entry` in `src/network/attachment/linux.rs` (IPv6-safe FDB programming)
 
-Note: attachment MTU is also capped when WireGuard is not disabled (even if the underlay is not active), to reduce fragmentation surprises.
+Mantissa also caps workload attachment MTU when WireGuard is enabled.
 
 ### Firewall considerations
 
@@ -217,12 +209,11 @@ Network controller reconcile loop
   |-- read peers snapshot
   |-- configure mnwg0 with peers
   |-- publish wireguard enabled=true
-  |-- if all peers enabled -> underlay_active=true
   |
 VXLAN reconcile
   |
-  |-- create/recreate mvx-* on mnwg0
-  |-- program FDB entries to peer tunnel IPs
+  |-- create mvx-* on mnwg0
+  |-- attach eBPF programs and mark the local overlay ready
 ```
 
 ### Data path (VXLAN over WireGuard)
@@ -263,16 +254,11 @@ Host namespace
 On non-Linux platforms:
 
 - WireGuard provisioning is a no-op.
-- The controller always falls back to plaintext VXLAN.
 - The cluster can still join and operate the control plane.
 
 ## Operational notes and common failure modes
 
-- If peers are missing WireGuard metadata, the underlay will not switch to WireGuard and VXLAN will remain on the plaintext underlay.
+- If peers sharing the overlay are missing WireGuard metadata, local readiness waits for those peers.
 - If VXLAN FDB programming fails for IPv6 destinations, remote overlay traffic will fail even if WireGuard is up.
-- Firewall drops of UDP/IPv6 on `mnwg0` can cause overlay timeouts; `wg show` may still look healthy.
-- There is no explicit "handshake validation" before switching underlay; a misconfigured peer endpoint can lead to transient traffic loss after the switch.
-
-## Summary
-
-Mantissa's WireGuard integration is an encrypted underlay for the existing VXLAN overlay. It is driven by CRDT-distributed peer metadata, configured locally without external tools, and switched on only when peers declare themselves enabled. The overlay continues to function (plaintext) if WireGuard cannot be configured, maintaining control-plane availability and incremental rollout safety.
+- A firewall can drop VXLAN traffic on `mnwg0` even when `wg show` reports a successful handshake.
+- Readiness uses peer advertisements. An incorrect endpoint can still prevent a WireGuard handshake and interrupt traffic.

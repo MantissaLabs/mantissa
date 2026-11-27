@@ -9,6 +9,7 @@ mod linux {
     use crate::ip_family::DefaultIpFamilyPolicy;
     use crate::network::addressing::resolve_advertise_ip;
     use crate::network::attachment::{host_access_host_iface_name, host_access_peer_iface_name};
+    use crate::network::registry::NetworkRegistry;
     use crate::network::wireguard::MANTISSA_WIREGUARD_IFNAME;
     use anyhow::{Context, Result, anyhow};
     use etherparse::{ArpHardwareId, ArpOperation, ArpPacket, EtherType, PacketBuilder};
@@ -177,28 +178,27 @@ mod linux {
             self.handle.is_some()
         }
 
-        /// Delete any leaked per-network links whose suffix no longer corresponds to a live network.
-        ///
-        /// Crashed runs or externally interrupted tests can leave `mnhost-*`, `mnhp-*`, `mvx-*`,
-        /// and `mnt-br-*` interfaces behind. Those host-access links install connected overlay
-        /// routes, so a single orphan is enough to hijack host-originated health probes away from
-        /// the live overlay and make service discovery think every backend is unhealthy.
+        /// Delete links with no matching spec and report known networks with links to reconcile.
+        /// Read specs after listing links so a concurrently created overlay is recognized.
+        /// The controller handles known networks under their individual realization locks.
         pub async fn cleanup_orphaned_network_links(
             &self,
-            desired: &std::collections::HashSet<uuid::Uuid>,
-        ) -> Result<()> {
+            registry: &NetworkRegistry,
+        ) -> Result<std::collections::HashSet<uuid::Uuid>> {
             let Some(handle) = self.handle() else {
-                return Ok(());
+                return Ok(std::collections::HashSet::new());
             };
 
             let links = self
                 .list_link_indices()
                 .await
                 .context("list kernel links for orphan cleanup")?;
-            let orphaned_suffixes = collect_orphaned_network_suffixes(desired, links.keys());
-            if orphaned_suffixes.is_empty() {
-                return Ok(());
-            }
+            let known: std::collections::HashSet<_> = registry
+                .list_specs()?
+                .into_iter()
+                .map(|spec| spec.id)
+                .collect();
+            let orphaned_suffixes = collect_orphaned_network_suffixes(&known, links.keys());
 
             for suffix in orphaned_suffixes {
                 for link_name in [
@@ -216,7 +216,18 @@ mod linux {
                 }
             }
 
-            Ok(())
+            Ok(known
+                .into_iter()
+                .filter(|&network_id| {
+                    let names = [
+                        crate::network::naming::bridge_name(network_id),
+                        crate::network::naming::vxlan_name(network_id),
+                        host_access_host_iface_name(network_id),
+                        host_access_peer_iface_name(network_id),
+                    ];
+                    names.iter().any(|name| links.contains_key(name))
+                })
+                .collect())
         }
 
         /// Returns whether any deterministic kernel link for this overlay still exists.
@@ -1084,12 +1095,8 @@ mod linux {
                             }
                         }
                         None => {
-                            warn!(
-                                target: "network",
-                                vxlan = %plan.vxlan_name,
-                                vxlan_index = index,
-                                desired_underlay = forced_underlay,
-                                "requested vxlan underlay interface missing; reusing existing vxlan"
+                            anyhow::bail!(
+                                "requested VXLAN underlay interface {forced_underlay} is missing"
                             );
                         }
                     }
@@ -2723,9 +2730,9 @@ mod stub {
         /// Unsupported platforms never create kernel overlay links, so there is nothing to clean.
         pub async fn cleanup_orphaned_network_links(
             &self,
-            _desired: &std::collections::HashSet<uuid::Uuid>,
-        ) -> Result<()> {
-            Ok(())
+            _registry: &crate::network::registry::NetworkRegistry,
+        ) -> Result<std::collections::HashSet<uuid::Uuid>> {
+            Ok(std::collections::HashSet::new())
         }
 
         /// Unsupported platforms never create deterministic overlay links.

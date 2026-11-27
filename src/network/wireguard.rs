@@ -55,17 +55,10 @@ const MANTISSA_VXLAN_UDP_PORT: u16 = 4789;
 /// Snapshot of the current WireGuard underlay readiness as seen by the network controller.
 #[derive(Clone, Debug, Default)]
 pub struct WireGuardUnderlayState {
-    /// Whether the controller should use WireGuard for the VXLAN underlay on this node.
-    ///
-    /// Once a node has successfully activated WireGuard for VXLAN, this may remain true even when
-    /// the current scoped peer set is empty. Keeping the selected underlay sticky avoids expensive
-    /// plaintext/WireGuard VXLAN rebuilds during lazy peer-scope churn.
-    pub underlay_active: bool,
+    /// Whether all remote peers that share a local VXLAN network can use WireGuard.
+    pub scoped_peers_ready: bool,
 
-    /// Number of remote peers that currently require an encrypted VXLAN underlay on this node.
-    ///
-    /// When this is non-zero, plaintext fallback is not allowed. The network controller uses this
-    /// to block network readiness until the scoped WireGuard peer set is fully configured.
+    /// Number of remote peers that currently share a local VXLAN network.
     pub required_peer_count: usize,
 
     /// The WireGuard interface name (stable).
@@ -86,6 +79,17 @@ pub struct WireGuardUnderlayState {
     /// over the tunnel. Any peer outside this set must be skipped while the local VXLAN devices are
     /// pinned to the WireGuard underlay interface.
     pub configured_peer_ids: HashSet<Uuid>,
+}
+
+impl WireGuardUnderlayState {
+    /// A local overlay needs a tunnel address. Remote traffic also needs configured peers.
+    pub fn ready(&self, kernel_provisioning: bool) -> bool {
+        if kernel_provisioning && self.tunnel_ip.is_none() {
+            return false;
+        }
+
+        self.required_peer_count == 0 || self.scoped_peers_ready
+    }
 }
 
 /// Snapshot the per-peer configuration fields that affect the kernel WireGuard interface.
@@ -123,14 +127,13 @@ struct LocalWireGuardConfig {
     listen_port: u16,
     tunnel_v6: Ipv6Addr,
     tunnel_ip: IpAddr,
-    prefer_underlay: bool,
 }
 
 /// Return the inert underlay state used when WireGuard is disabled or unsupported on this host.
 #[cfg(target_os = "linux")]
 fn inactive_wireguard_state() -> WireGuardUnderlayState {
     WireGuardUnderlayState {
-        underlay_active: false,
+        scoped_peers_ready: false,
         required_peer_count: 0,
         ifname: MANTISSA_WIREGUARD_IFNAME.to_string(),
         tunnel_ip: None,
@@ -178,24 +181,6 @@ fn should_reconfigure_wireguard(
     now.saturating_duration_since(last) >= WIREGUARD_FORCE_REFRESH_INTERVAL
 }
 
-/// Load the persisted preference for using WireGuard as the VXLAN underlay.
-///
-/// Preference read failures should not disable networking, so this helper logs and falls back to
-/// plaintext underlay selection.
-#[cfg(target_os = "linux")]
-fn load_wireguard_underlay_preference_or_default() -> bool {
-    match mantissa_net::wireguard::load_wireguard_underlay_preference() {
-        Ok(value) => value,
-        Err(err) => {
-            tracing::warn!(
-                target: "network",
-                "failed to read wireguard underlay preference; defaulting to plaintext: {err}"
-            );
-            false
-        }
-    }
-}
-
 /// Load the local WireGuard identity, port, and deterministic tunnel address for this node.
 ///
 /// These inputs are stable across reconciliations and are shared by every later step.
@@ -219,7 +204,6 @@ fn load_local_wireguard_config(self_id: Uuid) -> Result<LocalWireGuardConfig> {
         listen_port,
         tunnel_v6,
         tunnel_ip: IpAddr::V6(tunnel_v6),
-        prefer_underlay: load_wireguard_underlay_preference_or_default(),
     })
 }
 
@@ -414,57 +398,10 @@ async fn publish_local_wireguard_state(
         .context("publish self wireguard state")
 }
 
-/// Report whether the scoped peer set is ready for VXLAN traffic to switch onto the tunnel.
-///
-/// Nodes with no shared encrypted peers keep the underlay inactive. Otherwise every scoped peer
-/// must advertise WireGuard metadata and mark itself enabled.
+/// Check whether the remote peers have configured their end of the encrypted underlay.
 #[cfg(target_os = "linux")]
 fn scoped_wireguard_peers_ready(peer_plan: &WireGuardPeerPlan) -> bool {
-    peer_plan.desired_peer_count == 0
-        || (peer_plan.all_desired_peers_advertised && peer_plan.all_desired_peers_enabled)
-}
-
-/// Log when a persisted underlay preference exists but the scoped peer set is not ready yet.
-///
-/// This makes delayed encryption activation easier to understand without burying the main
-/// reconcile flow in logging-specific conditionals.
-#[cfg(target_os = "linux")]
-fn log_unready_wireguard_preference(
-    prefer_underlay: bool,
-    peer_plan: &WireGuardPeerPlan,
-    ready: bool,
-) {
-    if prefer_underlay && peer_plan.desired_peer_count > 0 && !ready {
-        tracing::debug!(
-            target: "network",
-            peers = peer_plan.desired_peer_count,
-            "wireguard underlay preference set but scoped peers are not ready yet; blocking vxlan underlay activation"
-        );
-    }
-}
-
-/// Persist the underlay preference once every scoped peer is ready for encrypted VXLAN.
-///
-/// Mantissa only flips this sticky preference after the local node is configured and every remote
-/// peer in scope has published an enabled advertisement.
-#[cfg(target_os = "linux")]
-fn persist_wireguard_underlay_preference_if_ready(
-    prefer_underlay: bool,
-    published: bool,
-    peer_plan: &WireGuardPeerPlan,
-    ready: bool,
-) {
-    if published
-        && ready
-        && peer_plan.desired_peer_count > 0
-        && !prefer_underlay
-        && let Err(err) = mantissa_net::wireguard::persist_wireguard_underlay_preference(true)
-    {
-        tracing::warn!(
-            target: "network",
-            "failed to persist wireguard underlay preference; may not survive restarts: {err}"
-        );
-    }
+    peer_plan.all_desired_peers_advertised && peer_plan.all_desired_peers_enabled
 }
 
 /// Reconcile the tunnel routes for this node and the peers currently sharing its networks.
@@ -483,53 +420,9 @@ async fn reconcile_wireguard_tunnel_routes(
     reconcile_wireguard_routes(&local.ifname, &desired_tunnel_routes).await
 }
 
-/// Inputs used to derive one controller-facing WireGuard underlay snapshot.
-#[cfg(target_os = "linux")]
-struct WireGuardUnderlayStateInput<'a> {
-    ifname: String,
-    tunnel_ip: IpAddr,
-    config_hash: u64,
-    last_configured_at: Option<Instant>,
-    published: bool,
-    peer_plan: &'a WireGuardPeerPlan,
-    scoped_ready_for_encryption: bool,
-    prefer_underlay: bool,
-}
-
-/// Build the controller-facing underlay state snapshot from the latest reconcile results.
-#[cfg(target_os = "linux")]
-fn build_wireguard_underlay_state(
-    input: WireGuardUnderlayStateInput<'_>,
-) -> WireGuardUnderlayState {
-    WireGuardUnderlayState {
-        underlay_active: input.published
-            && input.scoped_ready_for_encryption
-            && (input.peer_plan.desired_peer_count > 0 || input.prefer_underlay),
-        required_peer_count: input.peer_plan.desired_peer_count,
-        ifname: input.ifname,
-        tunnel_ip: Some(input.tunnel_ip),
-        config_hash: Some(input.config_hash),
-        last_configured_at: input.last_configured_at,
-        configured_peer_ids: input
-            .peer_plan
-            .peer_configs
-            .iter()
-            .map(|peer| peer.peer_id)
-            .collect(),
-    }
-}
-
-/// Ensure the Mantissa-managed WireGuard underlay is configured on this node and return the
-/// current underlay state decision.
-///
-/// This function is called by the network controller reconciliation loop. It is designed to be:
-/// - **Mandatory when scoped peers exist**: once a node must exchange VXLAN traffic with remote
-///   peers, failure to prepare WireGuard aborts network readiness instead of falling back to
-///   plaintext.
-/// - **Idempotent**: repeated calls converge to the same kernel configuration.
-/// - **Self-contained**: requires no external `wg` tooling and uses the Peers CRDT to discover
-///   peer keys and endpoints for nodes that currently share a participating network with the local
-///   node.
+/// Prepare the local WireGuard device and report which remote peers can carry VXLAN traffic.
+/// The controller can build a local VXLAN as soon as the device has its tunnel address.
+/// Advertising the overlay as ready also requires the remote peers to enable their tunnels.
 #[cfg(target_os = "linux")]
 pub async fn ensure_wireguard_underlay(
     registry: &Registry,
@@ -573,33 +466,19 @@ pub async fn ensure_wireguard_underlay(
         }
     };
 
-    // Only switch the VXLAN underlay once every scoped peer has successfully configured its own
-    // WireGuard interface. This keeps unrelated cluster members out of the readiness gate while
-    // still preventing one side of an actively shared network from switching too early.
-    let scoped_ready_for_encryption = scoped_wireguard_peers_ready(&peer_plan);
-    log_unready_wireguard_preference(
-        local.prefer_underlay,
-        &peer_plan,
-        scoped_ready_for_encryption,
-    );
-    persist_wireguard_underlay_preference_if_ready(
-        local.prefer_underlay,
-        published,
-        &peer_plan,
-        scoped_ready_for_encryption,
-    );
-    Ok(build_wireguard_underlay_state(
-        WireGuardUnderlayStateInput {
-            ifname: local.ifname,
-            tunnel_ip: local.tunnel_ip,
-            config_hash,
-            last_configured_at,
-            published,
-            peer_plan: &peer_plan,
-            scoped_ready_for_encryption,
-            prefer_underlay: local.prefer_underlay,
-        },
-    ))
+    Ok(WireGuardUnderlayState {
+        scoped_peers_ready: published && scoped_wireguard_peers_ready(&peer_plan),
+        required_peer_count: peer_plan.desired_peer_count,
+        ifname: local.ifname,
+        tunnel_ip: Some(local.tunnel_ip),
+        config_hash: Some(config_hash),
+        last_configured_at,
+        configured_peer_ids: peer_plan
+            .peer_configs
+            .iter()
+            .map(|peer| peer.peer_id)
+            .collect(),
+    })
 }
 
 /// Non-Linux builds do not provision the kernel underlay. They always fall back to plaintext.
@@ -923,10 +802,7 @@ fn ip6tables_insert_rule(chain: &str, spec: &[&str]) -> std::io::Result<()> {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use super::{
-        WireGuardPeerPlan, WireGuardUnderlayStateInput, build_wireguard_peer_plan,
-        build_wireguard_underlay_state, scoped_wireguard_peers_ready,
-    };
+    use super::{WireGuardPeerPlan, build_wireguard_peer_plan};
     use crate::runtime::types::RuntimeSupportProfile;
     use crate::topology::peers::{
         PeerMembership, PeerSchedulingState, PeerValue, WireGuardPeerValue,
@@ -1041,36 +917,5 @@ mod tests {
         assert_eq!(planned_peer_ids(&plan), vec![ready_peer]);
         assert!(!plan.all_desired_peers_advertised);
         assert!(!plan.all_desired_peers_enabled);
-    }
-
-    /// Keep WireGuard selected after activation even when the current scoped peer set is empty.
-    #[test]
-    fn underlay_state_honors_persisted_wireguard_preference_without_peers() {
-        let plan = WireGuardPeerPlan {
-            peer_configs: Vec::new(),
-            desired_peer_count: 0,
-            all_desired_peers_advertised: true,
-            all_desired_peers_enabled: true,
-        };
-
-        let state = build_wireguard_underlay_state(WireGuardUnderlayStateInput {
-            ifname: super::MANTISSA_WIREGUARD_IFNAME.to_string(),
-            tunnel_ip: "fd42:6d61:6e74:6973::1"
-                .parse()
-                .expect("valid test tunnel ip"),
-            config_hash: 7,
-            last_configured_at: None,
-            published: true,
-            peer_plan: &plan,
-            scoped_ready_for_encryption: scoped_wireguard_peers_ready(&plan),
-            prefer_underlay: true,
-        });
-
-        assert!(
-            state.underlay_active,
-            "a persisted WireGuard underlay preference should prevent fallback to plaintext"
-        );
-        assert_eq!(state.required_peer_count, 0);
-        assert!(state.configured_peer_ids.is_empty());
     }
 }

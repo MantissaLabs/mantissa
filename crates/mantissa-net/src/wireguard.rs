@@ -49,57 +49,6 @@ pub fn resolve_wireguard_port_path() -> io::Result<PathBuf> {
     Ok(dir.join("wireguard.port"))
 }
 
-/// Prefer `/var/lib/mantissa` when privileged, otherwise fallback to `~/.mantissa`.
-pub fn resolve_wireguard_underlay_preference_path() -> io::Result<PathBuf> {
-    let dir = ensure_state_dir()?;
-    Ok(dir.join("wireguard.underlay"))
-}
-
-/// Load the persisted decision for using WireGuard as a VXLAN underlay.
-///
-/// Mantissa keeps this boolean on disk so nodes that already switched the VXLAN underlay to
-/// WireGuard remain stable across restarts, even while the cluster membership is changing.
-pub fn load_wireguard_underlay_preference() -> io::Result<bool> {
-    let path = resolve_wireguard_underlay_preference_path()?;
-    if !path.exists() {
-        return Ok(false);
-    }
-
-    let contents = fs::read_to_string(&path)?;
-    let value = match contents.trim() {
-        "" => true,
-        "0" | "false" | "no" => false,
-        _ => true,
-    };
-    Ok(value)
-}
-
-/// Persist the decision for using WireGuard as a VXLAN underlay.
-///
-/// When `enabled` is true we write a small marker file. When false we remove the marker file.
-pub fn persist_wireguard_underlay_preference(enabled: bool) -> io::Result<()> {
-    let path = resolve_wireguard_underlay_preference_path()?;
-    if !enabled {
-        match fs::remove_file(&path) {
-            Ok(()) => return Ok(()),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(err) => return Err(err),
-        }
-    }
-
-    fs::write(&path, "1\n")?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = if running_as_root() { 0o640 } else { 0o600 };
-        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(mode));
-        if running_as_root() {
-            ensure_mantissa_group(&path);
-        }
-    }
-    Ok(())
-}
-
 /// Resolve a stable UDP listen port for the Mantissa-managed WireGuard underlay.
 ///
 /// Precedence:
@@ -348,18 +297,5 @@ mod tests {
             fs::read_to_string(&port_path).expect("read repaired wireguard port"),
             "6578\n"
         );
-    }
-
-    #[test]
-    fn invalid_underlay_preference_marker_returns_error() {
-        let dir = TempDir::new().expect("create temp wireguard state dir");
-        let _guard = EnvOverrideGuard::state_dir(dir.path());
-        let preference_path = resolve_wireguard_underlay_preference_path()
-            .expect("resolve wireguard underlay preference path");
-        fs::write(&preference_path, [0xff, 0xfe]).expect("seed invalid preference file");
-
-        let err = load_wireguard_underlay_preference().expect_err("invalid utf8 should surface");
-
-        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }

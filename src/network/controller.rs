@@ -62,7 +62,7 @@ const WIREGUARD_RECONCILE_DEBOUNCE: Duration = Duration::from_secs(1);
 /// Number of short retries scheduled after WireGuard reconciliation is debounce-skipped.
 const WIREGUARD_RECONCILE_RETRY_LIMIT: usize = 3;
 /// Error prefix used for the expected encrypted-underlay convergence gate.
-const WIREGUARD_UNDERLAY_NOT_READY_ERROR_PREFIX: &str = "wireguard underlay required for ";
+const WIREGUARD_UNDERLAY_NOT_READY_ERROR_PREFIX: &str = "wireguard underlay not ready";
 /// Number of checks used when waiting for netlink link state to converge.
 #[cfg(target_os = "linux")]
 const LINK_STATE_SETTLE_ATTEMPTS: usize = 10;
@@ -341,7 +341,7 @@ impl NetworkController {
         let wireguard_ready = match spec.as_ref() {
             Some(spec) => {
                 let state = self.inner.wireguard.lock().await;
-                Self::wireguard_gate_allows_local_ready(spec, &state)
+                self.wireguard_gate_allows_local_ready(spec, &state)
             }
             None => true,
         };
@@ -500,23 +500,20 @@ impl NetworkController {
         Ok(())
     }
 
-    /// Realize one network for local use while serializing concurrent callers.
+    /// Wait for a local overlay to be ready before admitting a workload.
     async fn ensure_network_ready_for_local_use(&self, network_id: Uuid) -> Result<()> {
         let lock = self.realization_lock(network_id).await;
-        let _guard = lock.lock().await;
-
-        if self.refresh_admission_readiness_gate(network_id).await?
-            && self.local_network_ready(network_id).await?
         {
-            return Ok(());
+            let _guard = lock.lock().await;
+            self.refresh_admission_readiness_gate(network_id).await?;
+            if self.local_network_ready(network_id).await? {
+                return Ok(());
+            }
+
+            self.add_explicit_local_demand(network_id).await;
+            self.schedule_spec_change(network_id).await;
         }
 
-        if self.local_network_ready(network_id).await? {
-            return Ok(());
-        }
-
-        self.add_explicit_local_demand(network_id).await;
-        self.schedule_spec_change(network_id).await;
         info!(
             target: "network",
             network = %network_id,
@@ -527,21 +524,19 @@ impl NetworkController {
         let deadline = std::time::Instant::now() + LOCAL_REALIZATION_ADMISSION_TIMEOUT;
         let mut attempts = 0usize;
         let last_error = loop {
-            if self.local_network_ready(network_id).await? {
-                return Ok(());
-            }
-
-            attempts = attempts.saturating_add(1);
-            let attempt_error = match self.realize_network_once_for_local_use(network_id).await {
-                Ok(()) => {
-                    if self.local_network_ready(network_id).await? {
-                        return Ok(());
-                    }
-                    anyhow!(
-                        "network {network_id} reconciliation completed without local ready state"
-                    )
+            let attempt_error = {
+                let _guard = lock.lock().await;
+                if self.local_network_ready(network_id).await? {
+                    return Ok(());
                 }
-                Err(err) => err,
+
+                self.add_explicit_local_demand(network_id).await;
+                attempts = attempts.saturating_add(1);
+                match self.realize_network_once_for_local_use(network_id).await {
+                    Ok(()) if self.local_network_ready(network_id).await? => return Ok(()),
+                    Ok(()) => anyhow!("network {network_id} reconciliation did not reach Ready"),
+                    Err(err) => err,
+                }
             };
 
             let now = std::time::Instant::now();
@@ -559,6 +554,10 @@ impl NetworkController {
             sleep(delay).await;
         };
 
+        let _guard = lock.lock().await;
+        if self.local_network_ready(network_id).await? {
+            return Ok(());
+        }
         if !self.has_local_attachment_demand(network_id)? {
             self.remove_explicit_local_demand(network_id).await;
         }
@@ -570,7 +569,7 @@ impl NetworkController {
         )))
     }
 
-    /// Perform one local realization attempt for a network already demanded by admission.
+    /// Attempt realization with the network lock held so background updates cannot race admission.
     async fn realize_network_once_for_local_use(&self, network_id: Uuid) -> Result<()> {
         let spec = self
             .inner
@@ -593,28 +592,27 @@ impl NetworkController {
     /// replicated peer row. WireGuard scope changes are node-local runtime state, so refresh them
     /// before accepting a workload onto an existing VXLAN network. When the gate changes, force the
     /// normal realization path to rebuild or revalidate the dataplane before the task starts.
-    async fn refresh_admission_readiness_gate(&self, network_id: Uuid) -> Result<bool> {
+    async fn refresh_admission_readiness_gate(&self, network_id: Uuid) -> Result<()> {
         let Some(spec) = self
             .inner
             .registry
             .get_spec(network_id)
             .with_context(|| format!("load network spec {network_id} for admission gate"))?
         else {
-            return Ok(false);
+            return Ok(());
         };
         if spec.is_deleted() {
-            return Ok(false);
+            return Ok(());
         }
         if !spec.driver.requires_wireguard_underlay() {
-            return Ok(true);
+            return Ok(());
         }
 
         if self.reconcile_wireguard_underlay().await? {
             self.prepare_for_dataplane_rebuild(network_id).await?;
-            return Ok(false);
         }
 
-        Ok(true)
+        Ok(())
     }
 
     /// Return a stable per-network lock used to serialize local realization/teardown.
@@ -670,7 +668,7 @@ impl NetworkController {
 
         {
             let state = self.inner.wireguard.lock().await;
-            if !Self::wireguard_gate_allows_local_ready(&spec, &state) {
+            if !self.wireguard_gate_allows_local_ready(&spec, &state) {
                 return Ok(false);
             }
         }
@@ -693,28 +691,17 @@ impl NetworkController {
         Ok(true)
     }
 
-    /// Return whether local WireGuard state permits a network to be treated as ready.
+    /// Keep a VXLAN network out of Ready until its local tunnel and scoped peers are ready.
     fn wireguard_gate_allows_local_ready(
+        &self,
         spec: &NetworkSpecValue,
         state: &WireGuardUnderlayState,
     ) -> bool {
-        Self::wireguard_gate_allows_local_ready_with_config(
-            spec,
-            state,
-            config::wireguard_enabled(),
-        )
-    }
+        if !config::wireguard_enabled() || !spec.driver.requires_wireguard_underlay() {
+            return true;
+        }
 
-    /// Return whether a VXLAN network is blocked by mandatory encrypted underlay readiness.
-    fn wireguard_gate_allows_local_ready_with_config(
-        spec: &NetworkSpecValue,
-        state: &WireGuardUnderlayState,
-        wireguard_enabled: bool,
-    ) -> bool {
-        !wireguard_enabled
-            || !spec.driver.requires_wireguard_underlay()
-            || state.required_peer_count == 0
-            || state.underlay_active
+        state.ready(self.inner.provisioner.supports_resolver_bind())
     }
 
     /// Refresh discovery-derived VIP and NodePort publication for one network immediately.
@@ -1263,11 +1250,8 @@ impl NetworkController {
         Ok(())
     }
 
-    /// Refresh the cached WireGuard gate when kernel reconciliation is debounce-skipped.
-    ///
-    /// Scope growth blocks network readiness until the next kernel reconcile can program and verify
-    /// the full peer set. Scope shrink to zero keeps an already-active WireGuard underlay selected so
-    /// VXLAN devices do not bounce back to plaintext during lazy realization churn.
+    /// Block readiness when peer scope changes before the next WireGuard configuration.
+    /// Keep the local tunnel address so changes to the peer list do not replace VXLAN links.
     async fn refresh_debounced_wireguard_gate(&self, desired_peer_ids: &HashSet<Uuid>) -> bool {
         let mut guard = self.inner.wireguard.lock().await;
         let desired_count = desired_peer_ids.len();
@@ -1281,9 +1265,7 @@ impl NetworkController {
         guard
             .configured_peer_ids
             .retain(|peer| desired_peer_ids.contains(peer));
-        if desired_count > 0 || !guard.underlay_active {
-            guard.underlay_active = false;
-        }
+        guard.scoped_peers_ready = false;
         true
     }
 
@@ -1311,6 +1293,9 @@ impl NetworkController {
     /// underlay is available. Any failure here is surfaced through per-network error state instead
     /// of silently falling back to plaintext.
     async fn reconcile_wireguard_underlay(&self) -> Result<bool> {
+        // Admission and background reconciliation share one WireGuard device. A debounced
+        // peer update must not be overwritten by a kernel apply that started earlier.
+        let mut last_reconcile = self.inner.wireguard_last_reconcile.lock().await;
         let desired_peer_ids = match self.desired_wireguard_peers().await {
             Ok(peers) => peers,
             Err(err) => {
@@ -1320,24 +1305,18 @@ impl NetworkController {
             }
         };
 
-        // WireGuard provisioning is expensive (it rewrites interface + routes). The main network
-        // reconciliation loop can invoke this helper multiple times per tick (pending specs,
-        // pending forwarding, periodic sweep). Debounce here so we only touch kernel WireGuard once
-        // per short window.
+        // Several paths can request WireGuard reconciliation in a single controller tick.
         let now = std::time::Instant::now();
+        if let Some(last) = *last_reconcile
+            && let Some(remaining) =
+                WIREGUARD_RECONCILE_DEBOUNCE.checked_sub(now.saturating_duration_since(last))
         {
-            let mut guard = self.inner.wireguard_last_reconcile.lock().await;
-            if let Some(last) = *guard
-                && let Some(remaining) =
-                    WIREGUARD_RECONCILE_DEBOUNCE.checked_sub(now.saturating_duration_since(last))
-            {
-                self.schedule_wireguard_retry(remaining).await;
-                return Ok(self
-                    .refresh_debounced_wireguard_gate(&desired_peer_ids)
-                    .await);
-            }
-            *guard = Some(now);
+            self.schedule_wireguard_retry(remaining).await;
+            return Ok(self
+                .refresh_debounced_wireguard_gate(&desired_peer_ids)
+                .await);
         }
+        *last_reconcile = Some(now);
 
         let previous = { self.inner.wireguard.lock().await.clone() };
         match wireguard::ensure_wireguard_underlay(
@@ -1350,12 +1329,12 @@ impl NetworkController {
         {
             Ok(state) => {
                 crate::observability::metrics::set_wireguard_underlay(
-                    state.underlay_active,
+                    state.tunnel_ip.is_some(),
                     state.required_peer_count,
                     state.configured_peer_ids.len(),
                 );
                 let mut guard = self.inner.wireguard.lock().await;
-                let changed = guard.underlay_active != state.underlay_active
+                let changed = guard.scoped_peers_ready != state.scoped_peers_ready
                     || guard.required_peer_count != state.required_peer_count
                     || guard.tunnel_ip != state.tunnel_ip
                     || guard.ifname != state.ifname
@@ -1363,7 +1342,7 @@ impl NetworkController {
                 if changed {
                     debug!(
                         target: "network",
-                        underlay_active = state.underlay_active,
+                        scoped_peers_ready = state.scoped_peers_ready,
                         required_peers = state.required_peer_count,
                         ifname = %state.ifname,
                         tunnel_ip = ?state.tunnel_ip,
@@ -1417,7 +1396,8 @@ impl NetworkController {
                 }
 
                 let state = { controller.inner.wireguard.lock().await.clone() };
-                if state.underlay_active || state.required_peer_count == 0 {
+                let kernel_provisioning = controller.inner.provisioner.supports_resolver_bind();
+                if !config::wireguard_enabled() || state.ready(kernel_provisioning) {
                     break;
                 }
 
@@ -1429,11 +1409,8 @@ impl NetworkController {
         });
     }
 
-    /// Queue every active network for a full reconcile.
-    ///
-    /// WireGuard underlay transitions can change the required VXLAN device shape without any
-    /// accompanying spec update. Scheduling active networks here forces an immediate interface
-    /// rebuild instead of waiting for the slow drift sweep to notice the mismatch.
+    /// Recheck active overlays after WireGuard changes its device or its peer list.
+    /// Peer changes update forwarding, while device changes may require a new VXLAN link.
     async fn schedule_active_network_reconcile(&self) -> Result<()> {
         let active = self.active_network_ids().await?;
         if active.is_empty() {
@@ -1806,20 +1783,18 @@ impl NetworkController {
         }
 
         let _ = self.reconcile_wireguard_underlay().await?;
-        let local_demand = self.local_network_demand_snapshot().await?;
+        let ingress_demand = self.ingress_pool_network_demand_snapshot()?;
 
         for network_id in pending {
-            let spec_opt = self.inner.registry.get_spec(network_id)?;
-            let Some(spec) = spec_opt else {
+            let lock = self.realization_lock(network_id).await;
+            let _guard = lock.lock().await;
+            let Some(spec) = self.inner.registry.get_spec(network_id)? else {
                 continue;
             };
-
-            if !self.spec_has_active_local_realization_demand(&spec, &local_demand) {
-                debug!(
-                    target: "network",
-                    network = %network_id,
-                    "skipping forwarding reconcile because local demand is absent"
-                );
+            if !self
+                .has_current_realization_demand(&spec, &ingress_demand)
+                .await?
+            {
                 continue;
             }
 
@@ -1861,40 +1836,69 @@ impl NetworkController {
             .await?;
         let _ = self.reconcile_wireguard_underlay().await?;
 
-        for spec in queued_specs {
-            let network_id = spec.id;
-            if spec.is_deleted() {
-                if let Err(err) = self.teardown_deleted_network(&spec).await {
-                    warn!(
-                        target: "network",
-                        network = %network_id,
-                        "teardown after gossip failed: {err:#}"
-                    );
-                }
-            } else if self.spec_has_active_local_realization_demand(&spec, &local_demand) {
-                if let Err(err) = self.reconcile_network(spec.clone()).await {
-                    self.record_reconcile_failure(network_id, "immediate", err)
-                        .await?;
-                }
-            } else {
-                debug!(
-                    target: "network",
-                    network = %network_id,
-                    "tearing down queued network realization because local demand is absent"
-                );
-                let lock = self.realization_lock(network_id).await;
-                let _guard = lock.lock().await;
-                if let Err(err) = self.teardown_local_network_realization(network_id).await {
-                    warn!(
-                        target: "network",
-                        network = %network_id,
-                        "teardown after local demand removal failed: {err:#}"
-                    );
-                }
-            }
+        let ingress_demand = self.ingress_pool_network_demand_snapshot()?;
+        for network_id in queued {
+            self.reconcile_queued_network(network_id, &ingress_demand, "immediate")
+                .await?;
         }
 
         Ok(())
+    }
+
+    /// Re-read the spec and local demand under the same lock used by workload admission.
+    /// The queued work may have outlived a workload start, removal, or spec update.
+    async fn reconcile_queued_network(
+        &self,
+        network_id: Uuid,
+        ingress_demand: &HashSet<Uuid>,
+        phase: &'static str,
+    ) -> Result<()> {
+        let lock = self.realization_lock(network_id).await;
+        let _guard = lock.lock().await;
+        let Some(spec) = self.inner.registry.get_spec(network_id)? else {
+            return Ok(());
+        };
+
+        if spec.is_deleted() {
+            if let Err(err) = self.teardown_deleted_network(&spec).await {
+                warn!(target: "network", network = %network_id, phase, "network deletion teardown failed: {err:#}");
+            }
+            return Ok(());
+        }
+
+        if !self
+            .has_current_realization_demand(&spec, ingress_demand)
+            .await?
+        {
+            if let Err(err) = self.teardown_local_network_realization(network_id).await {
+                warn!(target: "network", network = %network_id, phase, "network teardown after local demand removal failed: {err:#}");
+            }
+            return Ok(());
+        }
+
+        if let Err(err) = self.reconcile_network(spec).await {
+            self.record_reconcile_failure(network_id, phase, err)
+                .await?;
+        }
+
+        Ok(())
+    }
+
+    /// Read current workload demand after waiting for the network lock.
+    /// One ingress pool snapshot can be shared across the networks in a reconcile pass.
+    async fn has_current_realization_demand(
+        &self,
+        spec: &NetworkSpecValue,
+        ingress_demand: &HashSet<Uuid>,
+    ) -> Result<bool> {
+        if spec.is_deleted() || !self.local_node_is_active_cluster_member() {
+            return Ok(false);
+        }
+        if spec.realizes_on_all_nodes() || ingress_demand.contains(&spec.id) {
+            return Ok(true);
+        }
+
+        self.has_current_local_workload_demand(spec.id).await
     }
 
     /// Refresh remote forwarding when the attachment store root changes through anti-entropy.
@@ -1927,15 +1931,28 @@ impl NetworkController {
             .registry
             .list_specs()
             .context("list network specs for attachment forwarding refresh")?;
-        let local_demand = self.local_network_demand_snapshot().await?;
+        let ingress_demand = self.ingress_pool_network_demand_snapshot()?;
 
-        for mut spec in specs {
-            if !self.spec_has_active_local_realization_demand(&spec, &local_demand) {
+        for observed in specs {
+            let lock = self.realization_lock(observed.id).await;
+            let _guard = lock.lock().await;
+            let Some(mut spec) = self.inner.registry.get_spec(observed.id)? else {
+                continue;
+            };
+            if !self
+                .has_current_realization_demand(&spec, &ingress_demand)
+                .await?
+            {
                 continue;
             }
+
             let (mut plan, _) = self.prepare_plan(&mut spec)?;
             if spec.driver.supports_remote_forwarding() {
                 self.apply_wireguard_overrides(&mut plan).await?;
+                if self.require_wireguard_ready(&spec).await.is_err() {
+                    continue;
+                }
+
                 self.inner
                     .provisioner
                     .apply_plan_underlay_constraints(&mut plan)
@@ -2017,54 +2034,45 @@ impl NetworkController {
             .await?;
         let _ = self.reconcile_wireguard_underlay().await?;
 
-        let desired: HashSet<Uuid> = specs
-            .iter()
-            .filter(|spec| self.spec_has_active_local_realization_demand(spec, &local_demand))
-            .map(|spec| spec.id)
-            .collect();
-
-        if let Err(err) = self
+        let networks_with_links = match self
             .inner
             .provisioner
-            .cleanup_orphaned_network_links(&desired)
+            .cleanup_orphaned_network_links(&self.inner.registry)
             .await
         {
-            warn!(
-                target: "network",
-                "failed to clean orphaned kernel network interfaces: {err:#}"
-            );
-        }
-
+            Ok(networks) => networks,
+            Err(err) => {
+                warn!(target: "network", "failed to clean orphaned kernel network interfaces: {err:#}");
+                HashSet::new()
+            }
+        };
+        let active = self.inner.active_networks.lock().await.clone();
+        let ingress_demand = self.ingress_pool_network_demand_snapshot()?;
         for spec in specs {
-            if spec.is_deleted() {
-                if let Err(err) = self.teardown_deleted_network(&spec).await {
-                    warn!(
-                        target: "network",
-                        "failed to process deleted network {} ({}): {err:#}",
-                        spec.name,
-                        spec.id
-                    );
-                }
-                continue;
-            }
-
-            if !self.spec_has_active_local_realization_demand(&spec, &local_demand) {
-                continue;
-            }
-
-            if let Err(err) = self.reconcile_network(spec.clone()).await {
-                self.record_reconcile_failure(spec.id, "periodic", err)
+            let network_id = spec.id;
+            let needs_reconcile = spec.is_deleted()
+                || networks_with_links.contains(&network_id)
+                || active.contains(&network_id)
+                || self.spec_has_active_local_realization_demand(&spec, &local_demand);
+            if needs_reconcile {
+                self.reconcile_queued_network(network_id, &ingress_demand, "periodic")
                     .await?;
             }
         }
 
-        self.teardown_removed_networks(&desired).await?;
+        self.teardown_removed_networks(&active).await?;
         Ok(())
     }
 
-    /// Reconcile one active network, discarding normalized plans if the stored intent changed.
+    /// Reconcile the local links, BPF programs, and forwarding with the network lock held.
+    /// If the stored spec changed during planning, retry with the new spec before touching links.
     async fn reconcile_network(&self, mut spec: NetworkSpecValue) -> Result<()> {
-        // Underlay work can yield to deletion or edits. Keep the snapshot normalization used.
+        if self.inner.registry.get_spec(spec.id)?.as_ref() != Some(&spec) {
+            self.schedule_spec_change(spec.id).await;
+            return Ok(());
+        }
+
+        // Resolving the underlay can yield while a spec update or deletion arrives.
         let observed = spec.clone();
         let (mut plan, spec_changed) = self.prepare_plan(&mut spec)?;
         if spec.driver.requires_wireguard_underlay() {
@@ -2091,6 +2099,9 @@ impl NetworkController {
             spec = saved;
             self.send_event(view, NetworkEvent::Upsert(spec.clone()))
                 .await;
+        } else if self.inner.registry.get_spec(plan.network_id)?.as_ref() != Some(&observed) {
+            self.schedule_spec_change(plan.network_id).await;
+            return Ok(());
         }
 
         let interface_ctx = self.build_interface_context(&plan)?;
@@ -2178,6 +2189,7 @@ impl NetworkController {
             }
         }
 
+        self.require_wireguard_ready(&spec).await?;
         if self.inner.provisioner.supports_resolver_bind() {
             let resolver_ip = plan.resolver_ip.ok_or_else(|| {
                 anyhow!(
@@ -2220,6 +2232,7 @@ impl NetworkController {
         } else {
             self.clear_forwarding_caches(plan.network_id).await;
         }
+        self.require_wireguard_ready(&spec).await?;
         self.mark_peer_ready(plan.network_id).await?;
         self.mark_spec_ready_after_reconcile(spec).await?;
 
@@ -2400,46 +2413,22 @@ impl NetworkController {
         false
     }
 
-    /// Tear down local runtime state for networks no longer present in the active spec set.
-    async fn teardown_removed_networks(&self, desired: &HashSet<Uuid>) -> Result<()> {
-        let mut active = self.inner.active_networks.lock().await;
-        let stale: Vec<Uuid> = active
-            .iter()
-            .cloned()
-            .filter(|id| !desired.contains(id))
-            .collect();
-
-        for id in stale {
-            let plan = NetworkPlan::from_id(id);
-            let interface_ctx: NetworkInterfaceContext = (&plan).into();
-            // Stop the discovery loop before detaching dataplane state so periodic VIP refreshes
-            // cannot race teardown and try to heal maps that are intentionally being removed.
-            if let Err(err) = self.inner.discovery.teardown_network(id).await {
-                warn!(
-                    target: "network",
-                    network = %id,
-                    "failed to tear down discovery service: {err:#}"
-                );
-            }
-            if let Err(err) = self.inner.bpf.teardown_network(&interface_ctx).await {
-                warn!(
-                    target: "network",
-                    network = %id,
-                    "failed to tear down bpf programs: {err:#}"
-                );
-            }
-            if let Err(err) = self.inner.provisioner.teardown_network(&plan).await {
-                warn!(
-                    target: "network",
-                    "failed to tear down network {}: {err:#}",
-                    id
-                );
+    /// Remove local state for active networks whose specs have been pruned.
+    /// The network lock prevents teardown from racing a new local realization.
+    async fn teardown_removed_networks(&self, active: &HashSet<Uuid>) -> Result<()> {
+        for &network_id in active {
+            if self.inner.registry.get_spec(network_id)?.is_some() {
+                continue;
             }
 
-            self.cleanup_network_state(id)
-                .await
-                .context("cleanup network state for deleted network")?;
-            active.remove(&id);
+            let lock = self.realization_lock(network_id).await;
+            let _guard = lock.lock().await;
+            if self.inner.registry.get_spec(network_id)?.is_some() {
+                continue;
+            }
+
+            self.teardown_local_network_realization(network_id).await?;
+            self.cleanup_network_state(network_id).await?;
         }
 
         Ok(())
@@ -2646,26 +2635,34 @@ impl NetworkController {
         Ok((plan, changed))
     }
 
-    /// Apply runtime wireguard decisions to the network plan.
-    ///
-    /// This adjusts MTU and VXLAN underlay selection without mutating the replicated network spec.
+    /// Choose the local WireGuard tunnel before creating any encrypted VXLAN link.
+    /// Peer discovery can finish later because adding peers leaves this device in place.
     async fn apply_wireguard_overrides(&self, plan: &mut NetworkPlan) -> Result<()> {
-        let state = { self.inner.wireguard.lock().await.clone() };
-        if config::wireguard_enabled() && state.required_peer_count > 0 && !state.underlay_active {
-            anyhow::bail!(
-                "wireguard underlay required for {} scoped peers but is not ready yet",
-                state.required_peer_count
-            );
-        }
-
-        if !state.underlay_active {
+        if !config::wireguard_enabled() || !self.inner.provisioner.supports_resolver_bind() {
             return Ok(());
         }
 
-        if let Some(underlay_ip) = state.tunnel_ip {
-            plan.underlay_iface = Some(state.ifname);
-            plan.underlay_ip = Some(underlay_ip);
-            plan.mtu = plan.mtu.min(wireguard::MANTISSA_WIREGUARD_VXLAN_MTU);
+        let state = self.inner.wireguard.lock().await;
+        let Some(underlay_ip) = state.tunnel_ip else {
+            anyhow::bail!(
+                "{WIREGUARD_UNDERLAY_NOT_READY_ERROR_PREFIX}: local tunnel address is not configured"
+            );
+        };
+
+        plan.underlay_iface = Some(state.ifname.clone());
+        plan.underlay_ip = Some(underlay_ip);
+        plan.mtu = plan.mtu.min(wireguard::MANTISSA_WIREGUARD_VXLAN_MTU);
+        Ok(())
+    }
+
+    /// Wait for the peers sharing a VXLAN before installing forwarding and advertising Ready.
+    async fn require_wireguard_ready(&self, spec: &NetworkSpecValue) -> Result<()> {
+        let state = self.inner.wireguard.lock().await;
+        if !self.wireguard_gate_allows_local_ready(spec, &state) {
+            anyhow::bail!(
+                "{WIREGUARD_UNDERLAY_NOT_READY_ERROR_PREFIX}: waiting for the local tunnel and {} scoped peers",
+                state.required_peer_count
+            );
         }
 
         Ok(())
@@ -3281,13 +3278,19 @@ impl NetworkController {
             return None;
         }
 
-        let state = { self.inner.wireguard.lock().await.clone() };
-        if state.underlay_active {
-            if !state.configured_peer_ids.contains(&peer_id) {
+        if config::wireguard_enabled() {
+            if !self
+                .inner
+                .wireguard
+                .lock()
+                .await
+                .configured_peer_ids
+                .contains(&peer_id)
+            {
                 debug!(
                     target: "network",
                     peer = %peer_id,
-                    "wireguard underlay active but peer is outside the scoped wireguard set; skipping forwarding entry"
+                    "peer does not have a local WireGuard route; skipping forwarding entry"
                 );
                 return None;
             }
@@ -3300,7 +3303,7 @@ impl NetworkController {
                 warn!(
                     target: "network",
                     peer = %peer_id,
-                    "wireguard underlay active but peer is missing wireguard metadata; skipping forwarding entry"
+                    "peer is missing WireGuard metadata; skipping forwarding entry"
                 );
                 return None;
             }

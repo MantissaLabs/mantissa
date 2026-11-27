@@ -271,33 +271,25 @@ fn local_realization_state_preserves_peer_error() {
     );
 }
 
+/// A real VXLAN must wait for the local tunnel even before any remote peers join.
 #[test]
-fn wireguard_gate_blocks_ready_for_required_inactive_underlay() {
-    let spec = test_network_spec("wireguard-gate", NetworkRealizationPolicy::OnDemand);
-    let blocked = WireGuardUnderlayState {
-        required_peer_count: 1,
-        underlay_active: false,
-        ..Default::default()
-    };
-    let ready = WireGuardUnderlayState {
-        required_peer_count: 1,
-        underlay_active: true,
-        ..Default::default()
-    };
+fn wireguard_gate_waits_for_the_local_tunnel_then_scoped_peers() {
+    let mut state = WireGuardUnderlayState::default();
+    assert!(!state.ready(true));
 
-    assert!(
-        !NetworkController::wireguard_gate_allows_local_ready_with_config(&spec, &blocked, true)
-    );
-    assert!(NetworkController::wireguard_gate_allows_local_ready_with_config(&spec, &ready, true));
-    assert!(
-        NetworkController::wireguard_gate_allows_local_ready_with_config(&spec, &blocked, false)
-    );
+    state.tunnel_ip = Some("fd42:6d61:6e74:6973::1".parse().unwrap());
+    assert!(state.ready(true));
+
+    state.required_peer_count = 1;
+    assert!(!state.ready(true));
+
+    state.scoped_peers_ready = true;
+    assert!(state.ready(true));
 }
 
 #[test]
 fn wireguard_underlay_not_ready_error_is_configuring_not_failure() {
-    let waiting =
-        anyhow::anyhow!("wireguard underlay required for 2 scoped peers but is not ready yet");
+    let waiting = anyhow::anyhow!("wireguard underlay not ready: waiting for 2 scoped peers");
     let wrapped = waiting.context("ensure bpf programs after underlay selection");
     let real_failure = anyhow::anyhow!("wireguard underlay reconcile failed: permission denied");
 
