@@ -9,7 +9,7 @@ use common::convergence::wait_until;
 use common::privileged_networking::{
     PrivilegedTestGuard, create_privileged_network, create_privileged_node,
     delete_privileged_network, privileged_network_interfaces, privileged_test_network,
-    privileged_test_subnet,
+    privileged_test_subnet, run_isolated_privileged_test,
 };
 use mantissa::config::NodePortSourceMode;
 use mantissa::network::types::NetworkStatus;
@@ -21,7 +21,6 @@ use nlink::netlink::nftables::{BaseChain, Chain, Family, FilterHook, Priority, R
 use nlink::netlink::{Connection, Nftables, Route};
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
-use std::process::Command;
 use std::time::Duration;
 
 const TEST_CHILD: &str = "MANTISSA_NODEPORT_FORWARDING_TEST_CHILD";
@@ -143,21 +142,9 @@ local_test!(nodeport_baseline_external_reply_stops_at_forwarding_drop, {
 
     // The namespace and mount changes must happen in a child, outside the other test runtimes.
     if std::env::var_os(TEST_CHILD).is_none() {
-        let output = Command::new(std::env::current_exe().expect("find the NodePort test binary"))
-            .args([
-                "--exact",
-                "forwarding::nodeport_baseline_external_reply_stops_at_forwarding_drop",
-                "--nocapture",
-            ])
-            .env(TEST_CHILD, "1")
-            .output()
-            .expect("run the isolated NodePort test");
-        assert!(
-            output.status.success(),
-            "isolated NodePort test failed with {}\n{}\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
+        run_isolated_privileged_test(
+            "forwarding::nodeport_baseline_external_reply_stops_at_forwarding_drop",
+            TEST_CHILD,
         );
         return;
     }
@@ -204,13 +191,26 @@ local_test!(nodeport_baseline_external_reply_stops_at_forwarding_drop, {
     .await
     .expect("deploy the published HTTP service");
 
-    assert!(
-        wait_until(Duration::from_secs(60), Duration::from_millis(100), || async {
-            matches!(http_get(&addr_text).await, Ok(response) if response.contains(NODEPORT_RESPONSE))
-        })
-        .await,
-        "the publisher should reach the backend through the published address"
-    );
+    let local_ready = wait_until(Duration::from_secs(60), Duration::from_millis(100), || async {
+        matches!(http_get(&addr_text).await, Ok(response) if response.contains(NODEPORT_RESPONSE))
+    })
+    .await;
+    if !local_ready {
+        let nodeport = node.controllers.networks.nodeport_manager().status().await;
+        let service = node
+            .controllers
+            .services
+            .registry()
+            .get(service_id)
+            .expect("read the service after the host-local request failed")
+            .expect("the published service still exists");
+        let status = service.status();
+        let public_detail = service.public_endpoint_detail();
+        let last_request = http_get(&addr_text).await;
+        panic!(
+            "host-local request to {addr_text} should reach the backend. Service status {status:?}, publication detail {public_detail:?}, NodePort status {nodeport:?}, last request {last_request:?}"
+        );
+    }
     let open_reply = get_from_external_client(&client, addr)
         .expect("external client should connect with forwarding allowed");
     assert!(

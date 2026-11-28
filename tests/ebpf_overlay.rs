@@ -14,6 +14,7 @@ use common::privileged_networking::{
     link_exists, link_has_xdp, link_summary, neighbour_exists, neighbour_summary,
     permanent_neighbour_exists, privileged_artifact_dir, privileged_network_interfaces,
     privileged_test_network, privileged_test_subnet, privileged_test_subnet_v6,
+    run_isolated_privileged_test,
 };
 use futures::TryStreamExt;
 use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
@@ -1521,21 +1522,9 @@ local_test!(
 
         // Run in a separate process so other privileged tests keep their original namespaces.
         if std::env::var_os(WIREGUARD_OVERLAY_TEST_CHILD).is_none() {
-            let output = Command::new(std::env::current_exe().expect("locate eBPF test binary"))
-                .args([
-                    "--exact",
-                    "ebpf_overlay_keeps_wireguard_underlay_and_reattaches_hooks_after_vxlan_replacement",
-                    "--nocapture",
-                ])
-                .env(WIREGUARD_OVERLAY_TEST_CHILD, "1")
-                .output()
-                .expect("run the isolated WireGuard overlay test");
-            assert!(
-                output.status.success(),
-                "isolated WireGuard overlay test failed with {}\n{}\n{}",
-                output.status,
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr),
+            run_isolated_privileged_test(
+                "ebpf_overlay_keeps_wireguard_underlay_and_reattaches_hooks_after_vxlan_replacement",
+                WIREGUARD_OVERLAY_TEST_CHILD,
             );
             return;
         }

@@ -208,6 +208,10 @@ fn write_snapshot(mut snapshot: services::service_status_snapshot::Builder<'_>, 
     template.set_public_ingress(services::PublicIngressPolicy::IngressPool);
     template.set_public_ingress_pool("public-web");
 
+    let mut source_cidrs = template.reborrow().init_public_source_cidrs(2);
+    source_cidrs.set(0, "192.0.2.128/25");
+    source_cidrs.set(1, "2001:db8:20::/48");
+
     let mut port = template.reborrow().init_ports(1).get(0);
     port.set_name("http");
     port.set_host_ip("::1");
@@ -333,6 +337,7 @@ async fn services_inspect_reports_configuration_and_progress() {
                 "Liveness exec /app/health",
                 "start period 5s",
                 "Public port 443/tcp+udp (ingress pool public-web)",
+                "Public source CIDRs [192.0.2.128/25, 2001:db8:20::/48]",
                 "http [::1]:18080->8080/tcp",
                 "read-only",
                 "MODE=\"production\"",
@@ -392,6 +397,7 @@ async fn services_inspect_reports_configuration_and_progress() {
             );
             assert!(compact.contains("web 3 1 0 1 failed"));
             assert!(compact.contains("API_KEY <- secret api-key (latest)"));
+            assert!(compact.contains("Public source CIDRs [192.0.2.128/25, 2001:db8:20::/48]"));
 
             for selector in ["missing", "", "00000000-0000-0000-0000-000000000099"] {
                 let missing = run_inspect(dir.path(), selector, false).await;
@@ -576,6 +582,15 @@ async fn services_inspect_keeps_default_output_compact() {
             let detailed = run_inspect(dir.path(), "discovery-demo", true).await;
             assert!(detailed.status.success());
             let detailed = String::from_utf8(detailed.stdout).expect("inspection output is UTF-8");
+
+            assert!(
+                detailed.lines().any(|line| {
+                    line.trim_start()
+                        .strip_prefix("Public source CIDRs")
+                        .is_some_and(|value| value.trim() == "[]")
+                }),
+                "the detailed view should show the empty public grant"
+            );
 
             for label in [
                 "Volumes",

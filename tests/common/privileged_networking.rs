@@ -73,10 +73,30 @@ pub struct PrivilegedTestGuard {
     _lock: MutexGuard<'static, ()>,
 }
 
-/// Returns the process-global mutex used to serialize privileged networking overrides.
-fn privileged_override_lock() -> &'static Mutex<()> {
+/// Return the lock that keeps privileged networking tests from using Docker concurrently.
+fn privileged_test_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| Mutex::new(()))
+}
+
+/// Run a child test while other tests in this process wait for the shared Docker daemon.
+pub fn run_isolated_privileged_test(test_name: &str, child_flag: &str) {
+    // The child has its own lock, but its workload inventory can still see the same Docker
+    // containers. Hold the parent's lock until the child node and its reconciliation tasks exit.
+    let _lock = privileged_test_lock().lock();
+    let output = Command::new(std::env::current_exe().expect("find the privileged test binary"))
+        .args(["--exact", test_name, "--nocapture"])
+        .env(child_flag, "1")
+        .output()
+        .expect("run the isolated privileged test");
+
+    assert!(
+        output.status.success(),
+        "isolated test {test_name} failed with {}\n{}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
 }
 
 /// Returns the process-global registry of privileged test networks that still need host cleanup.
@@ -166,7 +186,7 @@ impl PrivilegedTestGuard {
     where
         F: FnOnce(&mut Config),
     {
-        let lock = privileged_override_lock().lock();
+        let lock = privileged_test_lock().lock();
         clear_registered_privileged_networks();
         force_cleanup_privileged_nodeport_state_sync();
         let previous = global_config();
