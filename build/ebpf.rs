@@ -27,6 +27,7 @@ const BPF_PROGRAMS: &[&str] = &[
     "bridge_tc_egress_v6",
     "nodeport_tc_ingress",
     "nodeport_tc_egress",
+    "nodeport_flow_probe",
     "tap_guard",
 ];
 
@@ -241,6 +242,9 @@ fn write_embedded_bpf_module(programs: &[(&str, PathBuf)]) -> Result<()> {
     let mut source = String::from("const PROGRAMS: &[EmbeddedBpfProgram] = &[\n");
 
     for (name, path) in programs {
+        if *name == "nodeport_flow_probe" {
+            source.push_str("    #[cfg(test)]\n");
+        }
         source.push_str("    EmbeddedBpfProgram {\n");
         source.push_str(&format!("        name: {},\n", rust_string_literal(name)));
         source.push_str(&format!(

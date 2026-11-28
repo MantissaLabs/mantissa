@@ -1,6 +1,11 @@
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 #![no_std]
 
+#[cfg(target_arch = "bpf")]
+pub mod nodeport_flow_keys;
+#[cfg(target_arch = "bpf")]
+pub mod nodeport_flows;
+
 pub mod stats {
     use aya_ebpf::maps::PerCpuArray;
 

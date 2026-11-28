@@ -396,3 +396,6 @@ use self::platform::PlatformNodePortManager;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, target_os = "linux"))]
+mod flow_tests;

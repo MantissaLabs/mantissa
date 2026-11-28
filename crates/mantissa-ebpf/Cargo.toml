@@ -62,6 +62,12 @@ test = false
 bench = false
 
 [[bin]]
+name = "nodeport_flow_probe"
+path = "src/bin/nodeport_flow_probe.rs"
+test = false
+bench = false
+
+[[bin]]
 name = "tap_guard"
 path = "src/bin/tap_guard.rs"
 test = false
