@@ -1,0 +1,261 @@
+use super::{
+    NODEPORT_HTTP_PORT, NODEPORT_HTTP_REMAP_PORT, NODEPORT_RESPONSE,
+    deploy_privileged_nodeport_service, http_get, privileged_nodeport_artifact_dir,
+    remove_service_via_rpc,
+};
+use crate::common;
+use anyhow::Context;
+use common::convergence::wait_until;
+use common::privileged_networking::{
+    PrivilegedTestGuard, create_privileged_network, create_privileged_node,
+    delete_privileged_network, privileged_network_interfaces, privileged_test_network,
+    privileged_test_subnet,
+};
+use mantissa::config::NodePortSourceMode;
+use mantissa::network::types::NetworkStatus;
+use nix::mount::{MsFlags, mount};
+use nix::sched::{CloneFlags, unshare};
+use nlink::netlink::link::VethLink;
+use nlink::netlink::namespace::Netns;
+use nlink::netlink::nftables::{BaseChain, Chain, Family, FilterHook, Priority, Rule};
+use nlink::netlink::{Connection, Nftables, Route};
+use std::io::{self, Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::process::Command;
+use std::time::Duration;
+
+const TEST_CHILD: &str = "MANTISSA_NODEPORT_FORWARDING_TEST_CHILD";
+const UPLINK: &str = "np-uplink";
+const CLIENT_LINK: &str = "np-client";
+const PUBLIC_IP: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
+const CLIENT_IP: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 2);
+const FIREWALL_TABLE: &str = "nodeport_test";
+const FORWARD_CHAIN: &str = "forward";
+const EXTERNAL_HTTP_TIMEOUT: Duration = Duration::from_secs(1);
+const EPHEMERAL_PORT_RANGE: &str = "/proc/sys/net/ipv4/ip_local_port_range";
+
+/// Isolate the publisher so forwarding and loopback changes cannot affect other tests.
+async fn isolate_publisher() -> anyhow::Result<()> {
+    unshare(CloneFlags::CLONE_NEWNET | CloneFlags::CLONE_NEWNS)?;
+    mount::<str, str, str, str>(None, "/", None, MsFlags::MS_REC | MsFlags::MS_PRIVATE, None)?;
+
+    // Sysfs must list the publisher's links. NodePort uses fixed paths for its BPF pins.
+    mount(
+        Some("sysfs"),
+        "/sys",
+        Some("sysfs"),
+        MsFlags::empty(),
+        None::<&str>,
+    )?;
+    mount(
+        Some("bpffs"),
+        "/sys/fs/bpf",
+        Some("bpf"),
+        MsFlags::empty(),
+        None::<&str>,
+    )?;
+
+    std::fs::write("/proc/sys/net/ipv4/ip_forward", "1")?;
+    std::fs::write(EPHEMERAL_PORT_RANGE, "32768 60999")?;
+    Connection::<Route>::new()?.set_link_up("lo").await?;
+    Ok(())
+}
+
+/// Join the publisher and an external client by veth so the request enters the public TC hook.
+async fn connect_external_client() -> anyhow::Result<Netns> {
+    let client = std::thread::spawn(|| -> anyhow::Result<_> {
+        unshare(CloneFlags::CLONE_NEWNET)?;
+        Ok(Netns::current()?)
+    })
+    .join()
+    .expect("create the client namespace on a separate thread")?;
+
+    // Distinct source ports keep the baseline flow key collision out of the firewall test.
+    client.run(|| std::fs::write(EPHEMERAL_PORT_RANGE, "20000 29999"))??;
+
+    let publisher_route = Connection::<Route>::new()?;
+    let client_route = Connection::<Route>::new_in(&client)?;
+    publisher_route
+        .add_link(VethLink::new(UPLINK, CLIENT_LINK).peer_netns_fd(&client))
+        .await?;
+    publisher_route
+        .add_address_by_name(UPLINK, PUBLIC_IP.into(), 24)
+        .await?;
+    client_route
+        .add_address_by_name(CLIENT_LINK, CLIENT_IP.into(), 24)
+        .await?;
+    publisher_route.set_link_up(UPLINK).await?;
+    client_route.set_link_up(CLIENT_LINK).await?;
+    Ok(client)
+}
+
+/// Connect and read in the client namespace, where the public IP is reached through the veth.
+fn get_from_external_client(client: &Netns, addr: SocketAddr) -> anyhow::Result<String> {
+    client.run(|| {
+        let mut stream = TcpStream::connect_timeout(&addr, EXTERNAL_HTTP_TIMEOUT)
+            .context("connect from the external namespace")?;
+        stream.set_read_timeout(Some(EXTERNAL_HTTP_TIMEOUT))?;
+        stream.set_write_timeout(Some(EXTERNAL_HTTP_TIMEOUT))?;
+        write!(
+            stream,
+            "GET / HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+        )?;
+
+        let mut response = String::new();
+        stream.read_to_string(&mut response)?;
+        Ok(response)
+    })?
+}
+
+/// Match the restored TCP tuple so a counted drop proves the reply passed NodePort translation.
+async fn install_reply_drop(
+    firewall: &Connection<Nftables>,
+    host_access: &str,
+) -> anyhow::Result<()> {
+    let forward = Chain::new(FIREWALL_TABLE, FORWARD_CHAIN)?
+        .family(Family::Ip)
+        .base(BaseChain::filter(FilterHook::Forward, Priority::Filter));
+    let drop_reply = Rule::new(FIREWALL_TABLE, FORWARD_CHAIN)
+        .family(Family::Ip)
+        .match_iif(host_access)
+        .match_oif(UPLINK)
+        .match_saddr_v4(PUBLIC_IP, 32)
+        .match_daddr_v4(CLIENT_IP, 32)
+        .match_tcp_sport(NODEPORT_HTTP_REMAP_PORT)
+        .counter()
+        .drop();
+
+    firewall
+        .transaction()
+        .add_table(FIREWALL_TABLE, Family::Ip)
+        .add_chain(forward)
+        .add_rule(drop_reply)
+        .commit(firewall)
+        .await?;
+    Ok(())
+}
+
+// Reproduce the baseline timeout and distinguish a routed reply drop from an overlay failure.
+local_test!(nodeport_baseline_external_reply_stops_at_forwarding_drop, {
+    let Some(artifacts) = privileged_nodeport_artifact_dir() else {
+        return;
+    };
+
+    // The namespace and mount changes must happen in a child, outside the other test runtimes.
+    if std::env::var_os(TEST_CHILD).is_none() {
+        let output = Command::new(std::env::current_exe().expect("find the NodePort test binary"))
+            .args([
+                "--exact",
+                "forwarding::nodeport_baseline_external_reply_stops_at_forwarding_drop",
+                "--nocapture",
+            ])
+            .env(TEST_CHILD, "1")
+            .output()
+            .expect("run the isolated NodePort test");
+        assert!(
+            output.status.success(),
+            "isolated NodePort test failed with {}\n{}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        return;
+    }
+
+    isolate_publisher().await.expect("isolate the publisher");
+    let client = connect_external_client()
+        .await
+        .expect("connect the external namespace");
+    let addr = SocketAddr::from((PUBLIC_IP, NODEPORT_HTTP_REMAP_PORT));
+    let addr_text = addr.to_string();
+
+    let _config = PrivilegedTestGuard::apply(|config| {
+        config.network.wireguard.enabled = false;
+        config.network.wireguard.manage_firewall = false;
+        config.network.bpf.attach = true;
+        artifacts.apply_to(config);
+        config.network.nodeport.enabled = true;
+        config.network.nodeport.iface = Some(UPLINK.to_string());
+        config.network.nodeport.ip = Some(PUBLIC_IP.to_string());
+        config.network.nodeport.source_mode = NodePortSourceMode::SnatHostAccess;
+        config.network.advertise_addr = Some("127.0.0.1:6578".to_string());
+    });
+    let node = create_privileged_node().await;
+    let network = create_privileged_network(
+        &node,
+        privileged_test_network(
+            "nodeport-forwarding",
+            "NodePort test with a separate client namespace",
+            &privileged_test_subnet(),
+            1450,
+            Vec::new(),
+        ),
+        NetworkStatus::Ready,
+    )
+    .await;
+    let service_id = deploy_privileged_nodeport_service(
+        &node.controllers.services,
+        "nodeport-forwarding",
+        network.id,
+        NODEPORT_RESPONSE,
+        NODEPORT_HTTP_PORT,
+        NODEPORT_HTTP_REMAP_PORT,
+    )
+    .await
+    .expect("deploy the published HTTP service");
+
+    assert!(
+        wait_until(Duration::from_secs(60), Duration::from_millis(100), || async {
+            matches!(http_get(&addr_text).await, Ok(response) if response.contains(NODEPORT_RESPONSE))
+        })
+        .await,
+        "the publisher should reach the backend through the published address"
+    );
+    let open_reply = get_from_external_client(&client, addr)
+        .expect("external client should connect with forwarding allowed");
+    assert!(
+        open_reply.contains(NODEPORT_RESPONSE),
+        "unexpected external reply: {open_reply}"
+    );
+
+    let [_vxlan, _bridge, _host_peer, host_access] = privileged_network_interfaces(network.id);
+    let firewall = Connection::<Nftables>::new().expect("open publisher firewall");
+    install_reply_drop(&firewall, &host_access)
+        .await
+        .expect("install the controlled forwarding drop");
+
+    let blocked_reply = get_from_external_client(&client, addr);
+    let local_reply = http_get(&addr_text).await;
+    let rules = firewall
+        .list_rules(FIREWALL_TABLE, Family::Ip)
+        .await
+        .expect("read the reply rule counter");
+    let [reply_rule] = rules.as_slice() else {
+        panic!("expected one forwarding rule, found {}", rules.len());
+    };
+    let dropped_packets = reply_rule
+        .counter()
+        .expect("reply rule should have a counter")
+        .0;
+
+    remove_service_via_rpc(&node.clients.cluster.services, service_id).await;
+    delete_privileged_network(&node, network.id).await;
+
+    let local_reply = local_reply.expect("the publisher should still reach the backend");
+    assert!(
+        local_reply.contains(NODEPORT_RESPONSE),
+        "unexpected local reply: {local_reply}"
+    );
+    let external_error = blocked_reply.expect_err("the baseline external request should time out");
+    assert_eq!(
+        external_error
+            .downcast_ref::<io::Error>()
+            .map(io::Error::kind),
+        Some(io::ErrorKind::TimedOut),
+        "unexpected external error: {external_error:#}"
+    );
+    assert!(
+        dropped_packets > 0,
+        "the restored reply should reach the forwarding drop rule"
+    );
+});

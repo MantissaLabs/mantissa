@@ -3,6 +3,9 @@
 #[macro_use]
 mod common;
 
+#[path = "nodeport/forwarding.rs"]
+mod forwarding;
+
 use anyhow::Context;
 use common::convergence::wait_until;
 use common::privileged_networking::{
