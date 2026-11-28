@@ -406,6 +406,8 @@ fn stress_manifest(name: &str, replicas: u16) -> ServiceManifest {
             liveness: None,
             tty: false,
             public_port: None,
+            public_protocol: Default::default(),
+            public_source_cidrs: Vec::new(),
             public_ingress: Default::default(),
             placement: Default::default(),
         }],

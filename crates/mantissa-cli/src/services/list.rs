@@ -234,6 +234,7 @@ mod tests {
             autoscale,
             networks: Vec::new(),
             public_port: None,
+            public_source_cidrs: Vec::new(),
             public_ingress: Default::default(),
             readiness_port: None,
             liveness_port: None,

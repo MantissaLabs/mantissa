@@ -899,6 +899,7 @@ async fn upsert_catalog_service_with_public_port(
             readiness,
             public_port,
             public_protocol: None,
+            public_source_cidrs: Vec::new(),
             public_ingress: Default::default(),
             placement_preferences: Vec::new(),
             autoscale: None,

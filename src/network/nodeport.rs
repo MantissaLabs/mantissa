@@ -1,4 +1,5 @@
 use anyhow::Result;
+use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
 use std::sync::Arc;
 use tokio::sync::Mutex as AsyncMutex;
@@ -90,13 +91,22 @@ pub struct NodePortMapping {
 }
 
 /// Supported nodeport transport protocols for VIP exposure.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum NodePortProtocol {
     Tcp,
     Udp,
 }
 
 impl NodePortProtocol {
+    /// Use the same transport names in diagnostics and in the operator's NodePort rules.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Tcp => "tcp",
+            Self::Udp => "udp",
+        }
+    }
+
     /// Convert the nodeport protocol to the IP protocol number used in L4 headers.
     pub fn number(self) -> u8 {
         match self {

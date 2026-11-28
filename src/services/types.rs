@@ -671,6 +671,9 @@ pub struct TaskTemplateSpecValue {
     pub public_port: Option<u16>,
     #[serde(default)]
     pub public_protocol: Option<ServicePortProtocol>,
+    /// Canonical source networks requested by this service generation.
+    #[serde(default)]
+    pub public_source_cidrs: Vec<String>,
     #[serde(default)]
     pub public_ingress: PublicIngressPolicy,
     /// Service-only soft placement preferences for this task template.
@@ -1123,6 +1126,7 @@ mod tests {
                 readiness: None,
                 public_port: Some(443),
                 public_protocol: None,
+                public_source_cidrs: Vec::new(),
                 public_ingress: Default::default(),
                 placement_preferences: Vec::new(),
                 autoscale: None,

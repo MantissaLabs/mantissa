@@ -412,6 +412,10 @@ fn render_template(
             }
         };
         out.field("Public port", format!("{port}/{protocol} ({ingress})"))?;
+        out.field(
+            "Public source CIDRs",
+            format!("[{}]", summary.public_source_cidrs.join(", ")),
+        )?;
     } else if out.details {
         out.field("Public port", "none")?;
     }

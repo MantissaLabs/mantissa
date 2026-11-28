@@ -1,9 +1,9 @@
 use super::manifest::{
-    EnvironmentVariable, LivenessKind, LivenessProbe, PublicIngressPolicySpec, ReadinessKind,
-    ReadinessProbe, RestartPolicyName, RolloutOrder, SecretFileProjection, SecretReference,
-    ServiceManifest, ServicePlacementPreference, ServiceUpdateStrategy, ServiceUpdateStrategyMode,
-    TaskTemplateAutoscaleMetric, TaskTemplateAutoscaleMetricKind, TaskTemplateAutoscalePolicy,
-    TaskTemplateSpec, VolumeMount,
+    EnvironmentVariable, LivenessKind, LivenessProbe, PublicIngressPolicySpec, PublicProtocolSpec,
+    ReadinessKind, ReadinessProbe, RestartPolicyName, RolloutOrder, SecretFileProjection,
+    SecretReference, ServiceManifest, ServicePlacementPreference, ServiceUpdateStrategy,
+    ServiceUpdateStrategyMode, TaskTemplateAutoscaleMetric, TaskTemplateAutoscaleMetricKind,
+    TaskTemplateAutoscalePolicy, TaskTemplateSpec, VolumeMount,
 };
 use crate::config::ClientConfig;
 use crate::connection;
@@ -21,7 +21,7 @@ use crate::workload_wire::{
 };
 use anyhow::{Context, Result, anyhow};
 use capnp::{Error as CapnpError, struct_list};
-use mantissa_protocol::services::task_template;
+use mantissa_protocol::services::{PublicProtocol, task_template};
 use mantissa_protocol::workload::{environment_var, secret_file, secret_ref, volume_mount};
 use std::collections::HashMap;
 use uuid::Uuid;
@@ -129,8 +129,10 @@ pub async fn deploy_manifest(
     cfg: &ClientConfig,
     manifest: &ServiceManifest,
 ) -> Result<ServiceDeploymentHandle> {
-    let manifest_id = Uuid::new_v4();
+    manifest.validate()?;
     let required_networks = manifest.requested_networks()?;
+
+    let manifest_id = Uuid::new_v4();
     let resolved_volumes = ensure_declared_volumes(
         cfg,
         &manifest
@@ -381,6 +383,23 @@ fn write_task_template(
     }
 
     builder.set_public_port(template.public_port.unwrap_or(0));
+    let public_protocol = match template.public_protocol {
+        PublicProtocolSpec::Tcp => PublicProtocol::Tcp,
+        PublicProtocolSpec::Udp => PublicProtocol::Udp,
+        PublicProtocolSpec::TcpUdp => PublicProtocol::TcpUdp,
+    };
+    builder.set_public_protocol(public_protocol);
+
+    let public_source_cidrs = template.normalized_public_source_cidrs()?;
+    if !public_source_cidrs.is_empty() {
+        let mut prefixes = builder
+            .reborrow()
+            .init_public_source_cidrs(public_source_cidrs.len() as u32);
+        for (index, prefix) in public_source_cidrs.iter().enumerate() {
+            prefixes.set(index as u32, prefix.as_str());
+        }
+    }
+
     let public_ingress = match &template.public_ingress {
         PublicIngressPolicySpec::AllNodes => {
             mantissa_protocol::services::PublicIngressPolicy::AllNodes
@@ -564,5 +583,77 @@ fn parse_deploy_outcome(
     match outcome {
         mantissa_protocol::services::DeployOutcome::Accepted => ServiceDeployOutcome::Accepted,
         mantissa_protocol::services::DeployOutcome::Unchanged => ServiceDeployOutcome::Unchanged,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PublicProtocol, ServiceManifest, task_template, write_task_template};
+    use std::collections::HashMap;
+
+    /// Check that the RON grant and each transport reach the wire fields read by the daemon.
+    #[test]
+    fn public_grant_reaches_deploy_request() {
+        for (field, expected) in [
+            ("", PublicProtocol::Tcp),
+            ("public_protocol: tcp,", PublicProtocol::Tcp),
+            ("public_protocol: udp,", PublicProtocol::Udp),
+            ("public_protocol: tcp_udp,", PublicProtocol::TcpUdp),
+        ] {
+            let manifest: ServiceManifest = ron::from_str(&format!(
+                r#"(
+                    name: "echo",
+                    tasks: [(
+                        name: "server",
+                        image: "busybox:1.36",
+                        resources: (cpu_millis: 100, memory_mb: 64),
+                        networks: ["echo-net"],
+                        public_port: Some(8443),
+                        public_source_cidrs: [
+                            "2001:0DB8:0020::/48",
+                            "192.0.2.128/25",
+                            "192.0.2.0/25",
+                            "192.0.2.0/26",
+                        ],
+                        {field}
+                    )],
+                )"#
+            ))
+            .expect("parse the service manifest");
+            manifest.validate().expect("validate the public port");
+
+            let mut message = capnp::message::Builder::new_default();
+            let template = message.init_root::<task_template::Builder>();
+            write_task_template(template, &manifest.task_templates[0], &HashMap::new())
+                .expect("write the task template");
+
+            let template = message
+                .get_root_as_reader::<task_template::Reader>()
+                .expect("read the encoded template");
+            assert_eq!(
+                template
+                    .get_public_protocol()
+                    .expect("decode the public protocol"),
+                expected,
+                "wrong wire protocol for manifest field {field:?}"
+            );
+
+            let prefixes = template
+                .get_public_source_cidrs()
+                .expect("decode the source grant")
+                .iter()
+                .map(|value| {
+                    value
+                        .expect("read a prefix")
+                        .to_str()
+                        .expect("decode a prefix")
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                prefixes,
+                ["192.0.2.0/24", "2001:db8:20::/48"],
+                "the writer should merge covered and sibling prefixes and canonicalize IPv6"
+            );
+        }
     }
 }

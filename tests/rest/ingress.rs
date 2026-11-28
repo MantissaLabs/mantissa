@@ -230,6 +230,7 @@ fn rest_ingress_endpoint_service(network_id: Uuid) -> ServiceSpecValue {
         readiness: None,
         public_port: Some(REST_INGRESS_PUBLIC_PORT),
         public_protocol: Some(ServicePortProtocol::Tcp),
+        public_source_cidrs: Vec::new(),
         public_ingress: PublicIngressPolicy::IngressPool {
             pool: REST_INGRESS_POOL_NAME.to_string(),
         },

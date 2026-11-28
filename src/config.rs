@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 #[cfg(unix)]
@@ -8,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use mantissa_net::paths::ensure_state_dir;
+use mantissa_net::source_cidrs::normalize_source_cidrs;
 use mantissa_store::gc::StoreGcPolicy;
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use once_cell::sync::Lazy;
@@ -16,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 use crate::ip_family::DefaultIpFamilyPolicy;
+use crate::network::nodeport::NodePortProtocol;
 use crate::network::types::NetworkRealizationPolicy;
 use crate::volumes::local::ensure_local_volume_root;
 
@@ -781,6 +784,28 @@ pub struct NodePortConfig {
     pub host_capacity: usize,
     #[serde(default = "default_nodeport_flow_capacity")]
     pub flow_capacity: usize,
+    #[serde(default)]
+    pub source_rules: Vec<NodePortSourceRule>,
+}
+
+/// Node administrator's grant for one public port and transport on this publisher.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodePortSourceRule {
+    pub port: u16,
+    pub protocol: NodePortProtocol,
+    #[serde(deserialize_with = "deserialize_nodeport_source_cidrs")]
+    pub source_cidrs: Vec<String>,
+}
+
+/// Canonicalize file grants so equivalent edits produce the same runtime configuration.
+fn deserialize_nodeport_source_cidrs<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let values = Vec::<String>::deserialize(deserializer)?;
+    normalize_source_cidrs(&values)
+        .map_err(|error| serde::de::Error::custom(format!("source_cidrs: {error}")))
 }
 
 impl Default for NodePortConfig {
@@ -796,7 +821,33 @@ impl Default for NodePortConfig {
             vip_capacity: default_nodeport_vip_capacity(),
             host_capacity: default_nodeport_host_capacity(),
             flow_capacity: default_nodeport_flow_capacity(),
+            source_rules: Vec::new(),
         }
+    }
+}
+
+impl NodePortConfig {
+    /// Reject ambiguous grants before an operator configuration replaces the current policy.
+    fn validate_source_rules(&self) -> Result<()> {
+        let mut sockets = HashSet::with_capacity(self.source_rules.len());
+        for (index, rule) in self.source_rules.iter().enumerate() {
+            let port = rule.port;
+            if port == 0 {
+                anyhow::bail!("network.nodeport.source_rules[{index}].port must be non-zero");
+            }
+
+            if !sockets.insert((port, rule.protocol)) {
+                let protocol = rule.protocol.as_str();
+                anyhow::bail!(
+                    "network.nodeport.source_rules[{index}] repeats port {port} and protocol {protocol}"
+                );
+            }
+
+            normalize_source_cidrs(&rule.source_cidrs).map_err(|error| {
+                anyhow::anyhow!("network.nodeport.source_rules[{index}].source_cidrs: {error}")
+            })?;
+        }
+        Ok(())
     }
 }
 
@@ -2320,6 +2371,7 @@ impl Config {
             "network.nodeport.flow_capacity",
             self.network.nodeport.flow_capacity,
         )?;
+        self.network.nodeport.validate_source_rules()?;
 
         if let Some(ref ip) = self.network.nodeport.ip
             && ip.parse::<IpAddr>().is_err()
@@ -3362,6 +3414,48 @@ mod tests {
         let mut config = Config::default();
         config.network.nodeport.iface = Some("   ".to_string());
         assert!(config.validate().is_err());
+    }
+
+    /// Read node rules through RON and keep each transport's canonical grant separate.
+    #[test]
+    fn nodeport_config_normalizes_source_rules() {
+        let config: Config = ron::from_str(
+            r#"(
+                network: (nodeport: (source_rules: [
+                    (port: 8443, protocol: tcp, source_cidrs: [
+                        "2001:0DB8:0020::/48", "192.0.2.128/25", "192.0.2.0/25",
+                    ]),
+                    (port: 8443, protocol: udp, source_cidrs: []),
+                ])),
+            )"#,
+        )
+        .expect("parse two grants for the same port");
+
+        config
+            .validate()
+            .expect("accept separate TCP and UDP rules");
+        let rules = &config.network.nodeport.source_rules;
+        assert_eq!(rules[0].protocol, NodePortProtocol::Tcp);
+        assert_eq!(rules[0].source_cidrs, ["192.0.2.0/24", "2001:db8:20::/48"]);
+        assert_eq!(rules[1].protocol, NodePortProtocol::Udp);
+        assert!(rules[1].source_cidrs.is_empty());
+    }
+
+    /// Refuse two grants for one socket so file order cannot broaden the installed policy.
+    #[test]
+    fn nodeport_config_rejects_duplicate_source_rules() {
+        let config: Config = ron::from_str(
+            r#"(
+                network: (nodeport: (source_rules: [
+                    (port: 8443, protocol: tcp, source_cidrs: []),
+                    (port: 8443, protocol: tcp, source_cidrs: ["0.0.0.0/0"]),
+                ])),
+            )"#,
+        )
+        .expect("parse the operator's two rules");
+
+        let error = config.validate().expect_err("reject duplicate grants");
+        assert!(error.to_string().contains("source_rules[1]"), "{error}");
     }
 
     #[test]

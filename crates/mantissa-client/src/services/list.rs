@@ -338,6 +338,7 @@ pub struct TaskTemplateRow {
     pub autoscale: Option<TaskTemplateAutoscalePolicyRow>,
     pub networks: Vec<String>,
     pub public_port: Option<u16>,
+    pub public_source_cidrs: Vec<String>,
     pub public_ingress: TaskTemplatePublicIngressRow,
     pub readiness_port: Option<u16>,
     pub liveness_port: Option<u16>,
@@ -496,6 +497,12 @@ impl TaskTemplateRow {
             None
         };
 
+        let public_source_cidrs = reader
+            .get_public_source_cidrs()?
+            .iter()
+            .map(|prefix| Ok(prefix?.to_str()?.to_owned()))
+            .collect::<capnp::Result<_>>()?;
+
         Ok(Self {
             name: reader.get_name()?.to_str()?.to_string(),
             image: reader.get_image()?.to_str()?.to_string(),
@@ -509,6 +516,7 @@ impl TaskTemplateRow {
             autoscale,
             networks,
             public_port,
+            public_source_cidrs,
             public_ingress,
             readiness_port,
             liveness_port,

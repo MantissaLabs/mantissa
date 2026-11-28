@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, anyhow, ensure};
+use mantissa_net::source_cidrs::normalize_source_cidrs;
 use mantissa_sandbox_policy::RuntimeSandboxPolicy;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -389,12 +390,46 @@ pub struct TaskTemplateSpec {
     pub liveness: Option<LivenessProbe>,
     #[serde(default)]
     pub public_port: Option<u16>,
+    /// Selects which transports the node publishes for the public port.
+    #[serde(default)]
+    pub public_protocol: PublicProtocolSpec,
+    /// Requests external access from these networks, subject to the publisher's policy.
+    #[serde(default)]
+    pub public_source_cidrs: Vec<String>,
     #[serde(default)]
     pub public_ingress: PublicIngressPolicySpec,
     #[serde(default)]
     pub tty: bool,
     #[serde(default)]
     pub placement: PlacementSpec,
+}
+
+impl TaskTemplateSpec {
+    /// Validate a public grant before submission and normalize it for the wire request.
+    pub(super) fn normalized_public_source_cidrs(&self) -> Result<Vec<String>> {
+        if self.public_source_cidrs.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let field = format!("tasks[{:?}].public_source_cidrs", self.name);
+        if self.public_port.is_none() {
+            return Err(anyhow!("{field} requires public_port"));
+        }
+
+        normalize_source_cidrs(&self.public_source_cidrs)
+            .map_err(|error| anyhow!("{field}: {error}"))
+    }
+}
+
+/// Transport choices for a service port published through NodePort.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum PublicProtocolSpec {
+    #[default]
+    Tcp,
+    Udp,
+    TcpUdp,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
@@ -741,6 +776,9 @@ impl ServiceManifest {
                     template.name
                 ));
             }
+
+            template.normalized_public_source_cidrs()?;
+
             if template.public_port.is_none() && !template.public_ingress.is_all_nodes() {
                 return Err(anyhow!(
                     "template '{}' cannot set public_ingress without public_port",
@@ -2200,6 +2238,8 @@ mod tests {
                 readiness: None,
                 liveness: None,
                 public_port: None,
+                public_protocol: Default::default(),
+                public_source_cidrs: Vec::new(),
                 public_ingress: Default::default(),
                 tty: false,
                 placement: Default::default(),
@@ -2254,6 +2294,8 @@ mod tests {
                 }),
                 liveness: None,
                 public_port: None,
+                public_protocol: Default::default(),
+                public_source_cidrs: Vec::new(),
                 public_ingress: Default::default(),
                 tty: false,
                 placement: Default::default(),
@@ -2312,6 +2354,8 @@ mod tests {
                     start_period_ms: 30_000,
                 }),
                 public_port: None,
+                public_protocol: Default::default(),
+                public_source_cidrs: Vec::new(),
                 public_ingress: Default::default(),
                 tty: false,
                 placement: Default::default(),
@@ -2365,6 +2409,8 @@ mod tests {
                 readiness: None,
                 liveness: None,
                 public_port: None,
+                public_protocol: Default::default(),
+                public_source_cidrs: Vec::new(),
                 public_ingress: Default::default(),
                 tty: false,
                 placement: Default::default(),
@@ -2414,6 +2460,8 @@ mod tests {
                 readiness: None,
                 liveness: None,
                 public_port: None,
+                public_protocol: Default::default(),
+                public_source_cidrs: Vec::new(),
                 public_ingress: Default::default(),
                 tty: false,
                 placement: PlacementSpec {
@@ -2481,6 +2529,8 @@ mod tests {
                 readiness: None,
                 liveness: None,
                 public_port: None,
+                public_protocol: Default::default(),
+                public_source_cidrs: Vec::new(),
                 public_ingress: Default::default(),
                 tty: false,
                 placement: Default::default(),
@@ -2595,6 +2645,8 @@ mod tests {
                     readiness: None,
                     liveness: None,
                     public_port: None,
+                    public_protocol: Default::default(),
+                    public_source_cidrs: Vec::new(),
                     public_ingress: Default::default(),
                     tty: false,
                     placement: Default::default(),
@@ -2623,6 +2675,8 @@ mod tests {
                     readiness: None,
                     liveness: None,
                     public_port: None,
+                    public_protocol: Default::default(),
+                    public_source_cidrs: Vec::new(),
                     public_ingress: Default::default(),
                     tty: false,
                     placement: Default::default(),

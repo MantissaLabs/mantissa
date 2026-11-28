@@ -31,6 +31,7 @@ use crate::workload::capnp_codec::{
 use crate::workload::model::WorkloadSpec;
 use crate::workload::types::{ExecutionSpec, WorkloadAdmissionPolicy};
 use capnp::{Error, struct_list};
+use mantissa_net::source_cidrs::{MAX_SOURCE_CIDRS, SourceCidrError, normalize_source_cidrs};
 use mantissa_protocol::services::{
     autoscale_metric, autoscale_policy, autoscale_signal, replica_assignment_segment,
     service_event, service_spec, service_task, service_task_progress, services, task_template,
@@ -1201,8 +1202,9 @@ fn read_autoscale_signal(
     })
 }
 
-/// Restores the template's execution choices for submissions, replication, and rollbacks.
+/// Decode the template shared by new submissions, replicated records, and saved generations.
 fn read_task_template(reader: task_template::Reader<'_>) -> Result<TaskTemplateSpecValue, Error> {
+    let name = reader.get_name()?.to_str()?.to_string();
     let execution_platform = reader
         .get_execution_platform()?
         .to_str()?
@@ -1320,6 +1322,12 @@ fn read_task_template(reader: task_template::Reader<'_>) -> Result<TaskTemplateS
     } else {
         None
     };
+    let public_source_cidrs = read_public_source_cidrs(
+        reader.get_public_source_cidrs()?,
+        &name,
+        public_port,
+        networks.len(),
+    )?;
     let public_ingress = match reader.get_public_ingress()? {
         mantissa_protocol::services::PublicIngressPolicy::AllNodes => PublicIngressPolicy::AllNodes,
         mantissa_protocol::services::PublicIngressPolicy::TaskNodes => {
@@ -1346,7 +1354,6 @@ fn read_task_template(reader: task_template::Reader<'_>) -> Result<TaskTemplateS
         placement_preferences.push(placement_preference_from_proto(entry?));
     }
     let ports = decode_port_bindings(reader.get_ports()?)?;
-    let name = reader.get_name()?.to_str()?.to_string();
     let replicas = reader.get_replicas();
     let cpu_millis = reader.get_cpu_millis();
     let memory_bytes = reader.get_memory_bytes();
@@ -1397,9 +1404,48 @@ fn read_task_template(reader: task_template::Reader<'_>) -> Result<TaskTemplateS
         readiness,
         public_port,
         public_protocol,
+        public_source_cidrs,
         public_ingress,
         autoscale,
     })
+}
+
+/// Decode the requested grant before a deployment can change the selected service generation.
+fn read_public_source_cidrs(
+    prefixes: capnp::text_list::Reader<'_>,
+    name: &str,
+    public_port: Option<u16>,
+    network_count: usize,
+) -> Result<Vec<String>, Error> {
+    if prefixes.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let field = format!("tasks[{name:?}].public_source_cidrs");
+    if public_port.is_none() {
+        return Err(Error::failed(format!("{field} requires public_port")));
+    }
+
+    if network_count != 1 {
+        return Err(Error::failed(format!(
+            "{field} requires exactly one network"
+        )));
+    }
+
+    let count = prefixes.len() as usize;
+    if count > MAX_SOURCE_CIDRS {
+        return Err(Error::failed(format!(
+            "{field}: {}",
+            SourceCidrError::TooMany { count }
+        )));
+    }
+
+    let mut values = Vec::with_capacity(count);
+    for prefix in prefixes.iter() {
+        values.push(prefix?.to_str()?);
+    }
+
+    normalize_source_cidrs(&values).map_err(|error| Error::failed(format!("{field}: {error}")))
 }
 
 fn service_status_to_proto(status: ServiceStatus) -> mantissa_protocol::services::ServiceStatus {
@@ -1718,6 +1764,16 @@ fn write_task_template(
         ServicePortProtocol::TcpUdp => mantissa_protocol::services::PublicProtocol::TcpUdp,
     };
     builder.set_public_protocol(proto);
+
+    if !template.public_source_cidrs.is_empty() {
+        let mut prefixes = builder
+            .reborrow()
+            .init_public_source_cidrs(template.public_source_cidrs.len() as u32);
+        for (index, prefix) in template.public_source_cidrs.iter().enumerate() {
+            prefixes.set(index as u32, prefix.as_str());
+        }
+    }
+
     let public_ingress = template.public_ingress();
     let public_ingress_proto = match &public_ingress {
         PublicIngressPolicy::AllNodes => mantissa_protocol::services::PublicIngressPolicy::AllNodes,
@@ -1787,8 +1843,8 @@ fn read_uuid(data: capnp::data::Reader<'_>) -> Result<Uuid, Error> {
 #[cfg(test)]
 mod tests {
     use super::{
-        read_service_spec, read_task_template, write_compact_service_spec, write_service_spec,
-        write_task_template,
+        read_public_source_cidrs, read_service_spec, read_task_template,
+        write_compact_service_spec, write_service_spec, write_task_template,
     };
     use crate::scheduler::placement::{
         PlacementConstraint, PlacementConstraintSelector, PlacementPolicy, PlacementStrategy,
@@ -1861,6 +1917,7 @@ mod tests {
                 readiness: None,
                 public_port: Some(8080),
                 public_protocol: Some(ServicePortProtocol::Tcp),
+                public_source_cidrs: Vec::new(),
                 public_ingress: Default::default(),
                 placement_preferences: Vec::new(),
                 autoscale: None,
@@ -1875,7 +1932,7 @@ mod tests {
         spec
     }
 
-    /// Service template wire round-trips must preserve the declared network UUID exactly.
+    /// Service templates retain their network identity and public grant through the shared codec.
     #[test]
     fn task_template_round_trip_preserves_network_ids() {
         let network_id = Uuid::new_v4();
@@ -1924,6 +1981,7 @@ mod tests {
             readiness: None,
             public_port: Some(8080),
             public_protocol: None,
+            public_source_cidrs: vec!["192.0.2.128/25".to_string(), "2001:db8:20::/48".to_string()],
             public_ingress: PublicIngressPolicy::IngressPool {
                 pool: "public-web".to_string(),
             },
@@ -1962,6 +2020,46 @@ mod tests {
             },
             "public ingress policy should round-trip through the wire payload"
         );
+        assert_eq!(
+            decoded.public_source_cidrs, template.public_source_cidrs,
+            "the grant must survive service storage and replication encoding"
+        );
+    }
+
+    /// Reject malformed direct RPC grants before the deployment can reach the service controller.
+    #[test]
+    fn rpc_public_source_cidrs_require_canonical_networks() {
+        for (prefix, public_port, network_count, expected) in [
+            ("192.0.2.7/24", Some(8443), 1, "use 192.0.2.0/24"),
+            (
+                "192.0.2.7",
+                Some(8443),
+                1,
+                "numeric IP address and prefix length",
+            ),
+            ("192.0.2.7/32", None, 1, "requires public_port"),
+            (
+                "192.0.2.7/32",
+                Some(8443),
+                2,
+                "requires exactly one network",
+            ),
+        ] {
+            let mut message = Builder::new_default();
+            let mut input = message.initn_root::<capnp::text_list::Builder>(1);
+            input.set(0, prefix);
+
+            let error = read_public_source_cidrs(
+                input.into_reader(),
+                "backend",
+                public_port,
+                network_count,
+            )
+            .expect_err("reject the malformed direct RPC grant")
+            .to_string();
+            assert!(error.contains("public_source_cidrs"), "{error}");
+            assert!(error.contains(expected), "{error}");
+        }
     }
 
     /// Full service spec wire round-trips must preserve rollout metadata and canonical ids.
@@ -2064,6 +2162,7 @@ mod tests {
             }),
             public_port: Some(443),
             public_protocol: Some(ServicePortProtocol::TcpUdp),
+            public_source_cidrs: vec!["192.0.2.128/25".to_string()],
             public_ingress: Default::default(),
             placement_preferences: Vec::new(),
             autoscale: None,
@@ -2105,8 +2204,9 @@ mod tests {
                 depends_on: Vec::new(),
                 replicas: 1,
                 readiness: None,
-                public_port: None,
-                public_protocol: None,
+                public_port: Some(443),
+                public_protocol: Some(ServicePortProtocol::Udp),
+                public_source_cidrs: vec!["2001:db8:20::/48".to_string()],
                 public_ingress: Default::default(),
                 placement_preferences: Vec::new(),
                 autoscale: None,

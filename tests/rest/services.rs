@@ -708,3 +708,78 @@ local_test!(rest_services_reject_invalid_manifest, {
 
     assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
 });
+
+// Verify the normalized public grant is visible through deploy, inspect, and status.
+local_test!(rest_services_round_trip_public_source_cidrs, {
+    let harness = RestTestHarness::new().await;
+    let expected_cidrs = json!(["192.0.2.0/24", "2001:db8:20::/48"]);
+
+    for (protocol, port) in [("tcp", 8443), ("udp", 8444), ("tcp_udp", 8445)] {
+        let name = format!("public-grant-{protocol}");
+        let mut manifest = service_manifest(&name, 250);
+        let template = &mut manifest["manifest"]["tasks"][0];
+        template["networks"] = json!(["public-grant-net"]);
+        template["public_port"] = json!(port);
+        template["public_protocol"] = json!(protocol);
+        template["public_source_cidrs"] = json!([
+            "2001:0DB8:0020::/48",
+            "192.0.2.128/25",
+            "192.0.2.0/25",
+            "192.0.2.0/26",
+        ]);
+
+        let (status, outcome) = harness
+            .json_request(Method::POST, "/v1/services", true, Some(manifest.clone()))
+            .await;
+        assert_eq!(status, StatusCode::OK, "deploy {protocol}: {outcome}");
+
+        for suffix in ["", "/status"] {
+            let (status, service) = harness
+                .json_request(
+                    Method::GET,
+                    &format!("/v1/services/{name}{suffix}"),
+                    true,
+                    None,
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "read {protocol}: {service}");
+
+            let template = &service["task_templates"][0];
+            assert_eq!(template["public_protocol"], protocol, "{name}{suffix}");
+            assert_eq!(
+                template["public_source_cidrs"], expected_cidrs,
+                "{name}{suffix}"
+            );
+        }
+
+        if protocol != "tcp" {
+            continue;
+        }
+
+        manifest["manifest"]["tasks"][0]["public_source_cidrs"] = json!(["192.0.2.140/25"]);
+        let (status, error) = harness
+            .json_request(Method::POST, "/v1/services", true, Some(manifest))
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "malformed CIDR: {error}");
+        assert_eq!(error["code"], "bad_request");
+        let message = error["message"]
+            .as_str()
+            .expect("decode the REST error message");
+        assert!(message.contains("public_source_cidrs"), "{message}");
+        assert!(message.contains("192.0.2.128/25"), "{message}");
+
+        let (status, service) = harness
+            .json_request(Method::GET, &format!("/v1/services/{name}"), true, None)
+            .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "read after rejected redeploy: {service}"
+        );
+        assert_eq!(service["manifest_id"], outcome["manifest_id"]);
+        assert_eq!(
+            service["task_templates"][0]["public_source_cidrs"],
+            expected_cidrs
+        );
+    }
+});

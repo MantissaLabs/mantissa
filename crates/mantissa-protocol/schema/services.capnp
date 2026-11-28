@@ -171,6 +171,9 @@ struct TaskTemplate {
   publicProtocol @13 :PublicProtocol;
   # Transport protocol(s) for public port (defaults to tcp)
 
+  publicSourceCidrs @31 :List(Text);
+  # Source networks requested for the public port. An empty list requests local access only.
+
   publicIngress @24 :PublicIngressPolicy;
   # Nodes that publish publicPort into the host-facing NodePort dataplane.
 

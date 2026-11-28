@@ -156,6 +156,7 @@ fn service_with_ingress_pool(network_id: Uuid, pool: &str) -> ServiceSpecValue {
             readiness: None,
             public_port: Some(8080),
             public_protocol: None,
+            public_source_cidrs: Vec::new(),
             public_ingress: PublicIngressPolicy::IngressPool {
                 pool: pool.to_string(),
             },

@@ -2451,6 +2451,7 @@ fn networked_service_template(name: &str, network_id: Uuid) -> TaskTemplateSpecV
         readiness: None,
         public_port: None,
         public_protocol: Some(ServicePortProtocol::Tcp),
+        public_source_cidrs: Vec::new(),
         public_ingress: PublicIngressPolicy::AllNodes,
         placement_preferences: Vec::new(),
         autoscale: None,
