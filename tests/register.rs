@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use common::testkit::{ClusterConfig, TestNode};
 use mantissa::cluster::ClusterViewId;
-use mantissa::topology::peers::NodeReadiness;
+use mantissa::topology::peers::{NodeReadiness, PeerValue};
 use mantissa::workload::model::{
     ExecutionPlatform, IsolationMode, WorkloadPhase, WorkloadValue, WorkloadValueDraft,
 };
@@ -54,16 +54,6 @@ async fn split_candidate_ids(node: &TestNode) -> Vec<uuid::Uuid> {
     }
     ids.sort();
     ids
-}
-
-/// Reads stable peer roots from one survivor set for idempotence assertions.
-async fn peer_roots(nodes: &[TestNode]) -> Vec<(Uuid, String)> {
-    let mut roots = Vec::with_capacity(nodes.len());
-    for node in nodes {
-        roots.push((node.id(), node.root_hex().await));
-    }
-    roots.sort_by_key(|(id, _)| *id);
-    roots
 }
 
 /// Builds fast all-peer timing for join/leave churn regression tests.
@@ -503,46 +493,77 @@ local_test!(node_leave_tcp, {
         .expect("roots equal after leave");
 });
 
+// Replaying a departure preserves its stored register while other peers can still publish updates.
 local_test!(node_duplicate_leave_tombstones_are_idempotent_inproc, {
     let cluster = TestNode::new_cluster_inproc_with_config(4, churn_cluster_config())
         .await
         .expect("cluster starts");
     let survivors = &cluster[..3];
-    let leaving_id = cluster[3].id();
+    let leaving = &cluster[3];
+    let leaving_id = leaving.id();
+    let leaving_key = UuidKey::from(leaving_id);
+    let mut survivor_ids: Vec<_> = survivors.iter().map(TestNode::id).collect();
+    survivor_ids.sort_unstable();
 
     TestNode::assert_cluster_size_all(&cluster, 4, "initial cluster size should converge").await;
     TestNode::wait_roots_equal_all(&cluster, Duration::from_secs(5))
         .await
         .expect("initial roots equal");
 
-    cluster[3].leave().await.expect("leave ok");
+    leaving.leave().await.expect("leave ok");
     TestNode::assert_cluster_size_all(survivors, 3, "survivors should exclude left node").await;
-    TestNode::wait_roots_equal_all(survivors, Duration::from_secs(5))
-        .await
-        .expect("survivor roots equal after leave");
-    let roots_after_leave = peer_roots(survivors).await;
+    let departure = leaving
+        .node
+        .registries
+        .peers
+        .peer_value_unscoped(leaving_id)
+        .expect("read the departing node's saved peer row")
+        .membership;
+    assert!(!departure.is_active(), "the departing node should be left");
 
     for survivor in survivors {
-        survivor
-            .evict(leaving_id)
+        let survivor_id = survivor.id();
+        let peers = &survivor.node.stores.peers;
+        let before = peers
+            .get_reg(&leaving_key)
+            .expect("read the departed peer register before replay")
+            .expect("the survivor kept the departed peer register");
+        assert_eq!(
+            PeerValue::select_reg(&before).map(|peer| peer.membership),
+            Some(departure),
+            "survivor {survivor_id} should have applied the original departure"
+        );
+
+        // Await the handler used by leave gossip so the replay has finished before reading Redb.
+        let advanced = survivor
+            .node
+            .controllers
+            .topology
+            .mark_peer_left(leaving_id, departure.incarnation)
             .await
-            .expect("duplicate leave tombstone broadcast ok");
+            .expect("apply the duplicate leave event");
+
+        assert!(
+            !advanced,
+            "duplicate leave must not advance membership on {survivor_id}"
+        );
+        assert_eq!(
+            peers
+                .get_reg(&leaving_key)
+                .expect("read the departed peer register after replay"),
+            Some(before),
+            "duplicate leave must preserve the departed peer register on {survivor_id}"
+        );
     }
 
-    TestNode::assert_cluster_size_all(
-        survivors,
-        3,
-        "duplicate leave tombstones should preserve survivor membership",
-    )
-    .await;
-    TestNode::wait_roots_equal_all(survivors, Duration::from_secs(5))
-        .await
-        .expect("survivor roots equal after duplicate tombstones");
-    assert_eq!(
-        peer_roots(survivors).await,
-        roots_after_leave,
-        "duplicate leave tombstones must not rewrite peer MST roots"
-    );
+    for survivor in survivors {
+        assert_eq!(
+            survivor.list_ids().await,
+            survivor_ids,
+            "duplicate leave must preserve membership on {}",
+            survivor.id()
+        );
+    }
 });
 
 local_test!(node_leave_quiesces_cached_peer_contact_paths_inproc, {
