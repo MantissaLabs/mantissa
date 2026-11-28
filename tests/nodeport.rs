@@ -721,6 +721,10 @@ local_test!(nodeport_public_service_reaches_backend_and_cleans_up, {
     );
 
     let addr = format!("127.0.0.1:{NODEPORT_HTTP_PORT}");
+    let bind_error = std::net::TcpListener::bind(&addr)
+        .expect_err("a published TCP port should have an exclusive socket reservation");
+    assert_eq!(bind_error.kind(), std::io::ErrorKind::AddrInUse);
+
     let http_ok = wait_until(
         Duration::from_secs(60),
         Duration::from_millis(100),
@@ -823,6 +827,7 @@ local_test!(nodeport_public_service_reaches_backend_and_cleans_up, {
         .await,
         "public port should stop accepting traffic after service deletion"
     );
+    std::net::TcpListener::bind(&addr).expect("service removal should release the TCP socket");
 
     delete_privileged_network(&node, network_id).await;
 });
@@ -1617,6 +1622,10 @@ local_test!(nodeport_udp_public_service_reaches_backend_and_cleans_up, {
     )
     .await;
     let network_id = network.id;
+    let addr = format!("127.0.0.1:{NODEPORT_UDP_PORT}");
+    let host_socket = UdpSocket::bind(&addr)
+        .await
+        .expect("occupy the public port with a regular UDP socket");
 
     let service_id = deploy_privileged_nodeport_udp_service(
         &node.controllers.services,
@@ -1638,6 +1647,39 @@ local_test!(nodeport_udp_public_service_reaches_backend_and_cleans_up, {
         .await,
         "udp public service should reach running state with the real runtime"
     );
+
+    assert!(
+        wait_until(
+            Duration::from_secs(10),
+            Duration::from_millis(100),
+            || async {
+                let status = node.controllers.networks.nodeport_manager().status().await;
+                status.active_ports == 0
+                    && status.last_error.is_some_and(|error| {
+                        error.contains("reserve NodePort udp socket")
+                            && error.contains("Address already in use")
+                    })
+            }
+        )
+        .await,
+        "NodePort should report the conflict with the existing UDP socket"
+    );
+
+    let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind a client to check the existing UDP socket");
+    let payload = NODEPORT_UDP_RESPONSE.as_bytes();
+    client
+        .send_to(payload, &addr)
+        .await
+        .expect("send to the host socket");
+    let mut buffer = [0; 128];
+    let received = tokio::time::timeout(Duration::from_secs(1), host_socket.recv(&mut buffer))
+        .await
+        .expect("the host socket should receive the packet while it holds the port")
+        .expect("read from the host socket");
+    assert_eq!(&buffer[..received], payload);
+    drop(host_socket);
 
     let nodeport_ready = wait_until(
         Duration::from_secs(60),
@@ -1668,8 +1710,6 @@ local_test!(nodeport_udp_public_service_reaches_backend_and_cleans_up, {
         );
     }
 
-    let addr = format!("127.0.0.1:{NODEPORT_UDP_PORT}");
-    let payload = NODEPORT_UDP_RESPONSE.as_bytes();
     let udp_ok = wait_until(
         Duration::from_secs(60),
         Duration::from_millis(100),
@@ -1747,6 +1787,9 @@ local_test!(nodeport_udp_public_service_reaches_backend_and_cleans_up, {
         .await,
         "public UDP port should stop responding after service deletion"
     );
+    UdpSocket::bind(&addr)
+        .await
+        .expect("service removal should release the UDP socket");
 
     delete_privileged_network(&node, network_id).await;
 });

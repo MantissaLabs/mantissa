@@ -7,9 +7,9 @@ use crate::common;
 use anyhow::Context;
 use common::convergence::wait_until;
 use common::privileged_networking::{
-    PrivilegedTestGuard, create_privileged_network, create_privileged_node,
-    delete_privileged_network, privileged_network_interfaces, privileged_test_network,
-    privileged_test_subnet, run_isolated_privileged_test,
+    PrivilegedTestGuard, add_interface_address, create_privileged_network, create_privileged_node,
+    delete_interface_address, delete_privileged_network, privileged_network_interfaces,
+    privileged_test_network, privileged_test_subnet, run_isolated_privileged_test,
 };
 use mantissa::config::NodePortSourceMode;
 use mantissa::network::types::NetworkStatus;
@@ -20,7 +20,7 @@ use nlink::netlink::namespace::Netns;
 use nlink::netlink::nftables::{BaseChain, Chain, Family, FilterHook, Priority, Rule};
 use nlink::netlink::{Connection, Nftables, Route};
 use std::io::{self, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::time::Duration;
 
 const TEST_CHILD: &str = "MANTISSA_NODEPORT_FORWARDING_TEST_CHILD";
@@ -238,9 +238,6 @@ local_test!(nodeport_baseline_external_reply_stops_at_forwarding_drop, {
         .expect("reply rule should have a counter")
         .0;
 
-    remove_service_via_rpc(&node.clients.cluster.services, service_id).await;
-    delete_privileged_network(&node, network.id).await;
-
     let local_reply = local_reply.expect("the publisher should still reach the backend");
     assert!(
         local_reply.contains(NODEPORT_RESPONSE),
@@ -258,4 +255,34 @@ local_test!(nodeport_baseline_external_reply_stops_at_forwarding_drop, {
         dropped_packets > 0,
         "the restored reply should reach the forwarding drop rule"
     );
+
+    // Withdrawal must release the socket even when the original address cannot pass preflight.
+    delete_interface_address(UPLINK, PUBLIC_IP.into(), 24)
+        .await
+        .expect("remove the public address before withdrawing the service");
+    remove_service_via_rpc(&node.clients.cluster.services, service_id).await;
+    assert!(
+        wait_until(
+            Duration::from_secs(15),
+            Duration::from_millis(100),
+            || async {
+                node.controllers
+                    .networks
+                    .nodeport_manager()
+                    .status()
+                    .await
+                    .active_ports
+                    == 0
+            }
+        )
+        .await,
+        "service removal should withdraw the selector while the public address is absent"
+    );
+
+    add_interface_address(UPLINK, PUBLIC_IP.into(), 24)
+        .await
+        .expect("restore the public address for the rebind check");
+    TcpListener::bind(addr).expect("service withdrawal should release the original public bind");
+
+    delete_privileged_network(&node, network.id).await;
 });

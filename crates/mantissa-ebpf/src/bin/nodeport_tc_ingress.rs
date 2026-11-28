@@ -8,16 +8,18 @@ use aya_ebpf::{
     bindings::bpf_adj_room_mode::BPF_ADJ_ROOM_MAC,
     bindings::{
         BPF_F_ADJ_ROOM_ENCAP_L2_ETH, BPF_F_ADJ_ROOM_NO_CSUM_RESET, BPF_F_NO_PREALLOC,
-        BPF_F_PSEUDO_HDR, TC_ACT_OK, TC_ACT_SHOT,
+        BPF_F_PSEUDO_HDR, TC_ACT_SHOT, TC_ACT_UNSPEC,
     },
-    helpers::{bpf_csum_diff, bpf_ktime_get_ns},
-    macros::{classifier, map},
+    btf_maps::SockHash,
+    helpers::{bpf_csum_diff, bpf_ktime_get_ns, bpf_map_lookup_elem, bpf_sk_release},
+    macros::{btf_map, classifier, map},
     maps::{HashMap, LruHashMap, PerCpuArray},
     programs::TcContext,
 };
 use mantissa_ebpf::{
     lb::{ConntrackMetadata, ConntrackVerdict, Flow4, Flow6, NodePortNat, NodePortNat6},
     net::{self, EthernetHeader, Ipv4Header, Ipv6Header, TcpHeader, UdpHeader},
+    nodeport_socket_key::NodePortSocketKey,
     stats::{self, PacketStats},
 };
 
@@ -131,6 +133,10 @@ static mut NODEPORT_HOST: HashMap<u32, NodePortHost> = HashMap::pinned(256, SPAR
 #[map(name = "NODEPORT_HOST_V6")]
 static mut NODEPORT_HOST_V6: HashMap<u32, NodePortHost6> = HashMap::pinned(256, SPARSE_MAP_FLAGS);
 
+// Each attachment gets its own socket map. Linux removes a socket's entry when its owner exits.
+#[btf_map]
+static NODEPORT_SOCKS: SockHash<NodePortSocketKey, 1024> = SockHash::new();
+
 /// Intercept external nodeport traffic and redirect it into the overlay dataplane.
 #[classifier]
 pub fn nodeport_tc_ingress(mut ctx: TcContext) -> i32 {
@@ -139,7 +145,7 @@ pub fn nodeport_tc_ingress(mut ctx: TcContext) -> i32 {
     let len = ctx.len() as usize;
 
     match handle_packet(&mut ctx) {
-        Ok(IngressOutcome::Ignored) => TC_ACT_OK,
+        Ok(IngressOutcome::Ignored) => TC_ACT_UNSPEC,
         Ok(IngressOutcome::Redirected) => unsafe {
             stats::record_pass(core::ptr::addr_of_mut!(NODEPORT_TC_INGRESS_STATS), len);
             TC_ACT_SHOT
@@ -153,6 +159,39 @@ pub fn nodeport_tc_ingress(mut ctx: TcContext) -> i32 {
             TC_ACT_SHOT
         },
     }
+}
+
+/// Leave packets to the normal ingress chain when the publisher no longer owns the socket.
+#[inline(always)]
+fn owns_public_socket(key: NodePortSocketKey) -> bool {
+    let socket = unsafe {
+        bpf_map_lookup_elem(
+            (&raw const NODEPORT_SOCKS).cast_mut().cast(),
+            (&raw const key).cast(),
+        )
+    };
+    if socket.is_null() {
+        return false;
+    }
+
+    unsafe { bpf_sk_release(socket) };
+    true
+}
+
+/// Build the IPv4 socket key in a separate BPF frame from packet translation.
+#[inline(never)]
+fn owns_ipv4_socket(address: u32, port: u16, protocol: u8) -> bool {
+    owns_public_socket(NodePortSocketKey::ipv4(
+        address.to_ne_bytes(),
+        port,
+        protocol,
+    ))
+}
+
+/// Build the IPv6 socket key in a separate BPF frame from packet translation.
+#[inline(never)]
+fn owns_ipv6_socket(address: &[u8; 16], port: u16, protocol: u8) -> bool {
+    owns_public_socket(NodePortSocketKey::ipv6(*address, port, protocol))
 }
 
 /// Parse a packet, rewrite it to a service VIP, and redirect it into the host-access bridge port.
@@ -202,9 +241,7 @@ fn handle_ipv4_packet(
         return Ok(IngressOutcome::Ignored);
     }
 
-    let (src_port, dst_port) = parse_ports(data, data_end, l4_offset, proto)
-        .map_err(|_| IngressDropReason::InvalidL4Header)?;
-    let tcp_flags = parse_tcp_flags(data, data_end, l4_offset, proto)
+    let (src_port, dst_port, tcp_flags) = parse_transport(data, data_end, l4_offset, proto)
         .map_err(|_| IngressDropReason::InvalidL4Header)?;
     let now_ns = flow_now_ns();
     let key = NodePortKey {
@@ -213,10 +250,13 @@ fn handle_ipv4_packet(
         _pad: 0,
     };
 
-    let Some(entry) = (unsafe { NODEPORT_VIPS.get(&key) }) else {
+    let Some(entry) = (unsafe { NODEPORT_VIPS.get(key) }) else {
         return Ok(IngressOutcome::Ignored);
     };
     if entry.node_ip != ip_hdr.dst || entry.overlay_ifindex == 0 {
+        return Ok(IngressOutcome::Ignored);
+    }
+    if !owns_ipv4_socket(entry.node_ip, dst_port, proto) {
         return Ok(IngressOutcome::Ignored);
     }
     if has_more_fragments {
@@ -225,7 +265,7 @@ fn handle_ipv4_packet(
 
     let host = unsafe {
         NODEPORT_HOST
-            .get(&entry.overlay_ifindex)
+            .get(entry.overlay_ifindex)
             .ok_or(IngressDropReason::MissingHostEntry)?
     };
     // Capture the client address before any MSS rewrite because tc helper calls invalidate packet
@@ -255,7 +295,7 @@ fn handle_ipv4_packet(
 
     let mut created_new_flow = false;
     let mut remove_after_redirect = false;
-    let choice = if let Some(mut nat) = unsafe { NODEPORT_FWD.get(&client_flow).copied() } {
+    let choice = if let Some(mut nat) = unsafe { NODEPORT_FWD.get(client_flow).copied() } {
         match nat.conntrack.advance_forward(tcp_flags, now_ns) {
             ConntrackVerdict::Reject => {
                 record_flow_event(FLOW_EVENT_INVALID_TRANSITION);
@@ -300,18 +340,19 @@ fn handle_ipv4_packet(
     let synthetic_eth = EthernetHeader::broadcast_ipv4(host.mac);
     ensure_ethernet(ctx, ip_offset, synthetic_eth)
         .map_err(|_| IngressDropReason::RewriteFailure)?;
+
+    // A backend can reply as soon as the clone reaches the overlay.
+    persist_flow_pair(&client_flow, &reverse_flow, &choice)
+        .map_err(|_| IngressDropReason::NatInsertFailure)?;
+    if created_new_flow {
+        record_flow_event(FLOW_EVENT_CREATE);
+    }
     if ctx.clone_redirect(entry.overlay_ifindex, 0).is_err() {
         return Err(IngressDropReason::RewriteFailure);
     }
 
     if remove_after_redirect {
         remove_flow_pair(&client_flow, &reverse_flow);
-    } else {
-        persist_flow_pair(&client_flow, &reverse_flow, &choice)
-            .map_err(|_| IngressDropReason::NatInsertFailure)?;
-        if created_new_flow {
-            record_flow_event(FLOW_EVENT_CREATE);
-        }
     }
 
     Ok(IngressOutcome::Redirected)
@@ -339,9 +380,7 @@ fn handle_ipv6_packet(
         return Ok(IngressOutcome::Ignored);
     }
 
-    let (src_port, dst_port) = parse_ports(data, data_end, l4_offset, proto)
-        .map_err(|_| IngressDropReason::InvalidL4Header)?;
-    let tcp_flags = parse_tcp_flags(data, data_end, l4_offset, proto)
+    let (src_port, dst_port, tcp_flags) = parse_transport(data, data_end, l4_offset, proto)
         .map_err(|_| IngressDropReason::InvalidL4Header)?;
     let now_ns = flow_now_ns();
     let key = NodePortKey {
@@ -350,16 +389,19 @@ fn handle_ipv6_packet(
         _pad: 0,
     };
 
-    let Some(entry) = (unsafe { NODEPORT_VIPS_V6.get(&key) }) else {
+    let Some(entry) = (unsafe { NODEPORT_VIPS_V6.get(key) }) else {
         return Ok(IngressOutcome::Ignored);
     };
     if entry.node_ip != ip_hdr.dst || entry.overlay_ifindex == 0 {
         return Ok(IngressOutcome::Ignored);
     }
+    if !owns_ipv6_socket(&entry.node_ip, dst_port, proto) {
+        return Ok(IngressOutcome::Ignored);
+    }
 
     let host = unsafe {
         NODEPORT_HOST_V6
-            .get(&entry.overlay_ifindex)
+            .get(entry.overlay_ifindex)
             .ok_or(IngressDropReason::MissingHostEntry)?
     };
     // Capture the client address before any MSS rewrite because tc helper calls invalidate packet
@@ -385,7 +427,7 @@ fn handle_ipv6_packet(
 
     let mut created_new_flow = false;
     let mut remove_after_redirect = false;
-    let choice = if let Some(mut nat) = unsafe { NODEPORT_FWD_V6.get(&client_flow).copied() } {
+    let choice = if let Some(mut nat) = unsafe { NODEPORT_FWD_V6.get(client_flow).copied() } {
         match nat.conntrack.advance_forward(tcp_flags, now_ns) {
             ConntrackVerdict::Reject => {
                 record_flow_event(FLOW_EVENT_INVALID_TRANSITION);
@@ -429,18 +471,19 @@ fn handle_ipv6_packet(
     let synthetic_eth = EthernetHeader::broadcast_ipv6(host.mac);
     ensure_ethernet(ctx, ip_offset, synthetic_eth)
         .map_err(|_| IngressDropReason::RewriteFailure)?;
+
+    // A backend can reply as soon as the clone reaches the overlay.
+    persist_flow_pair_v6(&client_flow, &reverse_flow, &choice)
+        .map_err(|_| IngressDropReason::NatInsertFailure)?;
+    if created_new_flow {
+        record_flow_event(FLOW_EVENT_CREATE);
+    }
     if ctx.clone_redirect(entry.overlay_ifindex, 0).is_err() {
         return Err(IngressDropReason::RewriteFailure);
     }
 
     if remove_after_redirect {
         remove_flow_pair_v6(&client_flow, &reverse_flow);
-    } else {
-        persist_flow_pair_v6(&client_flow, &reverse_flow, &choice)
-            .map_err(|_| IngressDropReason::NatInsertFailure)?;
-        if created_new_flow {
-            record_flow_event(FLOW_EVENT_CREATE);
-        }
     }
 
     Ok(IngressOutcome::Redirected)
@@ -511,6 +554,7 @@ fn record_flow_event(event_index: u32) {
 ///
 /// NodePort conntrack only needs the stable header prefix and flag byte, but it still rejects
 /// packets whose advertised TCP header length would run past the skb data window.
+#[inline(always)]
 fn read_tcp_header(data: usize, data_end: usize, l4_offset: usize) -> Result<TcpHeader, ()> {
     let tcp: TcpHeader = unsafe { net::read_at(data, data_end, l4_offset).map_err(|_| ())? };
     let header_len = tcp.data_offset();
@@ -520,33 +564,23 @@ fn read_tcp_header(data: usize, data_end: usize, l4_offset: usize) -> Result<Tcp
     Ok(tcp)
 }
 
-/// Parse the L4 header ports so both TCP and UDP can build NAT flow keys.
-fn parse_ports(
+/// Read the ports and TCP flags together so classification needs only one transport header read.
+#[inline(always)]
+fn parse_transport(
     data: usize,
     data_end: usize,
     l4_offset: usize,
     proto: u8,
-) -> Result<(u16, u16), ()> {
+) -> Result<(u16, u16, u8), ()> {
     if proto == IPPROTO_TCP {
         let tcp = read_tcp_header(data, data_end, l4_offset)?;
-        return Ok((tcp.source, tcp.dest));
+        return Ok((tcp.source, tcp.dest, tcp.flags()));
     }
     if proto == IPPROTO_UDP {
         let udp: UdpHeader = unsafe { net::read_at(data, data_end, l4_offset).map_err(|_| ())? };
-        return Ok((udp.source, udp.dest));
+        return Ok((udp.source, udp.dest, 0));
     }
     Err(())
-}
-
-/// Return the TCP flags byte for the current packet, or zero for UDP packets.
-///
-/// The shared conntrack state machine only interprets flags for TCP, so UDP packets pass through
-/// with a zero flag byte that acts as "not applicable".
-fn parse_tcp_flags(data: usize, data_end: usize, l4_offset: usize, proto: u8) -> Result<u8, ()> {
-    if proto == IPPROTO_TCP {
-        return Ok(read_tcp_header(data, data_end, l4_offset)?.flags());
-    }
-    Ok(0)
 }
 
 /// Clamp one TCP SYN MSS option to the configured per-network ceiling before redirecting it.
@@ -662,10 +696,7 @@ fn reverse_key_from_forward_flow_v6(flow: &Flow6) -> Flow6 {
     }
 }
 
-/// Persist matching IPv4 forward and reverse cache entries after one ingress update.
-///
-/// The ingress hook owns NodePort flow creation, so it keeps both maps aligned once it has
-/// successfully rewritten the packet and redirected it into the overlay dataplane.
+/// Record both IPv4 lookup directions before the packet can reach the backend.
 fn persist_flow_pair(
     forward_key: &Flow4,
     reverse_key: &Flow4,
@@ -678,10 +709,7 @@ fn persist_flow_pair(
     Ok(())
 }
 
-/// Persist matching IPv6 forward and reverse cache entries after one ingress update.
-///
-/// Keeping both maps in sync ensures the return-path hook sees the same conntrack metadata the
-/// ingress hook just used to admit or refresh the flow.
+/// Record both IPv6 lookup directions before the backend can send a reply.
 fn persist_flow_pair_v6(
     forward_key: &Flow6,
     reverse_key: &Flow6,

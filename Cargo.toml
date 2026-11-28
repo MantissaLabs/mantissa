@@ -222,6 +222,7 @@ kvm-ioctls = "0.25.1"
 nlink = { version = "0.33.0", default-features = false, features = ["tuntap"] }
 defguard_wireguard_rs = "0.12.3"
 iptables = "0.6"
+socket2 = { version = "0.6", features = ["all"] }
 
 # GPU inventory for scheduling labels/capacity on Linux nodes.
 nvml-wrapper = "0.10"

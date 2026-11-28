@@ -3415,6 +3415,7 @@ dependencies = [
  "sha2 0.10.9",
  "sigstore-verify",
  "snow",
+ "socket2",
  "sysinfo",
  "tar",
  "tempfile",

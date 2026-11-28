@@ -1,0 +1,151 @@
+use super::{NodePortProtocol, NodePortPublishedMapping, NodePortSelector};
+use anyhow::{Context, Error, Result, anyhow};
+use aya::Ebpf;
+use aya::Pod;
+use aya::maps::{MapData, SockHash};
+use socket2::{Domain, SockFilter, Socket, Type};
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, SocketAddr};
+use std::os::fd::AsFd;
+use uuid::Uuid;
+
+#[path = "../../../../crates/mantissa-ebpf/src/nodeport_socket_key.rs"]
+mod socket_key;
+use socket_key::NodePortSocketKey;
+
+// The shared key has only integer fields and has no implicit padding.
+unsafe impl Pod for NodePortSocketKey {}
+
+pub(super) const SOCKET_MAP_NAME: &str = "NODEPORT_SOCKS";
+const BPF_NOEXIST: u64 = 1;
+
+/// Holds the sockets that authorize selectors in one attached ingress program.
+pub(super) struct PublicSockets {
+    map: SockHash<MapData, NodePortSocketKey>,
+    by_network: HashMap<Uuid, HashMap<NodePortSocketKey, Socket>>,
+}
+
+/// Keeps new binds alive during map programming. An aborted sync closes these sockets.
+pub(super) struct SocketUpdate {
+    staged: HashMap<NodePortSocketKey, Socket>,
+    error: Option<Error>,
+}
+
+impl PublicSockets {
+    /// Take the unpinned socket map shared by public ingress and loopback.
+    pub(super) fn open(ingress: &mut Ebpf) -> Result<Self> {
+        let map = ingress
+            .take_map(SOCKET_MAP_NAME)
+            .ok_or_else(|| anyhow!("missing NodePort public socket map"))?;
+        Ok(Self {
+            map: map.try_into().context("open NodePort public socket map")?,
+            by_network: HashMap::new(),
+        })
+    }
+
+    /// Bind the new sockets so one conflict can be omitted before programming the selectors.
+    pub(super) fn stage(
+        &self,
+        network_id: Uuid,
+        desired: &mut HashMap<NodePortSelector, NodePortPublishedMapping>,
+    ) -> SocketUpdate {
+        let mut staged = HashMap::new();
+        let mut error = None;
+        let current = self.by_network.get(&network_id);
+
+        desired.retain(|selector, mapping| {
+            let key = socket_key(*selector, mapping.node_ip);
+            if current.is_some_and(|sockets| sockets.contains_key(&key)) {
+                return true;
+            }
+
+            let address = SocketAddr::new(mapping.node_ip, selector.port);
+            match bind_public_socket(address, &selector.protocol) {
+                Ok(socket) => {
+                    staged.insert(key, socket);
+                    true
+                }
+                Err(err) => {
+                    if error.is_none() {
+                        error = Some(err.context(format!(
+                            "reserve NodePort {} socket {address}",
+                            selector.protocol.as_str(),
+                        )));
+                    }
+                    false
+                }
+            }
+        });
+
+        SocketUpdate { staged, error }
+    }
+
+    /// Make the bound sockets visible to ingress after stale selectors have been removed.
+    pub(super) fn install(&mut self, update: &SocketUpdate) -> Result<()> {
+        for (key, socket) in &update.staged {
+            self.map
+                .insert(key, socket.as_fd(), BPF_NOEXIST)
+                .context("register reservation with NodePort ingress")?;
+        }
+        Ok(())
+    }
+
+    /// Keep the sockets for installed selectors and release the rest after withdrawal.
+    pub(super) fn commit(
+        &mut self,
+        network_id: Uuid,
+        desired: &HashMap<NodePortSelector, NodePortPublishedMapping>,
+        update: SocketUpdate,
+    ) -> Result<()> {
+        if desired.is_empty() {
+            self.by_network.remove(&network_id);
+        } else {
+            let keys: HashSet<_> = desired
+                .iter()
+                .map(|(selector, mapping)| socket_key(*selector, mapping.node_ip))
+                .collect();
+            let sockets = self.by_network.entry(network_id).or_default();
+            sockets.retain(|key, _| keys.contains(key));
+            sockets.extend(update.staged);
+        }
+
+        update.error.map_or(Ok(()), Err)
+    }
+}
+
+/// Match the address and wire-order transport fields read by the ingress classifier.
+fn socket_key(selector: NodePortSelector, address: IpAddr) -> NodePortSocketKey {
+    let port = selector.port.to_be();
+    let protocol = selector.protocol.number();
+    match address {
+        IpAddr::V4(address) => NodePortSocketKey::ipv4(address.octets(), port, protocol),
+        IpAddr::V6(address) => NodePortSocketKey::ipv6(address.octets(), port, protocol),
+    }
+}
+
+/// Bind exclusively and keep the socket silent while its selector is being installed.
+fn bind_public_socket(address: SocketAddr, protocol: &NodePortProtocol) -> Result<Socket> {
+    let socket_type = match protocol {
+        NodePortProtocol::Tcp => Type::STREAM,
+        NodePortProtocol::Udp => Type::DGRAM,
+    };
+    let socket = Socket::new(Domain::for_address(address), socket_type, None)
+        .context("open the reservation socket")?;
+    if address.is_ipv6() {
+        socket
+            .set_only_v6(true)
+            .context("limit the socket to IPv6")?;
+    }
+
+    // A socket filter returning zero discards each packet, including TCP handshake packets.
+    socket
+        .attach_filter(&[SockFilter::new(libc::BPF_RET as u16, 0, 0, 0)])
+        .context("silence the reservation socket")?;
+    socket.bind(&address.into()).context("bind exclusively")?;
+
+    if *protocol == NodePortProtocol::Tcp {
+        // Linux admits only listening TCP sockets into a BPF socket map.
+        socket.listen(1).context("prepare the TCP reservation")?;
+    }
+    Ok(socket)
+}
