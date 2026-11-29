@@ -7,6 +7,8 @@ use mantissa_ebpf::{
     net::ETH_HDR_LEN,
     nodeport_flow_keys::{FlowProbe, PROBE_RECLAIM, PROBE_REPLY, PROBE_REQUEST},
     nodeport_flows::{claim_port, reclaim_port, reply_client},
+    nodeport_source_keys::SourcePolicyProbe,
+    nodeport_source_policy::source_is_allowed,
 };
 
 /// Exercise the flow maps in the kernel without attaching to a network interface.
@@ -45,6 +47,17 @@ pub fn nodeport_flow_probe(ctx: TcContext) -> i32 {
         )),
         _ => 0,
     }
+}
+
+/// Run the source policy lookup in the kernel with a supplied socket and client address.
+#[cfg(target_arch = "bpf")]
+#[classifier]
+pub fn nodeport_source_policy_probe(ctx: TcContext) -> i32 {
+    let Ok(probe) = ctx.load::<SourcePolicyProbe>(ETH_HDR_LEN) else {
+        return 0;
+    };
+
+    i32::from(source_is_allowed(&probe.socket, &probe.client_address))
 }
 
 /// Provide an entry point for host builds of the eBPF workspace.

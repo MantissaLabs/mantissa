@@ -7,6 +7,10 @@ pub mod nodeport_flow_keys;
 pub mod nodeport_flows;
 #[cfg(target_arch = "bpf")]
 pub mod nodeport_socket_key;
+#[cfg(target_arch = "bpf")]
+pub mod nodeport_source_keys;
+#[cfg(target_arch = "bpf")]
+pub mod nodeport_source_policy;
 
 pub mod stats {
     use aya_ebpf::maps::PerCpuArray;

@@ -1,6 +1,9 @@
+use aya::Pod;
+use aya::maps::{HashOfMaps, LpmTrie, MapData, lpm_trie};
 use aya::programs::{SchedClassifier, TestRun, TestRunOptions};
 use aya::{Ebpf, EbpfLoader};
-use std::net::IpAddr;
+use mantissa_net::source_cidrs::intersect_source_cidrs;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Barrier;
 
 use crate::network::embedded_bpf::{BpfObject, BpfObjectResolver};
@@ -8,7 +11,14 @@ use crate::network::embedded_bpf::{BpfObject, BpfObjectResolver};
 #[path = "../../../crates/mantissa-ebpf/src/nodeport_flow_keys.rs"]
 mod keys;
 
+#[path = "../../../crates/mantissa-ebpf/src/nodeport_socket_key.rs"]
+mod nodeport_socket_key;
+#[path = "../../../crates/mantissa-ebpf/src/nodeport_source_keys.rs"]
+mod nodeport_source_keys;
+
 use keys::{ClientFlow, FlowProbe, PROBE_RECLAIM, PROBE_REPLY, PROBE_REQUEST, TranslatedPort};
+use nodeport_socket_key::NodePortSocketKey;
+use nodeport_source_keys::{SOURCE_POLICY_PREFIX_CAPACITY, SourcePolicyProbe};
 
 const PROBE: &str = "nodeport_flow_probe";
 const ETHERNET_HEADER_LEN: usize = 14;
@@ -16,6 +26,11 @@ const EXPERIMENTAL_ETHERTYPE: u16 = 0x88b5;
 const FRAME_LEN: usize = ETHERNET_HEADER_LEN + size_of::<FlowProbe>();
 const EXTERNAL: u8 = 1;
 const LOOPBACK: u8 = 2;
+
+// The public socket key contains integer fields with no padding in its shared C layout.
+unsafe impl Pod for NodePortSocketKey {}
+
+type SourcePrefixMap = LpmTrie<MapData, [u8; 16], u8>;
 
 /// Load isolated maps so the kernel tests cannot change live NodePort state.
 fn load_probe(client_capacity: u32) -> Option<Ebpf> {
@@ -302,5 +317,164 @@ fn nodeport_flow_reclaim_preserves_live_and_quarantined_ports() {
         reply(program, second),
         Some(second.client),
         "the reply must use the new owner"
+    );
+}
+
+/// Fill a prefix map before the public socket points to it so packets see the complete rule.
+fn source_rule(address: IpAddr, node_grant: &[&str], service_grant: &[&str]) -> SourcePrefixMap {
+    const BPF_F_NO_PREALLOC: u32 = 1;
+    let prefixes = intersect_source_cidrs(node_grant, service_grant, address)
+        .expect("intersect the node and service grants");
+    let mut rule = SourcePrefixMap::create(SOURCE_POLICY_PREFIX_CAPACITY as u32, BPF_F_NO_PREALLOC)
+        .expect("create a detached source prefix map");
+    for prefix in prefixes {
+        let key = lpm_trie::Key::new(
+            u32::from(prefix.prefix_len()),
+            source_address(prefix.network()),
+        );
+        rule.insert(&key, 1, 0)
+            .expect("add a prefix before publishing the rule");
+    }
+
+    rule
+}
+
+/// Match IPv4 prefixes from the first four bytes and let IPv6 use the entire address field.
+fn source_address(address: IpAddr) -> [u8; 16] {
+    match address {
+        IpAddr::V4(address) => {
+            let mut bytes = [0; 16];
+            bytes[..4].copy_from_slice(&address.octets());
+            bytes
+        }
+        IpAddr::V6(address) => address.octets(),
+    }
+}
+
+/// Ask the kernel whether the installed rule admits this client on the selected socket.
+fn source_allowed(program: &SchedClassifier, socket: NodePortSocketKey, address: &str) -> bool {
+    let probe = SourcePolicyProbe {
+        socket,
+        client_address: source_address(address.parse().expect("parse the probe address")),
+    };
+    let mut frame = [0; ETHERNET_HEADER_LEN + size_of::<SourcePolicyProbe>()];
+    frame[12..ETHERNET_HEADER_LEN].copy_from_slice(&EXPERIMENTAL_ETHERTYPE.to_be_bytes());
+
+    // Both fields use initialized bytes and the C layout has no padding between them.
+    let payload = unsafe {
+        std::slice::from_raw_parts(
+            (&raw const probe).cast::<u8>(),
+            size_of::<SourcePolicyProbe>(),
+        )
+    };
+    frame[ETHERNET_HEADER_LEN..].copy_from_slice(payload);
+    program
+        .test_run(TestRunOptions {
+            data_in: Some(&frame),
+            ..Default::default()
+        })
+        .expect("execute the source policy classifier")
+        .return_value
+        == 1
+}
+
+/// Prove a staged rule is invisible until it replaces the installed rule for its own socket.
+#[test]
+fn nodeport_source_policy_replaces_one_socket_rule() {
+    let Some(mut bpf) = load_probe(8) else {
+        return;
+    };
+    let mut rules = HashOfMaps::<_, NodePortSocketKey, SourcePrefixMap>::try_from(
+        bpf.take_map("NODEPORT_SOURCE_RULES")
+            .expect("find the source rule map"),
+    )
+    .expect("open the source rule map");
+    let program: &mut SchedClassifier = bpf
+        .program_mut("nodeport_source_policy_probe")
+        .expect("find the source policy classifier")
+        .try_into()
+        .expect("read the source policy classifier");
+    program.load().expect("verify the source policy classifier");
+
+    let public_v4 = Ipv4Addr::new(203, 0, 113, 5);
+    let public_v6 = "2001:db8:30::5"
+        .parse::<Ipv6Addr>()
+        .expect("parse the public IPv6 address");
+    let port = 8443u16.to_be();
+    let ipv4_udp = NodePortSocketKey::ipv4(public_v4.octets(), port, super::NODEPORT_PROTO_UDP);
+    let ipv4_tcp = NodePortSocketKey::ipv4(public_v4.octets(), port, super::NODEPORT_PROTO_TCP);
+    let ipv6_udp = NodePortSocketKey::ipv6(public_v6.octets(), port, super::NODEPORT_PROTO_UDP);
+
+    let first_client = "192.0.2.140";
+    let second_client = "198.51.100.10";
+    let ipv6_client = "2001:db8:20::10";
+    assert!(
+        !source_allowed(program, ipv4_udp, first_client),
+        "an absent rule must deny access"
+    );
+
+    let original = source_rule(public_v4.into(), &["192.0.2.0/24"], &["192.0.2.128/25"]);
+    let ipv6 = source_rule(public_v6.into(), &["2001:db8:20::/48"], &["::/0"]);
+    rules
+        .insert(ipv4_udp, &original, 0)
+        .expect("publish the IPv4 UDP rule");
+    rules
+        .insert(ipv6_udp, &ipv6, 0)
+        .expect("publish the IPv6 UDP rule");
+
+    assert!(
+        source_allowed(program, ipv4_udp, first_client),
+        "both grants admit the first client"
+    );
+    assert!(
+        !source_allowed(program, ipv4_udp, "192.0.2.10"),
+        "the node grant alone cannot admit a client"
+    );
+    assert!(
+        !source_allowed(program, ipv4_tcp, first_client),
+        "TCP cannot borrow the UDP rule"
+    );
+    assert!(
+        source_allowed(program, ipv6_udp, ipv6_client),
+        "the IPv6 socket has its own rule"
+    );
+
+    let replacement = source_rule(
+        public_v4.into(),
+        &["198.51.100.0/24"],
+        &["198.51.100.10/32"],
+    );
+    assert!(
+        source_allowed(program, ipv4_udp, first_client),
+        "the old rule stays active while staging"
+    );
+    assert!(
+        !source_allowed(program, ipv4_udp, second_client),
+        "staging must not admit a client"
+    );
+
+    rules
+        .insert(ipv4_udp, &replacement, 0)
+        .expect("switch the IPv4 UDP rule");
+    assert!(
+        !source_allowed(program, ipv4_udp, first_client),
+        "the old rule must stop granting access"
+    );
+    assert!(
+        source_allowed(program, ipv4_udp, second_client),
+        "the replacement grants access"
+    );
+    assert!(
+        source_allowed(program, ipv6_udp, ipv6_client),
+        "the IPv6 rule still applies"
+    );
+
+    let empty = source_rule(public_v4.into(), &[], &["0.0.0.0/0"]);
+    rules
+        .insert(ipv4_udp, &empty, 0)
+        .expect("replace the IPv4 rule with an empty grant");
+    assert!(
+        !source_allowed(program, ipv4_udp, second_client),
+        "an empty grant must deny access"
     );
 }
