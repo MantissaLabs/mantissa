@@ -241,6 +241,7 @@ fn nodeport_status_tracks_active_counts() {
             reverse_misses: 2,
             invalid_conntrack_transitions: 1,
             return_path_bypass_packets: 3,
+            source_policy_drops: 4,
         }),
         last_error: None,
         stats_error: None,
@@ -269,6 +270,7 @@ fn nodeport_status_tracks_active_counts() {
             reverse_misses: 2,
             invalid_conntrack_transitions: 1,
             return_path_bypass_packets: 3,
+            source_policy_drops: 4,
         })
     );
     assert_eq!(

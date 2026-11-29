@@ -14,6 +14,7 @@ use aya_ebpf::{
 use mantissa_ebpf::{
     lb::{ConntrackVerdict, Flow4, Flow6, NodePortNat, NodePortNat6},
     net::{self, EthernetHeader, Ipv4Header, Ipv6Header, TcpHeader, UdpHeader},
+    nodeport_flow_events as flow_events,
     nodeport_source_policy::{ipv4_source_is_allowed, ipv6_source_is_allowed},
     stats::{self, PacketStats},
 };
@@ -22,11 +23,6 @@ const ETH_P_IPV4: u16 = 0x0800;
 const ETH_P_IPV6: u16 = 0x86dd;
 const IPPROTO_TCP: u8 = 6;
 const IPPROTO_UDP: u8 = 17;
-const NODEPORT_FLOW_EVENT_COUNT: u32 = 5;
-const FLOW_EVENT_CLEAR: u32 = 1;
-const FLOW_EVENT_REVERSE_MISS: u32 = 2;
-const FLOW_EVENT_INVALID_TRANSITION: u32 = 3;
-const FLOW_EVENT_RETURN_BYPASS: u32 = 4;
 const SPARSE_MAP_FLAGS: u32 = BPF_F_NO_PREALLOC;
 
 #[repr(C)]
@@ -51,8 +47,7 @@ struct NodePortReturnKey6 {
 static mut NODEPORT_TC_EGRESS_STATS: PerCpuArray<PacketStats> = PerCpuArray::pinned(1, 0);
 
 #[map(name = "NODEPORT_TC_FLOW_EVENTS")]
-static mut NODEPORT_TC_FLOW_EVENTS: PerCpuArray<u64> =
-    PerCpuArray::pinned(NODEPORT_FLOW_EVENT_COUNT, 0);
+static mut NODEPORT_TC_FLOW_EVENTS: PerCpuArray<u64> = PerCpuArray::pinned(flow_events::COUNT, 0);
 
 #[map(name = "NODEPORT_RETURNS")]
 static mut NODEPORT_RETURNS: HashMap<NodePortReturnKey, u8> =
@@ -154,13 +149,14 @@ fn handle_ipv4_packet(ctx: &mut TcContext, data: usize, data_end: usize) -> Resu
     if entry.host_local == 0
         && !ipv4_source_is_allowed(entry.node_ip, entry.client_ip, entry.node_port, proto)
     {
+        record_flow_event(flow_events::SOURCE_POLICY_DROP);
         return Err(());
     }
 
     let forward_key = forward_key_from_reverse_flow(&reverse_key);
     let remove_after_rewrite = match entry.conntrack.advance_reverse(tcp_flags, now_ns) {
         ConntrackVerdict::Reject => {
-            record_flow_event(FLOW_EVENT_INVALID_TRANSITION);
+            record_flow_event(flow_events::INVALID_TRANSITION);
             return Ok(false);
         }
         ConntrackVerdict::Remove => {
@@ -221,13 +217,14 @@ fn handle_ipv6_packet(ctx: &mut TcContext, data: usize, data_end: usize) -> Resu
     if entry.host_local == 0
         && !ipv6_source_is_allowed(&entry.node_ip, &entry.client_ip, entry.node_port, proto)
     {
+        record_flow_event(flow_events::SOURCE_POLICY_DROP);
         return Err(());
     }
 
     let forward_key = forward_key_from_reverse_flow_v6(&reverse_key);
     let remove_after_rewrite = match entry.conntrack.advance_reverse(tcp_flags, now_ns) {
         ConntrackVerdict::Reject => {
-            record_flow_event(FLOW_EVENT_INVALID_TRANSITION);
+            record_flow_event(flow_events::INVALID_TRANSITION);
             return Ok(false);
         }
         ConntrackVerdict::Remove => {
@@ -289,9 +286,9 @@ fn record_reverse_miss_v4(vip: u32, vip_port: u16, proto: u8) {
         _pad: 0,
     };
     let event = if unsafe { NODEPORT_RETURNS.get(candidate) }.is_some() {
-        FLOW_EVENT_REVERSE_MISS
+        flow_events::REVERSE_MISS
     } else {
-        FLOW_EVENT_RETURN_BYPASS
+        flow_events::RETURN_BYPASS
     };
     record_flow_event(event);
 }
@@ -310,9 +307,9 @@ fn record_reverse_miss_v6(vip: &[u8; 16], vip_port: u16, proto: u8) {
         _pad: 0,
     };
     let event = if unsafe { NODEPORT_RETURNS_V6.get(candidate) }.is_some() {
-        FLOW_EVENT_REVERSE_MISS
+        flow_events::REVERSE_MISS
     } else {
-        FLOW_EVENT_RETURN_BYPASS
+        flow_events::RETURN_BYPASS
     };
     record_flow_event(event);
 }
@@ -431,7 +428,7 @@ fn persist_flow_pair_v6(
 /// LRU pressure can already evict one side, so teardown cleanup ignores delete failures and
 /// focuses on removing whatever state still remains.
 fn remove_flow_pair(forward_key: &Flow4, reverse_key: &Flow4) {
-    record_flow_event(FLOW_EVENT_CLEAR);
+    record_flow_event(flow_events::CLEAR);
     unsafe {
         let _ = NODEPORT_FWD.remove(forward_key);
         let _ = NODEPORT_REV.remove(reverse_key);
@@ -443,7 +440,7 @@ fn remove_flow_pair(forward_key: &Flow4, reverse_key: &Flow4) {
 /// IPv6 teardown follows the same relaxed cleanup rule because each direction can be evicted
 /// independently under map pressure.
 fn remove_flow_pair_v6(forward_key: &Flow6, reverse_key: &Flow6) {
-    record_flow_event(FLOW_EVENT_CLEAR);
+    record_flow_event(flow_events::CLEAR);
     unsafe {
         let _ = NODEPORT_FWD_V6.remove(forward_key);
         let _ = NODEPORT_REV_V6.remove(reverse_key);

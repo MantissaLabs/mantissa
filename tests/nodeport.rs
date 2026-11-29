@@ -2458,6 +2458,15 @@ local_test!(
             );
         }
 
+        let status = node.controllers.networks.nodeport_manager().status().await;
+        let diagnostics = status
+            .flow_diagnostics
+            .expect("read NodePort flow diagnostics");
+        assert_eq!(
+            diagnostics.source_policy_drops, 0,
+            "fragment rejection should leave the source policy counter at zero"
+        );
+
         let addr = format!("127.0.0.1:{NODEPORT_UDP_PORT}");
         let payload = NODEPORT_UDP_RESPONSE.as_bytes();
         assert!(

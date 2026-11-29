@@ -271,6 +271,7 @@ impl node::Server for Node {
                         );
                         flow_diagnostics
                             .set_return_path_bypass_packets(diagnostics.return_path_bypass_packets);
+                        flow_diagnostics.set_source_policy_drops(diagnostics.source_policy_drops);
                     }
                 } else {
                     nodeport.set_state("unavailable");

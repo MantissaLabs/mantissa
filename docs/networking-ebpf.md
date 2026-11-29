@@ -467,6 +467,8 @@ active port counts, capacity limits, packet counters, and flow diagnostics such
 as active flow pairs, candidate reverse misses, return-path bypass packets,
 cached invalid conntrack transitions, estimated evictions, and fragmented IPv4
 ingress drops.
+`source_policy_drops` counts requests and replies denied by the installed
+source rules on this node since the NodePort hooks were attached.
 Those NodePort limits come from `network.nodeport.vip_capacity`,
 `network.nodeport.host_capacity`, and `network.nodeport.flow_capacity`.
 

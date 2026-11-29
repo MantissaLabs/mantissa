@@ -19,6 +19,7 @@ use aya_ebpf::{
 use mantissa_ebpf::{
     lb::{ConntrackMetadata, ConntrackVerdict, Flow4, Flow6, NodePortNat, NodePortNat6},
     net::{self, EthernetHeader, Ipv4Header, Ipv6Header, TcpHeader, UdpHeader},
+    nodeport_flow_events as flow_events,
     nodeport_socket_key::NodePortSocketKey,
     nodeport_source_policy::{ipv4_source_is_allowed, ipv6_source_is_allowed},
     stats::{self, PacketStats},
@@ -30,10 +31,6 @@ const IPPROTO_TCP: u8 = 6;
 const IPPROTO_UDP: u8 = 17;
 const LOOPBACK_HDR_LEN: usize = 4;
 const NODEPORT_INGRESS_DROP_REASON_COUNT: u32 = 6;
-const NODEPORT_FLOW_EVENT_COUNT: u32 = 5;
-const FLOW_EVENT_CREATE: u32 = 0;
-const FLOW_EVENT_CLEAR: u32 = 1;
-const FLOW_EVENT_INVALID_TRANSITION: u32 = 3;
 const SPARSE_MAP_FLAGS: u32 = BPF_F_NO_PREALLOC;
 
 #[repr(u32)]
@@ -110,8 +107,7 @@ static mut NODEPORT_TC_INGRESS_DROP_REASONS: PerCpuArray<u64> =
     PerCpuArray::pinned(NODEPORT_INGRESS_DROP_REASON_COUNT, 0);
 
 #[map(name = "NODEPORT_TC_FLOW_EVENTS")]
-static mut NODEPORT_TC_FLOW_EVENTS: PerCpuArray<u64> =
-    PerCpuArray::pinned(NODEPORT_FLOW_EVENT_COUNT, 0);
+static mut NODEPORT_TC_FLOW_EVENTS: PerCpuArray<u64> = PerCpuArray::pinned(flow_events::COUNT, 0);
 
 #[map(name = "NODEPORT_VIPS")]
 static mut NODEPORT_VIPS: HashMap<NodePortKey, NodePortEntry> =
@@ -284,6 +280,7 @@ fn handle_ipv4_packet(
     let original_src = ip_hdr.src;
     let host_local = u8::from(is_host_local(ctx));
     if host_local == 0 && !ipv4_source_is_allowed(entry.node_ip, original_src, dst_port, proto) {
+        record_flow_event(flow_events::SOURCE_POLICY_DROP);
         return Ok(IngressOutcome::Denied);
     }
 
@@ -329,7 +326,7 @@ fn handle_ipv4_packet(
 
         match nat.conntrack.advance_forward(tcp_flags, now_ns) {
             ConntrackVerdict::Reject => {
-                record_flow_event(FLOW_EVENT_INVALID_TRANSITION);
+                record_flow_event(flow_events::INVALID_TRANSITION);
                 return Ok(IngressOutcome::Ignored);
             }
             ConntrackVerdict::Remove => {
@@ -374,7 +371,7 @@ fn handle_ipv4_packet(
     persist_flow_pair(&client_flow, &reverse_flow, &choice)
         .map_err(|_| IngressDropReason::NatInsertFailure)?;
     if created_new_flow {
-        record_flow_event(FLOW_EVENT_CREATE);
+        record_flow_event(flow_events::CREATE);
     }
     if ctx.clone_redirect(entry.overlay_ifindex, 0).is_err() {
         return Err(IngressDropReason::RewriteFailure);
@@ -431,6 +428,7 @@ fn handle_ipv6_packet(
     let original_src = ip_hdr.src;
     let host_local = u8::from(is_host_local(ctx));
     if host_local == 0 && !ipv6_source_is_allowed(&entry.node_ip, &original_src, dst_port, proto) {
+        record_flow_event(flow_events::SOURCE_POLICY_DROP);
         return Ok(IngressOutcome::Denied);
     }
 
@@ -471,7 +469,7 @@ fn handle_ipv6_packet(
 
         match nat.conntrack.advance_forward(tcp_flags, now_ns) {
             ConntrackVerdict::Reject => {
-                record_flow_event(FLOW_EVENT_INVALID_TRANSITION);
+                record_flow_event(flow_events::INVALID_TRANSITION);
                 return Ok(IngressOutcome::Ignored);
             }
             ConntrackVerdict::Remove => {
@@ -515,7 +513,7 @@ fn handle_ipv6_packet(
     persist_flow_pair_v6(&client_flow, &reverse_flow, &choice)
         .map_err(|_| IngressDropReason::NatInsertFailure)?;
     if created_new_flow {
-        record_flow_event(FLOW_EVENT_CREATE);
+        record_flow_event(flow_events::CREATE);
     }
     if ctx.clone_redirect(entry.overlay_ifindex, 0).is_err() {
         return Err(IngressDropReason::RewriteFailure);
@@ -770,7 +768,7 @@ fn persist_flow_pair_v6(
 /// The public dataplane uses LRU maps, so teardown cleanup must tolerate one side already being
 /// gone while still clearing as much stale state as remains.
 fn remove_flow_pair(forward_key: &Flow4, reverse_key: &Flow4) {
-    record_flow_event(FLOW_EVENT_CLEAR);
+    record_flow_event(flow_events::CLEAR);
     unsafe {
         let _ = NODEPORT_FWD.remove(forward_key);
         let _ = NODEPORT_REV.remove(reverse_key);
@@ -782,7 +780,7 @@ fn remove_flow_pair(forward_key: &Flow4, reverse_key: &Flow4) {
 /// IPv6 teardown follows the same relaxed cleanup rule as IPv4 because either direction may have
 /// been evicted independently under map pressure.
 fn remove_flow_pair_v6(forward_key: &Flow6, reverse_key: &Flow6) {
-    record_flow_event(FLOW_EVENT_CLEAR);
+    record_flow_event(flow_events::CLEAR);
     unsafe {
         let _ = NODEPORT_FWD_V6.remove(forward_key);
         let _ = NODEPORT_REV_V6.remove(reverse_key);

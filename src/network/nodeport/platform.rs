@@ -1,13 +1,10 @@
 use super::{
-    AppliedSourcePolicy, NODEPORT_FLOW_CLEAR_INDEX, NODEPORT_FLOW_CREATE_INDEX,
-    NODEPORT_FLOW_EVENT_COUNT, NODEPORT_INGRESS_DROP_REASON_COUNT,
-    NODEPORT_INVALID_TRANSITION_INDEX, NODEPORT_RETURN_BYPASS_INDEX, NODEPORT_REVERSE_MISS_INDEX,
-    NodePortFlowDiagnostics, NodePortIdentitySource, NodePortIngressDropReasons,
-    NodePortMapCapacities, NodePortMapping, NodePortPacketCounters, NodePortProtocol,
-    NodePortPublication, NodePortPublications, NodePortRuntimeState, NodePortSelector,
-    NodePortStatus, configured_node_ip_from_sources, configured_node_ip_source,
-    estimated_flow_evictions, nodeport_capacity_error, projected_active_networks_after_sync,
-    resolve_advertise_ip,
+    AppliedSourcePolicy, NODEPORT_INGRESS_DROP_REASON_COUNT, NodePortFlowDiagnostics,
+    NodePortIdentitySource, NodePortIngressDropReasons, NodePortMapCapacities, NodePortMapping,
+    NodePortPacketCounters, NodePortProtocol, NodePortPublication, NodePortPublications,
+    NodePortRuntimeState, NodePortSelector, NodePortStatus, configured_node_ip_from_sources,
+    configured_node_ip_source, estimated_flow_evictions, flow_events, nodeport_capacity_error,
+    projected_active_networks_after_sync, resolve_advertise_ip,
 };
 use crate::config;
 use crate::ip_family::{IpFamily, infer_default_ip_family};
@@ -46,6 +43,9 @@ mod public_sockets;
 use public_sockets::{PublicSockets, SOCKET_MAP_NAME};
 pub(super) mod source_policies;
 use source_policies::{SOURCE_POLICY_MAP_NAME, SourcePolicies};
+
+#[cfg(test)]
+mod source_policy_tests;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -1137,12 +1137,12 @@ impl PlatformNodePortManager {
     /// interfaces, so the diagnostics distinguish candidate reverse misses from packets that
     /// simply bypassed NodePort accounting on those shared hooks.
     fn read_flow_diagnostics(&self) -> Result<NodePortFlowDiagnostics> {
-        let values = read_u64_percpu_array("NODEPORT_TC_FLOW_EVENTS", NODEPORT_FLOW_EVENT_COUNT)?;
+        let values = read_u64_percpu_array("NODEPORT_TC_FLOW_EVENTS", flow_events::COUNT as usize)?;
         let ipv4_flow_pairs = count_pinned_map_entries::<Flow4>(IPV4_MAPS.forward_map)?;
         let ipv6_flow_pairs = count_pinned_map_entries::<Flow6>(IPV6_MAPS.forward_map)?;
-        let flow_creates = values[NODEPORT_FLOW_CREATE_INDEX];
+        let flow_creates = values[flow_events::CREATE as usize];
         let flow_clears =
-            values[NODEPORT_FLOW_CLEAR_INDEX].saturating_add(self.userspace_flow_clears);
+            values[flow_events::CLEAR as usize].saturating_add(self.userspace_flow_clears);
 
         Ok(NodePortFlowDiagnostics {
             ipv4_flow_pairs,
@@ -1155,9 +1155,10 @@ impl PlatformNodePortManager {
                 ipv4_flow_pairs,
                 ipv6_flow_pairs,
             ),
-            reverse_misses: values[NODEPORT_REVERSE_MISS_INDEX],
-            invalid_conntrack_transitions: values[NODEPORT_INVALID_TRANSITION_INDEX],
-            return_path_bypass_packets: values[NODEPORT_RETURN_BYPASS_INDEX],
+            reverse_misses: values[flow_events::REVERSE_MISS as usize],
+            invalid_conntrack_transitions: values[flow_events::INVALID_TRANSITION as usize],
+            return_path_bypass_packets: values[flow_events::RETURN_BYPASS as usize],
+            source_policy_drops: values[flow_events::SOURCE_POLICY_DROP as usize],
         })
     }
 

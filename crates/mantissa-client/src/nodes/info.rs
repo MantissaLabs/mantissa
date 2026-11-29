@@ -106,6 +106,7 @@ pub struct NodePortFlowDiagnosticsView {
     pub reverse_misses: u64,
     pub invalid_conntrack_transitions: u64,
     pub return_path_bypass_packets: u64,
+    pub source_policy_drops: u64,
 }
 
 /// NodePort ingress drop counters returned by the local dataplane.
@@ -325,6 +326,7 @@ fn decode_nodeport(
             reverse_misses: flow_diagnostics.get_reverse_misses(),
             invalid_conntrack_transitions: flow_diagnostics.get_invalid_conntrack_transitions(),
             return_path_bypass_packets: flow_diagnostics.get_return_path_bypass_packets(),
+            source_policy_drops: flow_diagnostics.get_source_policy_drops(),
         },
         last_error: optional_text(nodeport.get_last_error()?),
         stats_error: optional_text(nodeport.get_stats_error()?),

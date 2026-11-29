@@ -26,24 +26,6 @@ const NODEPORT_HOST_CAPACITY: usize = crate::config::DEFAULT_NODEPORT_HOST_CAPAC
 /// Keep the userspace readers aligned with the ingress drop-reason map size in the tc ingress program.
 #[cfg(target_os = "linux")]
 const NODEPORT_INGRESS_DROP_REASON_COUNT: usize = 6;
-/// Keep the userspace readers aligned with the shared NodePort flow-event map size in the tc programs.
-#[cfg(target_os = "linux")]
-const NODEPORT_FLOW_EVENT_COUNT: usize = 5;
-/// Flow-event counter index incremented when the dataplane creates a conntrack pair.
-#[cfg(target_os = "linux")]
-const NODEPORT_FLOW_CREATE_INDEX: usize = 0;
-/// Flow-event counter index incremented when userspace clears stale conntrack entries.
-#[cfg(target_os = "linux")]
-const NODEPORT_FLOW_CLEAR_INDEX: usize = 1;
-/// Flow-event counter index incremented when a return packet misses reverse conntrack.
-#[cfg(target_os = "linux")]
-const NODEPORT_REVERSE_MISS_INDEX: usize = 2;
-/// Flow-event counter index incremented when TCP state transitions are invalid.
-#[cfg(target_os = "linux")]
-const NODEPORT_INVALID_TRANSITION_INDEX: usize = 3;
-/// Flow-event counter index incremented when return traffic bypasses NodePort translation.
-#[cfg(target_os = "linux")]
-const NODEPORT_RETURN_BYPASS_INDEX: usize = 4;
 
 /// Capacity limits for the pinned NodePort maps that back publication, host-access SNAT, and
 /// public conntrack state.
@@ -189,7 +171,7 @@ pub struct NodePortIngressDropReasons {
     pub fragmented_ipv4_packets: u64,
 }
 
-/// Aggregated flow diagnostics for the shared NodePort conntrack caches.
+/// Aggregated counters for NodePort conntrack and packet decisions.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct NodePortFlowDiagnostics {
     pub ipv4_flow_pairs: usize,
@@ -200,6 +182,7 @@ pub struct NodePortFlowDiagnostics {
     pub reverse_misses: u64,
     pub invalid_conntrack_transitions: u64,
     pub return_path_bypass_packets: u64,
+    pub source_policy_drops: u64,
 }
 
 /// Why the current NodePort publication identity was chosen.
@@ -446,6 +429,9 @@ impl PlatformNodePortManager {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[path = "../../crates/mantissa-ebpf/src/nodeport_flow_events.rs"]
+mod flow_events;
 #[cfg(target_os = "linux")]
 #[path = "../../crates/mantissa-ebpf/src/nodeport_socket_key.rs"]
 mod nodeport_socket_key;

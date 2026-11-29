@@ -516,6 +516,7 @@ fn nodeport_flow_diagnostics_fields(diagnostics: &NodePortFlowDiagnosticsView) -
             "return_path_bypass_packets",
             diagnostics.return_path_bypass_packets,
         ),
+        ("source_policy_drops", diagnostics.source_policy_drops),
     ]
 }
 
@@ -619,6 +620,7 @@ mod tests {
                     reverse_misses: 7,
                     invalid_conntrack_transitions: 8,
                     return_path_bypass_packets: 9,
+                    source_policy_drops: 10,
                 },
                 last_error: None,
                 stats_error: None,
@@ -700,6 +702,7 @@ mod tests {
         assert!(rendered.contains("    ingress_drop_reasons:\n      invalid_ipv4_headers: 2\n"));
         assert!(rendered.contains("    flow_diagnostics:\n      flow_pairs: 3\n"));
         assert!(rendered.contains("      return_path_bypass_packets: 9\n"));
+        assert!(rendered.contains("      source_policy_drops: 10\n"));
         assert!(!rendered.contains("flow_diagnostics: flow_pairs="));
     }
 

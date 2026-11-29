@@ -266,6 +266,9 @@ struct NodePortFlowDiagnostics {
 
   returnPathBypassPackets @7 :UInt64;
   # Packets seen by the NodePort return hook that did not match any published return candidate and were ignored.
+
+  sourcePolicyDrops @8 :UInt64;
+  # Requests and replies dropped by the NodePort source rules since the current attach.
 }
 
 struct LoadBalancerInfo {

@@ -2,6 +2,8 @@
 #![no_std]
 
 #[cfg(target_arch = "bpf")]
+pub mod nodeport_flow_events;
+#[cfg(target_arch = "bpf")]
 pub mod nodeport_flow_keys;
 #[cfg(target_arch = "bpf")]
 pub mod nodeport_flows;

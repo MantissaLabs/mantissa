@@ -305,16 +305,41 @@ local_test!(nodeport_baseline_external_reply_stops_at_forwarding_drop, {
                 .drops,
         "NodePort ingress should count the drop for the denied client"
     );
+    let before_flows = before
+        .flow_diagnostics
+        .expect("read previous flow diagnostics");
+    let after_flows = after.flow_diagnostics.expect("read flow diagnostics");
     assert_eq!(
-        after
-            .flow_diagnostics
-            .expect("read flow diagnostics")
-            .flow_creates,
-        before
-            .flow_diagnostics
-            .expect("read previous flow diagnostics")
-            .flow_creates,
+        after_flows.flow_creates, before_flows.flow_creates,
         "a denied client must not create a NodePort flow"
+    );
+    assert!(
+        after_flows.source_policy_drops > before_flows.source_policy_drops,
+        "the source policy counter should record the rejected requests"
+    );
+
+    let response = node
+        .clients
+        .cluster
+        .node
+        .info_request()
+        .send()
+        .promise
+        .await
+        .expect("read the publisher's node info");
+    let info = response
+        .get()
+        .expect("decode node info response")
+        .get_info()
+        .expect("read node info");
+    let flow_diagnostics = info
+        .get_nodeport()
+        .expect("read NodePort info")
+        .get_flow_diagnostics()
+        .expect("read the reported NodePort counters");
+    assert!(
+        flow_diagnostics.get_source_policy_drops() >= after_flows.source_policy_drops,
+        "node info should report the source policy drops observed by the manager"
     );
 
     let [_vxlan, _bridge, _host_peer, host_access] = privileged_network_interfaces(network.id);
