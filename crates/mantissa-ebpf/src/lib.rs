@@ -10,6 +10,8 @@ pub mod nodeport_flows;
 #[cfg(target_arch = "bpf")]
 pub mod nodeport_publication;
 #[cfg(target_arch = "bpf")]
+pub mod nodeport_routing;
+#[cfg(target_arch = "bpf")]
 pub mod nodeport_socket_key;
 #[cfg(target_arch = "bpf")]
 pub mod nodeport_source_keys;

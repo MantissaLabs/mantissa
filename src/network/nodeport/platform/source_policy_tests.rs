@@ -3,11 +3,12 @@ use aya::maps::{HashMap as BpfHashMap, HashOfMaps, SockHash};
 use aya::programs::{TestRun, TestRunOptions};
 use etherparse::PacketBuilder;
 use source_policies::{SourcePrefixMap, build_source_rule};
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 
-/// Verify the return hook counts one denial when a cached reply loses access.
-#[test]
-fn nodeport_reply_counts_one_drop_after_source_rule_is_removed() {
+/// Check the reply hook counts a revoked rule while the port is held, then leaves the
+/// traffic alone when a host socket takes the port.
+#[tokio::test]
+async fn nodeport_reply_counts_one_drop_after_source_rule_is_removed() {
     if std::env::var_os("MANTISSA_RUN_NETWORKING_TESTS").is_none() {
         return;
     }
@@ -161,6 +162,23 @@ fn nodeport_reply_counts_one_drop_after_source_rule_is_removed() {
     assert_eq!(policy_drops(), 1, "one denied reply must count once");
 
     drop(reservation);
+
+    // Prove the kernel has released the reservation by binding a regular host socket to it.
+    // The stale cache should leave this socket alone as soon as the new bind can succeed.
+    let host_address = SocketAddr::from((host_access, translated_port));
+    let _host_socket = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match UdpSocket::bind(host_address) {
+                Ok(socket) => break socket,
+                Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                Err(err) => panic!("bind a host socket to {host_address}: {err}"),
+            }
+        }
+    })
+    .await
+    .expect("the translated port should become available to a host socket");
 
     assert_eq!(
         classify_reply(),

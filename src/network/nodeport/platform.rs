@@ -657,7 +657,7 @@ impl NodePortPinnedMaps {
 
 struct NodePortAttachment {
     ingress: Ebpf,
-    egress: Ebpf,
+    reply: Ebpf,
     public_sockets: PublicSockets,
     source_policies: SourcePolicies,
     port_pools: PortPools,
@@ -1584,8 +1584,8 @@ impl PlatformNodePortManager {
         let source_policies = SourcePolicies::open(&mut ingress)?;
         let port_pools = PortPools::open(&mut ingress)?;
         let flow_reclaimer = FlowReclaimer::open(&mut ingress)?;
-        let mut egress =
-            load_program("nodeport_tc_egress", self.capacities).context("load nodeport egress")?;
+        let reply = load_program("nodeport_tc_egress", self.capacities)
+            .context("load nodeport reply classifier")?;
 
         attach_tc(
             &mut ingress,
@@ -1594,13 +1594,6 @@ impl PlatformNodePortManager {
             "nodeport_tc_ingress",
         )
         .context("attach nodeport ingress tc")?;
-        attach_tc(
-            &mut egress,
-            &iface,
-            TcAttachType::Egress,
-            "nodeport_tc_egress",
-        )
-        .context("attach nodeport egress tc")?;
         if iface != "lo"
             && let Err(err) = ensure_clsact("lo").and_then(|()| {
                 attach_tc(
@@ -1624,7 +1617,7 @@ impl PlatformNodePortManager {
 
         self.attachment = Some(NodePortAttachment {
             ingress,
-            egress,
+            reply,
             public_sockets,
             source_policies,
             port_pools,
@@ -1649,7 +1642,6 @@ impl PlatformNodePortManager {
         };
 
         detach_tc(&iface, TcAttachType::Ingress, "nodeport_tc_ingress")?;
-        detach_tc(&iface, TcAttachType::Egress, "nodeport_tc_egress")?;
         let _ = detach_tc("lo", TcAttachType::Ingress, "nodeport_tc_ingress");
 
         self.host_ingress_attached.clear();
@@ -1674,7 +1666,8 @@ impl PlatformNodePortManager {
         Ok(())
     }
 
-    /// Attach nodeport SNAT handling to the host-access interface for a network.
+    /// Attach the reply classifier where backend packets enter the publisher. Both local
+    /// delivery and routed replies start here, before Linux reaches its forwarding chain.
     async fn ensure_host_ingress(&mut self, network_id: Uuid) -> Result<()> {
         let Some(attachment) = self.attachment.as_mut() else {
             return Ok(());
@@ -1702,7 +1695,7 @@ impl PlatformNodePortManager {
         configure_host_access_sysctls(&iface)
             .with_context(|| format!("configure nodeport host-access sysctls on {iface}"))?;
         attach_tc(
-            &mut attachment.egress,
+            &mut attachment.reply,
             &iface,
             TcAttachType::Ingress,
             "nodeport_tc_egress",

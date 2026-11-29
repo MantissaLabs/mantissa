@@ -28,8 +28,11 @@ use mantissa::services::types::{
 };
 use mantissa::workload::types::ExecutionSpec;
 use mantissa_protocol::services::services;
+use socket2::{Domain, Protocol, Socket, Type};
+use std::ffi::CString;
 use std::mem;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::os::fd::AsRawFd;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
@@ -509,36 +512,41 @@ fn send_udp_first_fragment_v4(
     packet[24..26].copy_from_slice(&reported_udp_len.to_be_bytes());
     packet[28..].copy_from_slice(udp_payload_prefix);
 
-    let ifindex = unsafe { libc::if_nametoindex(format!("{iface}\0").as_ptr().cast()) };
+    send_ipv4_on_link(iface, None, &packet)
+}
+
+/// Inject an IPv4 packet at a link so tests can exercise ingress without a local route.
+fn send_ipv4_on_link(
+    iface: &str,
+    destination_mac: Option<[u8; 6]>,
+    packet: &[u8],
+) -> anyhow::Result<()> {
+    let name = CString::new(iface)?;
+    let ifindex = unsafe { libc::if_nametoindex(name.as_ptr()) };
     if ifindex == 0 {
-        anyhow::bail!(
-            "resolve loopback ifindex for fragmented NodePort test: {}",
-            std::io::Error::last_os_error()
-        );
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("resolve test link {iface}"));
     }
 
-    let fd = unsafe {
-        libc::socket(
-            libc::AF_PACKET,
-            libc::SOCK_DGRAM,
-            (libc::ETH_P_IP as u16).to_be() as i32,
-        )
-    };
-    if fd < 0 {
-        anyhow::bail!(
-            "open packet socket for fragmented NodePort test: {}",
-            std::io::Error::last_os_error()
-        );
-    }
-
+    let protocol = (libc::ETH_P_IP as u16).to_be();
+    let socket = Socket::new(
+        Domain::from(libc::AF_PACKET),
+        Type::DGRAM,
+        Some(Protocol::from(i32::from(protocol))),
+    )
+    .context("open the IPv4 test packet socket")?;
     let mut addr: libc::sockaddr_ll = unsafe { mem::zeroed() };
     addr.sll_family = libc::AF_PACKET as u16;
-    addr.sll_protocol = (libc::ETH_P_IP as u16).to_be();
+    addr.sll_protocol = protocol;
     addr.sll_ifindex = ifindex as i32;
+    if let Some(mac) = destination_mac {
+        addr.sll_halen = mac.len() as u8;
+        addr.sll_addr[..mac.len()].copy_from_slice(&mac);
+    }
 
     let sent = unsafe {
         libc::sendto(
-            fd,
+            socket.as_raw_fd(),
             packet.as_ptr().cast(),
             packet.len(),
             0,
@@ -546,21 +554,15 @@ fn send_udp_first_fragment_v4(
             mem::size_of::<libc::sockaddr_ll>() as libc::socklen_t,
         )
     };
-    let close_result = unsafe { libc::close(fd) };
-
     if sent < 0 {
-        anyhow::bail!(
-            "send fragmented NodePort first fragment: {}",
-            std::io::Error::last_os_error()
-        );
-    }
-    if close_result < 0 {
-        anyhow::bail!(
-            "close raw IPv4 socket for fragmented NodePort test: {}",
-            std::io::Error::last_os_error()
-        );
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("send a test packet on {iface}"));
     }
 
+    anyhow::ensure!(
+        sent as usize == packet.len(),
+        "short packet write on {iface}"
+    );
     Ok(())
 }
 

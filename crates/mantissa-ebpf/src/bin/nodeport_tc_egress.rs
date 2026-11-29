@@ -5,7 +5,7 @@
 use core::mem;
 
 use aya_ebpf::{
-    bindings::{BPF_F_NO_PREALLOC, BPF_F_PSEUDO_HDR, TC_ACT_OK, TC_ACT_SHOT},
+    bindings::{BPF_F_NO_PREALLOC, BPF_F_PSEUDO_HDR, TC_ACT_OK, TC_ACT_REDIRECT, TC_ACT_SHOT},
     helpers::{bpf_csum_diff, bpf_ktime_get_ns},
     macros::{classifier, map},
     maps::{HashMap, LruHashMap, PerCpuArray},
@@ -20,6 +20,7 @@ use mantissa_ebpf::{
     nodeport_publication::{
         owns_ipv4_socket, owns_ipv6_socket, NodePortKey, NODEPORT_VIPS, NODEPORT_VIPS_V6,
     },
+    nodeport_routing::{redirect_ipv4, redirect_ipv6, ForwardingError},
     nodeport_source_keys::ipv4_source_bytes,
     nodeport_source_policy::{ipv4_source_is_allowed, ipv6_source_is_allowed},
     stats::{self, PacketStats},
@@ -75,16 +76,33 @@ static mut NODEPORT_REV: LruHashMap<Flow4, NodePortNat> = LruHashMap::pinned(204
 #[map(name = "NODEPORT_REV_V6")]
 static mut NODEPORT_REV_V6: LruHashMap<Flow6, NodePortNat6> = LruHashMap::pinned(2048, 0);
 
-/// Rewrite VIP-sourced responses so external clients see the published node address and port.
+enum ReplyDelivery {
+    Unchanged,
+    Local,
+    ExternalV4,
+    ExternalV6,
+}
+
+/// Restore replies at host-access ingress. A local client receives its reply through the
+/// host stack. An external reply follows the route selected for the restored addresses.
 #[classifier]
 pub fn nodeport_tc_egress(mut ctx: TcContext) -> i32 {
     let len = ctx.len() as usize;
 
-    match handle_packet(&mut ctx) {
-        Ok(false) => TC_ACT_OK,
-        Ok(true) => unsafe {
+    // Finish flow processing before looking up the route so the two steps can reuse BPF
+    // stack space. The route helper reads the addresses and ports after translation.
+    let action = match handle_packet(&mut ctx) {
+        Ok(ReplyDelivery::Unchanged) => return TC_ACT_OK,
+        Ok(ReplyDelivery::Local) => Ok(TC_ACT_OK),
+        Ok(ReplyDelivery::ExternalV4) => redirect_ipv4(&ctx).map(|()| TC_ACT_REDIRECT),
+        Ok(ReplyDelivery::ExternalV6) => redirect_ipv6(&ctx).map(|()| TC_ACT_REDIRECT),
+        Err(()) => Err(ForwardingError),
+    };
+
+    match action {
+        Ok(action) => unsafe {
             stats::record_pass(core::ptr::addr_of_mut!(NODEPORT_TC_EGRESS_STATS), len);
-            TC_ACT_OK
+            action
         },
         Err(_) => unsafe {
             stats::record_drop(core::ptr::addr_of_mut!(NODEPORT_TC_EGRESS_STATS), len);
@@ -93,8 +111,8 @@ pub fn nodeport_tc_egress(mut ctx: TcContext) -> i32 {
     }
 }
 
-/// Apply return-path SNAT on packets that match a tracked NodePort flow.
-fn handle_packet(ctx: &mut TcContext) -> Result<bool, ()> {
+/// Select the family-specific reply path. Packets for other protocols continue to the host.
+fn handle_packet(ctx: &mut TcContext) -> Result<ReplyDelivery, ()> {
     let data = ctx.data();
     let data_end = ctx.data_end();
 
@@ -102,19 +120,24 @@ fn handle_packet(ctx: &mut TcContext) -> Result<bool, ()> {
     match eth_hdr.protocol() {
         ETH_P_IPV4 => handle_ipv4_packet(ctx, data, data_end),
         ETH_P_IPV6 => handle_ipv6_packet(ctx, data, data_end),
-        _ => Ok(false),
+        _ => Ok(ReplyDelivery::Unchanged),
     }
 }
 
 /// Restore the IPv4 reply's public source and original client destination. The socket bind,
 /// current source rule, and allocation must still agree before the cached record can be used.
-fn handle_ipv4_packet(ctx: &mut TcContext, data: usize, data_end: usize) -> Result<bool, ()> {
+#[inline(never)]
+fn handle_ipv4_packet(
+    ctx: &mut TcContext,
+    data: usize,
+    data_end: usize,
+) -> Result<ReplyDelivery, ()> {
     let ip_offset = net::ETH_HDR_LEN;
     let ip: *mut Ipv4Header =
         unsafe { net::mut_ptr_at(data, data_end, ip_offset).map_err(|_| ())? };
     let ip_hdr = unsafe { &mut *ip };
     if ip_hdr.version() != 4 {
-        return Ok(false);
+        return Ok(ReplyDelivery::Unchanged);
     }
     let ihl = ip_hdr.header_len();
     if ihl < 20 {
@@ -124,11 +147,11 @@ fn handle_ipv4_packet(ctx: &mut TcContext, data: usize, data_end: usize) -> Resu
     let l4_offset = ip_offset + ihl;
     let proto = ip_hdr.protocol;
     if proto != IPPROTO_TCP && proto != IPPROTO_UDP {
-        return Ok(false);
+        return Ok(ReplyDelivery::Unchanged);
     }
     let has_more_fragments = ip_hdr.has_more_fragments();
     if ip_hdr.fragment_offset() != 0 {
-        return Ok(false);
+        return Ok(ReplyDelivery::Unchanged);
     }
 
     let (src_port, dst_port) = parse_ports(data, data_end, l4_offset, proto)?;
@@ -162,7 +185,7 @@ fn handle_ipv4_packet(ctx: &mut TcContext, data: usize, data_end: usize) -> Resu
         if pool_contains(&translated, &host_ip) && owns_ipv4_socket(ip_hdr.dst, dst_port, proto) {
             return Err(());
         }
-        return Ok(false);
+        return Ok(ReplyDelivery::Unchanged);
     };
     if has_more_fragments {
         return Err(());
@@ -171,7 +194,7 @@ fn handle_ipv4_packet(ctx: &mut TcContext, data: usize, data_end: usize) -> Resu
     // The cache can outlive the publisher. Once its bind closes, a host socket can reuse
     // the port, so leave packets for that address and port to the host stack.
     if !owns_ipv4_socket(ip_hdr.dst, dst_port, proto) {
-        return Ok(false);
+        return Ok(ReplyDelivery::Unchanged);
     }
 
     // A manifest update can revoke replies for flows that already have a translation entry.
@@ -190,12 +213,12 @@ fn handle_ipv4_packet(ctx: &mut TcContext, data: usize, data_end: usize) -> Resu
     let remove_after_rewrite = match entry.conntrack.advance_reverse(tcp_flags, now_ns) {
         ConntrackVerdict::Reject => {
             record_flow_event(flow_events::INVALID_TRANSITION);
-            return Ok(false);
+            return Ok(ReplyDelivery::Unchanged);
         }
         ConntrackVerdict::Remove => {
             retire_flow(&translated, entry.allocation, now_ns);
             remove_flow_pair(&forward_key, &reverse_key);
-            return Ok(false);
+            return Ok(ReplyDelivery::Unchanged);
         }
         ConntrackVerdict::Allow(updated) => {
             entry.conntrack = updated;
@@ -210,27 +233,38 @@ fn handle_ipv4_packet(ctx: &mut TcContext, data: usize, data_end: usize) -> Resu
     rewrite_destination_v4(ctx, ip_offset, l4_offset, proto, &entry)?;
     rewrite_source_v4(ctx, ip_offset, l4_offset, proto, &entry)?;
     rewrite_client_port(ctx, l4_offset, proto, dst_port, entry.client_port)?;
+
     if remove_after_rewrite {
         retire_flow(&translated, entry.allocation, now_ns);
         remove_flow_pair(&forward_key, &reverse_key);
     } else {
         persist_flow_pair(&forward_key, &reverse_key, &entry)?;
     }
-    Ok(true)
+
+    if entry.host_local == 0 {
+        Ok(ReplyDelivery::ExternalV4)
+    } else {
+        Ok(ReplyDelivery::Local)
+    }
 }
 
 /// Restore an IPv6 reply only while the reservation, current source rule, and allocation all
 /// permit delivery. This also leaves ports that the host has reclaimed under normal routing.
-fn handle_ipv6_packet(ctx: &mut TcContext, data: usize, data_end: usize) -> Result<bool, ()> {
+#[inline(never)]
+fn handle_ipv6_packet(
+    ctx: &mut TcContext,
+    data: usize,
+    data_end: usize,
+) -> Result<ReplyDelivery, ()> {
     let ip_offset = net::ETH_HDR_LEN;
     let ip_hdr: Ipv6Header = ctx.load(ip_offset).map_err(|_| ())?;
     if ip_hdr.version() != 6 {
-        return Ok(false);
+        return Ok(ReplyDelivery::Unchanged);
     }
 
     let proto = ip_hdr.next_header;
     if proto != IPPROTO_TCP && proto != IPPROTO_UDP {
-        return Ok(false);
+        return Ok(ReplyDelivery::Unchanged);
     }
 
     let l4_offset = ip_offset + mem::size_of::<Ipv6Header>();
@@ -261,11 +295,11 @@ fn handle_ipv6_packet(ctx: &mut TcContext, data: usize, data_end: usize) -> Resu
         if pool_contains(&translated, &host_ip) && owns_ipv6_socket(&ip_hdr.dst, dst_port, proto) {
             return Err(());
         }
-        return Ok(false);
+        return Ok(ReplyDelivery::Unchanged);
     };
 
     if !owns_ipv6_socket(&ip_hdr.dst, dst_port, proto) {
-        return Ok(false);
+        return Ok(ReplyDelivery::Unchanged);
     }
 
     if entry.host_local == 0
@@ -283,12 +317,12 @@ fn handle_ipv6_packet(ctx: &mut TcContext, data: usize, data_end: usize) -> Resu
     let remove_after_rewrite = match entry.conntrack.advance_reverse(tcp_flags, now_ns) {
         ConntrackVerdict::Reject => {
             record_flow_event(flow_events::INVALID_TRANSITION);
-            return Ok(false);
+            return Ok(ReplyDelivery::Unchanged);
         }
         ConntrackVerdict::Remove => {
             retire_flow(&translated, entry.allocation, now_ns);
             remove_flow_pair_v6(&forward_key, &reverse_key);
-            return Ok(false);
+            return Ok(ReplyDelivery::Unchanged);
         }
         ConntrackVerdict::Allow(updated) => {
             entry.conntrack = updated;
@@ -303,13 +337,19 @@ fn handle_ipv6_packet(ctx: &mut TcContext, data: usize, data_end: usize) -> Resu
     rewrite_destination_v6(ctx, ip_offset, l4_offset, proto, &entry)?;
     rewrite_source_v6(ctx, ip_offset, l4_offset, proto, &entry)?;
     rewrite_client_port(ctx, l4_offset, proto, dst_port, entry.client_port)?;
+
     if remove_after_rewrite {
         retire_flow(&translated, entry.allocation, now_ns);
         remove_flow_pair_v6(&forward_key, &reverse_key);
     } else {
         persist_flow_pair_v6(&forward_key, &reverse_key, &entry)?;
     }
-    Ok(true)
+
+    if entry.host_local == 0 {
+        Ok(ReplyDelivery::ExternalV6)
+    } else {
+        Ok(ReplyDelivery::Local)
+    }
 }
 
 /// Match the cached IPv4 reply to the current public socket and port allocation. A stale

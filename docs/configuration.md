@@ -421,9 +421,15 @@ NodePort source mode, identity source, and dataplane limits are reported in
   creating new pools.
 - `public_port + protocol` is cluster-global unique while a service still
   reserves that endpoint.
-- Mantissa manages the TC/eBPF attachments and the host-access sysctls needed
-  for local hairpin handling, but it does not open host firewall rules for
-  arbitrary public ports and it does not provision upstream load balancers.
+- Mantissa checks external requests at public ingress and checks replies at
+  host-access ingress. It uses the kernel route to send an admitted reply to
+  its next hop. These packets are redirected before Linux `INPUT` or `FORWARD`
+  can see them. Use the service manifest to restrict clients by address and
+  apply additional network-level restrictions upstream.
+- External replies need kernel IP forwarding enabled on the host-access
+  interface. The reply hook counts a drop if Linux cannot route the restored
+  packet or if it exceeds the route's MTU. Local clients still receive replies
+  through the host stack.
 - A node can keep internal discovery healthy while its public NodePort path is
   degraded. Check `mantissa info` for the node-local NodePort runtime state and
   inspect the service lifecycle detail for `public endpoint: ...` errors.

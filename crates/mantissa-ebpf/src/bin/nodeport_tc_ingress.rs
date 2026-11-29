@@ -25,6 +25,7 @@ use mantissa_ebpf::{
         owns_ipv4_socket, owns_ipv6_socket, NodePortEntry, NodePortEntry6, NodePortKey,
         NODEPORT_VIPS, NODEPORT_VIPS_V6,
     },
+    nodeport_routing::{decrement_ipv4_ttl, decrement_ipv6_hop_limit},
     nodeport_source_keys::ipv4_source_bytes,
     nodeport_source_policy::{ipv4_source_is_allowed, ipv6_source_is_allowed},
     stats::{self, PacketStats},
@@ -211,9 +212,16 @@ fn handle_ipv4_packet(
 
     // Read the original source before an MSS rewrite can invalidate packet header pointers.
     let original_src = ip_hdr.src;
+    let ttl = ip_hdr.ttl;
     let host_local = u8::from(is_host_local(ctx));
     if host_local == 0 && !ipv4_source_is_allowed(entry.node_ip, original_src, dst_port, proto) {
         record_flow_event(flow_events::SOURCE_POLICY_DROP);
+        return Ok(IngressOutcome::Denied);
+    }
+
+    // An external request needs one hop to reach the overlay. Drop an expired packet before
+    // allocating a port, since a backend will never receive it.
+    if host_local == 0 && ttl <= 1 {
         return Ok(IngressOutcome::Denied);
     }
 
@@ -259,6 +267,7 @@ fn handle_ipv4_packet(
         src_port,
         dst_port,
         host_local,
+        ttl,
         tcp_flags,
         l4_offset,
     };
@@ -283,6 +292,7 @@ struct ForwardV4 {
     src_port: u16,
     dst_port: u16,
     host_local: u8,
+    ttl: u8,
     tcp_flags: u8,
     l4_offset: usize,
 }
@@ -398,6 +408,11 @@ fn forward_v4(
             .map_err(|_| IngressDropReason::InvalidL4Header)?;
     }
 
+    if request.host_local == 0 {
+        decrement_ipv4_ttl(ctx, ip_offset, request.ttl, proto)
+            .map_err(|_| IngressDropReason::RewriteFailure)?;
+    }
+
     if original_src != host.host_ip {
         rewrite_source_v4(ctx, ip_offset, l4_offset, proto, original_src, host.host_ip)
             .map_err(|_| IngressDropReason::RewriteFailure)?;
@@ -469,9 +484,14 @@ fn handle_ipv6_packet(
     }
 
     let original_src = ip_hdr.src;
+    let hop_limit = ip_hdr.hop_limit;
     let host_local = u8::from(is_host_local(ctx));
     if host_local == 0 && !ipv6_source_is_allowed(&entry.node_ip, &original_src, dst_port, proto) {
         record_flow_event(flow_events::SOURCE_POLICY_DROP);
+        return Ok(IngressOutcome::Denied);
+    }
+
+    if host_local == 0 && hop_limit <= 1 {
         return Ok(IngressOutcome::Denied);
     }
 
@@ -511,6 +531,7 @@ fn handle_ipv6_packet(
         src_port,
         dst_port,
         host_local,
+        hop_limit,
         tcp_flags,
     };
     let Some(close_after_forward) = record_v6_flow(entry, host, &request)? else {
@@ -532,6 +553,7 @@ struct ForwardV6 {
     src_port: u16,
     dst_port: u16,
     host_local: u8,
+    hop_limit: u8,
     tcp_flags: u8,
 }
 
@@ -642,6 +664,11 @@ fn forward_v6(
     if proto == IPPROTO_TCP && (tcp_flags & net::TCP_FLAG_SYN) != 0 {
         clamp_tcp_mss(ctx, l4_offset, host.tcp_mss)
             .map_err(|_| IngressDropReason::InvalidL4Header)?;
+    }
+
+    if request.host_local == 0 {
+        decrement_ipv6_hop_limit(ctx, ip_offset, request.hop_limit)
+            .map_err(|_| IngressDropReason::RewriteFailure)?;
     }
 
     if original_src != host.host_ip {
