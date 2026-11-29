@@ -223,8 +223,28 @@ workloads.
 
 ### Public endpoints (NodePort contract)
 
-Services opt into external exposure per task template via `public_port` in the
-RON manifest (see `examples/service_discovery_demo.ron`).
+Services declare a published socket per task template with `public_port` in the
+RON manifest. External clients also need a matching entry in that template's
+`public_source_cidrs`. The request and reply hooks check the original client
+address against the ranges currently installed for the socket. The publishing
+host can connect through loopback even when the list is empty.
+
+For example, this task exposes port 8443 to the listed client networks.
+
+```ron
+public_port: Some(8443),
+public_source_cidrs: ["192.0.2.0/24", "2001:db8:20::/48"],
+```
+
+Use your actual client ranges when deploying the manifest. Each socket uses the
+ranges that match its address family, with up to 64 entries per task. Updates
+replace the installed ranges while Mantissa is running. Host forwarding rules
+still apply wherever the packet path passes through the Linux forwarding hook.
+
+Upgrade deployment clients and daemons before relying on the manifest ranges.
+Older clients can omit the ranges when submitting a deployment, and older
+publishers can expose ports without enforcing them. Enforce the intended ranges
+upstream while upgrading or rolling back publishers.
 
 `public_port` is accepted only on VXLAN networks. Bridge networks are
 node-local and do not have a cluster-wide VIP or NodePort datapath.
@@ -294,8 +314,8 @@ Compiled BPF objects live under `target/bpf/*.bpf.o` (built automatically on Lin
 | `bridge_xdp` | XDP on `mnt-br-*` | L2 sanity checks for bridged traffic. | `BRIDGE_XDP_STATS` |
 | `bridge_tc_ingress` | TC ingress on `mnhp-*` (fallback: `mnt-br-*`) | VIP ARP/NDP responder + DNAT (VIP→backend) + TCP SYN MSS clamping + flow-cache seeding for TCP/UDP. | `BRIDGE_TC_INGRESS_STATS`, `LB_VIPS`, `LB_BACKENDS`, `LB_FWD`, `LB_REV`, `LB_RUNTIME_V4`, plus the `*_V6` map family for IPv6 overlays |
 | `bridge_tc_egress` | TC egress on `mnhp-*` (fallback: `mnt-br-*`) | SNAT return path (backend→VIP) using cached reverse mapping. | `BRIDGE_TC_EGRESS_STATS`, `LB_REV`, `LB_REV_V6` |
-| `nodeport_tc_ingress` | TC ingress on `network.nodeport.iface` and `lo` | Matches `node_ip:public_port`, clamps TCP SYN MSS to the host-access MTU, rewrites to the service VIP, seeds NodePort NAT state, and redirects into the per-network host-access path. | `NODEPORT_TC_INGRESS_STATS`, `NODEPORT_TC_FLOW_EVENTS`, `NODEPORT_VIPS`, `NODEPORT_FWD`, `NODEPORT_REV`, `NODEPORT_HOST`, plus the `*_V6` map family for IPv6 publication |
-| `nodeport_tc_egress` | TC egress on `network.nodeport.iface` and TC ingress on `mnhost-*` | Rewrites return traffic back to `node_ip:public_port` for external and host-local clients while separating real reverse misses from unrelated traffic that merely traverses the shared hook. | `NODEPORT_TC_EGRESS_STATS`, `NODEPORT_TC_FLOW_EVENTS`, `NODEPORT_RETURNS`, `NODEPORT_REV`, plus the `*_V6` map family for IPv6 publication |
+| `nodeport_tc_ingress` | TC ingress on `network.nodeport.iface` and `lo` | Matches the public socket, checks external client addresses, clamps TCP SYN MSS to the host-access MTU, and translates and redirects admitted packets to the service VIP. | `NODEPORT_TC_INGRESS_STATS`, `NODEPORT_TC_FLOW_EVENTS`, `NODEPORT_SOURCE_RULES`, `NODEPORT_VIPS`, `NODEPORT_FWD`, `NODEPORT_REV`, `NODEPORT_HOST`, plus the `*_V6` map family for IPv6 publication |
+| `nodeport_tc_egress` | TC egress on `network.nodeport.iface` and TC ingress on `mnhost-*` | Matches cached replies, checks the current rule for external clients, and restores the public socket and client addresses. | `NODEPORT_TC_EGRESS_STATS`, `NODEPORT_TC_FLOW_EVENTS`, `NODEPORT_SOURCE_RULES`, `NODEPORT_RETURNS`, `NODEPORT_REV`, plus the `*_V6` map family for IPv6 publication |
 
 The “attach to `mnhp-*`” choice is what makes host-originated `curl http://<vip>:<port>` go through the eBPF load balancer reliably: it is the bridge port where host traffic enters/exits the overlay bridge.
 

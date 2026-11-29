@@ -20,6 +20,7 @@ use mantissa_ebpf::{
     lb::{ConntrackMetadata, ConntrackVerdict, Flow4, Flow6, NodePortNat, NodePortNat6},
     net::{self, EthernetHeader, Ipv4Header, Ipv6Header, TcpHeader, UdpHeader},
     nodeport_socket_key::NodePortSocketKey,
+    nodeport_source_policy::{ipv4_source_is_allowed, ipv6_source_is_allowed},
     stats::{self, PacketStats},
 };
 
@@ -50,7 +51,12 @@ enum IngressDropReason {
 enum IngressOutcome {
     Ignored,
     Redirected,
+    Denied,
 }
+
+// The loader supplies the loopback index from the network namespace that owns these hooks.
+#[no_mangle]
+static NODEPORT_LOOPBACK_IFINDEX: u32 = 0;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -150,6 +156,10 @@ pub fn nodeport_tc_ingress(mut ctx: TcContext) -> i32 {
             stats::record_pass(core::ptr::addr_of_mut!(NODEPORT_TC_INGRESS_STATS), len);
             TC_ACT_SHOT
         },
+        Ok(IngressOutcome::Denied) => unsafe {
+            stats::record_drop(core::ptr::addr_of_mut!(NODEPORT_TC_INGRESS_STATS), len);
+            TC_ACT_SHOT
+        },
         Err(reason) => unsafe {
             stats::record_drop(core::ptr::addr_of_mut!(NODEPORT_TC_INGRESS_STATS), len);
             stats::increment_reason(
@@ -192,6 +202,13 @@ fn owns_ipv4_socket(address: u32, port: u16, protocol: u8) -> bool {
 #[inline(never)]
 fn owns_ipv6_socket(address: &[u8; 16], port: u16, protocol: u8) -> bool {
     owns_public_socket(NodePortSocketKey::ipv6(*address, port, protocol))
+}
+
+/// Trust the ingress interface so an external packet cannot claim host-local access by address.
+#[inline(always)]
+fn is_host_local(ctx: &TcContext) -> bool {
+    let loopback = unsafe { (&raw const NODEPORT_LOOPBACK_IFINDEX).read_volatile() };
+    loopback != 0 && unsafe { (*ctx.skb.skb).ifindex } == loopback
 }
 
 /// Parse a packet, rewrite it to a service VIP, and redirect it into the host-access bridge port.
@@ -263,14 +280,18 @@ fn handle_ipv4_packet(
         return Err(IngressDropReason::FragmentedIpv4Packets);
     }
 
+    // Read the original source before an MSS rewrite can invalidate packet header pointers.
+    let original_src = ip_hdr.src;
+    let host_local = u8::from(is_host_local(ctx));
+    if host_local == 0 && !ipv4_source_is_allowed(entry.node_ip, original_src, dst_port, proto) {
+        return Ok(IngressOutcome::Denied);
+    }
+
     let host = unsafe {
         NODEPORT_HOST
             .get(entry.overlay_ifindex)
             .ok_or(IngressDropReason::MissingHostEntry)?
     };
-    // Capture the client address before any MSS rewrite because tc helper calls invalidate packet
-    // header pointers for later direct reads.
-    let original_src = ip_hdr.src;
     if proto == IPPROTO_TCP && (tcp_flags & net::TCP_FLAG_SYN) != 0 {
         clamp_tcp_mss(ctx, l4_offset, host.tcp_mss)
             .map_err(|_| IngressDropReason::InvalidL4Header)?;
@@ -295,7 +316,17 @@ fn handle_ipv4_packet(
 
     let mut created_new_flow = false;
     let mut remove_after_redirect = false;
-    let choice = if let Some(mut nat) = unsafe { NODEPORT_FWD.get(client_flow).copied() } {
+    let conntrack = if let Some(nat) = unsafe { NODEPORT_FWD.get(client_flow) } {
+        // Source translation can give two clients the same tuple. Keep the original client
+        // and socket attached to the flow until it expires.
+        if nat.client_ip != original_src
+            || nat.node_ip != entry.node_ip
+            || nat.node_port != dst_port
+            || nat.host_local != host_local
+        {
+            return Ok(IngressOutcome::Denied);
+        }
+
         match nat.conntrack.advance_forward(tcp_flags, now_ns) {
             ConntrackVerdict::Reject => {
                 record_flow_event(FLOW_EVENT_INVALID_TRANSITION);
@@ -305,14 +336,10 @@ fn handle_ipv4_packet(
                 remove_flow_pair(&client_flow, &reverse_flow);
                 return Ok(IngressOutcome::Ignored);
             }
-            ConntrackVerdict::Allow(updated) => {
-                nat.conntrack = updated;
-                nat
-            }
+            ConntrackVerdict::Allow(updated) => updated,
             ConntrackVerdict::AllowAndRemove(updated) => {
-                nat.conntrack = updated;
                 remove_after_redirect = true;
-                nat
+                updated
             }
         }
     } else {
@@ -320,13 +347,15 @@ fn handle_ipv4_packet(
             return Ok(IngressOutcome::Ignored);
         };
         created_new_flow = true;
-        NodePortNat {
-            node_ip: entry.node_ip,
-            node_port: dst_port,
-            _pad: 0,
-            client_ip: original_src,
-            conntrack,
-        }
+        conntrack
+    };
+    let choice = NodePortNat {
+        node_ip: entry.node_ip,
+        node_port: dst_port,
+        host_local,
+        _pad: 0,
+        client_ip: original_src,
+        conntrack,
     };
 
     if snat_src != 0 && original_src != snat_src {
@@ -399,14 +428,17 @@ fn handle_ipv6_packet(
         return Ok(IngressOutcome::Ignored);
     }
 
+    let original_src = ip_hdr.src;
+    let host_local = u8::from(is_host_local(ctx));
+    if host_local == 0 && !ipv6_source_is_allowed(&entry.node_ip, &original_src, dst_port, proto) {
+        return Ok(IngressOutcome::Denied);
+    }
+
     let host = unsafe {
         NODEPORT_HOST_V6
             .get(entry.overlay_ifindex)
             .ok_or(IngressDropReason::MissingHostEntry)?
     };
-    // Capture the client address before any MSS rewrite because tc helper calls invalidate packet
-    // header pointers for later direct reads.
-    let original_src = ip_hdr.src;
     if proto == IPPROTO_TCP && (tcp_flags & net::TCP_FLAG_SYN) != 0 {
         clamp_tcp_mss(ctx, l4_offset, host.tcp_mss)
             .map_err(|_| IngressDropReason::InvalidL4Header)?;
@@ -427,7 +459,16 @@ fn handle_ipv6_packet(
 
     let mut created_new_flow = false;
     let mut remove_after_redirect = false;
-    let choice = if let Some(mut nat) = unsafe { NODEPORT_FWD_V6.get(client_flow).copied() } {
+    let conntrack = if let Some(nat) = unsafe { NODEPORT_FWD_V6.get(client_flow) } {
+        // The translated tuple may already belong to another client or public socket.
+        if nat.client_ip != original_src
+            || nat.node_ip != entry.node_ip
+            || nat.node_port != dst_port
+            || nat.host_local != host_local
+        {
+            return Ok(IngressOutcome::Denied);
+        }
+
         match nat.conntrack.advance_forward(tcp_flags, now_ns) {
             ConntrackVerdict::Reject => {
                 record_flow_event(FLOW_EVENT_INVALID_TRANSITION);
@@ -437,14 +478,10 @@ fn handle_ipv6_packet(
                 remove_flow_pair_v6(&client_flow, &reverse_flow);
                 return Ok(IngressOutcome::Ignored);
             }
-            ConntrackVerdict::Allow(updated) => {
-                nat.conntrack = updated;
-                nat
-            }
+            ConntrackVerdict::Allow(updated) => updated,
             ConntrackVerdict::AllowAndRemove(updated) => {
-                nat.conntrack = updated;
                 remove_after_redirect = true;
-                nat
+                updated
             }
         }
     } else {
@@ -452,17 +489,19 @@ fn handle_ipv6_packet(
             return Ok(IngressOutcome::Ignored);
         };
         created_new_flow = true;
-        NodePortNat6 {
-            node_ip: entry.node_ip,
-            node_port: dst_port,
-            _pad: [0u8; 2],
-            client_ip: original_src,
-            conntrack,
-        }
+        conntrack
+    };
+    let choice = NodePortNat6 {
+        node_ip: entry.node_ip,
+        node_port: dst_port,
+        host_local,
+        _pad: 0,
+        client_ip: original_src,
+        conntrack,
     };
 
     if should_snat {
-        rewrite_source_v6(ctx, ip_offset, l4_offset, proto, &original_src, &snat_src)
+        rewrite_source_v6(ctx, ip_offset, proto, &original_src, &snat_src)
             .map_err(|_| IngressDropReason::RewriteFailure)?;
     }
 
@@ -820,7 +859,7 @@ fn rewrite_source_v4(
 }
 
 /// Rewrite one IPv6 packet destination to the service VIP and backend service port.
-#[inline(always)]
+#[inline(never)]
 fn rewrite_destination_v6(
     ctx: &mut TcContext,
     ip_offset: usize,
@@ -828,12 +867,11 @@ fn rewrite_destination_v6(
     proto: u8,
     entry: &NodePortEntry6,
 ) -> Result<(), ()> {
-    let ip_hdr: Ipv6Header = ctx.load(ip_offset).map_err(|_| ())?;
-    let mut updated_ip = ip_hdr;
-    updated_ip.dst = entry.vip;
-    ctx.store(ip_offset, &updated_ip, 0).map_err(|_| ())?;
+    let address_offset = ip_offset + mem::offset_of!(Ipv6Header, dst);
+    let old_dst: [u8; 16] = ctx.load(address_offset).map_err(|_| ())?;
+    ctx.store(address_offset, &entry.vip, 0).map_err(|_| ())?;
 
-    let checksum_delta = ipv6_address_csum_diff(&ip_hdr.dst, &entry.vip)?;
+    let checksum_delta = ipv6_address_csum_diff(&old_dst, &entry.vip)?;
     let checksum_offset = l4_checksum_offset(proto);
     ctx.l4_csum_replace(
         l4_offset + checksum_offset,
@@ -860,21 +898,19 @@ fn rewrite_destination_v6(
 }
 
 /// Rewrite one IPv6 packet source to the overlay host-access address so replies are routable.
-#[inline(always)]
+#[inline(never)]
 fn rewrite_source_v6(
     ctx: &mut TcContext,
     ip_offset: usize,
-    l4_offset: usize,
     proto: u8,
     old_src: &[u8; 16],
     new_src: &[u8; 16],
 ) -> Result<(), ()> {
-    let ip_hdr: Ipv6Header = ctx.load(ip_offset).map_err(|_| ())?;
-    let mut updated_ip = ip_hdr;
-    updated_ip.src = *new_src;
-    ctx.store(ip_offset, &updated_ip, 0).map_err(|_| ())?;
+    let address_offset = ip_offset + mem::offset_of!(Ipv6Header, src);
+    ctx.store(address_offset, new_src, 0).map_err(|_| ())?;
 
     let checksum_delta = ipv6_address_csum_diff(old_src, new_src)?;
+    let l4_offset = ip_offset + mem::size_of::<Ipv6Header>();
     ctx.l4_csum_replace(
         l4_offset + l4_checksum_offset(proto),
         0,

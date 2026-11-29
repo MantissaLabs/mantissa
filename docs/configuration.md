@@ -391,6 +391,11 @@ NodePort source mode, identity source, and dataplane limits are reported in
   hosts.
 - `public_protocol` supports `tcp`, `udp`, and `tcp_udp`. If omitted, the
   default is `tcp`.
+- Set `tasks[].public_source_cidrs` in the service manifest to allow external
+  clients on the published socket. Each publishing node uses the same ranges
+  and checks the client's original address. Omit the field or set it to `[]`
+  to allow only connections from the publishing host. Update the service
+  manifest to change the ranges while the node is running.
 - Fragmented IPv4 is not supported by the current datapath. Mantissa drops
   published first fragments it can positively identify and reports those drops
   in `mantissa info`; later fragments cannot be matched safely without

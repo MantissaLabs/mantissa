@@ -5,7 +5,8 @@ use aya_ebpf::{
 };
 
 use crate::{
-    nodeport_socket_key::NodePortSocketKey, nodeport_source_keys::SOURCE_POLICY_PREFIX_CAPACITY,
+    nodeport_socket_key::NodePortSocketKey,
+    nodeport_source_keys::{ipv4_source_bytes, SOURCE_POLICY_PREFIX_CAPACITY},
 };
 
 type SourcePrefixes = LpmTrie<[u8; 16], u8, SOURCE_POLICY_PREFIX_CAPACITY>;
@@ -26,4 +27,23 @@ static NODEPORT_SOURCE_RULES: HashOfMaps<
 pub fn source_is_allowed(socket: &NodePortSocketKey, address: &[u8; 16]) -> bool {
     let key = Key::new(128, *address);
     unsafe { NODEPORT_SOURCE_RULES.get_value(socket, &key) }.is_some()
+}
+
+/// Match an IPv4 client before ingress or egress changes its original address.
+#[inline(never)]
+pub fn ipv4_source_is_allowed(node_ip: u32, source: u32, port: u16, protocol: u8) -> bool {
+    let socket = NodePortSocketKey::ipv4(node_ip.to_ne_bytes(), port, protocol);
+    source_is_allowed(&socket, &ipv4_source_bytes(source.to_ne_bytes()))
+}
+
+/// Match an IPv6 client against the current rule for its public socket.
+#[inline(never)]
+pub fn ipv6_source_is_allowed(
+    node_ip: &[u8; 16],
+    source: &[u8; 16],
+    port: u16,
+    protocol: u8,
+) -> bool {
+    let socket = NodePortSocketKey::ipv6(*node_ip, port, protocol);
+    source_is_allowed(&socket, source)
 }

@@ -7,7 +7,8 @@ use crate::network::attachment::{bridge_name, vxlan_name};
 use crate::network::bpf::{NetworkBpfManager, NetworkInterfaceContext};
 use crate::network::lb::{BackendAddress, BpfLoadBalancer};
 use crate::network::nodeport::{
-    NodePortManager, NodePortMapping, NodePortProtocol, NodePortPublications, NodePortSelector,
+    NodePortManager, NodePortManifest, NodePortMapping, NodePortProtocol, NodePortPublications,
+    NodePortSelector,
 };
 use crate::network::registry::NetworkRegistry;
 use crate::network::types::{
@@ -229,6 +230,8 @@ impl Default for NetworkBackendCatalog {
 struct ServiceBackendCatalogEntry {
     service_id: Uuid,
     service_epoch: u64,
+    manifest_id: Uuid,
+    public_source_cidrs: Arc<[String]>,
     template_name: String,
     discovery_name: String,
     candidates: Vec<BackendAddress>,
@@ -584,7 +587,11 @@ impl ServiceDiscovery {
             guard.remove(&network_id)
         };
 
-        if let Err(err) = self.nodeport.sync_ports(network_id, &[]).await {
+        if let Err(err) = self
+            .nodeport
+            .sync_ports(network_id, &[], &self.services)
+            .await
+        {
             warn!(
                 target: "network",
                 network = %network_id,
@@ -1492,6 +1499,8 @@ async fn refresh_backend_catalog_if_needed(
                 ServiceBackendCatalogEntry {
                     service_id: spec.id,
                     service_epoch: spec.service_epoch,
+                    manifest_id: spec.manifest_id,
+                    public_source_cidrs: Arc::from(template.public_source_cidrs.as_slice()),
                     template_name,
                     discovery_name,
                     candidates: Vec::new(),
@@ -1604,7 +1613,7 @@ async fn refresh_network_services(runtime: &DiscoveryRuntime) -> Result<()> {
 
     let publications = runtime
         .nodeport
-        .sync_ports(runtime.network_id, &nodeport_entries)
+        .sync_ports(runtime.network_id, &nodeport_entries, &runtime.services)
         .await
         .map_err(|error| {
             warn!(
@@ -1803,6 +1812,12 @@ async fn refresh_single_service(
             });
         }
 
+        let manifest = NodePortManifest {
+            service_id: service.service_id,
+            id: service.manifest_id,
+            generation: service.service_epoch,
+            source_cidrs: service.public_source_cidrs.clone(),
+        };
         let mut mappings = Vec::with_capacity(service.public_protocols.len());
         for protocol in service.public_protocols.iter().copied() {
             mappings.push(NodePortMapping {
@@ -1810,6 +1825,7 @@ async fn refresh_single_service(
                 vip,
                 vip_port,
                 protocol,
+                manifest: manifest.clone(),
             });
         }
         return Ok(ServiceRefreshResult {

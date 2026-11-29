@@ -1,4 +1,5 @@
 use super::{NodePortProtocol, NodePortPublications, NodePortPublishedMapping, NodePortSelector};
+use crate::network::nodeport::nodeport_socket_key::NodePortSocketKey;
 use anyhow::{Context, Result, anyhow};
 use aya::Ebpf;
 use aya::Pod;
@@ -8,10 +9,6 @@ use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::os::fd::AsFd;
 use uuid::Uuid;
-
-#[path = "../../../../crates/mantissa-ebpf/src/nodeport_socket_key.rs"]
-mod socket_key;
-use socket_key::NodePortSocketKey;
 
 // The shared key has only integer fields and has no implicit padding.
 unsafe impl Pod for NodePortSocketKey {}
@@ -113,7 +110,7 @@ impl PublicSockets {
 }
 
 /// Match the address and wire-order transport fields read by the ingress classifier.
-fn socket_key(selector: NodePortSelector, address: IpAddr) -> NodePortSocketKey {
+pub(super) fn socket_key(selector: NodePortSelector, address: IpAddr) -> NodePortSocketKey {
     let port = selector.port.to_be();
     let protocol = selector.protocol.number();
     match address {

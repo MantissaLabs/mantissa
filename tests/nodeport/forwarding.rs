@@ -1,7 +1,6 @@
 use super::{
-    NODEPORT_HTTP_PORT, NODEPORT_HTTP_REMAP_PORT, NODEPORT_RESPONSE,
-    deploy_privileged_nodeport_service, http_get, privileged_nodeport_artifact_dir,
-    remove_service_via_rpc,
+    NODEPORT_HTTP_PORT, NODEPORT_HTTP_REMAP_PORT, NODEPORT_RESPONSE, http_get,
+    privileged_nodeport_artifact_dir, privileged_nodeport_task_template, remove_service_via_rpc,
 };
 use crate::common;
 use anyhow::Context;
@@ -19,15 +18,18 @@ use nlink::netlink::link::VethLink;
 use nlink::netlink::namespace::Netns;
 use nlink::netlink::nftables::{BaseChain, Chain, Family, FilterHook, Priority, Rule};
 use nlink::netlink::{Connection, Nftables, Route};
+use socket2::{Domain, Socket, Type};
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::time::Duration;
+use uuid::Uuid;
 
 const TEST_CHILD: &str = "MANTISSA_NODEPORT_FORWARDING_TEST_CHILD";
 const UPLINK: &str = "np-uplink";
 const CLIENT_LINK: &str = "np-client";
 const PUBLIC_IP: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
 const CLIENT_IP: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 2);
+const OTHER_CLIENT_IP: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 3);
 const FIREWALL_TABLE: &str = "nodeport_test";
 const FORWARD_CHAIN: &str = "forward";
 const EXTERNAL_HTTP_TIMEOUT: Duration = Duration::from_secs(1);
@@ -83,16 +85,31 @@ async fn connect_external_client() -> anyhow::Result<Netns> {
     client_route
         .add_address_by_name(CLIENT_LINK, CLIENT_IP.into(), 24)
         .await?;
+    client_route
+        .add_address_by_name(CLIENT_LINK, OTHER_CLIENT_IP.into(), 24)
+        .await?;
     publisher_route.set_link_up(UPLINK).await?;
     client_route.set_link_up(CLIENT_LINK).await?;
     Ok(client)
 }
 
 /// Connect and read in the client namespace, where the public IP is reached through the veth.
-fn get_from_external_client(client: &Netns, addr: SocketAddr) -> anyhow::Result<String> {
+fn get_from_external_client(
+    client: &Netns,
+    source: Ipv4Addr,
+    addr: SocketAddr,
+) -> anyhow::Result<String> {
     client.run(|| {
-        let mut stream = TcpStream::connect_timeout(&addr, EXTERNAL_HTTP_TIMEOUT)
+        let socket = Socket::new(Domain::IPV4, Type::STREAM, None)?;
+        let source = SocketAddr::from((source, 0));
+        socket
+            .bind(&source.into())
+            .context("bind the selected client address")?;
+        socket
+            .connect_timeout(&addr.into(), EXTERNAL_HTTP_TIMEOUT)
             .context("connect from the external namespace")?;
+
+        let mut stream = TcpStream::from(socket);
         stream.set_read_timeout(Some(EXTERNAL_HTTP_TIMEOUT))?;
         stream.set_write_timeout(Some(EXTERNAL_HTTP_TIMEOUT))?;
         write!(
@@ -180,16 +197,25 @@ local_test!(nodeport_baseline_external_reply_stops_at_forwarding_drop, {
         NetworkStatus::Ready,
     )
     .await;
-    let service_id = deploy_privileged_nodeport_service(
-        &node.controllers.services,
-        "nodeport-forwarding",
+    let mut template = privileged_nodeport_task_template(
         network.id,
+        "nodeport-forwarding",
         NODEPORT_RESPONSE,
         NODEPORT_HTTP_PORT,
         NODEPORT_HTTP_REMAP_PORT,
-    )
-    .await
-    .expect("deploy the published HTTP service");
+    );
+    template.public_source_cidrs = vec![format!("{CLIENT_IP}/32")];
+    let service_id = node
+        .controllers
+        .services
+        .submit_deployment(
+            Uuid::new_v4(),
+            "nodeport-forwarding",
+            "NodePort forwarding test",
+            vec![template],
+        )
+        .await
+        .expect("deploy the published HTTP service");
 
     let local_ready = wait_until(Duration::from_secs(60), Duration::from_millis(100), || async {
         matches!(http_get(&addr_text).await, Ok(response) if response.contains(NODEPORT_RESPONSE))
@@ -211,11 +237,42 @@ local_test!(nodeport_baseline_external_reply_stops_at_forwarding_drop, {
             "host-local request to {addr_text} should reach the backend. Service status {status:?}, publication detail {public_detail:?}, NodePort status {nodeport:?}, last request {last_request:?}"
         );
     }
-    let open_reply = get_from_external_client(&client, addr)
+    let open_reply = get_from_external_client(&client, CLIENT_IP, addr)
         .expect("external client should connect with forwarding allowed");
     assert!(
         open_reply.contains(NODEPORT_RESPONSE),
         "unexpected external reply: {open_reply}"
+    );
+
+    let nodeport = node.controllers.networks.nodeport_manager();
+    let before = nodeport.status().await;
+    let denied = get_from_external_client(&client, OTHER_CLIENT_IP, addr)
+        .expect_err("the address outside the manifest range must be dropped");
+    let after = nodeport.status().await;
+
+    assert_eq!(
+        denied.downcast_ref::<io::Error>().map(io::Error::kind),
+        Some(io::ErrorKind::TimedOut),
+        "a denied client should get no response: {denied:#}"
+    );
+    assert!(
+        after.ingress_stats.expect("read ingress stats").drops
+            > before
+                .ingress_stats
+                .expect("read previous ingress stats")
+                .drops,
+        "NodePort ingress should count the drop for the denied client"
+    );
+    assert_eq!(
+        after
+            .flow_diagnostics
+            .expect("read flow diagnostics")
+            .flow_creates,
+        before
+            .flow_diagnostics
+            .expect("read previous flow diagnostics")
+            .flow_creates,
+        "a denied client must not create a NodePort flow"
     );
 
     let [_vxlan, _bridge, _host_peer, host_access] = privileged_network_interfaces(network.id);
@@ -224,7 +281,7 @@ local_test!(nodeport_baseline_external_reply_stops_at_forwarding_drop, {
         .await
         .expect("install the controlled forwarding drop");
 
-    let blocked_reply = get_from_external_client(&client, addr);
+    let blocked_reply = get_from_external_client(&client, CLIENT_IP, addr);
     let local_reply = http_get(&addr_text).await;
     let rules = firewall
         .list_rules(FIREWALL_TABLE, Family::Ip)

@@ -32,6 +32,8 @@
                 start_period_ms: 1000,
             )),
             public_port: Some(8000),
+            // Add your client ranges to allow external access to this port.
+            // public_source_cidrs: ["192.0.2.0/24"],
         ),
         (
             name: "frontend",

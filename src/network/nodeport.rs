@@ -8,6 +8,7 @@ use uuid::Uuid;
 
 #[cfg(any(test, target_os = "linux"))]
 use crate::network::addressing::resolve_advertise_ip;
+use crate::services::registry::ServiceRegistry;
 
 /// IP protocol number for TCP used by NodePort selector and dataplane keys.
 const NODEPORT_PROTO_TCP: u8 = 6;
@@ -89,6 +90,16 @@ pub struct NodePortMapping {
     pub vip: IpAddr,
     pub vip_port: u16,
     pub protocol: NodePortProtocol,
+    pub manifest: NodePortManifest,
+}
+
+/// Carries the source ranges and deployment identity used to select the service VIP.
+#[derive(Clone, Debug)]
+pub struct NodePortManifest {
+    pub service_id: Uuid,
+    pub id: Uuid,
+    pub generation: u64,
+    pub source_cidrs: Arc<[String]>,
 }
 
 /// Identifies the public port and protocol requested in one network's publication update.
@@ -117,7 +128,7 @@ pub enum NodePortProtocol {
 }
 
 impl NodePortProtocol {
-    /// Use the same transport names in diagnostics and in the operator's NodePort rules.
+    /// Use the published transport name in diagnostics and endpoint reports.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Tcp => "tcp",
@@ -352,14 +363,15 @@ impl NodePortManager {
         }
     }
 
-    /// Report each socket's result from the same update that programmed its selector.
+    /// Program sockets with the selected manifests and report each publication separately.
     pub async fn sync_ports(
         &self,
         network_id: Uuid,
         entries: &[NodePortMapping],
+        services: &ServiceRegistry,
     ) -> Result<NodePortPublications> {
         let mut guard = self.inner.lock().await;
-        guard.sync_ports(network_id, entries).await
+        guard.sync_ports(network_id, entries, services).await
     }
 
     /// Return the current node-local nodeport runtime status for diagnostics.
@@ -384,6 +396,7 @@ impl PlatformNodePortManager {
         &mut self,
         _network_id: Uuid,
         entries: &[NodePortMapping],
+        _services: &ServiceRegistry,
     ) -> Result<NodePortPublications> {
         if !entries.is_empty() {
             anyhow::bail!("nodeport is only available on linux");
@@ -418,6 +431,12 @@ impl PlatformNodePortManager {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[path = "../../crates/mantissa-ebpf/src/nodeport_socket_key.rs"]
+mod nodeport_socket_key;
+#[cfg(target_os = "linux")]
+#[path = "../../crates/mantissa-ebpf/src/nodeport_source_keys.rs"]
+mod nodeport_source_keys;
 #[cfg(target_os = "linux")]
 mod platform;
 

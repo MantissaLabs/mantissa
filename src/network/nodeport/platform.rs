@@ -13,6 +13,7 @@ use crate::ip_family::{IpFamily, infer_default_ip_family};
 use crate::network::attachment::host_access_host_iface_name;
 use crate::network::embedded_bpf::{BpfObject, BpfObjectResolver};
 use crate::network::wireguard::MANTISSA_WIREGUARD_IFNAME;
+use crate::services::ServiceRegistry;
 use anyhow::{Context, Result, anyhow};
 use aya::Pod;
 use aya::maps::{Map, MapData, PerCpuArray};
@@ -42,6 +43,8 @@ use uuid::Uuid;
 
 mod public_sockets;
 use public_sockets::{PublicSockets, SOCKET_MAP_NAME};
+pub(super) mod source_policies;
+use source_policies::{SOURCE_POLICY_MAP_NAME, SourcePolicies};
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -170,7 +173,8 @@ unsafe impl Pod for ConntrackMetadata {}
 struct NodePortNat {
     node_ip: u32,
     node_port: u16,
-    _pad: u16,
+    host_local: u8,
+    _pad: u8,
     client_ip: u32,
     conntrack: ConntrackMetadata,
 }
@@ -185,7 +189,8 @@ unsafe impl Pod for NodePortNat {}
 struct NodePortNat6 {
     node_ip: [u8; 16],
     node_port: u16,
-    _pad: [u8; 2],
+    host_local: u8,
+    _pad: u8,
     client_ip: [u8; 16],
     conntrack: ConntrackMetadata,
 }
@@ -404,16 +409,16 @@ impl NodePortPinnedMaps {
     /// Remove selectors and flow state that disappeared or changed during this sync.
     fn remove_stale_public_state(
         &self,
+        stale_mappings: &[(NodePortSelector, NodePortPublishedMapping)],
         previous_mappings: &HashMap<NodePortSelector, NodePortPublishedMapping>,
         desired_mappings: &HashMap<NodePortSelector, NodePortPublishedMapping>,
     ) -> Result<u64> {
-        let stale_mappings = stale_nodeport_mappings(previous_mappings, desired_mappings);
         let (previous_return_keys_v4, previous_return_keys_v6) =
             nodeport_return_keys(previous_mappings);
         let (desired_return_keys_v4, desired_return_keys_v6) =
             nodeport_return_keys(desired_mappings);
 
-        for (selector, _) in &stale_mappings {
+        for (selector, _) in stale_mappings {
             self.delete_public_selector_from_all_families(*selector)?;
         }
         self.delete_removed_return_keys(
@@ -423,8 +428,7 @@ impl NodePortPinnedMaps {
             &desired_return_keys_v6,
         );
 
-        clear_stale_nodeport_flows(&self.base, stale_mappings.as_slice())
-            .context("clear stale nodeport flows")
+        clear_stale_nodeport_flows(&self.base, stale_mappings).context("clear stale nodeport flows")
     }
 
     /// Delete one public selector from both family publication maps before flow cleanup runs.
@@ -635,6 +639,7 @@ struct NodePortAttachment {
     _ingress: Ebpf,
     egress: Ebpf,
     public_sockets: PublicSockets,
+    source_policies: SourcePolicies,
 }
 
 /// Linux implementation that loads nodeport tc programs and keeps their maps synchronized.
@@ -732,6 +737,7 @@ impl PlatformNodePortManager {
         &mut self,
         network_id: Uuid,
         entries: &[NodePortMapping],
+        services: &ServiceRegistry,
     ) -> Result<NodePortPublications> {
         if !self.desired_enabled {
             self.set_runtime_status(
@@ -768,7 +774,7 @@ impl PlatformNodePortManager {
         } else {
             self.prepare_publication(network_id).await?;
             let overlay_index = overlay_ifindex(network_id)?;
-            self.resolve_publications(requested, overlay_index, &mut publications)
+            self.resolve_publications(&requested, overlay_index, &mut publications)
                 .await
         };
         let maps = NodePortPinnedMaps::open()?;
@@ -781,7 +787,7 @@ impl PlatformNodePortManager {
             Some(attachment) => {
                 let sockets = &mut attachment.public_sockets;
                 let update = sockets.stage(network_id, &mut desired_mappings, &mut publications);
-                Some((sockets, update))
+                Some((sockets, &mut attachment.source_policies, update))
             }
             None if !desired_mappings.is_empty() => {
                 return Err(anyhow!("missing NodePort ingress attachment"));
@@ -789,19 +795,51 @@ impl PlatformNodePortManager {
             None => None,
         };
 
+        let stale_mappings = stale_nodeport_mappings(&previous_mappings, &desired_mappings);
+        if let Some((_, sources, _)) = &mut socket_update {
+            for (selector, mapping) in &stale_mappings {
+                sources.remove(*selector, mapping.node_ip)?;
+            }
+        }
+
         let cleared_pairs =
-            maps.remove_stale_public_state(&previous_mappings, &desired_mappings)?;
+            maps.remove_stale_public_state(&stale_mappings, &previous_mappings, &desired_mappings)?;
         self.userspace_flow_clears = self.userspace_flow_clears.saturating_add(cleared_pairs);
 
         maps.sync_host_entries(network_id, &previous_mappings, &desired_mappings)
             .await?;
         maps.program_return_keys(&desired_mappings)?;
 
-        if let Some((sockets, update)) = &mut socket_update {
+        if let Some((sockets, sources, update)) = &mut socket_update {
             sockets.install(update)?;
+
+            for (&selector, entry) in &requested {
+                let Some(mapping) = desired_mappings.get(&selector) else {
+                    continue;
+                };
+
+                if let Err(error) =
+                    sources.install(selector, mapping.node_ip, &entry.manifest, services)
+                {
+                    sources.remove(selector, mapping.node_ip)?;
+                    publications.insert(
+                        selector,
+                        Err(format!(
+                            "apply NodePort {} source rule for {}:{}: {error:#}",
+                            selector.protocol, mapping.node_ip, selector.port,
+                        )),
+                    );
+                }
+            }
         }
         if let Err(err) = maps.program_public_mappings(&desired_mappings) {
-            for selector in desired_mappings.keys() {
+            for (selector, mapping) in &desired_mappings {
+                if let Some((_, sources, _)) = &mut socket_update
+                    && let Err(error) = sources.remove(*selector, mapping.node_ip)
+                {
+                    warn!(target: "network", "failed to revoke NodePort source rule: {error:#}");
+                }
+
                 if let Err(withdraw_error) =
                     maps.delete_public_selector_from_all_families(*selector)
                 {
@@ -812,13 +850,13 @@ impl PlatformNodePortManager {
             return Err(err);
         }
 
-        if let Some((sockets, update)) = socket_update {
+        if let Some((sockets, _, update)) = socket_update {
             sockets.commit(network_id, &desired_mappings, update);
         }
 
         for (selector, mapping) in &desired_mappings {
             self.port_owner.insert(*selector, network_id);
-            publications.insert(*selector, Ok(mapping.node_ip));
+            publications.entry(*selector).or_insert(Ok(mapping.node_ip));
         }
 
         for selector in previous_mappings.keys() {
@@ -924,13 +962,13 @@ impl PlatformNodePortManager {
     /// Resolve the address for each requested socket so one unavailable family can be omitted.
     async fn resolve_publications(
         &self,
-        requested: HashMap<NodePortSelector, &NodePortMapping>,
+        requested: &HashMap<NodePortSelector, &NodePortMapping>,
         overlay_ifindex: u32,
         publications: &mut NodePortPublications,
     ) -> HashMap<NodePortSelector, NodePortPublishedMapping> {
         let mut resolved_node_ips = HashMap::new();
         let mut desired = HashMap::with_capacity(requested.len());
-        for (selector, entry) in requested {
+        for (&selector, entry) in requested {
             let family = NodePortIpFamily::from_ip(entry.vip);
 
             let resolved_address = match resolved_node_ips.entry(family) {
@@ -1406,6 +1444,7 @@ impl PlatformNodePortManager {
         let mut ingress = load_program("nodeport_tc_ingress", self.capacities)
             .context("load nodeport ingress")?;
         let public_sockets = PublicSockets::open(&mut ingress)?;
+        let source_policies = SourcePolicies::open(&mut ingress)?;
         let mut egress =
             load_program("nodeport_tc_egress", self.capacities).context("load nodeport egress")?;
 
@@ -1448,6 +1487,7 @@ impl PlatformNodePortManager {
             _ingress: ingress,
             egress,
             public_sockets,
+            source_policies,
         });
         self.attached_iface = Some(iface.clone());
         self.attached_node_ip = Some(node_ip);
@@ -2020,6 +2060,7 @@ fn configure_nodeport_loader_capacities(
 
     // During a selector change the old and new sockets can both be held until the maps agree.
     loader.map_max_entries(SOCKET_MAP_NAME, vip_capacity.saturating_mul(2));
+    loader.map_max_entries(SOURCE_POLICY_MAP_NAME, vip_capacity);
     for map_name in [IPV4_MAPS.host_map, IPV6_MAPS.host_map] {
         loader.map_max_entries(map_name, host_capacity);
     }
@@ -2042,8 +2083,18 @@ fn load_program(name: &str, capacities: NodePortMapCapacities) -> Result<Ebpf> {
         .resolve(name)
         .with_context(|| format!("resolve nodeport artifact {name}"))?;
     let map_pin_path = map_pin_dir()?;
+    let loopback_ifindex;
     let mut loader = EbpfLoader::new();
     loader.default_map_pin_directory(&map_pin_path);
+    loader.map_pin_path(
+        SOURCE_POLICY_MAP_NAME,
+        map_pin_path.join(SOURCE_POLICY_MAP_NAME),
+    );
+    if name == "nodeport_tc_ingress" {
+        loopback_ifindex = ifindex("lo")?;
+        loader.override_global("NODEPORT_LOOPBACK_IFINDEX", &loopback_ifindex, true);
+    }
+
     configure_nodeport_loader_capacities(&mut loader, capacities)
         .context("configure nodeport bpf map capacities")?;
     let bpf = load_bpf_object(&mut loader, &object)
@@ -2521,6 +2572,7 @@ fn reset_nodeport_maps(root: &Path) -> Result<()> {
         "NODEPORT_TC_INGRESS_DROP_REASONS",
         "NODEPORT_TC_EGRESS_STATS",
         "NODEPORT_TC_FLOW_EVENTS",
+        SOURCE_POLICY_MAP_NAME,
     ];
 
     for name in maps {

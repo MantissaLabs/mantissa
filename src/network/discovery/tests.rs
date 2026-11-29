@@ -46,6 +46,8 @@ fn public_catalog_entry(
     ServiceBackendCatalogEntry {
         service_id: Uuid::new_v4(),
         service_epoch: 0,
+        manifest_id: Uuid::new_v4(),
+        public_source_cidrs: Arc::from([]),
         template_name: "backend".to_string(),
         discovery_name: "backend.service.svc.mantissa".to_string(),
         candidates: Vec::new(),

@@ -978,7 +978,8 @@ pub mod lb {
     pub struct NodePortNat {
         pub node_ip: u32,
         pub node_port: u16,
-        pub _pad: u16,
+        pub host_local: u8,
+        pub _pad: u8,
         pub client_ip: u32,
         pub conntrack: ConntrackMetadata,
     }
@@ -992,7 +993,8 @@ pub mod lb {
     pub struct NodePortNat6 {
         pub node_ip: [u8; 16],
         pub node_port: u16,
-        pub _pad: [u8; 2],
+        pub host_local: u8,
+        pub _pad: u8,
         pub client_ip: [u8; 16],
         pub conntrack: ConntrackMetadata,
     }

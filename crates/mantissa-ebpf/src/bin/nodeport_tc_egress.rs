@@ -14,6 +14,7 @@ use aya_ebpf::{
 use mantissa_ebpf::{
     lb::{ConntrackVerdict, Flow4, Flow6, NodePortNat, NodePortNat6},
     net::{self, EthernetHeader, Ipv4Header, Ipv6Header, TcpHeader, UdpHeader},
+    nodeport_source_policy::{ipv4_source_is_allowed, ipv6_source_is_allowed},
     stats::{self, PacketStats},
 };
 
@@ -141,13 +142,21 @@ fn handle_ipv4_packet(ctx: &mut TcContext, data: usize, data_end: usize) -> Resu
         padding: [0u8; 2],
     };
 
-    let Some(mut entry) = (unsafe { NODEPORT_REV.get(&reverse_key).copied() }) else {
+    let Some(mut entry) = (unsafe { NODEPORT_REV.get(reverse_key).copied() }) else {
         record_reverse_miss_v4(ip_hdr.src, src_port, proto);
         return Ok(false);
     };
     if has_more_fragments {
         return Err(());
     }
+
+    // A manifest update can revoke replies for flows that already have a translation entry.
+    if entry.host_local == 0
+        && !ipv4_source_is_allowed(entry.node_ip, entry.client_ip, entry.node_port, proto)
+    {
+        return Err(());
+    }
+
     let forward_key = forward_key_from_reverse_flow(&reverse_key);
     let remove_after_rewrite = match entry.conntrack.advance_reverse(tcp_flags, now_ns) {
         ConntrackVerdict::Reject => {
@@ -204,10 +213,17 @@ fn handle_ipv6_packet(ctx: &mut TcContext, data: usize, data_end: usize) -> Resu
         padding: [0u8; 3],
     };
 
-    let Some(mut entry) = (unsafe { NODEPORT_REV_V6.get(&reverse_key).copied() }) else {
+    let Some(mut entry) = (unsafe { NODEPORT_REV_V6.get(reverse_key).copied() }) else {
         record_reverse_miss_v6(&ip_hdr.src, src_port, proto);
         return Ok(false);
     };
+
+    if entry.host_local == 0
+        && !ipv6_source_is_allowed(&entry.node_ip, &entry.client_ip, entry.node_port, proto)
+    {
+        return Err(());
+    }
+
     let forward_key = forward_key_from_reverse_flow_v6(&reverse_key);
     let remove_after_rewrite = match entry.conntrack.advance_reverse(tcp_flags, now_ns) {
         ConntrackVerdict::Reject => {
@@ -272,7 +288,7 @@ fn record_reverse_miss_v4(vip: u32, vip_port: u16, proto: u8) {
         proto,
         _pad: 0,
     };
-    let event = if unsafe { NODEPORT_RETURNS.get(&candidate) }.is_some() {
+    let event = if unsafe { NODEPORT_RETURNS.get(candidate) }.is_some() {
         FLOW_EVENT_REVERSE_MISS
     } else {
         FLOW_EVENT_RETURN_BYPASS
@@ -293,7 +309,7 @@ fn record_reverse_miss_v6(vip: &[u8; 16], vip_port: u16, proto: u8) {
         proto,
         _pad: 0,
     };
-    let event = if unsafe { NODEPORT_RETURNS_V6.get(&candidate) }.is_some() {
+    let event = if unsafe { NODEPORT_RETURNS_V6.get(candidate) }.is_some() {
         FLOW_EVENT_REVERSE_MISS
     } else {
         FLOW_EVENT_RETURN_BYPASS
