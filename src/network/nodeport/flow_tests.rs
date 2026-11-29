@@ -9,10 +9,9 @@ use std::sync::Barrier;
 
 use crate::network::embedded_bpf::{BpfObject, BpfObjectResolver};
 
-#[path = "../../../crates/mantissa-ebpf/src/nodeport_flow_keys.rs"]
-mod keys;
-
-use keys::{ClientFlow, FlowProbe, PROBE_RECLAIM, PROBE_REPLY, PROBE_REQUEST, TranslatedPort};
+use super::flow_keys::{
+    ClientFlow, FlowProbe, PROBE_RECLAIM, PROBE_REPLY, PROBE_REQUEST, TranslatedPort,
+};
 
 const PROBE: &str = "nodeport_flow_probe";
 const ETHERNET_HEADER_LEN: usize = 14;

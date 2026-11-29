@@ -8,6 +8,8 @@ pub mod nodeport_flow_keys;
 #[cfg(target_arch = "bpf")]
 pub mod nodeport_flows;
 #[cfg(target_arch = "bpf")]
+pub mod nodeport_publication;
+#[cfg(target_arch = "bpf")]
 pub mod nodeport_socket_key;
 #[cfg(target_arch = "bpf")]
 pub mod nodeport_source_keys;
@@ -978,11 +980,14 @@ pub mod lb {
     #[repr(C)]
     #[derive(Clone, Copy)]
     pub struct NodePortNat {
+        pub allocation: u64,
         pub node_ip: u32,
         pub node_port: u16,
         pub host_local: u8,
         pub _pad: u8,
         pub client_ip: u32,
+        pub client_port: u16,
+        pub _pad2: u16,
         pub conntrack: ConntrackMetadata,
     }
 
@@ -993,11 +998,14 @@ pub mod lb {
     #[repr(C)]
     #[derive(Clone, Copy)]
     pub struct NodePortNat6 {
+        pub allocation: u64,
         pub node_ip: [u8; 16],
         pub node_port: u16,
         pub host_local: u8,
         pub _pad: u8,
         pub client_ip: [u8; 16],
+        pub client_port: u16,
+        pub _pad2: u16,
         pub conntrack: ConntrackMetadata,
     }
 }

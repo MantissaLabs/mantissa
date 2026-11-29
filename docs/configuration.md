@@ -407,10 +407,18 @@ NodePort source mode, identity source, and dataplane limits are reported in
   should avoid fragmentation.
 - `network.nodeport.source_mode` is part of the production contract.
   `snat_host_access` is the only supported value in this release.
-- In `snat_host_access` mode, Mantissa rewrites the source of published traffic
-  to the per-network host-access address before forwarding into the overlay.
-  Backends do not see the original external client IP through the current
-  NodePort dataplane.
+- In `snat_host_access` mode, backends see the per-network host-access address
+  and a translated source port. Mantissa holds 64 source sockets for each
+  active network, address family, and transport. Connections to the same
+  target port share those reservations, including connections through
+  different VIPs. Each held socket uses one file descriptor. A new flow
+  tries up to eight candidates and reports a NAT insert failure if it
+  cannot establish ownership.
+- An idle assignment expires after five minutes for TCP or 30 seconds
+  for UDP. A port stays reserved for another 30 seconds after expiry
+  or close so a delayed reply cannot reach a new client. Restarting an
+  attachment with previously held ports also waits 30 seconds before
+  creating new pools.
 - `public_port + protocol` is cluster-global unique while a service still
   reserves that endpoint.
 - Mantissa manages the TC/eBPF attachments and the host-access sysctls needed

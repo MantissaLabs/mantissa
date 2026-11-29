@@ -60,20 +60,7 @@ impl SourcePolicies {
             None
         };
 
-        let current = services
-            .get(manifest.service_id)?
-            .context("NodePort service is no longer in the registry")?;
-        ensure!(
-            !matches!(
-                current.status(),
-                ServiceStatus::Stopping | ServiceStatus::Stopped
-            ),
-            "NodePort service is stopping or stopped",
-        );
-        ensure!(
-            current.manifest_id == manifest.id && current.service_epoch == manifest.generation,
-            "NodePort discovery no longer matches the selected deployment",
-        );
+        check_selected_manifest(services, manifest)?;
 
         if let Some(rule) = current_rule {
             return Ok(Arc::clone(&rule.applied));
@@ -112,6 +99,30 @@ impl SourcePolicies {
             Err(error) => Err(error).context("remove NodePort source rule"),
         }
     }
+}
+
+/// Check the deployment immediately before attachment or a source rule update so queued
+/// discovery work cannot reopen a stopped service or restore a replaced policy. Match the
+/// manifest ID as well as the epoch because different manifests can share an epoch.
+pub(super) fn check_selected_manifest(
+    services: &ServiceRegistry,
+    manifest: &NodePortManifest,
+) -> Result<()> {
+    let current = services
+        .get(manifest.service_id)?
+        .context("NodePort service is no longer in the registry")?;
+    ensure!(
+        !matches!(
+            current.status(),
+            ServiceStatus::Stopping | ServiceStatus::Stopped
+        ),
+        "NodePort service is stopping or stopped",
+    );
+    ensure!(
+        current.manifest_id == manifest.id && current.service_epoch == manifest.generation,
+        "NodePort discovery no longer matches the selected deployment",
+    );
+    Ok(())
 }
 
 /// Fill a detached trie and record exactly the prefixes it will enforce.

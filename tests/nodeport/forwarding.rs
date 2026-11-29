@@ -30,6 +30,8 @@ const CLIENT_LINK: &str = "np-client";
 const PUBLIC_IP: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
 const CLIENT_IP: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 2);
 const OTHER_CLIENT_IP: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 3);
+const SECOND_ALLOWED_IP: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 4);
+const SHARED_CLIENT_PORT: u16 = 40000;
 const FIREWALL_TABLE: &str = "nodeport_test";
 const FORWARD_CHAIN: &str = "forward";
 const EXTERNAL_HTTP_TIMEOUT: Duration = Duration::from_secs(1);
@@ -71,7 +73,8 @@ async fn connect_external_client() -> anyhow::Result<Netns> {
     .join()
     .expect("create the client namespace on a separate thread")?;
 
-    // Distinct source ports keep the baseline flow key collision out of the firewall test.
+    // Reserve the test's shared source port for explicit binds by using a separate range
+    // for automatic client ports.
     client.run(|| std::fs::write(EPHEMERAL_PORT_RANGE, "20000 29999"))??;
 
     let publisher_route = Connection::<Route>::new()?;
@@ -88,6 +91,9 @@ async fn connect_external_client() -> anyhow::Result<Netns> {
     client_route
         .add_address_by_name(CLIENT_LINK, OTHER_CLIENT_IP.into(), 24)
         .await?;
+    client_route
+        .add_address_by_name(CLIENT_LINK, SECOND_ALLOWED_IP.into(), 24)
+        .await?;
     publisher_route.set_link_up(UPLINK).await?;
     client_route.set_link_up(CLIENT_LINK).await?;
     Ok(client)
@@ -100,27 +106,36 @@ fn get_from_external_client(
     addr: SocketAddr,
 ) -> anyhow::Result<String> {
     client.run(|| {
-        let socket = Socket::new(Domain::IPV4, Type::STREAM, None)?;
-        let source = SocketAddr::from((source, 0));
-        socket
-            .bind(&source.into())
-            .context("bind the selected client address")?;
-        socket
-            .connect_timeout(&addr.into(), EXTERNAL_HTTP_TIMEOUT)
-            .context("connect from the external namespace")?;
-
-        let mut stream = TcpStream::from(socket);
-        stream.set_read_timeout(Some(EXTERNAL_HTTP_TIMEOUT))?;
-        stream.set_write_timeout(Some(EXTERNAL_HTTP_TIMEOUT))?;
-        write!(
-            stream,
-            "GET / HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
-        )?;
-
-        let mut response = String::new();
-        stream.read_to_string(&mut response)?;
-        Ok(response)
+        let stream = connect_from(SocketAddr::from((source, 0)), addr)?;
+        read_http_reply(stream, addr)
     })?
+}
+
+/// Bind the requested client address and port before connecting so both test clients can
+/// deliberately use the same source port.
+fn connect_from(source: SocketAddr, target: SocketAddr) -> anyhow::Result<TcpStream> {
+    let socket = Socket::new(Domain::IPV4, Type::STREAM, None)?;
+    socket
+        .bind(&source.into())
+        .context("bind the selected client address")?;
+    socket
+        .connect_timeout(&target.into(), EXTERNAL_HTTP_TIMEOUT)
+        .context("connect from the external namespace")?;
+    Ok(TcpStream::from(socket))
+}
+
+/// Read the backend response from an already-connected socket. The test can establish both
+/// connections before either sends an HTTP request or closes.
+fn read_http_reply(mut stream: TcpStream, addr: SocketAddr) -> anyhow::Result<String> {
+    stream.set_read_timeout(Some(EXTERNAL_HTTP_TIMEOUT))?;
+    stream.set_write_timeout(Some(EXTERNAL_HTTP_TIMEOUT))?;
+    write!(
+        stream,
+        "GET / HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+    )?;
+    let mut response = String::new();
+    stream.read_to_string(&mut response)?;
+    Ok(response)
 }
 
 /// Match the restored TCP tuple so a counted drop proves the reply passed NodePort translation.
@@ -205,7 +220,12 @@ local_test!(nodeport_baseline_external_reply_stops_at_forwarding_drop, {
         NODEPORT_HTTP_REMAP_PORT,
     );
     let allowed_source = format!("{CLIENT_IP}/32");
-    template.public_source_cidrs = vec![allowed_source.clone(), "2001:db8:20::/48".into()];
+    let second_source = format!("{SECOND_ALLOWED_IP}/32");
+    template.public_source_cidrs = vec![
+        allowed_source.clone(),
+        second_source.clone(),
+        "2001:db8:20::/48".into(),
+    ];
     let service_id = node
         .controllers
         .services
@@ -277,7 +297,10 @@ local_test!(nodeport_baseline_external_reply_stops_at_forwarding_drop, {
 
     assert_eq!(endpoint.applied_manifest_id, Some(service.manifest_id));
     assert_eq!(endpoint.generation, service.service_epoch);
-    assert_eq!(endpoint.applied_source_cidrs, Some(vec![allowed_source]));
+    assert_eq!(
+        endpoint.applied_source_cidrs,
+        Some(vec![allowed_source, second_source])
+    );
 
     let open_reply = get_from_external_client(&client, CLIENT_IP, addr)
         .expect("external client should connect with forwarding allowed");
@@ -285,6 +308,25 @@ local_test!(nodeport_baseline_external_reply_stops_at_forwarding_drop, {
         open_reply.contains(NODEPORT_RESPONSE),
         "unexpected external reply: {open_reply}"
     );
+
+    // Keep both connections open together so the test checks simultaneous ownership of the
+    // source port. Closing the first connection before opening the second would miss the collision.
+    client
+        .run(|| -> anyhow::Result<()> {
+            let first = connect_from((CLIENT_IP, SHARED_CLIENT_PORT).into(), addr)?;
+            let second = connect_from((SECOND_ALLOWED_IP, SHARED_CLIENT_PORT).into(), addr)?;
+
+            for (name, stream) in [("first", first), ("second", second)] {
+                let reply = read_http_reply(stream, addr)?;
+                assert!(
+                    reply.contains(NODEPORT_RESPONSE),
+                    "{name} client should receive its backend reply"
+                );
+            }
+            Ok(())
+        })
+        .expect("enter the client namespace")
+        .expect("both clients should connect using the same source port");
 
     let nodeport = node.controllers.networks.nodeport_manager();
     let before = nodeport.status().await;

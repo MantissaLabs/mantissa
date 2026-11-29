@@ -1,3 +1,9 @@
+//! A live assignment has two ownership records. The original client flow points to its
+//! assigned port, and the port points back to the client. Both records carry the allocation
+//! timestamp so an old record cannot validate a port that has since been reassigned.
+//! Ownership lives outside the connection tracking caches so losing a cache entry cannot
+//! release a port while a backend reply is still in flight.
+
 use core::ptr::addr_of_mut;
 
 use aya_ebpf::{
@@ -7,7 +13,10 @@ use aya_ebpf::{
     macros::btf_map,
 };
 
-use crate::nodeport_flow_keys::{ClientFlow, FlowIndex, TranslatedPort};
+use crate::nodeport_flow_keys::{
+    ClientFlow, FlowIndex, PortPool, PortPoolKey, TranslatedPort, PORTS_PER_POOL, PORT_REUSE_NS,
+    TCP_IDLE_NS, UDP_IDLE_NS,
+};
 
 /// Holds exclusive ownership of a translated port until the reuse delay ends.
 /// The index and addresses are immutable. The lock protects the deadline and retirement.
@@ -32,18 +41,98 @@ static FLOW_CLIENTS: HashMap<ClientFlow, FlowIndex, CAPACITY, SPARSE_MAP_FLAGS> 
 static FLOW_PORTS: HashMap<TranslatedPort, Translation, CAPACITY, SPARSE_MAP_FLAGS> =
     HashMap::new();
 
-/// Look up the client's current assignment or claim one port already held by the publisher.
-/// The caller can probe a different port when this candidate is busy.
-#[inline(always)]
-pub fn claim_port(
+#[btf_map]
+static NODEPORT_PORT_POOLS: HashMap<PortPoolKey, PortPool, 2048, SPARSE_MAP_FLAGS> = HashMap::new();
+
+/// Identifies the client and the specific allocation validated for one backend reply.
+pub struct FlowOwner {
+    pub client: ClientFlow,
+    pub issued_at_ns: u64,
+}
+
+/// Reuse the client's assignment or try up to eight ports that the publisher already holds.
+/// Vary the starting slot by client so simultaneous connections are less likely to collide.
+#[inline(never)]
+pub fn allocate(
     client: &ClientFlow,
-    candidate: &TranslatedPort,
+    port: &mut TranslatedPort,
+    vip: &[u8; 16],
+    now_ns: u64,
+    allow_new: bool,
+) -> u64 {
+    let idle_ns = idle_timeout(port.protocol);
+    if let Some(index) = unsafe { FLOW_CLIENTS.get(client).copied() } {
+        return use_assignment(client, &index, port, now_ns, idle_ns);
+    }
+
+    if !allow_new {
+        return 0;
+    }
+
+    let key = PortPoolKey {
+        overlay_ifindex: port.overlay_ifindex,
+        protocol: port.protocol,
+        family: port.family,
+        padding: [0; 2],
+    };
+    let Some(pool) = (unsafe { NODEPORT_PORT_POOLS.get(key) }) else {
+        return 0;
+    };
+
+    let start = (client.client_port as usize ^ usize::from(client.client_ip[15])) % PORTS_PER_POOL;
+    const MAX_PROBES: usize = 8;
+    for probe in 0..MAX_PROBES {
+        let mut candidate = TranslatedPort {
+            source_port: pool.ports[(start + probe) % PORTS_PER_POOL],
+            ..*port
+        };
+        let allocation = claim_flow(client, &mut candidate, vip, now_ns, idle_ns);
+        if allocation != 0 {
+            port.source_port = candidate.source_port;
+            return allocation;
+        }
+    }
+    0
+}
+
+/// Recognize replies addressed to the overlay's host-access pool. If the socket is still
+/// held but the flow is gone, the reply hook can discard the packet without affecting host sockets.
+#[inline(never)]
+pub fn pool_contains(port: &TranslatedPort, address: &[u8; 16]) -> bool {
+    let key = PortPoolKey {
+        overlay_ifindex: port.overlay_ifindex,
+        protocol: port.protocol,
+        family: port.family,
+        padding: [0; 2],
+    };
+    let Some(pool) = (unsafe { NODEPORT_PORT_POOLS.get(key) }) else {
+        return false;
+    };
+    pool.address == *address && pool.ports.contains(&port.source_port)
+}
+
+/// Give idle TCP connections more time to resume before reclamation than UDP exchanges.
+#[inline(always)]
+pub const fn idle_timeout(protocol: u8) -> u64 {
+    if protocol == 6 {
+        TCP_IDLE_NS
+    } else {
+        UDP_IDLE_NS
+    }
+}
+
+/// Claim a candidate port, then publish the client's lookup entry. Insert-if-absent prevents
+/// two clients from claiming the same port or two first packets from assigning one client twice.
+#[inline(never)]
+pub fn claim_flow(
+    client: &ClientFlow,
+    candidate: &mut TranslatedPort,
     vip: &[u8; 16],
     now_ns: u64,
     idle_ns: u64,
-) -> Option<TranslatedPort> {
+) -> u64 {
     if let Some(index) = unsafe { FLOW_CLIENTS.get(client).copied() } {
-        return verify_request(client, &index, now_ns, idle_ns);
+        return use_assignment(client, &index, candidate, now_ns, idle_ns);
     }
 
     let translation = Translation {
@@ -55,11 +144,10 @@ pub fn claim_port(
         vip: *vip,
     };
     if FLOW_PORTS
-        .insert(candidate, &translation, BPF_NOEXIST as u64)
+        .insert(*candidate, &translation, BPF_NOEXIST as u64)
         .is_err()
     {
-        let winner = unsafe { FLOW_CLIENTS.get(client).copied() }?;
-        return verify_request(client, &winner, now_ns, idle_ns);
+        return find_winner(client, candidate, now_ns, idle_ns);
     }
 
     let index = FlowIndex {
@@ -71,12 +159,12 @@ pub fn claim_port(
         .insert(client, index, BPF_NOEXIST as u64)
         .is_ok()
     {
-        return verify_request(client, &index, now_ns, idle_ns);
+        return now_ns;
     }
 
     // This invocation owns the unpublished candidate. It can be reclaimed immediately because
     // a failed forward insert leaves no packet that can reference the candidate.
-    if let Some(record) = FLOW_PORTS.get_ptr_mut(candidate) {
+    if let Some(record) = FLOW_PORTS.get_ptr_mut(*candidate) {
         unsafe {
             let record_lock = addr_of_mut!((*record).lock);
             lock(record_lock);
@@ -88,37 +176,53 @@ pub fn claim_port(
         }
     }
 
-    let winner = unsafe { FLOW_CLIENTS.get(client).copied() }?;
-    verify_request(client, &winner, now_ns, idle_ns)
+    find_winner(client, candidate, now_ns, idle_ns)
 }
 
-/// Verify that the forward index still refers to the client who owns this translation.
+/// Recover the winning assignment after an insert collision so concurrent packets for the
+/// same client can use one port. A collision with another client leaves this lookup empty.
 #[inline(always)]
-fn verify_request(
+fn find_winner(client: &ClientFlow, port: &mut TranslatedPort, now_ns: u64, idle_ns: u64) -> u64 {
+    let Some(index) = (unsafe { FLOW_CLIENTS.get(client).copied() }) else {
+        return 0;
+    };
+    use_assignment(client, &index, port, now_ns, idle_ns)
+}
+
+/// Verify and renew the port named by the client index. A stale index is unsafe once the
+/// port's allocation timestamp or client has changed.
+#[inline(always)]
+fn use_assignment(
     client: &ClientFlow,
     index: &FlowIndex,
+    port: &mut TranslatedPort,
     now_ns: u64,
     idle_ns: u64,
-) -> Option<TranslatedPort> {
-    let record = FLOW_PORTS.get_ptr_mut(index.port)?;
+) -> u64 {
+    let Some(record) = FLOW_PORTS.get_ptr_mut(index.port) else {
+        return 0;
+    };
     if unsafe { (*record).issued_at_ns != index.issued_at_ns || (*record).client != *client } {
-        return None;
+        return 0;
     }
 
     if !unsafe { refresh(record, now_ns, idle_ns) } {
-        return None;
+        return 0;
     }
-    Some(index.port)
+
+    port.source_port = index.port.source_port;
+    index.issued_at_ns
 }
 
-/// Restore a reply only if its VIP and both map entries agree on the allocation.
+/// Validate the backend's service address and both ownership records before returning the
+/// original client. This keeps a delayed reply from being translated using a stale index.
 #[inline(always)]
-pub fn reply_client(
+pub fn reply_owner(
     port: &TranslatedPort,
     vip: &[u8; 16],
     now_ns: u64,
     idle_ns: u64,
-) -> Option<ClientFlow> {
+) -> Option<FlowOwner> {
     let record = FLOW_PORTS.get_ptr_mut(port)?;
     if unsafe { (*record).vip != *vip } {
         return None;
@@ -133,7 +237,32 @@ pub fn reply_client(
     if !unsafe { refresh(record, now_ns, idle_ns) } {
         return None;
     }
-    Some(client)
+    Some(FlowOwner {
+        client,
+        issued_at_ns: index.issued_at_ns,
+    })
+}
+
+/// Start the reuse delay for this allocation after a close or withdrawal. The timestamp
+/// check prevents an older packet or withdrawal request from retiring a newer owner.
+#[inline(never)]
+pub fn retire_flow(port: &TranslatedPort, issued_at_ns: u64, now_ns: u64) {
+    let Some(record) = FLOW_PORTS.get_ptr_mut(port) else {
+        return;
+    };
+    if unsafe { (*record).issued_at_ns } != issued_at_ns {
+        return;
+    }
+
+    unsafe {
+        let record_lock = addr_of_mut!((*record).lock);
+        lock(record_lock);
+        if (*record).retired == 0 {
+            (*record).retired = 1;
+            (*record).deadline_ns = now_ns.saturating_add(PORT_REUSE_NS);
+        }
+        unlock(record_lock);
+    }
 }
 
 /// Renew a live reservation. Holding the lock keeps revocation from racing with a refresh.
@@ -174,7 +303,12 @@ pub fn reclaim_port(port: &TranslatedPort, now_ns: u64, reuse_delay_ns: u64) -> 
             (*record).deadline_ns = (*record).deadline_ns.saturating_add(reuse_delay_ns);
             (*record).retired = 1;
         }
-        let reusable = (*record).retired != 0 && now_ns >= (*record).deadline_ns;
+        let reusable = (*record).retired == 1 && now_ns >= (*record).deadline_ns;
+        if reusable {
+            // Claim deletion under the lock. Map deletion runs after unlocking, so another
+            // reclaimer must see that this call already took responsibility for both entries.
+            (*record).retired = 2;
+        }
 
         unlock(record_lock);
         reusable

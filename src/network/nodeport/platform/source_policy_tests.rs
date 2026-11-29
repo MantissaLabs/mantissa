@@ -1,9 +1,9 @@
 use super::*;
-use aya::maps::{HashMap as BpfHashMap, HashOfMaps};
+use aya::maps::{HashMap as BpfHashMap, HashOfMaps, SockHash};
 use aya::programs::{TestRun, TestRunOptions};
 use etherparse::PacketBuilder;
 use source_policies::{SourcePrefixMap, build_source_rule};
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddr};
 
 /// Verify the return hook counts one denial when a cached reply loses access.
 #[test]
@@ -13,8 +13,8 @@ fn nodeport_reply_counts_one_drop_after_source_rule_is_removed() {
     }
 
     const PROGRAM: &str = "nodeport_tc_egress";
-    const TC_ACT_OK: u32 = 0;
     const TC_ACT_SHOT: u32 = 2;
+    const TC_ACT_OK: u32 = 0;
 
     // Use private pins so the classifier can run in the kernel without sharing live flow state.
     ensure_bpffs().expect("mount bpffs for the return classifier");
@@ -32,17 +32,39 @@ fn nodeport_reply_counts_one_drop_after_source_rule_is_removed() {
     let public_ip = Ipv4Addr::new(192, 0, 2, 1);
     let client_ip = Ipv4Addr::new(192, 0, 2, 2);
     let vip = Ipv4Addr::new(10, 42, 0, 10);
-    let host_access = Ipv4Addr::new(10, 42, 0, 1);
+    let host_access = Ipv4Addr::LOCALHOST;
     let public_port: u16 = 8443;
     let target_port: u16 = 8080;
-    let client_port: u16 = 40000;
     let udp = NodePortProtocol::Udp.number();
+    let reservation = public_sockets::bind_reservation_socket(
+        SocketAddr::from((host_access, 0)),
+        NodePortProtocol::Udp,
+    )
+    .expect("hold a local source port for the fixture");
+    let translated_port = reservation
+        .local_addr()
+        .expect("read the source bind")
+        .as_socket()
+        .expect("read the IP socket")
+        .port();
+    let reserved_key = public_sockets::socket_key(
+        NodePortSelector::new(translated_port, NodePortProtocol::Udp),
+        host_access.into(),
+    );
+    let mut sockets = SockHash::<_, _>::try_from(
+        bpf.take_map(SOCKET_MAP_NAME)
+            .expect("find source socket reservations"),
+    )
+    .expect("open source socket reservations");
+    sockets
+        .insert(reserved_key, reservation.as_fd(), 0)
+        .expect("register the bound source port");
 
     let reverse_key = Flow4 {
         src: u32::from_ne_bytes(vip.octets()),
         dst: u32::from_ne_bytes(host_access.octets()),
         src_port: target_port.to_be(),
-        dst_port: client_port.to_be(),
+        dst_port: translated_port.to_be(),
         proto: udp,
         ..Flow4::default()
     };
@@ -95,7 +117,7 @@ fn nodeport_reply_counts_one_drop_after_source_rule_is_removed() {
     let host_access_mac = [2, 0, 0, 0, 0, 2];
     let reply = PacketBuilder::ethernet2(backend_mac, host_access_mac)
         .ipv4(vip.octets(), host_access.octets(), 64)
-        .udp(target_port, client_port);
+        .udp(target_port, translated_port);
     let payload = b"backend reply";
     let mut frame = Vec::with_capacity(reply.size(payload.len()));
     reply
@@ -120,13 +142,13 @@ fn nodeport_reply_counts_one_drop_after_source_rule_is_removed() {
 
     assert_eq!(
         classify_reply(),
-        TC_ACT_OK,
-        "the policy admits the first reply"
+        TC_ACT_SHOT,
+        "a conntrack entry without matching port ownership must drop the reply"
     );
     assert_eq!(
         policy_drops(),
         0,
-        "an admitted reply must leave the counter at zero"
+        "an ownership failure must leave the source policy counter at zero"
     );
 
     rules.remove(&socket).expect("revoke the client's access");
@@ -137,4 +159,17 @@ fn nodeport_reply_counts_one_drop_after_source_rule_is_removed() {
         "the cached flow must obey the current policy"
     );
     assert_eq!(policy_drops(), 1, "one denied reply must count once");
+
+    drop(reservation);
+
+    assert_eq!(
+        classify_reply(),
+        TC_ACT_OK,
+        "the stale cache must leave traffic to the released port alone"
+    );
+    assert_eq!(
+        policy_drops(),
+        1,
+        "a released source port must not count a source-policy drop"
+    );
 }

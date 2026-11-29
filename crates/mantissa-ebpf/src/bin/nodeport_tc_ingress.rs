@@ -10,9 +10,8 @@ use aya_ebpf::{
         BPF_F_ADJ_ROOM_ENCAP_L2_ETH, BPF_F_ADJ_ROOM_NO_CSUM_RESET, BPF_F_NO_PREALLOC,
         BPF_F_PSEUDO_HDR, TC_ACT_SHOT, TC_ACT_UNSPEC,
     },
-    btf_maps::SockHash,
-    helpers::{bpf_csum_diff, bpf_ktime_get_ns, bpf_map_lookup_elem, bpf_sk_release},
-    macros::{btf_map, classifier, map},
+    helpers::{bpf_csum_diff, bpf_ktime_get_ns},
+    macros::{classifier, map},
     maps::{HashMap, LruHashMap, PerCpuArray},
     programs::TcContext,
 };
@@ -20,7 +19,13 @@ use mantissa_ebpf::{
     lb::{ConntrackMetadata, ConntrackVerdict, Flow4, Flow6, NodePortNat, NodePortNat6},
     net::{self, EthernetHeader, Ipv4Header, Ipv6Header, TcpHeader, UdpHeader},
     nodeport_flow_events as flow_events,
-    nodeport_socket_key::NodePortSocketKey,
+    nodeport_flow_keys::{ClientFlow, ReclaimRequest, TranslatedPort},
+    nodeport_flows::{allocate, reclaim_port, retire_flow},
+    nodeport_publication::{
+        owns_ipv4_socket, owns_ipv6_socket, NodePortEntry, NodePortEntry6, NodePortKey,
+        NODEPORT_VIPS, NODEPORT_VIPS_V6,
+    },
+    nodeport_source_keys::ipv4_source_bytes,
     nodeport_source_policy::{ipv4_source_is_allowed, ipv6_source_is_allowed},
     stats::{self, PacketStats},
 };
@@ -57,34 +62,6 @@ static NODEPORT_LOOPBACK_IFINDEX: u32 = 0;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct NodePortKey {
-    port: u16,
-    proto: u8,
-    _pad: u8,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct NodePortEntry {
-    vip: u32,
-    vip_port: u16,
-    _pad: u16,
-    overlay_ifindex: u32,
-    node_ip: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct NodePortEntry6 {
-    vip: [u8; 16],
-    vip_port: u16,
-    _pad: u16,
-    overlay_ifindex: u32,
-    node_ip: [u8; 16],
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
 struct NodePortHost {
     mac: [u8; 6],
     tcp_mss: u16,
@@ -109,14 +86,6 @@ static mut NODEPORT_TC_INGRESS_DROP_REASONS: PerCpuArray<u64> =
 #[map(name = "NODEPORT_TC_FLOW_EVENTS")]
 static mut NODEPORT_TC_FLOW_EVENTS: PerCpuArray<u64> = PerCpuArray::pinned(flow_events::COUNT, 0);
 
-#[map(name = "NODEPORT_VIPS")]
-static mut NODEPORT_VIPS: HashMap<NodePortKey, NodePortEntry> =
-    HashMap::pinned(1024, SPARSE_MAP_FLAGS);
-
-#[map(name = "NODEPORT_VIPS_V6")]
-static mut NODEPORT_VIPS_V6: HashMap<NodePortKey, NodePortEntry6> =
-    HashMap::pinned(1024, SPARSE_MAP_FLAGS);
-
 #[map(name = "NODEPORT_FWD")]
 static mut NODEPORT_FWD: LruHashMap<Flow4, NodePortNat> = LruHashMap::pinned(2048, 0);
 
@@ -134,10 +103,6 @@ static mut NODEPORT_HOST: HashMap<u32, NodePortHost> = HashMap::pinned(256, SPAR
 
 #[map(name = "NODEPORT_HOST_V6")]
 static mut NODEPORT_HOST_V6: HashMap<u32, NodePortHost6> = HashMap::pinned(256, SPARSE_MAP_FLAGS);
-
-// Each attachment gets its own socket map. Linux removes a socket's entry when its owner exits.
-#[btf_map]
-static NODEPORT_SOCKS: SockHash<NodePortSocketKey, 1024> = SockHash::new();
 
 /// Intercept external nodeport traffic and redirect it into the overlay dataplane.
 #[classifier]
@@ -167,39 +132,6 @@ pub fn nodeport_tc_ingress(mut ctx: TcContext) -> i32 {
     }
 }
 
-/// Leave packets to the normal ingress chain when the publisher no longer owns the socket.
-#[inline(always)]
-fn owns_public_socket(key: NodePortSocketKey) -> bool {
-    let socket = unsafe {
-        bpf_map_lookup_elem(
-            (&raw const NODEPORT_SOCKS).cast_mut().cast(),
-            (&raw const key).cast(),
-        )
-    };
-    if socket.is_null() {
-        return false;
-    }
-
-    unsafe { bpf_sk_release(socket) };
-    true
-}
-
-/// Build the IPv4 socket key in a separate BPF frame from packet translation.
-#[inline(never)]
-fn owns_ipv4_socket(address: u32, port: u16, protocol: u8) -> bool {
-    owns_public_socket(NodePortSocketKey::ipv4(
-        address.to_ne_bytes(),
-        port,
-        protocol,
-    ))
-}
-
-/// Build the IPv6 socket key in a separate BPF frame from packet translation.
-#[inline(never)]
-fn owns_ipv6_socket(address: &[u8; 16], port: u16, protocol: u8) -> bool {
-    owns_public_socket(NodePortSocketKey::ipv6(*address, port, protocol))
-}
-
 /// Trust the ingress interface so an external packet cannot claim host-local access by address.
 #[inline(always)]
 fn is_host_local(ctx: &TcContext) -> bool {
@@ -224,7 +156,8 @@ fn handle_packet(ctx: &mut TcContext) -> Result<IngressOutcome, IngressDropReaso
     }
 }
 
-/// Process one IPv4 NodePort packet and redirect it into the overlay VIP dataplane.
+/// Admit an IPv4 request under the current source rule, then assign a source port before
+/// translating it into the overlay. The reply hook uses the assignment to find the client.
 fn handle_ipv4_packet(
     ctx: &mut TcContext,
     data: usize,
@@ -289,49 +222,108 @@ fn handle_ipv4_packet(
             .get(entry.overlay_ifindex)
             .ok_or(IngressDropReason::MissingHostEntry)?
     };
-    if proto == IPPROTO_TCP && (tcp_flags & net::TCP_FLAG_SYN) != 0 {
-        clamp_tcp_mss(ctx, l4_offset, host.tcp_mss)
-            .map_err(|_| IngressDropReason::InvalidL4Header)?;
+    let client = ClientFlow {
+        client_ip: ipv4_source_bytes(original_src.to_ne_bytes()),
+        publication_id: entry.publication_id,
+        client_port: src_port,
+        origin: host_local,
+        padding: [0; 5],
+    };
+    let mut translated = TranslatedPort {
+        overlay_ifindex: entry.overlay_ifindex,
+        source_port: 0,
+        target_port: entry.vip_port,
+        protocol: proto,
+        family: 4,
+        padding: [0; 2],
+    };
+    let allow_new = ConntrackMetadata::begin_flow(proto, tcp_flags, now_ns).is_some();
+    let allocation = allocate(
+        &client,
+        &mut translated,
+        &ipv4_source_bytes(entry.vip.to_ne_bytes()),
+        now_ns,
+        allow_new,
+    );
+    if allocation == 0 {
+        if !allow_new {
+            return Ok(IngressOutcome::Ignored);
+        }
+        return Err(IngressDropReason::NatInsertFailure);
     }
-    let snat_src = host.host_ip;
-    let flow_src = if snat_src != 0 {
-        snat_src
-    } else {
-        original_src
-    };
 
-    let client_flow = Flow4 {
-        src: flow_src,
-        dst: entry.vip,
+    let request = ForwardV4 {
+        allocation,
+        translated,
+        original_src,
         src_port,
-        dst_port: entry.vip_port,
-        proto,
-        pad: 0,
-        padding: [0u8; 2],
+        dst_port,
+        host_local,
+        tcp_flags,
+        l4_offset,
     };
+    let Some(close_after_forward) = record_v4_flow(entry, host, &request)? else {
+        return Ok(IngressOutcome::Ignored);
+    };
+    forward_v4(ctx, ip_offset, entry, host, &request)?;
+    if close_after_forward {
+        close_v4_flow(entry, host, &request);
+    }
+
+    Ok(IngressOutcome::Redirected)
+}
+
+/// Carries the parsed packet and assigned port between flow recording and rewriting. Keeping
+/// these steps in separate BPF functions limits stack use and avoids relying on packet pointers
+/// after a rewrite.
+struct ForwardV4 {
+    allocation: u64,
+    translated: TranslatedPort,
+    original_src: u32,
+    src_port: u16,
+    dst_port: u16,
+    host_local: u8,
+    tcp_flags: u8,
+    l4_offset: usize,
+}
+
+/// Update connection tracking for the assigned IPv4 port. Write both cache entries before
+/// forwarding since a backend can reply as soon as the request reaches the overlay.
+#[inline(never)]
+fn record_v4_flow(
+    entry: &NodePortEntry,
+    host: &NodePortHost,
+    request: &ForwardV4,
+) -> Result<Option<bool>, IngressDropReason> {
+    let ForwardV4 {
+        allocation,
+        translated,
+        original_src,
+        src_port,
+        dst_port,
+        host_local,
+        tcp_flags,
+        ..
+    } = *request;
+    let now_ns = flow_now_ns();
+    let proto = translated.protocol;
+    let initial_state = ConntrackMetadata::begin_flow(proto, tcp_flags, now_ns);
+    let client_flow = forward_key_v4(entry, host, request);
     let reverse_flow = reverse_key_from_forward_flow(&client_flow);
 
     let mut created_new_flow = false;
     let mut remove_after_redirect = false;
-    let conntrack = if let Some(nat) = unsafe { NODEPORT_FWD.get(client_flow) } {
-        // Source translation can give two clients the same tuple. Keep the original client
-        // and socket attached to the flow until it expires.
-        if nat.client_ip != original_src
-            || nat.node_ip != entry.node_ip
-            || nat.node_port != dst_port
-            || nat.host_local != host_local
-        {
-            return Ok(IngressOutcome::Denied);
-        }
-
+    let cached = unsafe { NODEPORT_FWD.get(client_flow) };
+    let conntrack = if let Some(nat) = cached.filter(|nat| nat.allocation == allocation) {
         match nat.conntrack.advance_forward(tcp_flags, now_ns) {
             ConntrackVerdict::Reject => {
                 record_flow_event(flow_events::INVALID_TRANSITION);
-                return Ok(IngressOutcome::Ignored);
+                return Ok(None);
             }
             ConntrackVerdict::Remove => {
+                retire_flow(&translated, allocation, now_ns);
                 remove_flow_pair(&client_flow, &reverse_flow);
-                return Ok(IngressOutcome::Ignored);
+                return Ok(None);
             }
             ConntrackVerdict::Allow(updated) => updated,
             ConntrackVerdict::AllowAndRemove(updated) => {
@@ -340,26 +332,78 @@ fn handle_ipv4_packet(
             }
         }
     } else {
-        let Some(conntrack) = ConntrackMetadata::begin_flow(proto, tcp_flags, now_ns) else {
-            return Ok(IngressOutcome::Ignored);
+        let Some(conntrack) = initial_state else {
+            return Ok(None);
         };
         created_new_flow = true;
         conntrack
     };
     let choice = NodePortNat {
+        allocation,
         node_ip: entry.node_ip,
         node_port: dst_port,
         host_local,
         _pad: 0,
         client_ip: original_src,
+        client_port: src_port,
+        _pad2: 0,
         conntrack,
     };
 
-    if snat_src != 0 && original_src != snat_src {
-        // Rewrite external traffic into the overlay's host-access source so replies are routable.
-        rewrite_source_v4(ctx, ip_offset, l4_offset, proto, original_src, snat_src)
+    persist_flow_pair(&client_flow, &reverse_flow, &choice)
+        .map_err(|_| IngressDropReason::NatInsertFailure)?;
+    if created_new_flow {
+        record_flow_event(flow_events::CREATE);
+    }
+
+    Ok(Some(remove_after_redirect))
+}
+
+/// Key the IPv4 cache by the addresses and ports the backend sees after translation. Close
+/// handling uses the same key to remove the entries created here.
+#[inline(always)]
+fn forward_key_v4(entry: &NodePortEntry, host: &NodePortHost, request: &ForwardV4) -> Flow4 {
+    Flow4 {
+        src: host.host_ip,
+        dst: entry.vip,
+        src_port: request.translated.source_port,
+        dst_port: entry.vip_port,
+        proto: request.translated.protocol,
+        pad: 0,
+        padding: [0u8; 2],
+    }
+}
+
+/// Send the recorded IPv4 request through the overlay with the host-access address and
+/// assigned source port, so the backend replies to this publisher.
+#[inline(never)]
+fn forward_v4(
+    ctx: &mut TcContext,
+    ip_offset: usize,
+    entry: &NodePortEntry,
+    host: &NodePortHost,
+    request: &ForwardV4,
+) -> Result<(), IngressDropReason> {
+    let ForwardV4 {
+        translated,
+        original_src,
+        src_port,
+        tcp_flags,
+        ..
+    } = *request;
+    let proto = translated.protocol;
+    let l4_offset = request.l4_offset;
+    if proto == IPPROTO_TCP && (tcp_flags & net::TCP_FLAG_SYN) != 0 {
+        clamp_tcp_mss(ctx, l4_offset, host.tcp_mss)
+            .map_err(|_| IngressDropReason::InvalidL4Header)?;
+    }
+
+    if original_src != host.host_ip {
+        rewrite_source_v4(ctx, ip_offset, l4_offset, proto, original_src, host.host_ip)
             .map_err(|_| IngressDropReason::RewriteFailure)?;
     }
+    rewrite_source_port(ctx, l4_offset, proto, src_port, translated.source_port)
+        .map_err(|_| IngressDropReason::RewriteFailure)?;
 
     rewrite_destination_v4(ctx, ip_offset, l4_offset, proto, entry)
         .map_err(|_| IngressDropReason::RewriteFailure)?;
@@ -367,24 +411,23 @@ fn handle_ipv4_packet(
     ensure_ethernet(ctx, ip_offset, synthetic_eth)
         .map_err(|_| IngressDropReason::RewriteFailure)?;
 
-    // A backend can reply as soon as the clone reaches the overlay.
-    persist_flow_pair(&client_flow, &reverse_flow, &choice)
-        .map_err(|_| IngressDropReason::NatInsertFailure)?;
-    if created_new_flow {
-        record_flow_event(flow_events::CREATE);
-    }
-    if ctx.clone_redirect(entry.overlay_ifindex, 0).is_err() {
-        return Err(IngressDropReason::RewriteFailure);
-    }
-
-    if remove_after_redirect {
-        remove_flow_pair(&client_flow, &reverse_flow);
-    }
-
-    Ok(IngressOutcome::Redirected)
+    ctx.clone_redirect(entry.overlay_ifindex, 0)
+        .map_err(|_| IngressDropReason::RewriteFailure)?;
+    Ok(())
 }
 
-/// Process one IPv6 NodePort packet and redirect it into the overlay VIP dataplane.
+/// Remove the IPv4 cache entries after forwarding the closing packet. The ownership record
+/// keeps the port assigned during the reuse delay, when late replies can still arrive.
+#[inline(never)]
+fn close_v4_flow(entry: &NodePortEntry, host: &NodePortHost, request: &ForwardV4) {
+    retire_flow(&request.translated, request.allocation, flow_now_ns());
+    let client_flow = forward_key_v4(entry, host, request);
+    let reverse_flow = reverse_key_from_forward_flow(&client_flow);
+    remove_flow_pair(&client_flow, &reverse_flow);
+}
+
+/// Admit an IPv6 request under the current source rule and assign its source port. The
+/// overlay sees the translated request only after the reply lookup is ready.
 fn handle_ipv6_packet(
     ctx: &mut TcContext,
     data: usize,
@@ -437,44 +480,98 @@ fn handle_ipv6_packet(
             .get(entry.overlay_ifindex)
             .ok_or(IngressDropReason::MissingHostEntry)?
     };
-    if proto == IPPROTO_TCP && (tcp_flags & net::TCP_FLAG_SYN) != 0 {
-        clamp_tcp_mss(ctx, l4_offset, host.tcp_mss)
-            .map_err(|_| IngressDropReason::InvalidL4Header)?;
-    }
-    let snat_src = host.host_ip;
-    let should_snat = snat_src != [0u8; 16] && original_src != snat_src;
-    let flow_src = if should_snat { snat_src } else { original_src };
-
-    let client_flow = Flow6 {
-        src: flow_src,
-        dst: entry.vip,
-        src_port,
-        dst_port: entry.vip_port,
-        proto,
-        padding: [0u8; 3],
+    let client = ClientFlow {
+        client_ip: original_src,
+        publication_id: entry.publication_id,
+        client_port: src_port,
+        origin: host_local,
+        padding: [0; 5],
     };
+    let mut translated = TranslatedPort {
+        overlay_ifindex: entry.overlay_ifindex,
+        source_port: 0,
+        target_port: entry.vip_port,
+        protocol: proto,
+        family: 6,
+        padding: [0; 2],
+    };
+    let allow_new = ConntrackMetadata::begin_flow(proto, tcp_flags, now_ns).is_some();
+    let allocation = allocate(&client, &mut translated, &entry.vip, now_ns, allow_new);
+    if allocation == 0 {
+        if !allow_new {
+            return Ok(IngressOutcome::Ignored);
+        }
+        return Err(IngressDropReason::NatInsertFailure);
+    }
+
+    let request = ForwardV6 {
+        allocation,
+        translated,
+        original_src,
+        src_port,
+        dst_port,
+        host_local,
+        tcp_flags,
+    };
+    let Some(close_after_forward) = record_v6_flow(entry, host, &request)? else {
+        return Ok(IngressOutcome::Ignored);
+    };
+    forward_v6(ctx, ip_offset, entry, host, &request)?;
+    if close_after_forward {
+        close_v6_flow(entry, host, &request);
+    }
+
+    Ok(IngressOutcome::Redirected)
+}
+
+/// Saves the IPv6 client address and assigned port across the helpers that rewrite the packet.
+struct ForwardV6 {
+    allocation: u64,
+    translated: TranslatedPort,
+    original_src: [u8; 16],
+    src_port: u16,
+    dst_port: u16,
+    host_local: u8,
+    tcp_flags: u8,
+}
+
+/// Update connection tracking for the assigned IPv6 port and save the reverse entry before
+/// the backend can reply.
+#[inline(never)]
+fn record_v6_flow(
+    entry: &NodePortEntry6,
+    host: &NodePortHost6,
+    request: &ForwardV6,
+) -> Result<Option<bool>, IngressDropReason> {
+    let ForwardV6 {
+        allocation,
+        translated,
+        original_src,
+        src_port,
+        dst_port,
+        host_local,
+        tcp_flags,
+        ..
+    } = *request;
+    let now_ns = flow_now_ns();
+    let proto = translated.protocol;
+    let initial_state = ConntrackMetadata::begin_flow(proto, tcp_flags, now_ns);
+    let client_flow = forward_key_v6(entry, host, request);
     let reverse_flow = reverse_key_from_forward_flow_v6(&client_flow);
 
     let mut created_new_flow = false;
     let mut remove_after_redirect = false;
-    let conntrack = if let Some(nat) = unsafe { NODEPORT_FWD_V6.get(client_flow) } {
-        // The translated tuple may already belong to another client or public socket.
-        if nat.client_ip != original_src
-            || nat.node_ip != entry.node_ip
-            || nat.node_port != dst_port
-            || nat.host_local != host_local
-        {
-            return Ok(IngressOutcome::Denied);
-        }
-
+    let cached = unsafe { NODEPORT_FWD_V6.get(client_flow) };
+    let conntrack = if let Some(nat) = cached.filter(|nat| nat.allocation == allocation) {
         match nat.conntrack.advance_forward(tcp_flags, now_ns) {
             ConntrackVerdict::Reject => {
                 record_flow_event(flow_events::INVALID_TRANSITION);
-                return Ok(IngressOutcome::Ignored);
+                return Ok(None);
             }
             ConntrackVerdict::Remove => {
+                retire_flow(&translated, allocation, now_ns);
                 remove_flow_pair_v6(&client_flow, &reverse_flow);
-                return Ok(IngressOutcome::Ignored);
+                return Ok(None);
             }
             ConntrackVerdict::Allow(updated) => updated,
             ConntrackVerdict::AllowAndRemove(updated) => {
@@ -483,25 +580,76 @@ fn handle_ipv6_packet(
             }
         }
     } else {
-        let Some(conntrack) = ConntrackMetadata::begin_flow(proto, tcp_flags, now_ns) else {
-            return Ok(IngressOutcome::Ignored);
+        let Some(conntrack) = initial_state else {
+            return Ok(None);
         };
         created_new_flow = true;
         conntrack
     };
     let choice = NodePortNat6 {
+        allocation,
         node_ip: entry.node_ip,
         node_port: dst_port,
         host_local,
         _pad: 0,
         client_ip: original_src,
+        client_port: src_port,
+        _pad2: 0,
         conntrack,
     };
 
-    if should_snat {
-        rewrite_source_v6(ctx, ip_offset, proto, &original_src, &snat_src)
+    persist_flow_pair_v6(&client_flow, &reverse_flow, &choice)
+        .map_err(|_| IngressDropReason::NatInsertFailure)?;
+    if created_new_flow {
+        record_flow_event(flow_events::CREATE);
+    }
+
+    Ok(Some(remove_after_redirect))
+}
+
+/// Use the translated IPv6 request as the shared key for recording and closing the flow.
+#[inline(always)]
+fn forward_key_v6(entry: &NodePortEntry6, host: &NodePortHost6, request: &ForwardV6) -> Flow6 {
+    Flow6 {
+        src: host.host_ip,
+        dst: entry.vip,
+        src_port: request.translated.source_port,
+        dst_port: entry.vip_port,
+        proto: request.translated.protocol,
+        padding: [0u8; 3],
+    }
+}
+
+/// Send the recorded IPv6 request through the overlay. Its host-access source address and
+/// assigned port direct the backend's reply to this publisher.
+#[inline(never)]
+fn forward_v6(
+    ctx: &mut TcContext,
+    ip_offset: usize,
+    entry: &NodePortEntry6,
+    host: &NodePortHost6,
+    request: &ForwardV6,
+) -> Result<(), IngressDropReason> {
+    let ForwardV6 {
+        translated,
+        original_src,
+        src_port,
+        tcp_flags,
+        ..
+    } = *request;
+    let proto = translated.protocol;
+    let l4_offset = ip_offset + mem::size_of::<Ipv6Header>();
+    if proto == IPPROTO_TCP && (tcp_flags & net::TCP_FLAG_SYN) != 0 {
+        clamp_tcp_mss(ctx, l4_offset, host.tcp_mss)
+            .map_err(|_| IngressDropReason::InvalidL4Header)?;
+    }
+
+    if original_src != host.host_ip {
+        rewrite_source_v6(ctx, ip_offset, proto, &original_src, &host.host_ip)
             .map_err(|_| IngressDropReason::RewriteFailure)?;
     }
+    rewrite_source_port(ctx, l4_offset, proto, src_port, translated.source_port)
+        .map_err(|_| IngressDropReason::RewriteFailure)?;
 
     rewrite_destination_v6(ctx, ip_offset, l4_offset, proto, entry)
         .map_err(|_| IngressDropReason::RewriteFailure)?;
@@ -509,21 +657,19 @@ fn handle_ipv6_packet(
     ensure_ethernet(ctx, ip_offset, synthetic_eth)
         .map_err(|_| IngressDropReason::RewriteFailure)?;
 
-    // A backend can reply as soon as the clone reaches the overlay.
-    persist_flow_pair_v6(&client_flow, &reverse_flow, &choice)
-        .map_err(|_| IngressDropReason::NatInsertFailure)?;
-    if created_new_flow {
-        record_flow_event(flow_events::CREATE);
-    }
-    if ctx.clone_redirect(entry.overlay_ifindex, 0).is_err() {
-        return Err(IngressDropReason::RewriteFailure);
-    }
+    ctx.clone_redirect(entry.overlay_ifindex, 0)
+        .map_err(|_| IngressDropReason::RewriteFailure)?;
+    Ok(())
+}
 
-    if remove_after_redirect {
-        remove_flow_pair_v6(&client_flow, &reverse_flow);
-    }
-
-    Ok(IngressOutcome::Redirected)
+/// Start the reuse delay after forwarding the IPv6 closing packet. Removing the cache entries
+/// now stops translation while the port remains reserved for late replies.
+#[inline(never)]
+fn close_v6_flow(entry: &NodePortEntry6, host: &NodePortHost6, request: &ForwardV6) {
+    retire_flow(&request.translated, request.allocation, flow_now_ns());
+    let client_flow = forward_key_v6(entry, host, request);
+    let reverse_flow = reverse_key_from_forward_flow_v6(&client_flow);
+    remove_flow_pair_v6(&client_flow, &reverse_flow);
 }
 
 /// Locate the L3 header offset, accounting for Ethernet and loopback layouts on both families.
@@ -918,6 +1064,47 @@ fn rewrite_source_v6(
     .map_err(|_| ())?;
 
     Ok(())
+}
+
+/// Write the assigned source port into the TCP or UDP header and adjust its checksum so the
+/// backend accepts the translated request.
+#[inline(never)]
+fn rewrite_source_port(
+    ctx: &mut TcContext,
+    l4_offset: usize,
+    proto: u8,
+    original: u16,
+    translated: u16,
+) -> Result<(), ()> {
+    if original != translated {
+        ctx.store(l4_offset, &translated, 0).map_err(|_| ())?;
+        ctx.l4_csum_replace(
+            l4_offset + l4_checksum_offset(proto),
+            original as u64,
+            translated as u64,
+            2,
+        )
+        .map_err(|_| ())?;
+    }
+    Ok(())
+}
+
+/// Handle a manager request submitted through BPF test-run. The in-kernel reclaimer checks
+/// the deadline under the same lock used by the packet hooks to renew the allocation.
+#[classifier]
+pub fn nodeport_flow_reclaim(ctx: TcContext) -> i32 {
+    let Ok(request) = ctx.load::<ReclaimRequest>(net::ETH_HDR_LEN) else {
+        return 0;
+    };
+    let now_ns = flow_now_ns();
+    if request.allocation != 0 {
+        retire_flow(&request.port, request.allocation, now_ns);
+    }
+    i32::from(reclaim_port(
+        &request.port,
+        now_ns,
+        mantissa_ebpf::nodeport_flow_keys::PORT_REUSE_NS,
+    ))
 }
 
 /// Return the checksum field offset within the TCP or UDP header.

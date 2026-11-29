@@ -16,7 +16,10 @@ use common::privileged_networking::{
     privileged_test_network, privileged_test_subnet, privileged_test_subnet_v6,
 };
 use mantissa::config::NodePortSourceMode;
-use mantissa::network::nodeport::{NodePortIdentitySource, NodePortProtocol, NodePortRuntimeState};
+use mantissa::network::nodeport::{
+    NodePortIdentitySource, NodePortManifest, NodePortMapping, NodePortProtocol,
+    NodePortRuntimeState, NodePortSelector,
+};
 use mantissa::server::headless::{HeadlessKeys, HeadlessNode};
 use mantissa::services::ServiceController;
 use mantissa::services::types::{
@@ -801,21 +804,66 @@ local_test!(nodeport_public_service_reaches_backend_and_cleans_up, {
         "real traffic should move the pinned NodePort packet counters"
     );
 
+    let services = node.controllers.services.registry();
+    let selected = services
+        .get(service_id)
+        .expect("read the selected deployment")
+        .expect("the published service exists before withdrawal");
+    let nodeport = node.controllers.networks.nodeport_manager();
+
     remove_service_via_rpc(&node.clients.cluster.services, service_id).await;
 
+    let detached = wait_until(
+        Duration::from_secs(60),
+        Duration::from_millis(100),
+        || async {
+            let status = nodeport.status().await;
+            status.active_ports == 0
+                && status.active_host_networks == 0
+                && status.state == NodePortRuntimeState::Pending
+        },
+    )
+    .await;
     assert!(
-        wait_until(
-            Duration::from_secs(60),
-            Duration::from_millis(100),
-            || async {
-                let status = node.controllers.networks.nodeport_manager().status().await;
-                status.active_ports == 0
-                    && status.active_host_networks == 0
-                    && status.state == NodePortRuntimeState::Pending
-            }
-        )
-        .await,
-        "service removal should tear down NodePort publication and detach the idle dataplane"
+        detached,
+        "withdrawal should detach the idle NodePort runtime: {:?}",
+        nodeport.status().await
+    );
+
+    // Submit the old deployment after withdrawal to model a delayed discovery refresh.
+    // It must leave the now-idle runtime alone even though the old pool is still recorded.
+    let protocol = NodePortProtocol::Tcp;
+    let stale_request = NodePortMapping {
+        port: NODEPORT_HTTP_PORT,
+        vip: IpAddr::V4(host_access_ip),
+        vip_port: NODEPORT_HTTP_PORT,
+        protocol,
+        manifest: NodePortManifest {
+            service_id,
+            id: selected.manifest_id,
+            generation: selected.service_epoch,
+            source_cidrs: Arc::from([]),
+        },
+    };
+    let publications = nodeport
+        .sync_ports(network_id, &[stale_request], services)
+        .await
+        .expect("check the queued refresh");
+    let status = nodeport.status().await;
+    let selector = NodePortSelector::new(NODEPORT_HTTP_PORT, protocol);
+
+    assert!(
+        publications.get(&selector).is_some_and(Result::is_err),
+        "the queued deployment was removed"
+    );
+    assert_eq!(
+        status.state,
+        NodePortRuntimeState::Pending,
+        "a stale refresh should leave the runtime idle"
+    );
+    assert_eq!(
+        status.active_ports, 0,
+        "a stale refresh must not restore the withdrawn socket"
     );
 
     assert!(

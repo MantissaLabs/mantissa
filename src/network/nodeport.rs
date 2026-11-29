@@ -433,6 +433,9 @@ impl PlatformNodePortManager {
 #[path = "../../crates/mantissa-ebpf/src/nodeport_flow_events.rs"]
 mod flow_events;
 #[cfg(target_os = "linux")]
+#[path = "../../crates/mantissa-ebpf/src/nodeport_flow_keys.rs"]
+mod flow_keys;
+#[cfg(target_os = "linux")]
 #[path = "../../crates/mantissa-ebpf/src/nodeport_socket_key.rs"]
 mod nodeport_socket_key;
 #[cfg(target_os = "linux")]

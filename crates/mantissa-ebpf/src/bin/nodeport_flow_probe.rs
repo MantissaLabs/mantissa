@@ -6,7 +6,7 @@ use aya_ebpf::{macros::classifier, programs::TcContext};
 use mantissa_ebpf::{
     net::ETH_HDR_LEN,
     nodeport_flow_keys::{FlowProbe, PROBE_RECLAIM, PROBE_REPLY, PROBE_REQUEST},
-    nodeport_flows::{claim_port, reclaim_port, reply_client},
+    nodeport_flows::{claim_flow, reclaim_port, reply_owner},
     nodeport_source_keys::SourcePolicyProbe,
     nodeport_source_policy::source_is_allowed,
 };
@@ -22,23 +22,25 @@ pub fn nodeport_flow_probe(ctx: TcContext) -> i32 {
 
     match probe.operation {
         PROBE_REQUEST => {
-            let Some(port) = claim_port(
+            let mut port = probe.port;
+            if claim_flow(
                 &probe.client,
-                &probe.port,
+                &mut port,
                 &probe.vip,
                 probe.now_ns,
                 probe.idle_ns,
-            ) else {
+            ) == 0
+            {
                 return 0;
-            };
+            }
             i32::from(ctx.store(ETH_HDR_LEN, &port.source_port, 0).is_ok())
         }
         PROBE_REPLY => {
-            let Some(client) = reply_client(&probe.port, &probe.vip, probe.now_ns, probe.idle_ns)
+            let Some(owner) = reply_owner(&probe.port, &probe.vip, probe.now_ns, probe.idle_ns)
             else {
                 return 0;
             };
-            i32::from(ctx.store(ETH_HDR_LEN, &client, 0).is_ok())
+            i32::from(ctx.store(ETH_HDR_LEN, &owner.client, 0).is_ok())
         }
         PROBE_RECLAIM => i32::from(reclaim_port(
             &probe.port,

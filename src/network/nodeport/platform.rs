@@ -36,13 +36,18 @@ use std::mem;
 use std::net::IpAddr;
 use std::os::fd::{AsFd, AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 mod public_sockets;
 use public_sockets::{PublicSockets, SOCKET_MAP_NAME};
+mod port_pools;
+use port_pools::{POOL_MAP_NAME, PortPools};
+mod flow_reclaim;
+use flow_reclaim::{FLOW_CLIENTS_MAP, FLOW_PORTS_MAP, FlowReclaimer};
 pub(super) mod source_policies;
-use source_policies::{SOURCE_POLICY_MAP_NAME, SourcePolicies};
+use source_policies::{SOURCE_POLICY_MAP_NAME, SourcePolicies, check_selected_manifest};
 
 #[cfg(test)]
 mod source_policy_tests;
@@ -59,6 +64,7 @@ unsafe impl Pod for NodePortKey {}
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct NodePortEntry {
+    publication_id: u64,
     vip: u32,
     vip_port: u16,
     _pad: u16,
@@ -70,6 +76,7 @@ unsafe impl Pod for NodePortEntry {}
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct NodePortEntry6 {
+    publication_id: u64,
     vip: [u8; 16],
     vip_port: u16,
     _pad: u16,
@@ -172,11 +179,14 @@ unsafe impl Pod for ConntrackMetadata {}
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct NodePortNat {
+    allocation: u64,
     node_ip: u32,
     node_port: u16,
     host_local: u8,
     _pad: u8,
     client_ip: u32,
+    client_port: u16,
+    _pad2: u16,
     conntrack: ConntrackMetadata,
 }
 unsafe impl Pod for NodePortNat {}
@@ -188,11 +198,14 @@ unsafe impl Pod for NodePortNat {}
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct NodePortNat6 {
+    allocation: u64,
     node_ip: [u8; 16],
     node_port: u16,
     host_local: u8,
     _pad: u8,
     client_ip: [u8; 16],
+    client_port: u16,
+    _pad2: u16,
     conntrack: ConntrackMetadata,
 }
 unsafe impl Pod for NodePortNat6 {}
@@ -276,6 +289,8 @@ pub(super) struct NodePortPublishedMapping {
     vip_port: u16,
     node_ip: IpAddr,
     overlay_ifindex: u32,
+    service_id: Uuid,
+    publication_id: u64,
 }
 
 impl NodePortPublishedMapping {
@@ -287,6 +302,8 @@ impl NodePortPublishedMapping {
             vip_port,
             node_ip,
             overlay_ifindex,
+            service_id: Uuid::nil(),
+            publication_id: 0,
         }
     }
 }
@@ -604,6 +621,7 @@ impl NodePortPinnedMaps {
         match (mapping.vip, mapping.node_ip) {
             (IpAddr::V4(vip), IpAddr::V4(node_ip)) => {
                 let value = NodePortEntry {
+                    publication_id: mapping.publication_id,
                     vip: u32::from_ne_bytes(vip.octets()),
                     vip_port: mapping.vip_port.to_be(),
                     _pad: 0,
@@ -617,6 +635,7 @@ impl NodePortPinnedMaps {
             }
             (IpAddr::V6(vip), IpAddr::V6(node_ip)) => {
                 let value = NodePortEntry6 {
+                    publication_id: mapping.publication_id,
                     vip: vip.octets(),
                     vip_port: mapping.vip_port.to_be(),
                     _pad: 0,
@@ -637,10 +656,12 @@ impl NodePortPinnedMaps {
 }
 
 struct NodePortAttachment {
-    _ingress: Ebpf,
+    ingress: Ebpf,
     egress: Ebpf,
     public_sockets: PublicSockets,
     source_policies: SourcePolicies,
+    port_pools: PortPools,
+    flow_reclaimer: FlowReclaimer,
 }
 
 /// Linux implementation that loads nodeport tc programs and keeps their maps synchronized.
@@ -656,6 +677,8 @@ pub(super) struct PlatformNodePortManager {
     attached_iface: Option<String>,
     attached_node_ip: Option<IpAddr>,
     attachment: Option<NodePortAttachment>,
+    next_publication_id: u64,
+    restart_port_deadline: Option<Instant>,
     ports_by_network: HashMap<Uuid, HashMap<NodePortSelector, NodePortPublishedMapping>>,
     port_owner: HashMap<NodePortSelector, Uuid>,
     host_ingress_attached: HashSet<Uuid>,
@@ -711,6 +734,8 @@ impl PlatformNodePortManager {
             attached_iface: None,
             attached_node_ip: None,
             attachment: None,
+            next_publication_id: 1,
+            restart_port_deadline: None,
             ports_by_network: HashMap::new(),
             port_owner: HashMap::new(),
             host_ingress_attached: HashSet::new(),
@@ -733,7 +758,9 @@ impl PlatformNodePortManager {
         manager
     }
 
-    /// Publish each usable socket and return results from the installed selectors.
+    /// Reconcile one network's public sockets with discovery. Withdraw obsolete selectors
+    /// before retiring their flows, then install the return path, reservations, and source
+    /// rules before publishing the new selectors.
     pub(super) async fn sync_ports(
         &mut self,
         network_id: Uuid,
@@ -762,11 +789,30 @@ impl PlatformNodePortManager {
             .is_some_and(|ports| !ports.is_empty());
 
         let mut publications = HashMap::with_capacity(entries.len());
-        let requested = self.collect_desired_ports(network_id, entries, &mut publications);
+        let mut requested = self.collect_desired_ports(network_id, entries, &mut publications);
         if requested.is_empty() && !had_ports {
             self.report_publication_errors(&publications);
             return Ok(publications);
         }
+
+        if self.attachment.is_none() {
+            // Discovery may have queued this request before the service was removed. Check
+            // before attaching so the old request cannot turn an idle runtime into a failure
+            // while it waits for the released source ports to become reusable.
+            requested.retain(|selector, entry| {
+                match check_selected_manifest(services, &entry.manifest) {
+                    Ok(()) => true,
+                    Err(error) => {
+                        publications.insert(*selector, Err(format!("{error:#}")));
+                        false
+                    }
+                }
+            });
+            if requested.is_empty() && !had_ports {
+                return Ok(publications);
+            }
+        }
+
         self.ensure_sync_capacity(network_id, had_ports, requested.len())?;
 
         // Withdrawal must work from the existing maps even if the public address is gone.
@@ -784,11 +830,17 @@ impl PlatformNodePortManager {
             .get(&network_id)
             .cloned()
             .unwrap_or_default();
+        self.assign_publication_ids(&previous_mappings, &mut desired_mappings)?;
         let mut socket_update = match self.attachment.as_mut() {
             Some(attachment) => {
-                let sockets = &mut attachment.public_sockets;
-                let update = sockets.stage(network_id, &mut desired_mappings, &mut publications);
-                Some((sockets, &mut attachment.source_policies, update))
+                attachment.flow_reclaimer.reap(&attachment.ingress)?;
+                attachment.port_pools.reap()?;
+                let update = attachment.public_sockets.stage(
+                    network_id,
+                    &mut desired_mappings,
+                    &mut publications,
+                );
+                Some((attachment, update))
             }
             None if !desired_mappings.is_empty() => {
                 return Err(anyhow!("missing NodePort ingress attachment"));
@@ -796,10 +848,13 @@ impl PlatformNodePortManager {
             None => None,
         };
 
+        // Stop admitting packets under the old publication before retiring its flow ownership.
         let stale_mappings = stale_nodeport_mappings(&previous_mappings, &desired_mappings);
-        if let Some((_, sources, _)) = &mut socket_update {
+        if let Some((attachment, _)) = &mut socket_update {
             for (selector, mapping) in &stale_mappings {
-                sources.remove(*selector, mapping.node_ip)?;
+                attachment
+                    .source_policies
+                    .remove(*selector, mapping.node_ip)?;
             }
         }
 
@@ -807,12 +862,34 @@ impl PlatformNodePortManager {
             maps.remove_stale_public_state(&stale_mappings, &previous_mappings, &desired_mappings)?;
         self.userspace_flow_clears = self.userspace_flow_clears.saturating_add(cleared_pairs);
 
+        if let Some((attachment, _)) = &mut socket_update {
+            let withdrawn = stale_mappings
+                .iter()
+                .map(|(_, mapping)| mapping.publication_id)
+                .collect();
+            attachment
+                .flow_reclaimer
+                .withdraw(&attachment.ingress, &withdrawn)?;
+            for ifindex in stale_overlay_ifindices(&previous_mappings, &desired_mappings) {
+                attachment.port_pools.withdraw(ifindex);
+            }
+            attachment
+                .port_pools
+                .prepare(
+                    network_id,
+                    &desired_mappings,
+                    &mut attachment.public_sockets,
+                )
+                .await?;
+        }
+
         maps.sync_host_entries(network_id, &previous_mappings, &desired_mappings)
             .await?;
         maps.program_return_keys(&desired_mappings)?;
 
-        if let Some((sockets, sources, update)) = &mut socket_update {
-            sockets.install(update)?;
+        if let Some((attachment, update)) = &mut socket_update {
+            attachment.public_sockets.install(update)?;
+            let sources = &mut attachment.source_policies;
 
             for (&selector, entry) in &requested {
                 let Some(mapping) = desired_mappings.get(&selector) else {
@@ -841,10 +918,15 @@ impl PlatformNodePortManager {
                 publications.insert(selector, result);
             }
         }
+
+        // Requests can reach the backend as soon as the public selector is visible. By now
+        // the reply hook has the host address, source ports, and policy it needs to handle them.
         if let Err(err) = maps.program_public_mappings(&desired_mappings) {
             for (selector, mapping) in &desired_mappings {
-                if let Some((_, sources, _)) = &mut socket_update
-                    && let Err(error) = sources.remove(*selector, mapping.node_ip)
+                if let Some((attachment, _)) = &mut socket_update
+                    && let Err(error) = attachment
+                        .source_policies
+                        .remove(*selector, mapping.node_ip)
                 {
                     warn!(target: "network", "failed to revoke NodePort source rule: {error:#}");
                 }
@@ -859,8 +941,10 @@ impl PlatformNodePortManager {
             return Err(err);
         }
 
-        if let Some((sockets, _, update)) = socket_update {
-            sockets.commit(network_id, &desired_mappings, update);
+        if let Some((attachment, update)) = socket_update {
+            attachment
+                .public_sockets
+                .commit(network_id, &desired_mappings, update);
         }
 
         for selector in desired_mappings.keys() {
@@ -887,6 +971,30 @@ impl PlatformNodePortManager {
         Ok(publications)
     }
 
+    /// Preserve the publication ID when a refresh leaves the mapping intact, so existing
+    /// flows keep working. Assign a new ID for a changed mapping so it cannot inherit replies
+    /// from the previous publication on the same public port.
+    fn assign_publication_ids(
+        &mut self,
+        previous: &HashMap<NodePortSelector, NodePortPublishedMapping>,
+        desired: &mut HashMap<NodePortSelector, NodePortPublishedMapping>,
+    ) -> Result<()> {
+        for (selector, mapping) in desired {
+            if let Some(old) = previous.get(selector) {
+                mapping.publication_id = old.publication_id;
+                if *mapping == *old {
+                    continue;
+                }
+            }
+            mapping.publication_id = self.next_publication_id;
+            self.next_publication_id = self
+                .next_publication_id
+                .checked_add(1)
+                .context("NodePort publication identifier exhausted")?;
+        }
+        Ok(())
+    }
+
     /// Keep the node-wide diagnostic stable when several sockets have different errors.
     fn report_publication_errors(&mut self, publications: &NodePortPublications) {
         let first_error = publications
@@ -898,7 +1006,8 @@ impl PlatformNodePortManager {
         }
     }
 
-    /// Check the public identity and attach both packet paths before advertising a socket.
+    /// Prepare the public and host-access packet hooks before offering a service socket.
+    /// During a port reuse delay, leave the runtime pending so discovery can try again.
     async fn prepare_publication(&mut self, network_id: Uuid) -> Result<()> {
         if !self.ensure_runtime_capable().await? {
             let message = self
@@ -908,10 +1017,18 @@ impl PlatformNodePortManager {
             return Err(anyhow!("{message}"));
         }
 
-        if let Err(err) = self.ensure_attached().await {
-            let message = format!("nodeport attach failed: {err:#}");
-            self.degrade_runtime(message.clone(), "nodeport runtime degraded");
-            return Err(anyhow!("{message}"));
+        match self.ensure_attached().await {
+            Ok(true) => {}
+            Ok(false) => {
+                let message = "waiting before reusing translated NodePort ports after detach";
+                self.set_runtime_status(NodePortRuntimeState::Pending, None, message);
+                return Err(anyhow!(message));
+            }
+            Err(err) => {
+                let message = format!("nodeport attach failed: {err:#}");
+                self.degrade_runtime(message.clone(), "nodeport runtime degraded");
+                return Err(anyhow!("{message}"));
+            }
         }
 
         if let Err(err) = self.ensure_host_ingress(network_id).await {
@@ -994,10 +1111,10 @@ impl PlatformNodePortManager {
                     continue;
                 }
             };
-            desired.insert(
-                selector,
-                NodePortPublishedMapping::new(entry.vip, entry.vip_port, node_ip, overlay_ifindex),
-            );
+            let mut mapping =
+                NodePortPublishedMapping::new(entry.vip, entry.vip_port, node_ip, overlay_ifindex);
+            mapping.service_id = entry.manifest.service_id;
+            desired.insert(selector, mapping);
         }
         desired
     }
@@ -1418,8 +1535,9 @@ impl PlatformNodePortManager {
         Ok(true)
     }
 
-    /// Attach nodeport programs to the configured external interface if not already attached.
-    async fn ensure_attached(&mut self) -> Result<()> {
+    /// Attach the packet hooks once ports used by the previous attachment can be reused.
+    /// Return `false` while waiting so discovery can retry without publishing a new socket.
+    async fn ensure_attached(&mut self) -> Result<bool> {
         let Some(iface) = self.iface.clone() else {
             return Err(anyhow!("nodeport interface missing after preflight"));
         };
@@ -1430,12 +1548,23 @@ impl PlatformNodePortManager {
             && self.attached_iface.as_deref() == Some(iface.as_str())
             && self.attached_node_ip == Some(node_ip)
         {
-            return Ok(());
+            return Ok(true);
         }
 
         if self.attachment.is_some() {
             self.detach_attachment().await?;
         }
+        let map_root = map_pin_dir()?;
+        if port_pools::previous_pools_exist(&map_root)? {
+            let deadline = self.restart_port_deadline.get_or_insert_with(|| {
+                Instant::now() + Duration::from_nanos(super::flow_keys::PORT_REUSE_NS)
+            });
+            if Instant::now() < *deadline {
+                return Ok(false);
+            }
+        }
+        self.restart_port_deadline = None;
+
         let ifindex = ifindex(&iface)?;
         ensure_clsact(&iface)?;
 
@@ -1446,7 +1575,6 @@ impl PlatformNodePortManager {
             detach_tc("lo", TcAttachType::Ingress, "nodeport_tc_ingress")?;
         }
 
-        let map_root = map_pin_dir()?;
         reset_nodeport_maps(&map_root).context("reset NodePort maps before binding sockets")?;
         self.userspace_flow_clears = 0;
 
@@ -1454,6 +1582,8 @@ impl PlatformNodePortManager {
             .context("load nodeport ingress")?;
         let public_sockets = PublicSockets::open(&mut ingress)?;
         let source_policies = SourcePolicies::open(&mut ingress)?;
+        let port_pools = PortPools::open(&mut ingress)?;
+        let flow_reclaimer = FlowReclaimer::open(&mut ingress)?;
         let mut egress =
             load_program("nodeport_tc_egress", self.capacities).context("load nodeport egress")?;
 
@@ -1493,14 +1623,16 @@ impl PlatformNodePortManager {
         );
 
         self.attachment = Some(NodePortAttachment {
-            _ingress: ingress,
+            ingress,
             egress,
             public_sockets,
             source_policies,
+            port_pools,
+            flow_reclaimer,
         });
         self.attached_iface = Some(iface.clone());
         self.attached_node_ip = Some(node_ip);
-        Ok(())
+        Ok(true)
     }
 
     /// Detach one active attachment so nodeport can reattach to a new external identity.
@@ -2068,8 +2200,19 @@ fn configure_nodeport_loader_capacities(
     }
 
     // During a selector change the old and new sockets can both be held until the maps agree.
-    loader.map_max_entries(SOCKET_MAP_NAME, vip_capacity.saturating_mul(2));
+    let pool_capacity = host_capacity.saturating_mul(4);
+    let reserved_ports = pool_capacity.saturating_mul(super::flow_keys::PORTS_PER_POOL as u32);
+    loader.map_max_entries(
+        SOCKET_MAP_NAME,
+        vip_capacity
+            .saturating_mul(2)
+            .saturating_add(reserved_ports),
+    );
     loader.map_max_entries(SOURCE_POLICY_MAP_NAME, vip_capacity);
+    loader.map_max_entries(POOL_MAP_NAME, pool_capacity);
+    for map_name in [FLOW_CLIENTS_MAP, FLOW_PORTS_MAP] {
+        loader.map_max_entries(map_name, flow_capacity.saturating_mul(4).max(256));
+    }
     for map_name in [IPV4_MAPS.host_map, IPV6_MAPS.host_map] {
         loader.map_max_entries(map_name, host_capacity);
     }
@@ -2099,6 +2242,14 @@ fn load_program(name: &str, capacities: NodePortMapCapacities) -> Result<Ebpf> {
         SOURCE_POLICY_MAP_NAME,
         map_pin_path.join(SOURCE_POLICY_MAP_NAME),
     );
+    for name in [
+        SOCKET_MAP_NAME,
+        POOL_MAP_NAME,
+        FLOW_CLIENTS_MAP,
+        FLOW_PORTS_MAP,
+    ] {
+        loader.map_pin_path(name, map_pin_path.join(name));
+    }
     if name == "nodeport_tc_ingress" {
         loopback_ifindex = ifindex("lo")?;
         loader.override_global("NODEPORT_LOOPBACK_IFINDEX", &loopback_ifindex, true);
@@ -2504,6 +2655,21 @@ where
     K: Pod + Copy + Default,
     F: FnMut(K) -> Result<bool>,
 {
+    let mut cursor = None;
+    while let Some(next) = next_map_key(fd, cursor.as_ref())? {
+        if visitor(next)? {
+            let _ = delete_elem(fd, &next);
+            cursor = None;
+        } else {
+            cursor = Some(next);
+        }
+    }
+
+    Ok(())
+}
+
+/// Advance a BPF map walk from the caller's cursor so reclamation can resume on the next refresh.
+fn next_map_key<K: Pod + Default>(fd: RawFd, cursor: Option<&K>) -> Result<Option<K>> {
     // `BPF_MAP_GET_NEXT_KEY` walks pinned maps without needing Aya map wrappers.
     const BPF_MAP_GET_NEXT_KEY: libc::c_uint = 4;
 
@@ -2515,40 +2681,30 @@ where
         next_key: u64,
     }
 
-    let mut cursor: Option<K> = None;
-    loop {
-        let mut next = K::default();
-        let mut iter = BpfAttrKeyIter {
-            map_fd: fd as u32,
-            _pad: 0,
-            key: cursor
-                .as_ref()
-                .map(|key| key as *const _ as u64)
-                .unwrap_or(0),
-            next_key: &mut next as *mut _ as u64,
-        };
-
-        let ret = unsafe {
-            libc::syscall(
-                libc::SYS_bpf,
-                BPF_MAP_GET_NEXT_KEY,
-                &mut iter as *mut _,
-                mem::size_of::<BpfAttrKeyIter>(),
-            )
-        };
-        if ret < 0 {
-            break;
-        }
-
-        if visitor(next)? {
-            let _ = delete_elem(fd, &next);
-            cursor = None;
-        } else {
-            cursor = Some(next);
-        }
+    let mut next = K::default();
+    let mut iter = BpfAttrKeyIter {
+        map_fd: fd as u32,
+        _pad: 0,
+        key: cursor.map_or(0, |key| key as *const K as u64),
+        next_key: &mut next as *mut K as u64,
+    };
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_bpf,
+            BPF_MAP_GET_NEXT_KEY,
+            &mut iter,
+            mem::size_of::<BpfAttrKeyIter>(),
+        )
+    };
+    if result >= 0 {
+        return Ok(Some(next));
     }
 
-    Ok(())
+    let error = io::Error::last_os_error();
+    if error.kind() == io::ErrorKind::NotFound {
+        return Ok(None);
+    }
+    Err(error).context("read the next NodePort map key")
 }
 
 /// Count the current number of keys in one pinned BPF map without mutating its contents.
@@ -2582,6 +2738,10 @@ fn reset_nodeport_maps(root: &Path) -> Result<()> {
         "NODEPORT_TC_EGRESS_STATS",
         "NODEPORT_TC_FLOW_EVENTS",
         SOURCE_POLICY_MAP_NAME,
+        SOCKET_MAP_NAME,
+        POOL_MAP_NAME,
+        FLOW_CLIENTS_MAP,
+        FLOW_PORTS_MAP,
     ];
 
     for name in maps {

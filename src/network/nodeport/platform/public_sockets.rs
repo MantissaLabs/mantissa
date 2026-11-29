@@ -16,7 +16,8 @@ unsafe impl Pod for NodePortSocketKey {}
 pub(super) const SOCKET_MAP_NAME: &str = "NODEPORT_SOCKS";
 const BPF_NOEXIST: u64 = 1;
 
-/// Holds the sockets that authorize selectors in one attached ingress program.
+/// Holds the public binds and registers both public and translated source sockets with BPF.
+/// The socket map lets the packet hooks verify a bind even if a previous attachment survives.
 pub(super) struct PublicSockets {
     map: SockHash<MapData, NodePortSocketKey>,
     by_network: HashMap<Uuid, HashMap<NodePortSocketKey, Socket>>,
@@ -28,7 +29,7 @@ pub(super) struct SocketUpdate {
 }
 
 impl PublicSockets {
-    /// Take the unpinned socket map shared by public ingress and loopback.
+    /// Take the socket map shared by the attachment's request and reply hooks.
     pub(super) fn open(ingress: &mut Ebpf) -> Result<Self> {
         let map = ingress
             .take_map(SOCKET_MAP_NAME)
@@ -56,7 +57,7 @@ impl PublicSockets {
             }
 
             let address = SocketAddr::new(mapping.node_ip, selector.port);
-            match bind_public_socket(address, &selector.protocol) {
+            match bind_reservation_socket(address, selector.protocol) {
                 Ok(socket) => {
                     staged.insert(key, socket);
                     true
@@ -84,6 +85,24 @@ impl PublicSockets {
                 .insert(key, socket.as_fd(), BPF_NOEXIST)
                 .context("register reservation with NodePort ingress")?;
         }
+        Ok(())
+    }
+
+    /// Register a source bind before its pool is published. Once the socket closes, the reply
+    /// hook can recognize that the host is free to reuse that address and port.
+    pub(super) fn register_source_port(
+        &mut self,
+        address: SocketAddr,
+        protocol: NodePortProtocol,
+        socket: &Socket,
+    ) -> Result<()> {
+        let key = socket_key(
+            NodePortSelector::new(address.port(), protocol),
+            address.ip(),
+        );
+        self.map
+            .insert(key, socket.as_fd(), BPF_NOEXIST)
+            .context("register the translated NodePort source socket")?;
         Ok(())
     }
 
@@ -119,8 +138,12 @@ pub(super) fn socket_key(selector: NodePortSelector, address: IpAddr) -> NodePor
     }
 }
 
-/// Bind exclusively and keep the socket silent while its selector is being installed.
-fn bind_public_socket(address: SocketAddr, protocol: &NodePortProtocol) -> Result<Socket> {
+/// Bind a port exclusively on behalf of the packet hooks. A drop filter keeps the reserved
+/// socket from replying itself if a packet reaches the kernel's socket layer.
+pub(super) fn bind_reservation_socket(
+    address: SocketAddr,
+    protocol: NodePortProtocol,
+) -> Result<Socket> {
     let socket_type = match protocol {
         NodePortProtocol::Tcp => Type::STREAM,
         NodePortProtocol::Udp => Type::DGRAM,
@@ -139,7 +162,7 @@ fn bind_public_socket(address: SocketAddr, protocol: &NodePortProtocol) -> Resul
         .context("silence the reservation socket")?;
     socket.bind(&address.into()).context("bind exclusively")?;
 
-    if *protocol == NodePortProtocol::Tcp {
+    if protocol == NodePortProtocol::Tcp {
         // Linux admits only listening TCP sockets into a BPF socket map.
         socket.listen(1).context("prepare the TCP reservation")?;
     }
