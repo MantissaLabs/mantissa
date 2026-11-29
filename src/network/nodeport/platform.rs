@@ -3,9 +3,10 @@ use super::{
     NODEPORT_INGRESS_DROP_REASON_COUNT, NODEPORT_INVALID_TRANSITION_INDEX,
     NODEPORT_RETURN_BYPASS_INDEX, NODEPORT_REVERSE_MISS_INDEX, NodePortFlowDiagnostics,
     NodePortIdentitySource, NodePortIngressDropReasons, NodePortMapCapacities, NodePortMapping,
-    NodePortPacketCounters, NodePortProtocol, NodePortRuntimeState, NodePortStatus,
-    configured_node_ip_from_sources, configured_node_ip_source, estimated_flow_evictions,
-    nodeport_capacity_error, projected_active_networks_after_sync, resolve_advertise_ip,
+    NodePortPacketCounters, NodePortProtocol, NodePortPublications, NodePortRuntimeState,
+    NodePortSelector, NodePortStatus, configured_node_ip_from_sources, configured_node_ip_source,
+    estimated_flow_evictions, nodeport_capacity_error, projected_active_networks_after_sync,
+    resolve_advertise_ip,
 };
 use crate::config;
 use crate::ip_family::{IpFamily, infer_default_ip_family};
@@ -28,7 +29,7 @@ use nix::sys::statfs::{BPF_FS_MAGIC, statfs};
 use rtnetlink::new_connection;
 use rtnetlink::packet_route::address::AddressAttribute;
 use rtnetlink::packet_route::link::{LinkAttribute, LinkFlags};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::ffi::CString;
 use std::fs;
 use std::io;
@@ -247,20 +248,8 @@ impl NodePortIpFamily {
     }
 }
 
-/// Uniquely identify a nodeport binding by port and transport protocol.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub(super) struct NodePortSelector {
-    port: u16,
-    protocol: NodePortProtocol,
-}
-
 impl NodePortSelector {
-    /// Build a selector for nodeport ownership and deduplication.
-    pub(super) fn new(port: u16, protocol: NodePortProtocol) -> Self {
-        Self { port, protocol }
-    }
-
-    /// Convert this public selector into the exact key used by the BPF publication maps.
+    /// Encode the port in wire order so the ingress program can match the packet's bytes.
     fn map_key(self) -> NodePortKey {
         NodePortKey {
             port: self.port.to_be(),
@@ -738,49 +727,49 @@ impl PlatformNodePortManager {
         manager
     }
 
-    /// Publish resolved mappings or withdraw existing selectors before releasing their sockets.
+    /// Publish each usable socket and return results from the installed selectors.
     pub(super) async fn sync_ports(
         &mut self,
         network_id: Uuid,
         entries: &[NodePortMapping],
-    ) -> Result<()> {
-        let wants_mappings = !entries.is_empty();
+    ) -> Result<NodePortPublications> {
         if !self.desired_enabled {
             self.set_runtime_status(
                 NodePortRuntimeState::Disabled,
                 self.last_error.clone(),
                 "nodeport runtime disabled",
             );
-            if wants_mappings {
-                return Err(anyhow!(
-                    "{}",
-                    self.last_error
-                        .clone()
-                        .unwrap_or_else(|| "nodeport runtime disabled".to_string())
-                ));
+            if entries.is_empty() {
+                return Ok(HashMap::new());
             }
-            return Ok(());
+
+            let message = self
+                .last_error
+                .as_deref()
+                .unwrap_or("nodeport runtime disabled");
+            return Err(anyhow!("{message}"));
         }
         let had_ports = self
             .ports_by_network
             .get(&network_id)
-            .map(|ports| !ports.is_empty())
-            .unwrap_or(false);
-        if !wants_mappings && !had_ports {
-            return Ok(());
-        }
+            .is_some_and(|ports| !ports.is_empty());
 
-        let desired_ports = self.collect_desired_ports(network_id, entries)?;
-        self.ensure_sync_capacity(network_id, had_ports, &desired_ports)?;
+        let mut publications = HashMap::with_capacity(entries.len());
+        let requested = self.collect_desired_ports(network_id, entries, &mut publications);
+        if requested.is_empty() && !had_ports {
+            self.report_publication_errors(&publications);
+            return Ok(publications);
+        }
+        self.ensure_sync_capacity(network_id, had_ports, requested.len())?;
 
         // Withdrawal must work from the existing maps even if the public address is gone.
-        let mut desired_mappings = if wants_mappings {
+        let mut desired_mappings = if requested.is_empty() {
+            HashMap::new()
+        } else {
             self.prepare_publication(network_id).await?;
             let overlay_index = overlay_ifindex(network_id)?;
-            self.collect_programmed_mappings(entries, overlay_index)
-                .await?
-        } else {
-            HashMap::new()
+            self.resolve_publications(requested, overlay_index, &mut publications)
+                .await
         };
         let maps = NodePortPinnedMaps::open()?;
         let previous_mappings = self
@@ -791,10 +780,12 @@ impl PlatformNodePortManager {
         let mut socket_update = match self.attachment.as_mut() {
             Some(attachment) => {
                 let sockets = &mut attachment.public_sockets;
-                let update = sockets.stage(network_id, &mut desired_mappings);
+                let update = sockets.stage(network_id, &mut desired_mappings, &mut publications);
                 Some((sockets, update))
             }
-            None if wants_mappings => return Err(anyhow!("missing NodePort ingress attachment")),
+            None if !desired_mappings.is_empty() => {
+                return Err(anyhow!("missing NodePort ingress attachment"));
+            }
             None => None,
         };
 
@@ -821,11 +812,13 @@ impl PlatformNodePortManager {
             return Err(err);
         }
 
-        let socket_result = socket_update.map_or(Ok(()), |(sockets, update)| {
-            sockets.commit(network_id, &desired_mappings, update)
-        });
-        for selector in desired_mappings.keys() {
+        if let Some((sockets, update)) = socket_update {
+            sockets.commit(network_id, &desired_mappings, update);
+        }
+
+        for (selector, mapping) in &desired_mappings {
             self.port_owner.insert(*selector, network_id);
+            publications.insert(*selector, Ok(mapping.node_ip));
         }
 
         for selector in previous_mappings.keys() {
@@ -844,10 +837,19 @@ impl PlatformNodePortManager {
             self.detach_if_idle().await?;
         }
 
-        if let Err(error) = &socket_result {
-            self.degrade_runtime(format!("{error:#}"), "nodeport socket reservation failed");
+        self.report_publication_errors(&publications);
+        Ok(publications)
+    }
+
+    /// Keep the node-wide diagnostic stable when several sockets have different errors.
+    fn report_publication_errors(&mut self, publications: &NodePortPublications) {
+        let first_error = publications
+            .iter()
+            .filter_map(|(selector, result)| result.as_ref().err().map(|error| (selector, error)))
+            .min_by_key(|(selector, _)| (selector.port, selector.protocol.number()));
+        if let Some((_, error)) = first_error {
+            self.degrade_runtime(error.clone(), "nodeport publication failed");
         }
-        socket_result
     }
 
     /// Check the public identity and attach both packet paths before advertising a socket.
@@ -877,68 +879,81 @@ impl PlatformNodePortManager {
         Ok(())
     }
 
-    /// Collect the desired port selectors for one network and reject duplicate or conflicting claims.
-    fn collect_desired_ports(
+    /// Reject duplicate claims and ports owned by another network without blocking other sockets.
+    fn collect_desired_ports<'a>(
         &self,
         network_id: Uuid,
-        entries: &[NodePortMapping],
-    ) -> Result<HashSet<NodePortSelector>> {
-        let mut desired_ports = HashSet::new();
+        entries: &'a [NodePortMapping],
+        publications: &mut NodePortPublications,
+    ) -> HashMap<NodePortSelector, &'a NodePortMapping> {
+        let mut requested = HashMap::with_capacity(entries.len());
         for entry in entries {
             let selector = NodePortSelector::new(entry.port, entry.protocol);
-            if !desired_ports.insert(selector) {
-                return Err(anyhow!(
-                    "nodeport {} {} is declared more than once for network {}",
-                    entry.port,
-                    entry.protocol,
-                    network_id
-                ));
+            if publications.contains_key(&selector) {
+                continue;
             }
+
             if let Some(owner) = self.port_owner.get(&selector)
                 && *owner != network_id
             {
-                return Err(anyhow!(
-                    "nodeport {} {} is already owned by network {}",
-                    entry.port,
-                    entry.protocol,
-                    owner
-                ));
+                publications.insert(
+                    selector,
+                    Err(format!(
+                        "nodeport {} {} is already owned by network {owner}",
+                        entry.port, entry.protocol
+                    )),
+                );
+                continue;
+            }
+
+            if requested.insert(selector, entry).is_some() {
+                requested.remove(&selector);
+                publications.insert(
+                    selector,
+                    Err(format!(
+                        "nodeport {} {} is declared more than once for network {network_id}",
+                        entry.port, entry.protocol
+                    )),
+                );
             }
         }
-        Ok(desired_ports)
+
+        requested
     }
 
-    /// Resolve the fully programmed mapping state for one sync so cleanup and programming can
-    /// reason about the same selector snapshot.
-    ///
-    /// The sync loop first materializes the desired dataplane view, then removes stale state,
-    /// and only after that publishes fresh selectors. Keeping the resolved mappings in one
-    /// structure avoids recomputing family-specific node identities in each phase.
-    async fn collect_programmed_mappings(
-        &mut self,
-        entries: &[NodePortMapping],
+    /// Resolve the address for each requested socket so one unavailable family can be omitted.
+    async fn resolve_publications(
+        &self,
+        requested: HashMap<NodePortSelector, &NodePortMapping>,
         overlay_ifindex: u32,
-    ) -> Result<HashMap<NodePortSelector, NodePortPublishedMapping>> {
+        publications: &mut NodePortPublications,
+    ) -> HashMap<NodePortSelector, NodePortPublishedMapping> {
         let mut resolved_node_ips = HashMap::new();
-        let mut desired = HashMap::new();
-        for entry in entries {
+        let mut desired = HashMap::with_capacity(requested.len());
+        for (selector, entry) in requested {
             let family = NodePortIpFamily::from_ip(entry.vip);
-            let node_ip = if let Some(node_ip) = resolved_node_ips.get(&family).copied() {
-                node_ip
-            } else {
-                let node_ip = self
-                    .resolve_public_node_ip_for_family(family, entry.vip)
-                    .await?;
-                resolved_node_ips.insert(family, node_ip);
-                node_ip
+
+            let resolved_address = match resolved_node_ips.entry(family) {
+                Entry::Occupied(address) => address.into_mut(),
+                Entry::Vacant(address) => {
+                    let result = self.resolve_public_node_ip_for_family(family).await;
+                    address.insert(result.map_err(|error| format!("{error:#}")))
+                }
             };
-            let selector = NodePortSelector::new(entry.port, entry.protocol);
+
+            let node_ip = match resolved_address {
+                Ok(node_ip) => *node_ip,
+                Err(error) => {
+                    publications.insert(selector, Err(error.clone()));
+                    continue;
+                }
+            };
             desired.insert(
                 selector,
                 NodePortPublishedMapping::new(entry.vip, entry.vip_port, node_ip, overlay_ifindex),
             );
         }
-        Ok(desired)
+        desired
     }
 
     /// Fail fast when the requested sync would exceed the fixed NodePort map capacities.
@@ -946,14 +961,14 @@ impl PlatformNodePortManager {
         &mut self,
         network_id: Uuid,
         had_ports: bool,
-        desired_ports: &HashSet<NodePortSelector>,
+        desired_ports: usize,
     ) -> Result<()> {
         let current_ports = self
             .ports_by_network
             .get(&network_id)
             .map(HashMap::len)
             .unwrap_or(0);
-        let projected_active_ports = self.port_owner.len() - current_ports + desired_ports.len();
+        let projected_active_ports = self.port_owner.len() - current_ports + desired_ports;
         let current_active_networks = self
             .ports_by_network
             .values()
@@ -962,7 +977,7 @@ impl PlatformNodePortManager {
         let projected_active_networks = projected_active_networks_after_sync(
             current_active_networks,
             had_ports,
-            !desired_ports.is_empty(),
+            desired_ports != 0,
         );
         if let Some(error) = nodeport_capacity_error(
             projected_active_ports,
@@ -1165,49 +1180,29 @@ impl PlatformNodePortManager {
         self.set_runtime_status(NodePortRuntimeState::Degraded, Some(error.into()), message);
     }
 
-    /// Resolve the concrete node publication address for one requested VIP family.
+    /// Find a public address on the interface selected during preflight.
     ///
-    /// `network.nodeport.ip` is treated as a hard publication override. If it is configured in
-    /// the wrong family, we surface that directly instead of silently switching to another
-    /// address. `advertise_addr` is softer: it can still anchor interface selection while we
-    /// pick a different family-specific address from the same interface when available.
-    async fn resolve_public_node_ip_for_family(
-        &mut self,
-        family: NodePortIpFamily,
-        vip: IpAddr,
-    ) -> Result<IpAddr> {
-        let Some(iface) = self.iface.clone() else {
-            let error = if let Some(node_ip) = self.node_ip {
-                format!(
-                    "nodeport could not find an interface that owns publication address {node_ip}; set network.nodeport.iface explicitly or assign that address to a usable interface"
-                )
-            } else {
-                "nodeport interface missing; set network.nodeport.iface, configure network.nodeport.ip / network.advertise_addr, or assign a usable address to one up non-loopback interface".to_string()
-            };
-            self.degrade_runtime(error.clone(), "nodeport runtime degraded");
-            return Err(anyhow!(error));
-        };
+    /// An explicit `network.nodeport.ip` must match the VIP family. An advertised address can
+    /// select the interface while NodePort uses another address on that interface.
+    async fn resolve_public_node_ip_for_family(&self, family: NodePortIpFamily) -> Result<IpAddr> {
+        let iface = self
+            .iface
+            .as_deref()
+            .context("missing NodePort interface after preflight")?;
 
         if let Some(configured_ip) = self.configured_node_ip {
-            if NodePortIpFamily::from_ip(configured_ip) == family {
-                if let Err(err) =
-                    ensure_iface_owns_ip(&iface, configured_ip, "network.nodeport.ip").await
-                {
-                    let error = err.to_string();
-                    self.degrade_runtime(error.clone(), "nodeport runtime degraded");
-                    return Err(anyhow!(error));
-                }
+            let configured_family = NodePortIpFamily::from_ip(configured_ip);
+            if configured_family == family {
+                ensure_iface_owns_ip(iface, configured_ip, "network.nodeport.ip").await?;
                 return Ok(configured_ip);
             }
 
-            let error = format!(
-                "configured network.nodeport.ip {configured_ip} is {} but published VIP {vip} requires {}; set network.nodeport.ip to a usable {} address or remove the override",
-                NodePortIpFamily::from_ip(configured_ip).label(),
-                family.label(),
-                family.label(),
-            );
-            self.degrade_runtime(error.clone(), "nodeport runtime degraded");
-            return Err(anyhow!(error));
+            let configured = configured_family.label();
+            let required = family.label();
+            return Err(anyhow!(
+                "network.nodeport.ip {configured_ip} uses {configured}. The publication needs \
+                 a usable {required} address. Update network.nodeport.ip or remove the override."
+            ));
         }
 
         if let Some(configured_ip) = self
@@ -1216,17 +1211,11 @@ impl PlatformNodePortManager {
             .and_then(resolve_advertise_ip)
             .filter(|ip| NodePortIpFamily::from_ip(*ip) == family)
         {
-            if let Err(err) =
-                ensure_iface_owns_ip(&iface, configured_ip, "network.advertise_addr").await
-            {
-                let error = err.to_string();
-                self.degrade_runtime(error.clone(), "nodeport runtime degraded");
-                return Err(anyhow!(error));
-            }
+            ensure_iface_owns_ip(iface, configured_ip, "network.advertise_addr").await?;
             return Ok(configured_ip);
         }
 
-        if let Some(node_ip) = detect_iface_ip(&iface, Some(family)).await?
+        if let Some(node_ip) = detect_iface_ip(iface, Some(family)).await?
             && NodePortIpFamily::from_ip(node_ip) == family
         {
             return Ok(node_ip);
@@ -1234,13 +1223,15 @@ impl PlatformNodePortManager {
 
         let error = match family {
             NodePortIpFamily::Ipv4 => format!(
-                "nodeport interface {iface} has no usable IPv4 address for published VIP {vip}; assign an IPv4 address or configure network.nodeport.ip"
+                "nodeport interface {iface} has no usable IPv4 address. \
+                 Assign an IPv4 address or configure network.nodeport.ip."
             ),
             NodePortIpFamily::Ipv6 => format!(
-                "nodeport interface {iface} has no usable IPv6 address for published VIP {vip}; link-local IPv6 addresses cannot be used for public NodePort, assign a global or ULA IPv6 address or configure network.nodeport.ip"
+                "nodeport interface {iface} has no usable IPv6 address. Assign a global or \
+                 unique local IPv6 address or configure network.nodeport.ip. Public NodePort \
+                 needs a routable address, so link-local IPv6 addresses cannot be used."
             ),
         };
-        self.degrade_runtime(error.clone(), "nodeport runtime degraded");
         Err(anyhow!(error))
     }
 

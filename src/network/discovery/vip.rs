@@ -1,5 +1,6 @@
 use super::*;
 use crate::network::bpf::overlay_bpf_program_specs;
+use std::collections::BTreeSet;
 
 /// Persist the latest public-endpoint outcome back into the replicated service rows.
 ///
@@ -7,19 +8,19 @@ use crate::network::bpf::overlay_bpf_program_specs;
 /// publication explicitly instead of silently appearing healthy while only internal DNS works.
 pub(super) async fn apply_public_endpoint_observations(
     services: &ServiceRegistry,
-    observations: &[PublicEndpointObservation],
+    snapshots: &[PublicEndpointSnapshot],
 ) -> Result<()> {
-    let mut issues_by_service: HashMap<Uuid, Vec<String>> = HashMap::new();
-    let mut service_ids = HashSet::new();
-    for observation in observations {
-        service_ids.insert(observation.service_id);
-        let issues = issues_by_service.entry(observation.service_id).or_default();
-        if let Some(detail) = observation.detail.as_ref() {
-            issues.push(detail.clone());
+    let mut issues_by_service: HashMap<Uuid, BTreeSet<&str>> = HashMap::new();
+    for snapshot in snapshots {
+        let issues = issues_by_service
+            .entry(snapshot.key.service_id)
+            .or_default();
+        if let Some(detail) = snapshot.detail.as_deref() {
+            issues.insert(detail);
         }
     }
 
-    for service_id in service_ids {
+    for (service_id, issues) in issues_by_service {
         let Some(mut spec) = services.get(service_id)? else {
             continue;
         };
@@ -27,16 +28,9 @@ pub(super) async fn apply_public_endpoint_observations(
             continue;
         }
 
-        let next_detail = issues_by_service
-            .get(&service_id)
-            .filter(|issues| !issues.is_empty())
-            .map(|issues| summarize_public_endpoint_issues(issues));
-        let current_detail = spec.public_endpoint_detail().map(str::to_string);
+        let next_detail = summarize_public_endpoint_issues(&issues);
 
-        if current_detail == next_detail {
-            continue;
-        }
-        if next_detail.is_none() && spec.public_endpoint_detail().is_none() {
+        if spec.public_endpoint_detail() == next_detail.as_deref() {
             continue;
         }
 
@@ -50,18 +44,17 @@ pub(super) async fn apply_public_endpoint_observations(
     Ok(())
 }
 
-/// Compresses one service's public endpoint issues into the single lifecycle detail field.
-fn summarize_public_endpoint_issues(issues: &[String]) -> String {
-    let Some(first) = issues.first() else {
-        return String::new();
-    };
+/// Report one distinct issue in the service detail and count any others.
+fn summarize_public_endpoint_issues(issues: &BTreeSet<&str>) -> Option<String> {
+    let first = issues.first()?;
     if issues.len() == 1 {
-        return first.clone();
+        return Some((*first).to_string());
     }
-    format!(
-        "{first}; +{} more public endpoint issue(s)",
-        issues.len() - 1
-    )
+
+    let remaining = issues.len() - 1;
+    Some(format!(
+        "{first}. Other public endpoint issues: {remaining}"
+    ))
 }
 
 /// Compute and synchronize one service VIP for the provided backend set.

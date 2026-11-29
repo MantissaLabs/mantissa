@@ -126,6 +126,7 @@ fn public_ingress_nodeport_publication_requires_public_port() {
     assert!(!should_publish_nodeport(&service, &[local]));
 }
 
+/// Use the address reported by the manager and keep a failure specific to its protocol.
 #[test]
 fn public_endpoint_snapshot_carries_lb_target_identity() {
     let service_id = Uuid::new_v4();
@@ -143,12 +144,22 @@ fn public_endpoint_snapshot_carries_lb_target_identity() {
         ingress: PublicEndpointIngressMode::IngressPool {
             pool: "public-web".to_string(),
         },
-        ready: true,
-        node_ip: Some(node_ip),
+        requested: true,
         detail: None,
     };
+    let publications = Ok(HashMap::from([
+        (
+            NodePortSelector::new(8443, NodePortProtocol::Udp),
+            Ok(node_ip),
+        ),
+        (
+            NodePortSelector::new(8443, NodePortProtocol::Tcp),
+            Err("address already in use".to_string()),
+        ),
+    ]));
 
-    let snapshot = public_endpoint_snapshot_for_protocol(&observation, NodePortProtocol::Udp);
+    let snapshot =
+        public_endpoint_snapshot_for_protocol(&observation, NodePortProtocol::Udp, &publications);
 
     assert_eq!(snapshot.key.service_id, service_id);
     assert_eq!(snapshot.key.template_name, "api");
@@ -165,6 +176,17 @@ fn public_endpoint_snapshot_carries_lb_target_identity() {
             pool: "public-web".to_string()
         }
     );
+
+    let failed =
+        public_endpoint_snapshot_for_protocol(&observation, NodePortProtocol::Tcp, &publications);
+    assert!(!failed.ready, "the failed TCP socket should be unready");
+    assert_eq!(failed.node_ip, None, "TCP should have no installed address");
+    assert!(
+        failed
+            .detail
+            .is_some_and(|detail| detail.contains("address already in use")),
+        "the TCP endpoint should report the bind error"
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -173,51 +195,56 @@ async fn public_endpoint_snapshot_replacement_removes_stale_network_targets() {
     let harness = setup_catalog_harness().await;
     let service_id = Uuid::new_v4();
     let other_network_id = Uuid::new_v4();
-    let old_observation = PublicEndpointObservation {
-        service_id,
-        service_epoch: 1,
-        template_name: "api".to_string(),
+    let old_tcp = PublicEndpointSnapshot {
+        key: PublicEndpointKey {
+            service_id,
+            template_name: "api".to_string(),
+            public_port: 8443,
+            protocol: NodePortProtocol::Tcp,
+            node_id: harness.local_node_id,
+        },
         network_id: harness.network.id,
-        node_id: harness.local_node_id,
-        port: 8443,
-        protocols: vec![NodePortProtocol::Tcp, NodePortProtocol::Udp],
         ingress: PublicEndpointIngressMode::TaskNodes,
         ready: true,
         node_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10))),
+        generation: 1,
         detail: None,
     };
-    let other_network_observation = PublicEndpointObservation {
-        service_id: Uuid::new_v4(),
-        service_epoch: 1,
-        template_name: "metrics".to_string(),
+    let old_udp = PublicEndpointSnapshot {
+        key: PublicEndpointKey {
+            protocol: NodePortProtocol::Udp,
+            ..old_tcp.key.clone()
+        },
+        ..old_tcp.clone()
+    };
+    let other_network_snapshot = PublicEndpointSnapshot {
+        key: PublicEndpointKey {
+            service_id: Uuid::new_v4(),
+            template_name: "metrics".to_string(),
+            public_port: 9443,
+            protocol: NodePortProtocol::Tcp,
+            node_id: Uuid::new_v4(),
+        },
         network_id: other_network_id,
-        node_id: Uuid::new_v4(),
-        port: 9443,
-        protocols: vec![NodePortProtocol::Tcp],
         ingress: PublicEndpointIngressMode::AllNodes,
         ready: true,
         node_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 20))),
+        generation: 1,
         detail: None,
     };
 
-    replace_public_endpoint_snapshots(&harness.runtime, std::slice::from_ref(&old_observation))
-        .await;
+    replace_public_endpoint_snapshots(&harness.runtime, vec![old_tcp.clone(), old_udp]).await;
     {
         let mut guard = harness.runtime.public_endpoints.lock().await;
-        let other_snapshot = public_endpoint_snapshot_for_protocol(
-            &other_network_observation,
-            NodePortProtocol::Tcp,
-        );
-        guard.insert(other_snapshot.key.clone(), other_snapshot);
+        guard.insert(other_network_snapshot.key.clone(), other_network_snapshot);
     }
 
-    let new_observation = PublicEndpointObservation {
-        service_epoch: 2,
+    let new_tcp = PublicEndpointSnapshot {
+        generation: 2,
         node_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 11))),
-        protocols: vec![NodePortProtocol::Tcp],
-        ..old_observation
+        ..old_tcp
     };
-    replace_public_endpoint_snapshots(&harness.runtime, &[new_observation]).await;
+    replace_public_endpoint_snapshots(&harness.runtime, vec![new_tcp]).await;
 
     let guard = harness.runtime.public_endpoints.lock().await;
     let this_network_snapshots = guard
@@ -1777,24 +1804,24 @@ async fn public_endpoint_observations_update_running_service_detail() {
         .find(|spec| spec.service_name == "public-service")
         .expect("public service");
 
-    apply_public_endpoint_observations(
-        &harness.services,
-        &[PublicEndpointObservation {
+    let mut snapshot = PublicEndpointSnapshot {
+        key: PublicEndpointKey {
             service_id: service.id,
-            service_epoch: service.service_epoch,
             template_name: "backend".to_string(),
-            network_id: harness.network.id,
+            public_port: 443,
+            protocol: NodePortProtocol::Tcp,
             node_id: Uuid::new_v4(),
-            port: 443,
-            protocols: vec![NodePortProtocol::Tcp],
-            ingress: PublicEndpointIngressMode::AllNodes,
-            ready: false,
-            node_ip: None,
-            detail: Some("template 'backend' public port 443 has no healthy backends".into()),
-        }],
-    )
-    .await
-    .expect("persist degraded detail");
+        },
+        network_id: harness.network.id,
+        generation: service.service_epoch,
+        ingress: PublicEndpointIngressMode::AllNodes,
+        ready: false,
+        node_ip: None,
+        detail: Some("template 'backend' public port 443 has no healthy backends".into()),
+    };
+    apply_public_endpoint_observations(&harness.services, std::slice::from_ref(&snapshot))
+        .await
+        .expect("persist degraded detail");
 
     let degraded = harness
         .services
@@ -1806,24 +1833,12 @@ async fn public_endpoint_observations_update_running_service_detail() {
         Some("template 'backend' public port 443 has no healthy backends")
     );
 
-    apply_public_endpoint_observations(
-        &harness.services,
-        &[PublicEndpointObservation {
-            service_id: service.id,
-            service_epoch: service.service_epoch,
-            template_name: "backend".to_string(),
-            network_id: harness.network.id,
-            node_id: Uuid::new_v4(),
-            port: 443,
-            protocols: vec![NodePortProtocol::Tcp],
-            ingress: PublicEndpointIngressMode::AllNodes,
-            ready: true,
-            node_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
-            detail: None,
-        }],
-    )
-    .await
-    .expect("clear degraded detail");
+    snapshot.ready = true;
+    snapshot.node_ip = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    snapshot.detail = None;
+    apply_public_endpoint_observations(&harness.services, &[snapshot])
+        .await
+        .expect("clear degraded detail");
 
     let recovered = harness
         .services

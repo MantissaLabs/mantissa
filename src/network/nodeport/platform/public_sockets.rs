@@ -1,5 +1,5 @@
-use super::{NodePortProtocol, NodePortPublishedMapping, NodePortSelector};
-use anyhow::{Context, Error, Result, anyhow};
+use super::{NodePortProtocol, NodePortPublications, NodePortPublishedMapping, NodePortSelector};
+use anyhow::{Context, Result, anyhow};
 use aya::Ebpf;
 use aya::Pod;
 use aya::maps::{MapData, SockHash};
@@ -28,7 +28,6 @@ pub(super) struct PublicSockets {
 /// Keeps new binds alive during map programming. An aborted sync closes these sockets.
 pub(super) struct SocketUpdate {
     staged: HashMap<NodePortSocketKey, Socket>,
-    error: Option<Error>,
 }
 
 impl PublicSockets {
@@ -43,14 +42,14 @@ impl PublicSockets {
         })
     }
 
-    /// Bind the new sockets so one conflict can be omitted before programming the selectors.
+    /// Keep each successful bind and record the reason for omitting each failed socket.
     pub(super) fn stage(
         &self,
         network_id: Uuid,
         desired: &mut HashMap<NodePortSelector, NodePortPublishedMapping>,
+        publications: &mut NodePortPublications,
     ) -> SocketUpdate {
         let mut staged = HashMap::new();
-        let mut error = None;
         let current = self.by_network.get(&network_id);
 
         desired.retain(|selector, mapping| {
@@ -66,18 +65,19 @@ impl PublicSockets {
                     true
                 }
                 Err(err) => {
-                    if error.is_none() {
-                        error = Some(err.context(format!(
-                            "reserve NodePort {} socket {address}",
-                            selector.protocol.as_str(),
-                        )));
-                    }
+                    publications.insert(
+                        *selector,
+                        Err(format!(
+                            "reserve NodePort {} socket {address}: {err:#}",
+                            selector.protocol,
+                        )),
+                    );
                     false
                 }
             }
         });
 
-        SocketUpdate { staged, error }
+        SocketUpdate { staged }
     }
 
     /// Make the bound sockets visible to ingress after stale selectors have been removed.
@@ -96,20 +96,19 @@ impl PublicSockets {
         network_id: Uuid,
         desired: &HashMap<NodePortSelector, NodePortPublishedMapping>,
         update: SocketUpdate,
-    ) -> Result<()> {
+    ) {
         if desired.is_empty() {
             self.by_network.remove(&network_id);
-        } else {
-            let keys: HashSet<_> = desired
-                .iter()
-                .map(|(selector, mapping)| socket_key(*selector, mapping.node_ip))
-                .collect();
-            let sockets = self.by_network.entry(network_id).or_default();
-            sockets.retain(|key, _| keys.contains(key));
-            sockets.extend(update.staged);
+            return;
         }
 
-        update.error.map_or(Ok(()), Err)
+        let keys: HashSet<_> = desired
+            .iter()
+            .map(|(selector, mapping)| socket_key(*selector, mapping.node_ip))
+            .collect();
+        let sockets = self.by_network.entry(network_id).or_default();
+        sockets.retain(|key, _| keys.contains(key));
+        sockets.extend(update.staged);
     }
 }
 

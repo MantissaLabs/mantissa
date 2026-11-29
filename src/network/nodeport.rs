@@ -1,5 +1,6 @@
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
 use tokio::sync::Mutex as AsyncMutex;
@@ -89,6 +90,23 @@ pub struct NodePortMapping {
     pub vip_port: u16,
     pub protocol: NodePortProtocol,
 }
+
+/// Identifies the public port and protocol requested in one network's publication update.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct NodePortSelector {
+    pub port: u16,
+    pub protocol: NodePortProtocol,
+}
+
+impl NodePortSelector {
+    /// Keep TCP and UDP independent when they share a public port number.
+    pub fn new(port: u16, protocol: NodePortProtocol) -> Self {
+        Self { port, protocol }
+    }
+}
+
+/// Gives discovery the installed address or error for each requested public socket.
+pub type NodePortPublications = HashMap<NodePortSelector, Result<IpAddr, String>>;
 
 /// Supported nodeport transport protocols for VIP exposure.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Hash, Serialize)]
@@ -334,8 +352,12 @@ impl NodePortManager {
         }
     }
 
-    /// Synchronize nodeport mappings for a specific network so external traffic can reach VIPs.
-    pub async fn sync_ports(&self, network_id: Uuid, entries: &[NodePortMapping]) -> Result<()> {
+    /// Report each socket's result from the same update that programmed its selector.
+    pub async fn sync_ports(
+        &self,
+        network_id: Uuid,
+        entries: &[NodePortMapping],
+    ) -> Result<NodePortPublications> {
         let mut guard = self.inner.lock().await;
         guard.sync_ports(network_id, entries).await
     }
@@ -357,9 +379,17 @@ impl PlatformNodePortManager {
         Self
     }
 
-    /// Ignore sync requests on unsupported platforms.
-    async fn sync_ports(&mut self, _network_id: Uuid, _entries: &[NodePortMapping]) -> Result<()> {
-        Ok(())
+    /// Allow withdrawal on hosts that have no NodePort dataplane to program.
+    async fn sync_ports(
+        &mut self,
+        _network_id: Uuid,
+        entries: &[NodePortMapping],
+    ) -> Result<NodePortPublications> {
+        if !entries.is_empty() {
+            anyhow::bail!("nodeport is only available on linux");
+        }
+
+        Ok(HashMap::new())
     }
 
     /// Return a disabled runtime snapshot on unsupported platforms.

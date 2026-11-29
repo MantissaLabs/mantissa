@@ -6,7 +6,9 @@ use crate::network::attachment::host_access_host_iface_name;
 use crate::network::attachment::{bridge_name, vxlan_name};
 use crate::network::bpf::{NetworkBpfManager, NetworkInterfaceContext};
 use crate::network::lb::{BackendAddress, BpfLoadBalancer};
-use crate::network::nodeport::{NodePortManager, NodePortMapping, NodePortProtocol};
+use crate::network::nodeport::{
+    NodePortManager, NodePortMapping, NodePortProtocol, NodePortPublications, NodePortSelector,
+};
 use crate::network::registry::NetworkRegistry;
 use crate::network::types::{
     NetworkAttachmentValue, NetworkDriver, NetworkServiceDependencyRequirement, NetworkSpecValue,
@@ -255,7 +257,7 @@ struct ServiceRefreshResult {
     host_vip: Option<IpAddr>,
 }
 
-/// Observed public endpoint state for one template during the current refresh tick.
+/// Describes whether discovery could request NodePort publication for a template's protocols.
 #[derive(Clone, Debug)]
 struct PublicEndpointObservation {
     service_id: Uuid,
@@ -266,8 +268,7 @@ struct PublicEndpointObservation {
     port: u16,
     protocols: Vec<NodePortProtocol>,
     ingress: PublicEndpointIngressMode,
-    ready: bool,
-    node_ip: Option<IpAddr>,
+    requested: bool,
     detail: Option<String>,
 }
 
@@ -282,11 +283,11 @@ fn public_endpoint_ingress_mode(policy: &PublicIngressPolicy) -> PublicEndpointI
     }
 }
 
-/// Build one template-level public endpoint observation for the current refresh tick.
+/// Build the template's publication request or record why discovery could not make it.
 fn public_endpoint_observation(
     runtime: &DiscoveryRuntime,
     service: &ServiceBackendCatalogEntry,
-    ready: bool,
+    requested: bool,
     detail: Option<String>,
 ) -> Option<PublicEndpointObservation> {
     let port = service.public_port?;
@@ -299,57 +300,30 @@ fn public_endpoint_observation(
         port,
         protocols: service.public_protocols.clone(),
         ingress: public_endpoint_ingress_mode(&service.public_ingress),
-        ready,
-        node_ip: None,
+        requested,
         detail,
     })
-}
-
-/// Attach the current NodePort publication identity to endpoint observations.
-async fn annotate_public_endpoint_observations(
-    runtime: &DiscoveryRuntime,
-    observations: &mut [PublicEndpointObservation],
-) {
-    if observations.is_empty() {
-        return;
-    }
-
-    let status = runtime.nodeport.status().await;
-    for observation in observations {
-        if observation.node_ip.is_none() {
-            observation.node_ip = status.resolved_node_ip;
-        }
-        if observation.ready && observation.node_ip.is_none() {
-            observation.ready = false;
-            if observation.detail.is_none() {
-                observation.detail =
-                    Some("nodeport publication address is not resolved".to_string());
-            }
-        }
-    }
 }
 
 /// Replace this network's derived public endpoint rows with the latest refresh observations.
 async fn replace_public_endpoint_snapshots(
     runtime: &DiscoveryRuntime,
-    observations: &[PublicEndpointObservation],
+    snapshots: Vec<PublicEndpointSnapshot>,
 ) {
     let mut guard = runtime.public_endpoints.lock().await;
     guard.retain(|_, snapshot| snapshot.network_id != runtime.network_id);
-    for observation in observations {
-        for protocol in observation.protocols.iter().copied() {
-            let snapshot = public_endpoint_snapshot_for_protocol(observation, protocol);
-            guard.insert(snapshot.key.clone(), snapshot);
-        }
+    for snapshot in snapshots {
+        guard.insert(snapshot.key.clone(), snapshot);
     }
 }
 
-/// Expand one template-level observation into a protocol-specific endpoint snapshot.
+/// Report a socket as ready only when NodePort confirms its installed address for this protocol.
 fn public_endpoint_snapshot_for_protocol(
     observation: &PublicEndpointObservation,
     protocol: NodePortProtocol,
+    publications: &Result<NodePortPublications, String>,
 ) -> PublicEndpointSnapshot {
-    PublicEndpointSnapshot {
+    let mut snapshot = PublicEndpointSnapshot {
         key: PublicEndpointKey {
             service_id: observation.service_id,
             template_name: observation.template_name.clone(),
@@ -358,12 +332,39 @@ fn public_endpoint_snapshot_for_protocol(
             node_id: observation.node_id,
         },
         network_id: observation.network_id,
-        node_ip: observation.node_ip,
+        node_ip: None,
         ingress: observation.ingress.clone(),
-        ready: observation.ready,
+        ready: false,
         generation: observation.service_epoch,
         detail: observation.detail.clone(),
+    };
+    if !observation.requested {
+        return snapshot;
     }
+
+    let selector = NodePortSelector::new(observation.port, protocol);
+    let result = match publications {
+        Ok(outcomes) => match outcomes.get(&selector) {
+            Some(Ok(address)) => Ok(*address),
+            Some(Err(error)) => Err(error.as_str()),
+            None => Err("the NodePort manager did not report a publication result"),
+        },
+        Err(error) => Err(error.as_str()),
+    };
+    match result {
+        Ok(address) => {
+            snapshot.node_ip = Some(address);
+            snapshot.ready = true;
+        }
+        Err(error) => {
+            snapshot.detail = Some(format!(
+                "template '{}' public port {} {protocol} could not publish NodePort: {error}",
+                observation.template_name, observation.port
+            ));
+        }
+    }
+
+    snapshot
 }
 
 /// Order public endpoint snapshots deterministically for stable API and diagnostic output.
@@ -1601,28 +1602,33 @@ async fn refresh_network_services(runtime: &DiscoveryRuntime) -> Result<()> {
         }
     }
 
-    if let Err(err) = runtime
+    let publications = runtime
         .nodeport
         .sync_ports(runtime.network_id, &nodeport_entries)
         .await
-    {
-        for observation in &mut public_endpoint_observations {
-            observation.ready = false;
-            if observation.detail.is_none() {
-                observation.detail = Some(format!(
-                    "template '{}' public port {} could not publish NodePort: {err:#}",
-                    observation.template_name, observation.port
-                ));
-            }
+        .map_err(|error| {
+            warn!(
+                target: "network",
+                network = %runtime.network_id,
+                "failed to sync public nodeport mappings: {error:#}"
+            );
+            format!("{error:#}")
+        });
+
+    let mut snapshots = Vec::new();
+    for observation in &public_endpoint_observations {
+        for protocol in observation.protocols.iter().copied() {
+            snapshots.push(public_endpoint_snapshot_for_protocol(
+                observation,
+                protocol,
+                &publications,
+            ));
         }
-        warn!(
-            target: "network",
-            network = %runtime.network_id,
-            "failed to sync public nodeport mappings: {err:#}"
-        );
     }
-    annotate_public_endpoint_observations(runtime, &mut public_endpoint_observations).await;
-    replace_public_endpoint_snapshots(runtime, public_endpoint_observations.as_slice()).await;
+
+    let detail_result = apply_public_endpoint_observations(&runtime.services, &snapshots).await;
+    replace_public_endpoint_snapshots(runtime, snapshots).await;
+
     if let Err(err) = reconcile_managed_host_vip_neighbors(runtime, host_vips).await {
         warn!(
             target: "network",
@@ -1630,10 +1636,7 @@ async fn refresh_network_services(runtime: &DiscoveryRuntime) -> Result<()> {
             "failed to reconcile host vip neighbours: {err:#}"
         );
     }
-    apply_public_endpoint_observations(&runtime.services, public_endpoint_observations.as_slice())
-        .await?;
-
-    Ok(())
+    detail_result
 }
 
 /// Refresh one discovery runtime and check whether a dependency has selected backends.

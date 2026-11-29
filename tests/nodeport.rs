@@ -16,7 +16,7 @@ use common::privileged_networking::{
     privileged_test_network, privileged_test_subnet, privileged_test_subnet_v6,
 };
 use mantissa::config::NodePortSourceMode;
-use mantissa::network::nodeport::{NodePortIdentitySource, NodePortRuntimeState};
+use mantissa::network::nodeport::{NodePortIdentitySource, NodePortProtocol, NodePortRuntimeState};
 use mantissa::server::headless::{HeadlessKeys, HeadlessNode};
 use mantissa::services::ServiceController;
 use mantissa::services::types::{
@@ -1792,6 +1792,169 @@ local_test!(nodeport_udp_public_service_reaches_backend_and_cleans_up, {
         .expect("service removal should release the UDP socket");
 
     delete_privileged_network(&node, network_id).await;
+});
+
+// Keep TCP and other services available when only one service's UDP socket cannot bind.
+local_test!(nodeport_bind_conflict_affects_only_the_requested_socket, {
+    let Some(artifacts) = privileged_nodeport_artifact_dir() else {
+        return;
+    };
+
+    let _config = PrivilegedTestGuard::apply(|config| {
+        config.network.wireguard.enabled = false;
+        config.network.wireguard.manage_firewall = false;
+        config.network.bpf.attach = true;
+        artifacts.apply_to(config);
+        config.network.nodeport.enabled = true;
+        config.network.nodeport.iface = Some("lo".to_string());
+        config.network.nodeport.ip = Some(Ipv4Addr::LOCALHOST.to_string());
+    });
+    let node = create_privileged_node().await;
+    let network = create_privileged_network(
+        &node,
+        privileged_test_network(
+            "nodeport-socket-conflict",
+            "Two-protocol service with a competing UDP socket",
+            &privileged_test_subnet(),
+            1450,
+            Vec::new(),
+        ),
+        mantissa::network::types::NetworkStatus::Ready,
+    )
+    .await;
+
+    let public_port = NODEPORT_UDP_PORT;
+    let address = format!("127.0.0.1:{public_port}");
+    let host_socket = UdpSocket::bind(&address)
+        .await
+        .expect("reserve only UDP before NodePort publishes the service");
+
+    let mut dual_protocol = privileged_nodeport_task_template(
+        network.id,
+        "echo",
+        NODEPORT_RESPONSE,
+        public_port,
+        public_port,
+    );
+    dual_protocol.public_protocol = Some(ServicePortProtocol::TcpUdp);
+    dual_protocol.execution.image = "busybox:1.36".to_string();
+    let script = format!(
+        "\
+mkdir -p /tmp/nodeport-http
+printf '%s\\n' '{NODEPORT_RESPONSE}' > /tmp/nodeport-http/index.html
+httpd -p {public_port} -h /tmp/nodeport-http
+exec nc -u -lk -p {public_port} -e cat"
+    );
+    dual_protocol.execution.command = vec!["sh".into(), "-ec".into(), script];
+
+    let services = &node.controllers.services;
+    let dual_service = services
+        .submit_deployment(
+            Uuid::new_v4(),
+            "nodeport-dual-protocol",
+            "nodeport-dual-protocol",
+            vec![dual_protocol],
+        )
+        .await
+        .expect("deploy a service publishing both protocols on one port");
+    let other_service = deploy_privileged_nodeport_service(
+        services,
+        "nodeport-other-service",
+        network.id,
+        NODEPORT_CONFLICT_RESPONSE,
+        NODEPORT_HTTP_PORT,
+        NODEPORT_HTTP_PORT,
+    )
+    .await
+    .expect("deploy a second service on the same network");
+
+    let networks = &node.controllers.networks;
+    let ready_address = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let observed_conflict = wait_until(
+        Duration::from_secs(60),
+        Duration::from_millis(100),
+        || async {
+            let endpoints = networks.public_endpoint_snapshots().await;
+            let tcp_ready = |service_id| {
+                endpoints.iter().any(|endpoint| {
+                    endpoint.key.service_id == service_id
+                        && endpoint.key.protocol == NodePortProtocol::Tcp
+                        && endpoint.ready
+                        && endpoint.node_ip == ready_address
+                        && endpoint.detail.is_none()
+                })
+            };
+            let udp_conflict = endpoints.iter().any(|endpoint| {
+                endpoint.key.service_id == dual_service
+                    && endpoint.key.protocol == NodePortProtocol::Udp
+                    && !endpoint.ready
+                    && endpoint.node_ip.is_none()
+                    && endpoint.detail.as_deref().is_some_and(|detail| {
+                        detail.contains("reserve NodePort udp socket")
+                            && detail.contains("Address already in use")
+                    })
+            });
+
+            tcp_ready(dual_service) && tcp_ready(other_service) && udp_conflict
+        },
+    )
+    .await;
+    assert!(
+        observed_conflict,
+        "only the occupied UDP socket should be unready: {:?}",
+        networks.public_endpoint_snapshots().await
+    );
+
+    let response = http_get(&address)
+        .await
+        .expect("reach the dual-protocol service over TCP");
+    assert!(
+        response.contains(NODEPORT_RESPONSE),
+        "unexpected TCP response: {response}"
+    );
+
+    let other_address = format!("127.0.0.1:{NODEPORT_HTTP_PORT}");
+    let response = http_get(&other_address)
+        .await
+        .expect("reach the second service over TCP");
+    assert!(
+        response.contains(NODEPORT_CONFLICT_RESPONSE),
+        "unexpected second service response: {response}"
+    );
+
+    drop(host_socket);
+    let udp_ready = wait_until(
+        Duration::from_secs(30),
+        Duration::from_millis(100),
+        || async {
+            networks
+                .public_endpoint_snapshots()
+                .await
+                .iter()
+                .any(|endpoint| {
+                    endpoint.key.service_id == dual_service
+                        && endpoint.key.protocol == NodePortProtocol::Udp
+                        && endpoint.ready
+                        && endpoint.node_ip == ready_address
+                        && endpoint.detail.is_none()
+                })
+        },
+    )
+    .await;
+    assert!(
+        udp_ready,
+        "the UDP endpoint should recover when the host releases its socket"
+    );
+
+    let payload = NODEPORT_UDP_RESPONSE.as_bytes();
+    let echoed = udp_echo(&address, payload)
+        .await
+        .expect("reach the recovered UDP service");
+    assert_eq!(echoed, payload, "the UDP backend should echo the payload");
+
+    remove_service_via_rpc(&node.clients.cluster.services, dual_service).await;
+    remove_service_via_rpc(&node.clients.cluster.services, other_service).await;
+    delete_privileged_network(&node, network.id).await;
 });
 
 local_test!(nodeport_udp_service_removal_clears_stale_flow_maps, {
