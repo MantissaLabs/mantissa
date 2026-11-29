@@ -496,6 +496,39 @@ async fn firewall_probe_sockets(
     (plaintext, encrypted)
 }
 
+/// Verify that the tunnel carries UDP before testing the firewall on the VXLAN port.
+async fn assert_wireguard_tunnel_ready(
+    encrypted: &UdpSocket,
+    host_tunnel: Ipv6Addr,
+    peer_tunnel: Ipv6Addr,
+) {
+    let listener = UdpSocket::bind(SocketAddr::new(host_tunnel.into(), 0))
+        .await
+        .expect("listen on the host tunnel address outside the guarded port");
+    let address = listener
+        .local_addr()
+        .expect("read the tunnel probe address");
+    let payload = b"tunnel ready";
+    encrypted
+        .send_to(payload, address)
+        .await
+        .expect("send the tunnel probe from the peer");
+
+    // WireGuard can queue this datagram while it retries the initial handshake.
+    let mut buffer = [0; 64];
+    let (len, sender) =
+        tokio::time::timeout(Duration::from_secs(15), listener.recv_from(&mut buffer))
+            .await
+            .expect("WireGuard must carry traffic before checking the VXLAN firewall")
+            .expect("read the tunnel probe");
+    assert_eq!(&buffer[..len], payload, "receive the tunnel probe payload");
+    assert_eq!(
+        sender.ip(),
+        IpAddr::V6(peer_tunnel),
+        "receive the probe from the peer tunnel"
+    );
+}
+
 local_test!(
     wireguard_ingress_filter_accepts_tunnel_traffic_and_blocks_plaintext,
     {
@@ -515,35 +548,24 @@ local_test!(
 
         let mut node = create_privileged_node().await;
         node.stop_runtime_background_tasks_for_test().await;
-        let peer_id = Uuid::new_v4();
-        let peer_keys = WireGuardKeys::from_private_bytes([97; 32]);
-        node.stores
-            .peers
-            .upsert(
-                &UuidKey::from(peer_id),
-                test_peer_value(
-                    "192.0.2.10:6578",
-                    WireGuardPeerValue {
-                        public_key: peer_keys.public_bytes(),
-                        port: crate::REMOTE_WIREGUARD_PORT,
-                        enabled: true,
-                    },
-                ),
-            )
-            .await
-            .unwrap();
-        let scope = HashSet::from([peer_id]);
-        let state = ensure_wireguard_underlay(&node.registries.peers, node.id, &scope, None)
-            .await
-            .expect("provision the host WireGuard interface and firewall");
+
+        // Publish the host key before configuring the peer. Add the peer to the host only
+        // after its physical link exists, so WireGuard can send its handshake over that link.
+        let state =
+            ensure_wireguard_underlay(&node.registries.peers, node.id, &HashSet::new(), None)
+                .await
+                .expect("provision the host WireGuard interface without a peer");
         let host = node
             .registries
             .peers
             .peer_wireguard(node.id)
-            .expect("publish host WireGuard key");
+            .expect("read the published host WireGuard key");
         let host_tunnel = wireguard_tunnel_ipv6(node.id);
+        let peer_id = Uuid::new_v4();
+        let peer_keys = WireGuardKeys::from_private_bytes([97; 32]);
         let peer_tunnel = wireguard_tunnel_ipv6(peer_id);
-        let route = netlink_handle().unwrap();
+        let route = netlink_handle().expect("open a netlink socket for the host");
+        let peer_public_key = peer_keys.public_bytes();
         let (_underlay, (plaintext, encrypted)) = with_underlay_peer(&route, move |peer_route| {
             firewall_probe_sockets(
                 peer_route,
@@ -556,8 +578,29 @@ local_test!(
         })
         .await;
 
+        node.stores
+            .peers
+            .upsert(
+                &UuidKey::from(peer_id),
+                test_peer_value(
+                    "192.0.2.10:6578",
+                    WireGuardPeerValue {
+                        public_key: peer_public_key,
+                        port: crate::REMOTE_WIREGUARD_PORT,
+                        enabled: true,
+                    },
+                ),
+            )
+            .await
+            .expect("advertise the configured WireGuard peer");
+        let scope = HashSet::from([peer_id]);
+        let state = ensure_wireguard_underlay(&node.registries.peers, node.id, &scope, Some(state))
+            .await
+            .expect("configure the host to communicate with the peer");
+
         let plaintext = UdpSocket::from_std(plaintext).unwrap();
         let encrypted = UdpSocket::from_std(encrypted).unwrap();
+        assert_wireguard_tunnel_ready(&encrypted, host_tunnel, peer_tunnel).await;
 
         // Use a UDP listener on the VXLAN port to distinguish firewall drops from VXLAN parsing.
         let port = crate::VXLAN_UDP_PORT;
