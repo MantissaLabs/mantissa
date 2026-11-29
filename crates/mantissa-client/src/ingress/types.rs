@@ -185,11 +185,32 @@ pub struct IngressEndpoint {
     pub ready: bool,
     pub generation: u64,
     pub detail: Option<String>,
+    pub applied_source_cidrs: Option<Vec<String>>,
+    pub applied_manifest_id: Option<Uuid>,
 }
 
 impl IngressEndpoint {
     /// Decodes one public endpoint row from the protocol reader.
     pub fn from_reader(reader: ingress_endpoint::Reader<'_>) -> Result<Self, CapnpError> {
+        let applied_source_cidrs = if reader.has_applied_source_cidrs() {
+            let ranges = reader
+                .get_applied_source_cidrs()?
+                .iter()
+                .map(|range| Ok(range?.to_str()?.to_owned()))
+                .collect::<Result<_, CapnpError>>()?;
+            Some(ranges)
+        } else {
+            None
+        };
+        let applied_manifest_id = if reader.has_applied_manifest_id() {
+            Some(read_uuid(
+                reader.get_applied_manifest_id()?,
+                "applied manifest id",
+            )?)
+        } else {
+            None
+        };
+
         Ok(Self {
             service_id: read_uuid(reader.get_service_id()?, "service id")?,
             service_name: optional_text(reader.get_service_name()?),
@@ -204,6 +225,8 @@ impl IngressEndpoint {
             ready: reader.get_ready(),
             generation: reader.get_generation(),
             detail: optional_text(reader.get_detail()?),
+            applied_source_cidrs,
+            applied_manifest_id,
         })
     }
 }

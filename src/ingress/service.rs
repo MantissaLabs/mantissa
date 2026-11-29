@@ -5,7 +5,7 @@ use crate::network::controller::NetworkController;
 use crate::network::discovery::{
     PublicEndpointIngressMode, PublicEndpointKey, PublicEndpointSnapshot,
 };
-use crate::network::nodeport::NodePortProtocol;
+use crate::network::nodeport::{AppliedSourcePolicy, NodePortProtocol};
 use crate::network::registry::NetworkRegistry;
 use crate::network::types::NetworkAttachmentState;
 use crate::registry::Registry;
@@ -24,7 +24,7 @@ use mantissa_protocol::ingress::{
     ingress, ingress_endpoint, ingress_endpoint_filter, ingress_pool_apply_spec,
 };
 use mantissa_protocol::server::cluster_session;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::net::IpAddr;
 use std::rc::Rc;
 use tracing::debug;
@@ -261,16 +261,16 @@ fn endpoint_matches_filter(
     snapshot: &PublicEndpointSnapshot,
     service_name: Option<&str>,
     filter: &EndpointFilter,
-) -> Result<bool, Error> {
+) -> bool {
     if !filter.service.is_empty()
         && filter.service != snapshot.key.service_id.to_string()
         && service_name != Some(filter.service.as_str())
     {
-        return Ok(false);
+        return false;
     }
 
     if !filter.template.is_empty() && filter.template != snapshot.key.template_name {
-        return Ok(false);
+        return false;
     }
 
     if !filter.pool.is_empty() {
@@ -278,19 +278,43 @@ fn endpoint_matches_filter(
             PublicEndpointIngressMode::IngressPool {
                 pool: snapshot_pool,
             } if snapshot_pool == &filter.pool => {}
-            _ => return Ok(false),
+            _ => return false,
         }
     }
 
     if filter.port != 0 && filter.port != snapshot.key.public_port {
-        return Ok(false);
+        return false;
     }
 
-    if filter.ready_only && !snapshot.ready {
-        return Ok(false);
-    }
+    !filter.ready_only || snapshot.ready
+}
 
-    Ok(true)
+/// Keep a stale report visible with its installed ranges while excluding it from ready targets.
+fn check_reported_endpoint_policy(
+    snapshot: &mut PublicEndpointSnapshot,
+    selected: Option<(Uuid, u64)>,
+) {
+    let Some(policy) = &snapshot.applied_source_policy else {
+        if snapshot.ready {
+            snapshot.ready = false;
+            snapshot.detail = Some("publisher did not report an installed source rule".to_string());
+        }
+        return;
+    };
+
+    let Some((manifest_id, generation)) = selected else {
+        snapshot.ready = false;
+        snapshot.detail = Some("service no longer has a selected deployment".to_string());
+        return;
+    };
+
+    if policy.manifest_id != manifest_id || snapshot.generation != generation {
+        snapshot.ready = false;
+        snapshot.detail = Some(format!(
+            "publisher installed manifest {} at generation {} but the selected manifest is {manifest_id} at generation {generation}",
+            policy.manifest_id, snapshot.generation,
+        ));
+    }
 }
 
 /// Parses one public endpoint row from node-info into the ingress endpoint model.
@@ -338,6 +362,23 @@ fn read_public_endpoint_info(
         .filter(|value| !value.is_empty())
         .map(str::to_string);
 
+    let applied_source_policy =
+        if endpoint.has_applied_manifest_id() && endpoint.has_applied_source_cidrs() {
+            let manifest_id = Uuid::parse_str(endpoint.get_applied_manifest_id()?.to_str()?)
+                .map_err(|error| Error::failed(format!("invalid applied manifest id: {error}")))?;
+            let source_cidrs = endpoint
+                .get_applied_source_cidrs()?
+                .iter()
+                .map(|range| Ok(range?.to_str()?.to_owned()))
+                .collect::<Result<_, Error>>()?;
+            Some(AppliedSourcePolicy {
+                manifest_id,
+                source_cidrs,
+            })
+        } else {
+            None
+        };
+
     Ok(PublicEndpointSnapshot {
         key: PublicEndpointKey {
             service_id,
@@ -352,6 +393,7 @@ fn read_public_endpoint_info(
         ready: endpoint.get_ready(),
         generation: endpoint.get_generation(),
         detail,
+        applied_source_policy,
     })
 }
 
@@ -414,6 +456,14 @@ fn write_endpoint(
     builder.set_ready(snapshot.ready);
     builder.set_generation(snapshot.generation);
     builder.set_detail(snapshot.detail.as_deref().unwrap_or(""));
+
+    if let Some(policy) = &snapshot.applied_source_policy {
+        builder.set_applied_manifest_id(policy.manifest_id.as_bytes());
+        let mut ranges = builder.init_applied_source_cidrs(policy.source_cidrs.len() as u32);
+        for (index, range) in policy.source_cidrs.iter().enumerate() {
+            ranges.set(index as u32, range);
+        }
+    }
 }
 
 impl IngressRpc {
@@ -530,6 +580,7 @@ impl IngressRpc {
                             ingress: endpoint.ingress.clone(),
                             ready: false,
                             generation: endpoint.service.service_epoch,
+                            applied_source_policy: None,
                             detail: Some(
                                 "endpoint has not been reported by the source node".to_string(),
                             ),
@@ -677,10 +728,6 @@ impl IngressRpc {
         services: &[ServiceSpecValue],
         filter: &EndpointFilter,
     ) -> Result<Vec<EndpointRow>, Error> {
-        let services_by_id = services
-            .iter()
-            .map(|service| (service.id, service.service_name.clone()))
-            .collect::<HashMap<_, _>>();
         let expected_rows = self.expected_endpoint_rows(services, filter)?;
         let source_node_ids = expected_rows
             .iter()
@@ -688,21 +735,11 @@ impl IngressRpc {
             .collect::<HashSet<_>>();
         let active_sources = self.active_peer_sources()?;
         let local_node_id = self.topology.self_id();
-        let mut rows = Vec::new();
-
-        if source_node_ids.contains(&local_node_id) {
-            for snapshot in self.network_controller.public_endpoint_snapshots().await {
-                let service_name = services_by_id
-                    .get(&snapshot.key.service_id)
-                    .map(String::as_str);
-                if endpoint_matches_filter(&snapshot, service_name, filter)? {
-                    rows.push(EndpointRow {
-                        snapshot,
-                        service_name: service_name.map(str::to_string),
-                    });
-                }
-            }
-        }
+        let mut reported = if source_node_ids.contains(&local_node_id) {
+            self.network_controller.public_endpoint_snapshots().await
+        } else {
+            Vec::new()
+        };
 
         let remote_sources = source_node_ids
             .into_iter()
@@ -720,22 +757,42 @@ impl IngressRpc {
 
         for result in remote_results {
             match result {
-                Ok(snapshots) => {
-                    for snapshot in snapshots {
-                        let service_name = services_by_id
-                            .get(&snapshot.key.service_id)
-                            .map(String::as_str);
-                        if endpoint_matches_filter(&snapshot, service_name, filter)? {
-                            rows.push(EndpointRow {
-                                snapshot,
-                                service_name: service_name.map(str::to_string),
-                            });
-                        }
-                    }
-                }
+                Ok(snapshots) => reported.extend(snapshots),
                 Err(error) => {
                     debug!(target: "ingress", "failed to read remote ingress endpoints: {error}");
                 }
+            }
+        }
+
+        // A deployment can change while a node-info request is in flight. Compare every report
+        // for the same service with one selected record read after all peers have answered.
+        let mut selected_services = HashMap::new();
+        let mut rows = Vec::new();
+        for mut snapshot in reported {
+            let service = match selected_services.entry(snapshot.key.service_id) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    let service = self
+                        .services
+                        .get(snapshot.key.service_id)
+                        .map_err(to_capnp)?;
+                    entry.insert(service)
+                }
+            };
+            let service_name = service
+                .as_ref()
+                .map(|service| service.service_name.as_str());
+            let selected = service
+                .as_ref()
+                .filter(|service| service_reserves_public_endpoint(service.status()))
+                .map(|service| (service.manifest_id, service.service_epoch));
+
+            check_reported_endpoint_policy(&mut snapshot, selected);
+            if endpoint_matches_filter(&snapshot, service_name, filter) {
+                rows.push(EndpointRow {
+                    snapshot,
+                    service_name: service_name.map(str::to_owned),
+                });
             }
         }
 
@@ -747,7 +804,7 @@ impl IngressRpc {
             if !covered_keys.insert(endpoint_row_key(&row.snapshot)) {
                 continue;
             }
-            if endpoint_matches_filter(&row.snapshot, row.service_name.as_deref(), filter)? {
+            if endpoint_matches_filter(&row.snapshot, row.service_name.as_deref(), filter) {
                 rows.push(row);
             }
         }
@@ -853,5 +910,121 @@ impl ingress::Server for IngressRpc {
             );
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mantissa_client::ingress::IngressEndpoint;
+
+    /// Keep the applied rule together when the selected manifest and generation change.
+    #[test]
+    fn ingress_endpoints_exclude_stale_rules_from_ready_targets() {
+        let applied_manifest_id = Uuid::new_v4();
+        let applied_generation = 7;
+        let snapshot = PublicEndpointSnapshot {
+            key: PublicEndpointKey {
+                service_id: Uuid::new_v4(),
+                template_name: "api".to_string(),
+                public_port: 8443,
+                protocol: NodePortProtocol::Tcp,
+                node_id: Uuid::new_v4(),
+            },
+            network_id: Uuid::new_v4(),
+            node_ip: Some("192.0.2.10".parse().expect("parse the public address")),
+            ingress: PublicEndpointIngressMode::AllNodes,
+            ready: true,
+            generation: applied_generation,
+            detail: None,
+            applied_source_policy: Some(AppliedSourcePolicy {
+                manifest_id: applied_manifest_id,
+                source_cidrs: ["192.0.2.128/25".to_string()].into(),
+            }),
+        };
+        let ready_only = EndpointFilter {
+            service: "web".to_string(),
+            template: String::new(),
+            pool: String::new(),
+            port: 0,
+            ready_only: true,
+        };
+        let all_endpoints = EndpointFilter {
+            ready_only: false,
+            ..ready_only.clone()
+        };
+
+        let cases = [
+            (
+                "competing manifest at the same generation",
+                Uuid::new_v4(),
+                applied_generation,
+            ),
+            (
+                "rollback to a lower generation",
+                Uuid::new_v4(),
+                applied_generation - 1,
+            ),
+            (
+                "same manifest at a different generation",
+                applied_manifest_id,
+                applied_generation + 1,
+            ),
+        ];
+        for (case, selected_manifest, selected_generation) in cases {
+            let mut reported = snapshot.clone();
+            check_reported_endpoint_policy(
+                &mut reported,
+                Some((selected_manifest, selected_generation)),
+            );
+
+            assert!(
+                endpoint_matches_filter(&reported, Some("web"), &all_endpoints),
+                "{case} should still show the publisher's report",
+            );
+            assert!(
+                !endpoint_matches_filter(&reported, Some("web"), &ready_only),
+                "{case} should exclude the endpoint from ready targets",
+            );
+
+            let mut message = capnp::message::Builder::new_default();
+            let builder = message.init_root::<ingress_endpoint::Builder<'_>>();
+            write_endpoint(builder, &reported, Some("web"));
+            let reader = message
+                .get_root_as_reader()
+                .expect("read the ingress endpoint");
+            let endpoint =
+                IngressEndpoint::from_reader(reader).expect("decode the ingress endpoint");
+
+            assert_eq!(
+                endpoint.generation, applied_generation,
+                "{case} must keep the installed generation"
+            );
+            assert_eq!(
+                endpoint.applied_manifest_id,
+                Some(applied_manifest_id),
+                "{case} must keep the installed manifest id"
+            );
+            assert_eq!(
+                endpoint.applied_source_cidrs,
+                Some(vec!["192.0.2.128/25".to_string()])
+            );
+            assert!(
+                endpoint
+                    .detail
+                    .is_some_and(|detail| detail.contains(&selected_manifest.to_string())),
+                "{case} should name the selected manifest in the readiness detail",
+            );
+        }
+
+        let mut current = snapshot;
+        check_reported_endpoint_policy(
+            &mut current,
+            Some((applied_manifest_id, applied_generation)),
+        );
+        assert!(
+            endpoint_matches_filter(&current, Some("web"), &ready_only),
+            "a matching applied rule should be a ready target",
+        );
     }
 }

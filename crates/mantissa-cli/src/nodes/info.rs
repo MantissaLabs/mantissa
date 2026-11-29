@@ -1,3 +1,4 @@
+use crate::ingress::format_applied_source_cidrs;
 use crate::resources::format_bytes;
 use anyhow::Result;
 use mantissa_client::config::ClientConfig;
@@ -394,6 +395,18 @@ fn push_public_endpoint(rendered: &mut String, endpoint: &PublicEndpointInfoView
         endpoint.ingress_pool.as_deref(),
     );
     push_field(rendered, "      ", "generation", endpoint.generation);
+    push_field(
+        rendered,
+        "      ",
+        "applied_manifest_id",
+        endpoint.applied_manifest_id.as_deref().unwrap_or("unknown"),
+    );
+    push_field(
+        rendered,
+        "      ",
+        "applied_source_cidrs",
+        format_applied_source_cidrs(endpoint.applied_source_cidrs.as_deref()),
+    );
     push_optional_field(rendered, "      ", "detail", endpoint.detail.as_deref());
 }
 
@@ -637,6 +650,8 @@ mod tests {
                 ready: true,
                 generation: 7,
                 detail: None,
+                applied_source_cidrs: Some(vec!["2001:db8:20::/48".to_string()]),
+                applied_manifest_id: Some("44444444-4444-4444-4444-444444444444".to_string()),
             }],
         }
     }

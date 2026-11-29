@@ -1,10 +1,11 @@
 use super::{
-    NODEPORT_FLOW_CLEAR_INDEX, NODEPORT_FLOW_CREATE_INDEX, NODEPORT_FLOW_EVENT_COUNT,
-    NODEPORT_INGRESS_DROP_REASON_COUNT, NODEPORT_INVALID_TRANSITION_INDEX,
-    NODEPORT_RETURN_BYPASS_INDEX, NODEPORT_REVERSE_MISS_INDEX, NodePortFlowDiagnostics,
-    NodePortIdentitySource, NodePortIngressDropReasons, NodePortMapCapacities, NodePortMapping,
-    NodePortPacketCounters, NodePortProtocol, NodePortPublications, NodePortRuntimeState,
-    NodePortSelector, NodePortStatus, configured_node_ip_from_sources, configured_node_ip_source,
+    AppliedSourcePolicy, NODEPORT_FLOW_CLEAR_INDEX, NODEPORT_FLOW_CREATE_INDEX,
+    NODEPORT_FLOW_EVENT_COUNT, NODEPORT_INGRESS_DROP_REASON_COUNT,
+    NODEPORT_INVALID_TRANSITION_INDEX, NODEPORT_RETURN_BYPASS_INDEX, NODEPORT_REVERSE_MISS_INDEX,
+    NodePortFlowDiagnostics, NodePortIdentitySource, NodePortIngressDropReasons,
+    NodePortMapCapacities, NodePortMapping, NodePortPacketCounters, NodePortProtocol,
+    NodePortPublication, NodePortPublications, NodePortRuntimeState, NodePortSelector,
+    NodePortStatus, configured_node_ip_from_sources, configured_node_ip_source,
     estimated_flow_evictions, nodeport_capacity_error, projected_active_networks_after_sync,
     resolve_advertise_ip,
 };
@@ -818,18 +819,26 @@ impl PlatformNodePortManager {
                     continue;
                 };
 
-                if let Err(error) =
-                    sources.install(selector, mapping.node_ip, &entry.manifest, services)
-                {
-                    sources.remove(selector, mapping.node_ip)?;
-                    publications.insert(
-                        selector,
-                        Err(format!(
-                            "apply NodePort {} source rule for {}:{}: {error:#}",
-                            selector.protocol, mapping.node_ip, selector.port,
-                        )),
-                    );
-                }
+                let result =
+                    match sources.install(selector, mapping.node_ip, &entry.manifest, services) {
+                        Ok(source_cidrs) => Ok(NodePortPublication {
+                            node_ip: mapping.node_ip,
+                            generation: entry.manifest.generation,
+                            source_policy: AppliedSourcePolicy {
+                                manifest_id: entry.manifest.id,
+                                source_cidrs,
+                            },
+                        }),
+                        Err(error) => {
+                            sources.remove(selector, mapping.node_ip)?;
+                            let address = std::net::SocketAddr::new(mapping.node_ip, selector.port);
+                            Err(format!(
+                                "apply NodePort {} source rule for {address}: {error:#}",
+                                selector.protocol
+                            ))
+                        }
+                    };
+                publications.insert(selector, result);
             }
         }
         if let Err(err) = maps.program_public_mappings(&desired_mappings) {
@@ -854,9 +863,8 @@ impl PlatformNodePortManager {
             sockets.commit(network_id, &desired_mappings, update);
         }
 
-        for (selector, mapping) in &desired_mappings {
+        for selector in desired_mappings.keys() {
             self.port_owner.insert(*selector, network_id);
-            publications.entry(*selector).or_insert(Ok(mapping.node_ip));
         }
 
         for selector in previous_mappings.keys() {

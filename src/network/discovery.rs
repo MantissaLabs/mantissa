@@ -7,8 +7,8 @@ use crate::network::attachment::{bridge_name, vxlan_name};
 use crate::network::bpf::{NetworkBpfManager, NetworkInterfaceContext};
 use crate::network::lb::{BackendAddress, BpfLoadBalancer};
 use crate::network::nodeport::{
-    NodePortManager, NodePortManifest, NodePortMapping, NodePortProtocol, NodePortPublications,
-    NodePortSelector,
+    AppliedSourcePolicy, NodePortManager, NodePortManifest, NodePortMapping, NodePortProtocol,
+    NodePortPublications, NodePortSelector,
 };
 use crate::network::registry::NetworkRegistry;
 use crate::network::types::{
@@ -188,6 +188,7 @@ pub struct PublicEndpointSnapshot {
     pub ready: bool,
     pub generation: u64,
     pub detail: Option<String>,
+    pub applied_source_policy: Option<AppliedSourcePolicy>,
 }
 
 /// Cached backend-resolution metadata for one network, invalidated by store generations and
@@ -320,7 +321,7 @@ async fn replace_public_endpoint_snapshots(
     }
 }
 
-/// Report a socket as ready only when NodePort confirms its installed address for this protocol.
+/// Report the address and policy from NodePort so discovery intent cannot appear as applied.
 fn public_endpoint_snapshot_for_protocol(
     observation: &PublicEndpointObservation,
     protocol: NodePortProtocol,
@@ -340,6 +341,7 @@ fn public_endpoint_snapshot_for_protocol(
         ready: false,
         generation: observation.service_epoch,
         detail: observation.detail.clone(),
+        applied_source_policy: None,
     };
     if !observation.requested {
         return snapshot;
@@ -348,15 +350,17 @@ fn public_endpoint_snapshot_for_protocol(
     let selector = NodePortSelector::new(observation.port, protocol);
     let result = match publications {
         Ok(outcomes) => match outcomes.get(&selector) {
-            Some(Ok(address)) => Ok(*address),
+            Some(Ok(publication)) => Ok(publication),
             Some(Err(error)) => Err(error.as_str()),
             None => Err("the NodePort manager did not report a publication result"),
         },
         Err(error) => Err(error.as_str()),
     };
     match result {
-        Ok(address) => {
-            snapshot.node_ip = Some(address);
+        Ok(publication) => {
+            snapshot.node_ip = Some(publication.node_ip);
+            snapshot.generation = publication.generation;
+            snapshot.applied_source_policy = Some(publication.source_policy.clone());
             snapshot.ready = true;
         }
         Err(error) => {

@@ -855,6 +855,8 @@ mod tests {
             ready,
             generation: 7,
             detail: detail.map(str::to_string),
+            applied_source_cidrs: ready.then(Vec::new),
+            applied_manifest_id: ready.then(|| Uuid::new_v4().to_string()),
         }
     }
 }

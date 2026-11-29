@@ -346,6 +346,15 @@ fn write_public_endpoint(
     endpoint.set_ready(snapshot.ready);
     endpoint.set_generation(snapshot.generation);
     endpoint.set_detail(snapshot.detail.as_deref().unwrap_or(""));
+
+    if let Some(policy) = &snapshot.applied_source_policy {
+        endpoint.set_applied_manifest_id(policy.manifest_id.to_string());
+        let mut ranges =
+            endpoint.init_applied_source_cidrs(usize_to_u32(policy.source_cidrs.len()));
+        for (index, range) in policy.source_cidrs.iter().enumerate() {
+            ranges.set(usize_to_u32(index), range);
+        }
+    }
 }
 
 /// Returns stable display labels for the public endpoint ingress policy.
@@ -376,6 +385,7 @@ fn usize_to_u32(value: usize) -> u32 {
 mod tests {
     use super::*;
     use crate::network::discovery::PublicEndpointKey;
+    use crate::network::nodeport::AppliedSourcePolicy;
     use std::net::{IpAddr, Ipv6Addr};
     use uuid::Uuid;
 
@@ -388,6 +398,7 @@ mod tests {
             Uuid::parse_str("c90d44c4-60af-4696-b3de-ef80e4037388").expect("valid network id");
         let node_id =
             Uuid::parse_str("0d51da5f-30bf-47c7-99e9-92779b21e5f4").expect("valid node id");
+        let manifest_id = Uuid::new_v4();
         let ingress_snapshot = PublicEndpointSnapshot {
             key: PublicEndpointKey {
                 service_id,
@@ -404,6 +415,10 @@ mod tests {
             ready: true,
             generation: 7,
             detail: None,
+            applied_source_policy: Some(AppliedSourcePolicy {
+                manifest_id,
+                source_cidrs: ["2001:db8:20::/48".to_string()].into(),
+            }),
         };
         let task_nodes_snapshot = PublicEndpointSnapshot {
             key: PublicEndpointKey {
@@ -419,6 +434,7 @@ mod tests {
             ready: false,
             generation: 8,
             detail: Some("nodeport unavailable".to_string()),
+            applied_source_policy: None,
         };
 
         let mut message = Builder::new_default();
@@ -469,6 +485,21 @@ mod tests {
         assert!(ingress_endpoint.get_ready());
         assert_eq!(ingress_endpoint.get_generation(), 7);
         assert_eq!(text(ingress_endpoint.get_detail(), "detail"), "");
+        assert_eq!(
+            text(
+                ingress_endpoint.get_applied_manifest_id(),
+                "applied manifest id"
+            ),
+            manifest_id.to_string()
+        );
+        let ranges = ingress_endpoint
+            .get_applied_source_cidrs()
+            .expect("read installed ranges");
+        assert_eq!(ranges.len(), 1);
+        assert_eq!(
+            text(ranges.get(0), "applied source CIDR"),
+            "2001:db8:20::/48"
+        );
 
         let task_nodes_endpoint = endpoints.get(1);
         assert_eq!(
@@ -488,6 +519,8 @@ mod tests {
         assert_eq!(text(task_nodes_endpoint.get_node_ip(), "node ip"), "");
         assert!(!task_nodes_endpoint.get_ready());
         assert_eq!(task_nodes_endpoint.get_generation(), 8);
+        assert!(!task_nodes_endpoint.has_applied_manifest_id());
+        assert!(!task_nodes_endpoint.has_applied_source_cidrs());
         assert_eq!(
             text(task_nodes_endpoint.get_detail(), "detail"),
             "nodeport unavailable"

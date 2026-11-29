@@ -149,6 +149,14 @@ local_test!(rest_ingress_endpoints_filters_expected_rows, {
     assert_eq!(endpoint["ready"], false);
     assert_eq!(endpoint["generation"], 0);
     assert_eq!(endpoint["detail"], REST_INGRESS_NOT_REPORTED_DETAIL);
+    assert_eq!(
+        endpoint.get("applied_source_cidrs"),
+        Some(&serde_json::Value::Null)
+    );
+    assert_eq!(
+        endpoint.get("applied_manifest_id"),
+        Some(&serde_json::Value::Null)
+    );
 
     let by_id_uri = format!("/v1/ingress/endpoints?service={service_id}");
     assert_endpoint_count(&harness, by_id_uri.as_str(), 1).await;

@@ -372,8 +372,10 @@ fn nodeport_source_policy_replaces_one_socket_rule() {
     );
 
     let ranges = ["192.0.2.128/25", "2001:db8:20::/48"];
-    let original = build_source_rule(public_v4.into(), &ranges).expect("build the IPv4 rule");
-    let ipv6 = build_source_rule(public_v6.into(), &ranges).expect("build the IPv6 rule");
+    let (original, applied_ipv4) =
+        build_source_rule(public_v4.into(), &ranges).expect("build the IPv4 rule");
+    let (ipv6, applied_ipv6) =
+        build_source_rule(public_v6.into(), &ranges).expect("build the IPv6 rule");
     rules
         .insert(ipv4_udp, &original, 0)
         .expect("publish the IPv4 UDP rule");
@@ -381,6 +383,8 @@ fn nodeport_source_policy_replaces_one_socket_rule() {
         .insert(ipv6_udp, &ipv6, 0)
         .expect("publish the IPv6 UDP rule");
 
+    assert_eq!(&*applied_ipv4, ["192.0.2.128/25"]);
+    assert_eq!(&*applied_ipv6, ["2001:db8:20::/48"]);
     assert!(
         source_allowed(program, ipv4_udp, first_client),
         "the manifest range admits the first client"
@@ -398,7 +402,7 @@ fn nodeport_source_policy_replaces_one_socket_rule() {
         "the IPv6 socket has its own rule"
     );
 
-    let replacement = build_source_rule(public_v4.into(), &["198.51.100.10/32"])
+    let (replacement, _) = build_source_rule(public_v4.into(), &["198.51.100.10/32"])
         .expect("build the replacement IPv4 rule");
     assert!(
         source_allowed(program, ipv4_udp, first_client),

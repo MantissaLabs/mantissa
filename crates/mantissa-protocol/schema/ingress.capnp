@@ -134,4 +134,11 @@ struct IngressEndpoint {
 
   detail @12 :Text;
   # Optional readiness or suppression detail.
+
+  appliedSourceCidrs @13 :List(Text);
+  # Installed ranges for this address family. An empty list means host-local access.
+
+  appliedManifestId @14 :Data;
+  # 16-byte UUID of the manifest that supplied the installed ranges. Both fields
+  # are absent when the source node has no confirmed rule for this socket.
 }

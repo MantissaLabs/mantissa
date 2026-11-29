@@ -16,12 +16,15 @@ pub async fn endpoints(cfg: &ClientConfig, filter: &IngressEndpointFilter) -> Re
     let mut tw = TabWriter::new(Vec::new());
     writeln!(
         &mut tw,
-        "SERVICE\tTEMPLATE\tPORT\tPROTO\tMODE\tPOOL\tNODE\tTARGET\tREADY\tDETAIL"
+        concat!(
+            "SERVICE\tTEMPLATE\tPORT\tPROTO\tMODE\tPOOL\tNODE\tTARGET\tREADY\t",
+            "GENERATION\tAPPLIED MANIFEST\tAPPLIED SOURCE CIDRS\tDETAIL",
+        )
     )?;
     for row in rows {
         writeln!(
             &mut tw,
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             service_label(&row),
             row.template_name,
             row.public_port,
@@ -31,12 +34,26 @@ pub async fn endpoints(cfg: &ClientConfig, filter: &IngressEndpointFilter) -> Re
             row.node_id,
             endpoint_target(&row),
             ready_label(row.ready),
+            row.generation,
+            row.applied_manifest_id
+                .map(|id| id.to_string())
+                .as_deref()
+                .unwrap_or("unknown"),
+            format_applied_source_cidrs(row.applied_source_cidrs.as_deref()),
             row.detail.as_deref().unwrap_or(""),
         )?;
     }
     tw.flush()?;
     output::emit_block(String::from_utf8(tw.into_inner()?)?);
     Ok(())
+}
+
+/// Distinguish confirmed host-local publication from a publisher with no confirmed rule.
+pub(crate) fn format_applied_source_cidrs(ranges: Option<&[String]>) -> String {
+    match ranges {
+        Some(ranges) => format!("[{}]", ranges.join(", ")),
+        None => "unknown".to_string(),
+    }
 }
 
 /// Returns the most useful service label available for an endpoint row.

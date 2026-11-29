@@ -116,8 +116,23 @@ impl NodePortSelector {
     }
 }
 
-/// Gives discovery the installed address or error for each requested public socket.
-pub type NodePortPublications = HashMap<NodePortSelector, Result<IpAddr, String>>;
+/// The selected manifest and address-family ranges confirmed by the publisher.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AppliedSourcePolicy {
+    pub manifest_id: Uuid,
+    pub source_cidrs: Arc<[String]>,
+}
+
+/// Reports the installed socket and source rule from the same publication update.
+#[derive(Clone, Debug)]
+pub struct NodePortPublication {
+    pub node_ip: IpAddr,
+    pub generation: u64,
+    pub source_policy: AppliedSourcePolicy,
+}
+
+/// Gives discovery the installed publication or error for each requested public socket.
+pub type NodePortPublications = HashMap<NodePortSelector, Result<NodePortPublication, String>>;
 
 /// Supported nodeport transport protocols for VIP exposure.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Hash, Serialize)]

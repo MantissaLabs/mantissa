@@ -178,6 +178,8 @@ pub struct PublicEndpointInfoView {
     pub ready: bool,
     pub generation: u64,
     pub detail: Option<String>,
+    pub applied_source_cidrs: Option<Vec<String>>,
+    pub applied_manifest_id: Option<String>,
 }
 
 /// Fetches local node information from the node RPC capability.
@@ -365,6 +367,17 @@ fn decode_public_endpoints(
 ) -> Result<Vec<PublicEndpointInfoView>> {
     let mut decoded = Vec::with_capacity(endpoints.len() as usize);
     for endpoint in endpoints.iter() {
+        let applied_source_cidrs = if endpoint.has_applied_source_cidrs() {
+            let ranges = endpoint
+                .get_applied_source_cidrs()?
+                .iter()
+                .map(|range| Ok(range?.to_str()?.to_owned()))
+                .collect::<Result<Vec<_>, capnp::Error>>()?;
+            Some(ranges)
+        } else {
+            None
+        };
+
         decoded.push(PublicEndpointInfoView {
             service_id: endpoint.get_service_id()?.to_str()?.to_string(),
             template_name: endpoint.get_template_name()?.to_str()?.to_string(),
@@ -378,6 +391,8 @@ fn decode_public_endpoints(
             ready: endpoint.get_ready(),
             generation: endpoint.get_generation(),
             detail: optional_text(endpoint.get_detail()?),
+            applied_source_cidrs,
+            applied_manifest_id: optional_text(endpoint.get_applied_manifest_id()?),
         });
     }
     Ok(decoded)
@@ -407,6 +422,7 @@ mod tests {
     #[test]
     /// Decodes node-info public endpoint rows into the owned client view.
     fn decode_public_endpoints_preserves_endpoint_rows() {
+        let manifest_id = "8ecdb9c4-60af-4696-b3de-ef80e4037388";
         let mut message = capnp::message::Builder::new_default();
         {
             let mut info = message.init_root::<system_info::Builder>();
@@ -424,6 +440,8 @@ mod tests {
             ready.set_ready(true);
             ready.set_generation(7);
             ready.set_detail("");
+            ready.set_applied_manifest_id(manifest_id);
+            ready.init_applied_source_cidrs(0);
 
             let mut not_ready = endpoints.reborrow().get(1);
             not_ready.set_service_id("60ff682e-4955-438a-9fbb-7ffb02d5e4c0");
@@ -465,6 +483,8 @@ mod tests {
                     ready: true,
                     generation: 7,
                     detail: None,
+                    applied_manifest_id: Some(manifest_id.to_string()),
+                    applied_source_cidrs: Some(Vec::new()),
                 },
                 PublicEndpointInfoView {
                     service_id: "60ff682e-4955-438a-9fbb-7ffb02d5e4c0".to_string(),
@@ -479,6 +499,8 @@ mod tests {
                     ready: false,
                     generation: 8,
                     detail: Some("nodeport unavailable".to_string()),
+                    applied_manifest_id: None,
+                    applied_source_cidrs: None,
                 },
             ]
         );

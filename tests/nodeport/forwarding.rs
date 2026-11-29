@@ -204,7 +204,8 @@ local_test!(nodeport_baseline_external_reply_stops_at_forwarding_drop, {
         NODEPORT_HTTP_PORT,
         NODEPORT_HTTP_REMAP_PORT,
     );
-    template.public_source_cidrs = vec![format!("{CLIENT_IP}/32")];
+    let allowed_source = format!("{CLIENT_IP}/32");
+    template.public_source_cidrs = vec![allowed_source.clone(), "2001:db8:20::/48".into()];
     let service_id = node
         .controllers
         .services
@@ -218,7 +219,12 @@ local_test!(nodeport_baseline_external_reply_stops_at_forwarding_drop, {
         .expect("deploy the published HTTP service");
 
     let local_ready = wait_until(Duration::from_secs(60), Duration::from_millis(100), || async {
-        matches!(http_get(&addr_text).await, Ok(response) if response.contains(NODEPORT_RESPONSE))
+        let endpoints = node.controllers.networks.public_endpoint_snapshots().await;
+        let published = endpoints
+            .iter()
+            .any(|endpoint| endpoint.key.service_id == service_id && endpoint.ready);
+        published
+            && matches!(http_get(&addr_text).await, Ok(response) if response.contains(NODEPORT_RESPONSE))
     })
     .await;
     if !local_ready {
@@ -237,6 +243,42 @@ local_test!(nodeport_baseline_external_reply_stops_at_forwarding_drop, {
             "host-local request to {addr_text} should reach the backend. Service status {status:?}, publication detail {public_detail:?}, NodePort status {nodeport:?}, last request {last_request:?}"
         );
     }
+
+    let service = node
+        .controllers
+        .services
+        .registry()
+        .get(service_id)
+        .expect("read the selected deployment")
+        .expect("the deployed service still exists");
+    let mut request = node.clients.cluster.ingress.endpoints_request();
+    {
+        let mut filter = request.get().init_filter();
+        filter.set_service(service_id.to_string());
+        filter.set_ready_only(true);
+    }
+    let response = request
+        .send()
+        .promise
+        .await
+        .expect("read ready ingress endpoints");
+    let endpoints = response
+        .get()
+        .expect("decode response")
+        .get_endpoints()
+        .expect("read endpoint rows");
+    assert_eq!(
+        endpoints.len(),
+        1,
+        "the service should expose one ready endpoint"
+    );
+    let endpoint = mantissa_client::ingress::IngressEndpoint::from_reader(endpoints.get(0))
+        .expect("decode the published endpoint");
+
+    assert_eq!(endpoint.applied_manifest_id, Some(service.manifest_id));
+    assert_eq!(endpoint.generation, service.service_epoch);
+    assert_eq!(endpoint.applied_source_cidrs, Some(vec![allowed_source]));
+
     let open_reply = get_from_external_client(&client, CLIENT_IP, addr)
         .expect("external client should connect with forwarding allowed");
     assert!(

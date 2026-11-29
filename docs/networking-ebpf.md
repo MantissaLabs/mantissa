@@ -246,6 +246,13 @@ Older clients can omit the ranges when submitting a deployment, and older
 publishers can expose ports without enforcing them. Enforce the intended ranges
 upstream while upgrading or rolling back publishers.
 
+Use `mantissa ingress endpoints` or `GET /v1/ingress/endpoints` to check what
+each socket has installed. The REST response includes `applied_manifest_id`
+and `applied_source_cidrs`. An empty list confirms host-local access and
+`null` means the publisher has no confirmed rule. A publisher that still
+reports an older manifest keeps its installed ranges in the response and is
+excluded from ready-only results until it applies the selected deployment.
+
 `public_port` is accepted only on VXLAN networks. Bridge networks are
 node-local and do not have a cluster-wide VIP or NodePort datapath.
 

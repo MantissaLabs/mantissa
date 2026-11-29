@@ -393,7 +393,8 @@ pub struct TaskTemplateSpec {
     /// Selects which transports the node publishes for the public port.
     #[serde(default)]
     pub public_protocol: PublicProtocolSpec,
-    /// Requests external access from these networks, subject to the publisher's policy.
+    /// Allows external clients from these networks. An omitted or empty list limits access
+    /// to the publishing host.
     #[serde(default)]
     pub public_source_cidrs: Vec<String>,
     #[serde(default)]

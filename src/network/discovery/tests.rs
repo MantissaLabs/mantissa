@@ -128,13 +128,17 @@ fn public_ingress_nodeport_publication_requires_public_port() {
     assert!(!should_publish_nodeport(&service, &[local]));
 }
 
-/// Use the address reported by the manager and keep a failure specific to its protocol.
+/// Preserve the manager's installed policy and keep a failure specific to its protocol.
 #[test]
 fn public_endpoint_snapshot_carries_lb_target_identity() {
     let service_id = Uuid::new_v4();
     let network_id = Uuid::new_v4();
     let node_id = Uuid::new_v4();
     let node_ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10));
+    let applied = AppliedSourcePolicy {
+        manifest_id: Uuid::new_v4(),
+        source_cidrs: ["192.0.2.0/25".to_string()].into(),
+    };
     let observation = PublicEndpointObservation {
         service_id,
         service_epoch: 9,
@@ -152,7 +156,11 @@ fn public_endpoint_snapshot_carries_lb_target_identity() {
     let publications = Ok(HashMap::from([
         (
             NodePortSelector::new(8443, NodePortProtocol::Udp),
-            Ok(node_ip),
+            Ok(crate::network::nodeport::NodePortPublication {
+                node_ip,
+                generation: 8,
+                source_policy: applied.clone(),
+            }),
         ),
         (
             NodePortSelector::new(8443, NodePortProtocol::Tcp),
@@ -170,7 +178,8 @@ fn public_endpoint_snapshot_carries_lb_target_identity() {
     assert_eq!(snapshot.key.node_id, node_id);
     assert_eq!(snapshot.network_id, network_id);
     assert_eq!(snapshot.node_ip, Some(node_ip));
-    assert_eq!(snapshot.generation, 9);
+    assert_eq!(snapshot.generation, 8, "report the installed generation");
+    assert_eq!(snapshot.applied_source_policy, Some(applied));
     assert!(snapshot.ready);
     assert_eq!(
         snapshot.ingress,
@@ -183,6 +192,10 @@ fn public_endpoint_snapshot_carries_lb_target_identity() {
         public_endpoint_snapshot_for_protocol(&observation, NodePortProtocol::Tcp, &publications);
     assert!(!failed.ready, "the failed TCP socket should be unready");
     assert_eq!(failed.node_ip, None, "TCP should have no installed address");
+    assert!(
+        failed.applied_source_policy.is_none(),
+        "TCP should have no confirmed rule"
+    );
     assert!(
         failed
             .detail
@@ -211,6 +224,7 @@ async fn public_endpoint_snapshot_replacement_removes_stale_network_targets() {
         node_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10))),
         generation: 1,
         detail: None,
+        applied_source_policy: None,
     };
     let old_udp = PublicEndpointSnapshot {
         key: PublicEndpointKey {
@@ -233,6 +247,7 @@ async fn public_endpoint_snapshot_replacement_removes_stale_network_targets() {
         node_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 20))),
         generation: 1,
         detail: None,
+        applied_source_policy: None,
     };
 
     replace_public_endpoint_snapshots(&harness.runtime, vec![old_tcp.clone(), old_udp]).await;
@@ -1820,6 +1835,7 @@ async fn public_endpoint_observations_update_running_service_detail() {
         ready: false,
         node_ip: None,
         detail: Some("template 'backend' public port 443 has no healthy backends".into()),
+        applied_source_policy: None,
     };
     apply_public_endpoint_observations(&harness.services, std::slice::from_ref(&snapshot))
         .await

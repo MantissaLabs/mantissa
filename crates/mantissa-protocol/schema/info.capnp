@@ -335,4 +335,11 @@ struct PublicEndpointInfo {
 
   detail @11 :Text;
   # Empty when ready, otherwise the local reason this endpoint is not ready.
+
+  appliedSourceCidrs @12 :List(Text);
+  # Installed ranges for this address family. An empty list means host-local access.
+
+  appliedManifestId @13 :Text;
+  # UUID of the manifest that supplied the installed ranges. Both fields are absent
+  # when the publisher has no confirmed rule for this socket.
 }

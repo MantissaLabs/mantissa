@@ -1286,6 +1286,23 @@
       "IngressEndpoint": {
         "description": "REST-facing public endpoint target row.",
         "properties": {
+          "applied_manifest_id": {
+            "description": "UUID of the manifest that supplied the installed ranges, or null when unknown.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "applied_source_cidrs": {
+            "description": "Installed ranges for the target address family. Empty means host-local and null means unknown.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "detail": {
             "type": [
               "string",
@@ -2973,6 +2990,15 @@
           }
         ]
       },
+      "PublicProtocolSpec": {
+        "description": "Transport choices for a service port published through NodePort.",
+        "enum": [
+          "tcp",
+          "udp",
+          "tcp_udp"
+        ],
+        "type": "string"
+      },
       "ReadinessKind": {
         "enum": [
           "http",
@@ -4592,6 +4618,12 @@
               }
             ]
           },
+          "public_source_cidrs": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "readiness": {
             "oneOf": [
               {
@@ -4668,6 +4700,7 @@
           "pre_stop_command",
           "placement",
           "ports",
+          "public_source_cidrs",
           "networks",
           "volumes",
           "env",
@@ -5560,6 +5593,12 @@
               "null"
             ]
           },
+          "public_source_cidrs": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "readiness_port": {
             "format": "int32",
             "minimum": 0,
@@ -5582,6 +5621,7 @@
           "command",
           "replicas",
           "networks",
+          "public_source_cidrs",
           "public_ingress",
           "ports"
         ],
@@ -5802,6 +5842,17 @@
               "integer",
               "null"
             ]
+          },
+          "public_protocol": {
+            "$ref": "#/components/schemas/PublicProtocolSpec",
+            "description": "Selects which transports the node publishes for the public port."
+          },
+          "public_source_cidrs": {
+            "description": "Allows external clients from these networks. An omitted or empty list limits access\nto the publishing host.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "readiness": {
             "oneOf": [

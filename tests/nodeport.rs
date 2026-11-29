@@ -1882,6 +1882,10 @@ exec nc -u -lk -p {public_port} -e cat"
                         && endpoint.ready
                         && endpoint.node_ip == ready_address
                         && endpoint.detail.is_none()
+                        && endpoint
+                            .applied_source_policy
+                            .as_ref()
+                            .is_some_and(|policy| policy.source_cidrs.is_empty())
                 })
             };
             let udp_conflict = endpoints.iter().any(|endpoint| {
@@ -1889,6 +1893,7 @@ exec nc -u -lk -p {public_port} -e cat"
                     && endpoint.key.protocol == NodePortProtocol::Udp
                     && !endpoint.ready
                     && endpoint.node_ip.is_none()
+                    && endpoint.applied_source_policy.is_none()
                     && endpoint.detail.as_deref().is_some_and(|detail| {
                         detail.contains("reserve NodePort udp socket")
                             && detail.contains("Address already in use")

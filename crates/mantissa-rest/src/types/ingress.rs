@@ -98,6 +98,10 @@ pub struct IngressEndpoint {
     pub ready: bool,
     pub generation: u64,
     pub detail: Option<String>,
+    /// Installed ranges for the target address family. Empty means host-local and null means unknown.
+    pub applied_source_cidrs: Option<Vec<String>>,
+    /// UUID of the manifest that supplied the installed ranges, or null when unknown.
+    pub applied_manifest_id: Option<String>,
 }
 
 impl From<ClientIngressEndpoint> for IngressEndpoint {
@@ -117,6 +121,8 @@ impl From<ClientIngressEndpoint> for IngressEndpoint {
             ready: value.ready,
             generation: value.generation,
             detail: value.detail,
+            applied_source_cidrs: value.applied_source_cidrs,
+            applied_manifest_id: value.applied_manifest_id.map(|id| id.to_string()),
         }
     }
 }
