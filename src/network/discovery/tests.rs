@@ -160,6 +160,7 @@ fn public_endpoint_snapshot_carries_lb_target_identity() {
                 node_ip,
                 generation: 8,
                 source_policy: applied.clone(),
+                external_access_error: None,
             }),
         ),
         (

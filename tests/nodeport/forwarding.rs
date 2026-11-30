@@ -14,7 +14,10 @@ use common::privileged_networking::{
 };
 use etherparse::PacketBuilder;
 use mantissa::config::NodePortSourceMode;
+use mantissa::network::nodeport::NodePortRuntimeState;
 use mantissa::network::types::NetworkStatus;
+use mantissa::server::headless::HeadlessNode;
+use mantissa_client::ingress::IngressEndpoint;
 use nix::mount::{MsFlags, mount};
 use nix::sched::{CloneFlags, unshare};
 use nlink::netlink::link::VethLink;
@@ -212,6 +215,162 @@ async fn send_forwarding_control(
     send_ipv4_on_link(host_peer, Some(mac.try_into()?), &bytes)
 }
 
+/// Read the publisher's endpoint report through the same RPC used by the CLI.
+async fn ingress_endpoints(
+    node: &HeadlessNode,
+    service_id: Uuid,
+    ready_only: bool,
+) -> anyhow::Result<Vec<IngressEndpoint>> {
+    let mut request = node.clients.cluster.ingress.endpoints_request();
+    {
+        let mut filter = request.get().init_filter();
+        filter.set_service(service_id.to_string());
+        filter.set_ready_only(ready_only);
+    }
+
+    let response = request.send().promise.await?;
+    let endpoints = response.get()?.get_endpoints()?;
+    endpoints
+        .iter()
+        .map(IngressEndpoint::from_reader)
+        .collect::<Result<Vec<_>, _>>()
+        .context("decode the service's ingress endpoints")
+}
+
+/// Change only the reply interface's forwarding setting. Discovery should close external
+/// access while the local socket remains usable, then restore the same manifest's grant.
+async fn assert_forwarding_setting_controls_readiness(
+    node: &HeadlessNode,
+    service_id: Uuid,
+    host_access: &str,
+    client: &Netns,
+    source: IpAddr,
+    addr: SocketAddr,
+) {
+    let before = ingress_endpoints(node, service_id, true)
+        .await
+        .expect("read the ready endpoint before disabling forwarding");
+    let [ready] = before.as_slice() else {
+        panic!("expected one ready endpoint before disabling forwarding: {before:?}");
+    };
+    let (directory, family) = if addr.is_ipv4() {
+        ("ipv4", "IPv4")
+    } else {
+        ("ipv6", "IPv6")
+    };
+    let path = format!("/proc/sys/net/{directory}/conf/{host_access}/forwarding");
+    let disabled =
+        format!("{family} forwarding is disabled on host-access interface {host_access}");
+
+    std::fs::write(&path, "0").expect("disable forwarding on the reply interface");
+    assert!(
+        wait_until(
+            Duration::from_secs(10),
+            Duration::from_millis(50),
+            || async {
+                ingress_endpoints(node, service_id, false)
+                    .await
+                    .expect("read the external publication while forwarding is disabled")
+                    .iter()
+                    .any(|endpoint| {
+                        !endpoint.ready
+                            && endpoint
+                                .detail
+                                .as_ref()
+                                .is_some_and(|detail| detail.contains(&disabled))
+                    })
+            }
+        )
+        .await,
+        "discovery should report that {family} forwarding is disabled on {host_access}"
+    );
+
+    let degraded = ingress_endpoints(node, service_id, false)
+        .await
+        .expect("read the degraded endpoint");
+    let [endpoint] = degraded.as_slice() else {
+        panic!("the degraded report should still list the installed socket: {degraded:?}");
+    };
+    assert_eq!(
+        endpoint.node_ip, ready.node_ip,
+        "keep the installed address"
+    );
+    assert_eq!(
+        endpoint.generation, ready.generation,
+        "keep the deployed generation"
+    );
+    assert_eq!(endpoint.applied_manifest_id, ready.applied_manifest_id);
+    assert_eq!(
+        endpoint.applied_source_cidrs,
+        Some(Vec::new()),
+        "report the empty grant"
+    );
+    assert!(
+        ingress_endpoints(node, service_id, true)
+            .await
+            .expect("filter the ready endpoints")
+            .is_empty(),
+        "a socket that can only serve local clients should be excluded from ready endpoints when its external grant is disabled"
+    );
+
+    let local_reply = http_get(&addr.to_string())
+        .await
+        .expect("local clients should still reach the backend while forwarding is disabled");
+    assert!(
+        local_reply.contains(NODEPORT_RESPONSE),
+        "unexpected local reply: {local_reply}"
+    );
+
+    let nodeport = node.controllers.networks.nodeport_manager();
+    let status = nodeport.status().await;
+    assert_eq!(status.state, NodePortRuntimeState::Degraded);
+    let before_flows = status
+        .flow_diagnostics
+        .expect("read the flow counters before trying external access");
+    let error = get_from_external_client(client, source, addr)
+        .expect_err("an external client should be denied while forwarding is disabled");
+    assert_eq!(
+        error.downcast_ref::<io::Error>().map(io::Error::kind),
+        Some(io::ErrorKind::TimedOut)
+    );
+    let after_flows = nodeport
+        .status()
+        .await
+        .flow_diagnostics
+        .expect("read the counters after the denied request");
+    assert!(
+        after_flows.source_policy_drops > before_flows.source_policy_drops,
+        "ingress should deny the request before forwarding it"
+    );
+    assert_eq!(
+        after_flows.flow_creates, before_flows.flow_creates,
+        "a denied client should not create a flow"
+    );
+
+    std::fs::write(path, "1").expect("enable forwarding on the reply interface");
+    assert!(
+        wait_until(
+            Duration::from_secs(10),
+            Duration::from_millis(50),
+            || async {
+                ingress_endpoints(node, service_id, true)
+                    .await
+                    .expect("wait for the endpoint to become ready again")
+                    .contains(ready)
+            }
+        )
+        .await,
+        "the same deployment and source ranges should become ready without a restart"
+    );
+
+    let restored_reply = get_from_external_client(client, source, addr)
+        .expect("external clients should reach the backend once forwarding is enabled");
+    assert!(
+        restored_reply.contains(NODEPORT_RESPONSE),
+        "unexpected external reply: {restored_reply}"
+    );
+}
+
 // Verify an admitted reply survives the forwarding rule that used to drop it.
 local_test!(nodeport_external_reply_survives_forwarding_drop, {
     let Some(artifacts) = privileged_nodeport_artifact_dir() else {
@@ -317,29 +476,12 @@ local_test!(nodeport_external_reply_survives_forwarding_drop, {
         .get(service_id)
         .expect("read the selected deployment")
         .expect("the deployed service still exists");
-    let mut request = node.clients.cluster.ingress.endpoints_request();
-    {
-        let mut filter = request.get().init_filter();
-        filter.set_service(service_id.to_string());
-        filter.set_ready_only(true);
-    }
-    let response = request
-        .send()
-        .promise
+    let endpoints = ingress_endpoints(&node, service_id, true)
         .await
         .expect("read ready ingress endpoints");
-    let endpoints = response
-        .get()
-        .expect("decode response")
-        .get_endpoints()
-        .expect("read endpoint rows");
-    assert_eq!(
-        endpoints.len(),
-        1,
-        "the service should expose one ready endpoint"
-    );
-    let endpoint = mantissa_client::ingress::IngressEndpoint::from_reader(endpoints.get(0))
-        .expect("decode the published endpoint");
+    let [endpoint] = endpoints.as_slice() else {
+        panic!("the service should expose one ready endpoint: {endpoints:?}");
+    };
 
     assert_eq!(endpoint.applied_manifest_id, Some(service.manifest_id));
     assert_eq!(endpoint.generation, service.service_epoch);
@@ -528,6 +670,16 @@ local_test!(nodeport_external_reply_survives_forwarding_drop, {
         "the existing connection should use the restored route: {recovered_reply}"
     );
 
+    assert_forwarding_setting_controls_readiness(
+        &node,
+        service_id,
+        &host_access,
+        &client,
+        CLIENT_IP.into(),
+        addr,
+    )
+    .await;
+
     // Withdrawal must release the socket even when the original address cannot pass preflight.
     delete_interface_address(UPLINK, PUBLIC_IP.into(), 24)
         .await
@@ -687,6 +839,16 @@ local_test!(nodeport_external_ipv6_reply_survives_forwarding_drop, {
         reply.contains(NODEPORT_RESPONSE),
         "unexpected IPv6 reply: {reply}"
     );
+
+    assert_forwarding_setting_controls_readiness(
+        &node,
+        service_id,
+        &host_access,
+        &client,
+        CLIENT_IPV6.into(),
+        addr,
+    )
+    .await;
 
     remove_service_via_rpc(&node.clients.cluster.services, service_id).await;
     delete_privileged_network(&node, network.id).await;

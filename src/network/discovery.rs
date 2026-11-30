@@ -361,7 +361,15 @@ fn public_endpoint_snapshot_for_protocol(
             snapshot.node_ip = Some(publication.node_ip);
             snapshot.generation = publication.generation;
             snapshot.applied_source_policy = Some(publication.source_policy.clone());
-            snapshot.ready = true;
+
+            if let Some(error) = publication.external_access_error.as_deref() {
+                snapshot.detail = Some(format!(
+                    "template '{}' public port {} {protocol} only accepts local clients: {error}",
+                    observation.template_name, observation.port
+                ));
+            } else {
+                snapshot.ready = true;
+            }
         }
         Err(error) => {
             snapshot.detail = Some(format!(

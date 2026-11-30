@@ -1,10 +1,10 @@
 use super::{
-    AppliedSourcePolicy, NODEPORT_INGRESS_DROP_REASON_COUNT, NodePortFlowDiagnostics,
-    NodePortIdentitySource, NodePortIngressDropReasons, NodePortMapCapacities, NodePortMapping,
-    NodePortPacketCounters, NodePortProtocol, NodePortPublication, NodePortPublications,
-    NodePortRuntimeState, NodePortSelector, NodePortStatus, configured_node_ip_from_sources,
-    configured_node_ip_source, estimated_flow_evictions, flow_events, nodeport_capacity_error,
-    projected_active_networks_after_sync, resolve_advertise_ip,
+    NODEPORT_INGRESS_DROP_REASON_COUNT, NodePortFlowDiagnostics, NodePortIdentitySource,
+    NodePortIngressDropReasons, NodePortMapCapacities, NodePortMapping, NodePortPacketCounters,
+    NodePortProtocol, NodePortPublications, NodePortRuntimeState, NodePortSelector, NodePortStatus,
+    configured_node_ip_from_sources, configured_node_ip_source, estimated_flow_evictions,
+    flow_events, nodeport_capacity_error, projected_active_networks_after_sync,
+    resolve_advertise_ip,
 };
 use crate::config;
 use crate::ip_family::{IpFamily, infer_default_ip_family};
@@ -890,31 +890,47 @@ impl PlatformNodePortManager {
         if let Some((attachment, update)) = &mut socket_update {
             attachment.public_sockets.install(update)?;
             let sources = &mut attachment.source_policies;
+            let host_access = host_access_host_iface_name(network_id);
+            let mut forwarding_errors = HashMap::new();
 
             for (&selector, entry) in &requested {
                 let Some(mapping) = desired_mappings.get(&selector) else {
                     continue;
                 };
 
-                let result =
-                    match sources.install(selector, mapping.node_ip, &entry.manifest, services) {
-                        Ok(source_cidrs) => Ok(NodePortPublication {
-                            node_ip: mapping.node_ip,
-                            generation: entry.manifest.generation,
-                            source_policy: AppliedSourcePolicy {
-                                manifest_id: entry.manifest.id,
-                                source_cidrs,
-                            },
-                        }),
-                        Err(error) => {
-                            sources.remove(selector, mapping.node_ip)?;
-                            let address = std::net::SocketAddr::new(mapping.node_ip, selector.port);
-                            Err(format!(
-                                "apply NodePort {} source rule for {address}: {error:#}",
-                                selector.protocol
-                            ))
-                        }
-                    };
+                // Sockets in the same family share the reply interface. Read its setting
+                // once per refresh, so a change takes effect without reinstalling the hooks.
+                let forwarding_error = if entry.manifest.source_cidrs.is_empty() {
+                    None
+                } else {
+                    let family = NodePortIpFamily::from_ip(mapping.node_ip);
+                    forwarding_errors
+                        .entry(family)
+                        .or_insert_with(|| {
+                            check_host_forwarding(&host_access, family)
+                                .err()
+                                .map(|error| format!("{error:#}"))
+                        })
+                        .as_deref()
+                };
+
+                let result = match sources.install(
+                    selector,
+                    mapping.node_ip,
+                    &entry.manifest,
+                    services,
+                    forwarding_error,
+                ) {
+                    Ok(publication) => Ok(publication),
+                    Err(error) => {
+                        sources.remove(selector, mapping.node_ip)?;
+                        let address = std::net::SocketAddr::new(mapping.node_ip, selector.port);
+                        Err(format!(
+                            "apply NodePort {} source rule for {address}: {error:#}",
+                            selector.protocol
+                        ))
+                    }
+                };
                 publications.insert(selector, result);
             }
         }
@@ -967,7 +983,9 @@ impl PlatformNodePortManager {
             self.detach_if_idle().await?;
         }
 
-        self.report_publication_errors(&publications);
+        if !self.report_publication_errors(&publications) && self.attachment.is_some() {
+            self.set_runtime_status(NodePortRuntimeState::Ready, None, "nodeport runtime ready");
+        }
         Ok(publications)
     }
 
@@ -995,15 +1013,24 @@ impl PlatformNodePortManager {
         Ok(())
     }
 
-    /// Keep the node-wide diagnostic stable when several sockets have different errors.
-    fn report_publication_errors(&mut self, publications: &NodePortPublications) {
+    /// Report the first socket error in port order so repeated refreshes log the same result.
+    fn report_publication_errors(&mut self, publications: &NodePortPublications) -> bool {
         let first_error = publications
             .iter()
-            .filter_map(|(selector, result)| result.as_ref().err().map(|error| (selector, error)))
+            .filter_map(|(selector, result)| {
+                let error = match result {
+                    Ok(publication) => publication.external_access_error.as_deref(),
+                    Err(error) => Some(error.as_str()),
+                };
+                error.map(|error| (selector, error))
+            })
             .min_by_key(|(selector, _)| (selector.port, selector.protocol.number()));
-        if let Some((_, error)) = first_error {
-            self.degrade_runtime(error.clone(), "nodeport publication failed");
-        }
+        let Some((_, error)) = first_error else {
+            return false;
+        };
+
+        self.degrade_runtime(error, "nodeport publication degraded");
+        true
     }
 
     /// Prepare the public and host-access packet hooks before offering a service socket.
@@ -1038,7 +1065,6 @@ impl PlatformNodePortManager {
             return Err(anyhow!("{message}"));
         }
 
-        self.set_runtime_status(NodePortRuntimeState::Ready, None, "nodeport runtime ready");
         Ok(())
     }
 
@@ -1523,15 +1549,6 @@ impl PlatformNodePortManager {
             return Ok(false);
         }
 
-        self.set_runtime_status(
-            if self.attachment.is_some() {
-                NodePortRuntimeState::Ready
-            } else {
-                NodePortRuntimeState::Pending
-            },
-            None,
-            "nodeport runtime preflight passed",
-        );
         Ok(true)
     }
 
@@ -2271,6 +2288,30 @@ fn ensure_clsact(iface: &str) -> Result<()> {
         Err(TcError::NetlinkError(err)) if err.raw_os_error() == Some(libc::EEXIST) => Ok(()),
         Err(err) => Err(anyhow!("ensure clsact qdisc on {iface}: {err}")),
     }
+}
+
+/// Read the per-interface setting used by the kernel route lookup on replies. A socket
+/// needs this check before its source rule can admit external clients.
+fn check_host_forwarding(iface: &str, family: NodePortIpFamily) -> Result<()> {
+    let directory = match family {
+        NodePortIpFamily::Ipv4 => "/proc/sys/net/ipv4/conf",
+        NodePortIpFamily::Ipv6 => "/proc/sys/net/ipv6/conf",
+    };
+    let path = Path::new(directory).join(iface).join("forwarding");
+    let setting = fs::read_to_string(&path)
+        .with_context(|| format!("read the forwarding setting at {}", path.display()))?;
+    let enabled = setting
+        .trim()
+        .parse::<i32>()
+        .with_context(|| format!("read an integer forwarding setting at {}", path.display()))?
+        != 0;
+    anyhow::ensure!(
+        enabled,
+        "{} forwarding is disabled on host-access interface {iface}",
+        family.label()
+    );
+
+    Ok(())
 }
 
 /// Set host-access sysctls so local hairpin replies are accepted by the kernel.

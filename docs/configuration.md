@@ -427,9 +427,12 @@ NodePort source mode, identity source, and dataplane limits are reported in
   can see them. Use the service manifest to restrict clients by address and
   apply additional network-level restrictions upstream.
 - External replies need kernel IP forwarding enabled on the host-access
-  interface. The reply hook counts a drop if Linux cannot route the restored
-  packet or if it exceeds the route's MTU. Local clients still receive replies
-  through the host stack.
+  interface for the published address family. If forwarding is disabled,
+  Mantissa keeps the port available to local clients and reports the external
+  endpoint as unready with an empty applied source range list. Discovery
+  reapplies the manifest ranges after forwarding is enabled. The reply hook
+  counts a drop if Linux cannot route the restored packet or if it exceeds
+  the route's MTU.
 - A node can keep internal discovery healthy while its public NodePort path is
   degraded. Check `mantissa info` for the node-local NodePort runtime state and
   inspect the service lifecycle detail for `public endpoint: ...` errors.

@@ -106,11 +106,13 @@ pub struct AppliedSourcePolicy {
 }
 
 /// Reports the installed socket and source rule from the same publication update.
+/// A socket can serve local clients while the publisher has disabled external access.
 #[derive(Clone, Debug)]
 pub struct NodePortPublication {
     pub node_ip: IpAddr,
     pub generation: u64,
     pub source_policy: AppliedSourcePolicy,
+    pub external_access_error: Option<String>,
 }
 
 /// Gives discovery the installed publication or error for each requested public socket.

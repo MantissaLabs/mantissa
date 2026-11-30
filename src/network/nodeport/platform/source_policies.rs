@@ -3,7 +3,9 @@ use crate::network::nodeport::nodeport_socket_key::NodePortSocketKey;
 use crate::network::nodeport::nodeport_source_keys::{
     SOURCE_POLICY_PREFIX_CAPACITY, ipv4_source_bytes,
 };
-use crate::network::nodeport::{NodePortManifest, NodePortSelector};
+use crate::network::nodeport::{
+    AppliedSourcePolicy, NodePortManifest, NodePortPublication, NodePortSelector,
+};
 use crate::services::ServiceRegistry;
 use crate::services::types::ServiceStatus;
 use anyhow::{Context, Result, anyhow, ensure};
@@ -41,8 +43,45 @@ impl SourcePolicies {
         })
     }
 
-    /// Confirm the selected deployment and return the ranges installed for this socket.
+    /// Install the source rule and report what the socket can serve. When forwarding is
+    /// unavailable, remove any old grant so requests cannot reach the backend without a reply.
     pub(super) fn install(
+        &mut self,
+        selector: NodePortSelector,
+        address: IpAddr,
+        manifest: &NodePortManifest,
+        services: &ServiceRegistry,
+        forwarding_error: Option<&str>,
+    ) -> Result<NodePortPublication> {
+        let (source_cidrs, external_access_error) = if let Some(error) = forwarding_error {
+            let prefixes = parse_source_cidrs(&manifest.source_cidrs)?;
+            let needs_forwarding = prefixes
+                .iter()
+                .any(|prefix| prefix.addr().is_ipv4() == address.is_ipv4());
+
+            check_selected_manifest(services, manifest)?;
+            self.remove(selector, address)?;
+
+            (Arc::from([]), needs_forwarding.then(|| error.to_owned()))
+        } else {
+            let applied = self.install_ranges(selector, address, manifest, services)?;
+            (applied, None)
+        };
+
+        Ok(NodePortPublication {
+            node_ip: address,
+            generation: manifest.generation,
+            source_policy: AppliedSourcePolicy {
+                manifest_id: manifest.id,
+                source_cidrs,
+            },
+            external_access_error,
+        })
+    }
+
+    /// Prepare the replacement rule before checking the selected deployment. The final check
+    /// keeps a queued refresh from installing old ranges after a redeploy or rollback.
+    fn install_ranges(
         &mut self,
         selector: NodePortSelector,
         address: IpAddr,
