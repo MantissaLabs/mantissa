@@ -5,8 +5,8 @@ use aya_ebpf::{macros::classifier, programs::TcContext};
 #[cfg(target_arch = "bpf")]
 use mantissa_ebpf::{
     net::ETH_HDR_LEN,
-    nodeport_flow_keys::{FlowProbe, PROBE_RECLAIM, PROBE_REPLY, PROBE_REQUEST},
-    nodeport_flows::{claim_flow, reclaim_port, reply_owner},
+    nodeport_flow_keys::{FlowProbe, PROBE_ALLOCATE, PROBE_RECLAIM, PROBE_REPLY, PROBE_REQUEST},
+    nodeport_flows::{allocate, claim_flow, reclaim_port, reply_owner},
     nodeport_source_keys::SourcePolicyProbe,
     nodeport_source_policy::source_is_allowed,
 };
@@ -21,16 +21,20 @@ pub fn nodeport_flow_probe(ctx: TcContext) -> i32 {
     };
 
     match probe.operation {
-        PROBE_REQUEST => {
+        PROBE_REQUEST | PROBE_ALLOCATE => {
             let mut port = probe.port;
-            if claim_flow(
-                &probe.client,
-                &mut port,
-                &probe.vip,
-                probe.now_ns,
-                probe.idle_ns,
-            ) == 0
-            {
+            let allocation = if probe.operation == PROBE_ALLOCATE {
+                allocate(&probe.client, &mut port, &probe.vip, probe.now_ns, true)
+            } else {
+                claim_flow(
+                    &probe.client,
+                    &mut port,
+                    &probe.vip,
+                    probe.now_ns,
+                    probe.idle_ns,
+                )
+            };
+            if allocation == 0 {
                 return 0;
             }
             i32::from(ctx.store(ETH_HDR_LEN, &port.source_port, 0).is_ok())

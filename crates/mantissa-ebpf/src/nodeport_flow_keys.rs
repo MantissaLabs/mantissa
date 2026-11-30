@@ -75,6 +75,8 @@ pub const PROBE_REQUEST: u32 = 1;
 pub const PROBE_REPLY: u32 = 2;
 #[cfg(any(test, target_arch = "bpf"))]
 pub const PROBE_RECLAIM: u32 = 3;
+#[cfg(any(test, target_arch = "bpf"))]
+pub const PROBE_ALLOCATE: u32 = 4;
 
 /// Supplies a deterministic clock and the inputs for one kernel flow test.
 #[repr(C)]

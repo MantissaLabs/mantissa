@@ -378,7 +378,8 @@ NodePort source mode, identity source, and dataplane limits are reported in
 
 ## NodePort contract and caveats
 
-- NodePort requires Linux and `network.bpf.attach = true`.
+- NodePort requires `network.bpf.attach = true` and a kernel with the
+  `bpf_loop` helper, introduced in Linux 5.17.
 - Public traffic supports both IPv4 and IPv6 publication in this release.
 - Each published VIP must have a usable NodePort identity in the same address
   family. For IPv6 publication, use a global or ULA address; link-local IPv6
@@ -412,7 +413,8 @@ NodePort source mode, identity source, and dataplane limits are reported in
   active network, address family, and transport. Connections to the same
   target port share those reservations, including connections through
   different VIPs. Each held socket uses one file descriptor. A new flow
-  tries up to eight candidates and reports a NAT insert failure if it
+  chooses where to start from the client's address and port. It can search
+  the entire pool for a free port and reports a NAT insert failure if it
   cannot establish ownership.
 - An idle assignment expires after five minutes for TCP or 30 seconds
   for UDP. A port stays reserved for another 30 seconds after expiry

@@ -1,16 +1,18 @@
 use super::nodeport_socket_key::NodePortSocketKey;
 use super::nodeport_source_keys::SourcePolicyProbe;
 use super::platform::source_policies::{SourcePrefixMap, build_source_rule, source_address};
-use aya::maps::HashOfMaps;
+use aya::maps::{HashMap as BpfHashMap, HashOfMaps};
 use aya::programs::{SchedClassifier, TestRun, TestRunOptions};
 use aya::{Ebpf, EbpfLoader};
+use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Barrier;
 
 use crate::network::embedded_bpf::{BpfObject, BpfObjectResolver};
 
 use super::flow_keys::{
-    ClientFlow, FlowProbe, PROBE_RECLAIM, PROBE_REPLY, PROBE_REQUEST, TranslatedPort,
+    ClientFlow, FlowProbe, PORTS_PER_POOL, PROBE_ALLOCATE, PROBE_RECLAIM, PROBE_REPLY,
+    PROBE_REQUEST, PortPool, PortPoolKey, TranslatedPort,
 };
 
 const PROBE: &str = "nodeport_flow_probe";
@@ -189,6 +191,73 @@ fn nodeport_flow_ports_belong_to_one_client_and_vip() {
         );
         assert_eq!(reply(program, second), Some(second.client));
         assert_eq!(reply(program, first), Some(first.client));
+    }
+}
+
+/// Exercise the allocator with source ports that give many clients the same starting
+/// point. Each backend port should be able to use the whole pool before rejecting a flow.
+#[test]
+fn nodeport_allocator_uses_every_held_port() {
+    let Some(mut bpf) = load_probe(2 * (PORTS_PER_POOL as u32 + 1)) else {
+        return;
+    };
+    let mut pools = BpfHashMap::<_, PortPoolKey, PortPool>::try_from(
+        bpf.take_map("NODEPORT_PORT_POOLS")
+            .expect("find the allocator's private pool map"),
+    )
+    .expect("open the allocator's private pool map");
+
+    let client_ip = "192.0.2.1";
+    let vip = "198.51.100.1";
+    let mut probe = request(client_ip, vip, 1, 0);
+    probe.operation = PROBE_ALLOCATE;
+    let key = PortPoolKey {
+        overlay_ifindex: probe.port.overlay_ifindex,
+        protocol: probe.port.protocol,
+        family: probe.port.family,
+        padding: [0; 2],
+    };
+    let first_held_port = 52_000u16;
+    let held_ports = first_held_port..first_held_port + PORTS_PER_POOL as u16;
+    let pool = PortPool {
+        address: address_bytes("10.42.0.1".parse().expect("parse the host-access address")),
+        ports: std::array::from_fn(|index| (first_held_port + index as u16).to_be()),
+    };
+    pools.insert(key, pool, 0).expect("publish the test pool");
+    let program = classifier(&bpf);
+
+    let cases = [
+        ("consecutive client ports", 1, 8080u16),
+        (
+            "client ports with the same pool offset",
+            PORTS_PER_POOL as u16,
+            8081,
+        ),
+    ];
+    for (name, step, target_port) in cases {
+        probe.client.publication_id = u64::from(target_port);
+        probe.port.target_port = target_port.to_be();
+
+        let first_client_port = 40_000u16;
+        let mut assigned = HashSet::new();
+        for index in 0..PORTS_PER_POOL as u16 {
+            let client_port = first_client_port + index * step;
+            probe.client.client_port = client_port.to_be();
+            let assigned_port = u16::from_be(claim(program, probe));
+
+            assert!(
+                held_ports.contains(&assigned_port),
+                "{name}: client port {client_port} should get a held port, got {assigned_port}"
+            );
+            assert!(
+                assigned.insert(assigned_port),
+                "{name}: each live client should get a different translated port"
+            );
+        }
+
+        let next_client_port = first_client_port + PORTS_PER_POOL as u16 * step;
+        probe.client.client_port = next_client_port.to_be();
+        assert_eq!(claim(program, probe), 0, "{name}: the pool is now full");
     }
 }
 

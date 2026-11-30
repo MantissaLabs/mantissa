@@ -4,12 +4,12 @@
 //! Ownership lives outside the connection tracking caches so losing a cache entry cannot
 //! release a port while a backend reply is still in flight.
 
-use core::ptr::addr_of_mut;
+use core::{ffi::c_void, ptr::addr_of_mut};
 
 use aya_ebpf::{
     bindings::{bpf_spin_lock, BPF_F_NO_PREALLOC, BPF_NOEXIST},
     btf_maps::HashMap,
-    helpers::{bpf_spin_lock as lock, bpf_spin_unlock as unlock},
+    helpers::{bpf_loop, bpf_spin_lock as lock, bpf_spin_unlock as unlock},
     macros::btf_map,
 };
 
@@ -50,8 +50,20 @@ pub struct FlowOwner {
     pub issued_at_ns: u64,
 }
 
-/// Reuse the client's assignment or try up to eight ports that the publisher already holds.
-/// Vary the starting slot by client so simultaneous connections are less likely to collide.
+/// Carries the data for one port search and records the first successful assignment.
+struct PortSearch<'a> {
+    client: &'a ClientFlow,
+    port: TranslatedPort,
+    vip: &'a [u8; 16],
+    pool: &'a PortPool,
+    start: usize,
+    now_ns: u64,
+    idle_ns: u64,
+    allocation: u64,
+}
+
+/// Reuse the client's assignment or look for a free port in the publisher's pool.
+/// Start at a slot derived from the client so new flows spread across the held ports.
 #[inline(never)]
 pub fn allocate(
     client: &ClientFlow,
@@ -79,20 +91,61 @@ pub fn allocate(
         return 0;
     };
 
-    let start = (client.client_port as usize ^ usize::from(client.client_ip[15])) % PORTS_PER_POOL;
-    const MAX_PROBES: usize = 8;
-    for probe in 0..MAX_PROBES {
-        let mut candidate = TranslatedPort {
-            source_port: pool.ports[(start + probe) % PORTS_PER_POOL],
-            ..*port
-        };
-        let allocation = claim_flow(client, &mut candidate, vip, now_ns, idle_ns);
-        if allocation != 0 {
-            port.source_port = candidate.source_port;
-            return allocation;
-        }
+    // Convert from wire order so nearby client ports do not all start at the same slot.
+    let client_port = usize::from(u16::from_be(client.client_port));
+    let start = (client_port ^ usize::from(client.client_ip[15])) % PORTS_PER_POOL;
+
+    let mut search = PortSearch {
+        client,
+        port: *port,
+        vip,
+        pool,
+        start,
+        now_ns,
+        idle_ns,
+        allocation: 0,
+    };
+
+    // The kernel verifies the callback on its own. Checking all 64 attempts inside
+    // the ingress classifier would exceed the verifier's instruction limit.
+    unsafe {
+        bpf_loop(
+            PORTS_PER_POOL as u32,
+            try_pool_port as *mut c_void,
+            (&raw mut search).cast(),
+            0,
+        );
     }
-    0
+
+    port.source_port = search.port.source_port;
+    search.allocation
+}
+
+/// Try one slot, wrapping around so clients that start at the same slot can still
+/// use every port. Tell the kernel to stop as soon as the client has an assignment.
+unsafe extern "C" fn try_pool_port(offset: u32, context: *mut c_void) -> i64 {
+    // The kernel calls this function while the search state is on the caller's stack.
+    let search = unsafe { &mut *context.cast::<PortSearch<'_>>() };
+    let slot = (search.start + offset as usize) % PORTS_PER_POOL;
+    let mut candidate = TranslatedPort {
+        source_port: search.pool.ports[slot],
+        ..search.port
+    };
+
+    let allocation = claim_flow(
+        search.client,
+        &mut candidate,
+        search.vip,
+        search.now_ns,
+        search.idle_ns,
+    );
+    if allocation == 0 {
+        return 0;
+    }
+
+    search.port.source_port = candidate.source_port;
+    search.allocation = allocation;
+    1
 }
 
 /// Recognize replies addressed to the overlay's host-access pool. If the socket is still
