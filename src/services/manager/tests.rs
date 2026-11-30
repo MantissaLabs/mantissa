@@ -407,13 +407,14 @@ async fn make_test_network_registry() -> TestNetworkRegistry {
         .await
         .expect("rebuild network peer store");
     let attachment_store =
-        open_network_attachment_store(db, actor).expect("open network attachment store");
+        open_network_attachment_store(db.clone(), actor).expect("open network attachment store");
     attachment_store
         .rebuild_mst_from_disk()
         .await
         .expect("rebuild network attachment store");
     TestNetworkRegistry {
-        registry: NetworkRegistry::new(spec_store, peer_store, attachment_store),
+        registry: NetworkRegistry::new(spec_store, peer_store, attachment_store, db)
+            .expect("restore local network state"),
         _dir: dir,
     }
 }

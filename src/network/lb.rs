@@ -58,6 +58,11 @@ impl BpfLoadBalancer {
     pub fn status(&self) -> LoadBalancerStatus {
         self.inner.status()
     }
+
+    /// Find addresses still programmed after discovery or the daemon has restarted.
+    pub(crate) fn programmed_vips(&self, network_id: Uuid) -> anyhow::Result<Vec<IpAddr>> {
+        self.inner.programmed_vips(network_id)
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -107,6 +112,26 @@ mod platform {
     };
 
     impl PlatformBpfLoadBalancer {
+        /// Read both VIP map families using the same fallback pins as the writer.
+        pub fn programmed_vips(&self, network_id: Uuid) -> Result<Vec<IpAddr>> {
+            let base = Path::new("/sys/fs/bpf/mantissa").join(network_id.to_string());
+            let mut addresses = Vec::new();
+
+            if let Some(map) = read_vip_map(&base, IPV4_MAPS.vip_map)? {
+                visit_map_keys::<VipKey, _>(map.fd().as_fd().as_raw_fd(), |key| {
+                    addresses.push(Ipv4Addr::from(key.vip.to_ne_bytes()).into());
+                    Ok(false)
+                })?;
+            }
+            if let Some(map) = read_vip_map(&base, IPV6_MAPS.vip_map)? {
+                visit_map_keys::<VipKey6, _>(map.fd().as_fd().as_raw_fd(), |key| {
+                    addresses.push(Ipv6Addr::from(key.vip).into());
+                    Ok(false)
+                })?;
+            }
+
+            Ok(addresses)
+        }
         /// Build the Linux load balancer map programmer.
         pub fn new() -> Self {
             Self
@@ -1102,13 +1127,7 @@ mod platform {
     /// Try to open a pinned map from the expected mantissa directory, falling back to the tc/globals
     /// location Aya may use for TC programs on some kernels.
     fn open_map(base: &Path, name: &str) -> Result<MapData> {
-        let candidates = [
-            base.join(name),
-            base.join("tc").join("globals").join(name),
-            Path::new("/sys/fs/bpf/tc/globals").join(name),
-        ];
-
-        for candidate in candidates {
+        for candidate in map_pin_candidates(base, name) {
             if let Ok(map) = MapData::from_pin(&candidate) {
                 return Ok(map);
             }
@@ -1117,6 +1136,31 @@ mod platform {
         Err(anyhow::anyhow!(
             "map {name} not found in expected pin locations"
         ))
+    }
+
+    /// Validate each pin location without treating an unreadable VIP map as empty.
+    fn read_vip_map(base: &Path, name: &str) -> Result<Option<MapData>> {
+        for path in map_pin_candidates(base, name) {
+            if path
+                .try_exists()
+                .with_context(|| format!("check VIP map {}", path.display()))?
+            {
+                let map = MapData::from_pin(&path)
+                    .with_context(|| format!("read VIP map {}", path.display()))?;
+                return Ok(Some(map));
+            }
+        }
+
+        Ok(None)
+    }
+
+    /// Keep the migration scan and the VIP writer on the same lookup order.
+    fn map_pin_candidates(base: &Path, name: &str) -> [std::path::PathBuf; 3] {
+        [
+            base.join(name),
+            base.join("tc").join("globals").join(name),
+            Path::new("/sys/fs/bpf/tc/globals").join(name),
+        ]
     }
 
     /// Ensure bpffs is mounted at /sys/fs/bpf so TC maps can be pinned predictably.
@@ -1399,6 +1443,11 @@ mod platform {
     pub struct PlatformBpfLoadBalancer;
 
     impl PlatformBpfLoadBalancer {
+        /// An unsupported platform never programs an overlay VIP.
+        pub fn programmed_vips(&self, _network_id: Uuid) -> Result<Vec<IpAddr>> {
+            Ok(Vec::new())
+        }
+
         /// Build the no-op load balancer used on unsupported platforms.
         pub fn new() -> Self {
             Self

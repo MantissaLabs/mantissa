@@ -273,6 +273,11 @@ async fn answer_query(query: &Query, runtime: &DiscoveryRuntime) -> Result<Looku
         "dns",
     );
 
+    let writers = runtime
+        .registry
+        .address_exclusions()
+        .writers(runtime.network_id);
+    let _writer = writers.allocations.read().await;
     let driver = network_driver(&runtime.registry, runtime.network_id)?;
     if backends.is_empty() {
         if driver.supports_service_vip() {

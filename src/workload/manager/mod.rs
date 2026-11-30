@@ -532,8 +532,6 @@ struct WorkloadManagerLocalState {
     workload_repair_hint_after: Arc<Mutex<HashMap<Uuid, Instant>>>,
     // Per-workload liveness probe bookkeeping used by reconciliation.
     liveness_probes: Arc<AsyncMutex<HashMap<Uuid, LivenessProbeEntry>>>,
-    // Short critical section that reserves overlay attachment addresses before provisioning.
-    attachment_assignment_lock: Arc<AsyncMutex<()>>,
     // Stop deduplication guard so only one stop workflow runs per workload.
     inflight_stops: Arc<AsyncMutex<HashSet<Uuid>>>,
     // Reconcile deduplication guard so only one reconcile workflow runs per workload.
@@ -861,7 +859,6 @@ impl WorkloadManager {
                 service_progress: Arc::new(AsyncMutex::new(ServiceProgressTracker::default())),
                 workload_repair_hint_after: Arc::new(Mutex::new(HashMap::new())),
                 liveness_probes: Arc::new(AsyncMutex::new(HashMap::new())),
-                attachment_assignment_lock: Arc::new(AsyncMutex::new(())),
                 inflight_stops: Arc::new(AsyncMutex::new(HashSet::new())),
                 inflight_reconciles: Arc::new(AsyncMutex::new(HashSet::new())),
                 remote_prepare_feedback: RemotePrepareFeedbackRegistry::new(),

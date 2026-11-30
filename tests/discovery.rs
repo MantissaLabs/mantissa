@@ -82,8 +82,8 @@ async fn setup_discovery_harness_with_subnet(dns_port: u16, subnet_cidr: &str) -
         .rebuild_mst_from_disk()
         .await
         .expect("rebuild network peer store");
-    let attachment_store =
-        open_network_attachment_store(network_db, actor).expect("open network attachment store");
+    let attachment_store = open_network_attachment_store(network_db.clone(), actor)
+        .expect("open network attachment store");
     attachment_store
         .rebuild_mst_from_disk()
         .await
@@ -115,7 +115,8 @@ async fn setup_discovery_harness_with_subnet(dns_port: u16, subnet_cidr: &str) -
         .expect("rebuild service store");
     let services = ServiceRegistry::new(service_store);
 
-    let registry = NetworkRegistry::new(spec_store, peer_store, attachment_store);
+    let registry = NetworkRegistry::new(spec_store, peer_store, attachment_store, network_db)
+        .expect("restore local network state");
     let discovery = ServiceDiscovery::new_with_dns_port(
         ServiceDiscoveryInit {
             registry: registry.clone(),

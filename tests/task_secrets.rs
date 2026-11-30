@@ -459,7 +459,9 @@ async fn setup_workload_manager() -> TestHarness {
             network_spec_store,
             network_peer_store,
             network_attachment_store,
-        ),
+            network_db,
+        )
+        .expect("restore local network state"),
         network_controller: None,
         volume_registry,
         replicated_volume_runtime: None,

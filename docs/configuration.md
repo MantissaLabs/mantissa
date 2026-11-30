@@ -371,6 +371,21 @@ reservation. Retry a request with the same request ID. Render the node's full
 assignment and install it as one configuration update. The network controller
 installs the addresses on its next reconciliation.
 
+Use the same inventory when adding a reservation to an existing overlay or
+extending it. Run `mantissa networks provision migrate` with `--inventory`,
+`--network-id`, and one `--cidr` for each prefix to add. For each other node,
+provide `--writer NODE_ID=SOCKET`. An SSH-forwarded admin socket can reach a
+remote writer. The local daemon participates automatically.
+
+Keep the deployment's writer roster and the overlay definition stable until
+the command finishes. Include every writer, including nodes outside the local
+cluster view. The command checks for occupied task, resolver, and VIP addresses
+on every writer, then checks again while saving the exclusion. A missing writer
+or an occupied address blocks publication. If the command is interrupted after
+a node saves the exclusion, retry the same prefixes. That node continues to
+exclude them across restarts. The command finishes once all writers can see the
+published reservation.
+
 Retire a block only after its former owner can no longer use it and other nodes
 have withdrawn its forwarding entries. Provide evidence of both steps to
 `provision retire`. The inventory records the retirement and delays reuse while

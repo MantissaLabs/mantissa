@@ -442,6 +442,7 @@ pub struct NetworkRegistry {
     peers: NetworkPeerStore,
     attachments: NetworkAttachmentStore,
     cache: Arc<RwLock<NetworkRegistryCache>>,
+    exclusions: Arc<crate::network::snat::migration::AddressExclusions>,
 }
 
 impl NetworkRegistry {
@@ -450,13 +451,22 @@ impl NetworkRegistry {
         specs: NetworkSpecStore,
         peers: NetworkPeerStore,
         attachments: NetworkAttachmentStore,
-    ) -> Self {
-        Self {
+        database: Arc<mantissa_store::database::Database>,
+    ) -> Result<Self> {
+        Ok(Self {
             specs,
             peers,
             attachments,
             cache: Arc::new(RwLock::new(NetworkRegistryCache::new())),
-        }
+            exclusions: Arc::new(crate::network::snat::migration::AddressExclusions::load(
+                database,
+            )?),
+        })
+    }
+
+    /// Share the local migration guard between workload, resolver and VIP allocation.
+    pub(crate) fn address_exclusions(&self) -> &crate::network::snat::migration::AddressExclusions {
+        &self.exclusions
     }
 
     /// Returns the current attachment-store change clock used to invalidate derived projections.
@@ -1020,12 +1030,12 @@ impl NetworkRegistry {
         task_id: Uuid,
         attachment_id: Uuid,
     ) -> Result<AttachmentAllocation> {
+        let network = self.exclusions.effective_spec(network);
         self.refresh_attachment_cache_if_needed()?;
         let cache = self.cache_read();
         let occupied = cache.occupied_addresses_by_network.get(&network.id);
-        let excluded_address = cache
-            .attachment(attachment_id)
-            .and_then(active_attachment_address);
+        let current = cache.attachment(attachment_id);
+        let excluded_address = current.and_then(active_attachment_address);
         let excluded_is_unique = excluded_address.is_some_and(|address| {
             occupied
                 .and_then(|addresses| addresses.get(&address))
@@ -1036,16 +1046,32 @@ impl NetworkRegistry {
             .unwrap_or(0)
             .saturating_sub(usize::from(excluded_is_unique)) as u128;
 
-        allocate_overlay_address_avoiding(network, task_id, occupied_count, |address| {
-            let Some(owner_count) = occupied.and_then(|addresses| addresses.get(address)) else {
-                return false;
-            };
-            if Some(*address) == excluded_address {
-                *owner_count > 1
-            } else {
-                true
-            }
-        })
+        let mut allocation = allocate_overlay_address_avoiding(
+            &network,
+            task_id,
+            occupied_count,
+            excluded_address,
+            |address| {
+                let Some(owner_count) = occupied.and_then(|addresses| addresses.get(address))
+                else {
+                    return false;
+                };
+                if Some(*address) == excluded_address {
+                    *owner_count > 1
+                } else {
+                    true
+                }
+            },
+        )?;
+
+        if let Some(current) = current
+            && current.assigned_ip.as_deref() == Some(allocation.assigned_ip.as_str())
+            && let Some(mac) = &current.mac
+        {
+            allocation.mac_address.clone_from(mac);
+        }
+
+        Ok(allocation)
     }
 
     /// Return the attachment store root hash used to detect forwarding drift.
@@ -1095,6 +1121,41 @@ impl NetworkRegistry {
         self.refresh_attachment_cache_if_needed()?;
         let cache = self.cache_read();
         Ok(cache.list_attachments(network_filter))
+    }
+
+    /// Check every local version of an attachment, including one still being removed.
+    /// A concurrent remote row can win projection while the local workload still has its link.
+    pub(crate) fn check_snat_task_addresses(
+        &self,
+        network_id: Uuid,
+        node_id: Uuid,
+        blocks: &[crate::network::defaults::CidrBlock],
+    ) -> Result<()> {
+        for attachment in self.list_attachments(Some(network_id))? {
+            let Some(snapshot) = self
+                .attachments
+                .get_snapshot(&UuidKey::from(attachment.id))
+                .map_err(|error| anyhow!("read attachment versions for SNAT migration: {error}"))?
+            else {
+                continue;
+            };
+
+            for value in snapshot
+                .as_slice()
+                .iter()
+                .filter(|value| value.node_id == node_id)
+            {
+                let Some(address) = &value.assigned_ip else {
+                    continue;
+                };
+                let address: IpAddr = address.parse().context("invalid assigned task address")?;
+                if blocks.iter().any(|block| block.contains_address(address)) {
+                    anyhow::bail!("task {} still has address {address}", value.task_id);
+                }
+            }
+        }
+
+        Ok(())
     }
 
     /// Return the number of attachment rows associated with one network without cloning them.
@@ -1329,9 +1390,9 @@ mod tests {
         let actor = Uuid::new_v4();
         let specs = open_network_spec_store(db.clone(), actor).expect("open network spec store");
         let peers = open_network_peer_store(db.clone(), actor).expect("open network peer store");
-        let attachments =
-            open_network_attachment_store(db, actor).expect("open network attachment store");
-        NetworkRegistry::new(specs, peers, attachments)
+        let attachments = open_network_attachment_store(db.clone(), actor)
+            .expect("open network attachment store");
+        NetworkRegistry::new(specs, peers, attachments, db).expect("restore local network state")
     }
 
     /// Builds one deterministic spec row used by registry projection tests.

@@ -553,6 +553,32 @@ impl ServiceDiscovery {
             .is_some_and(|server| !server.task.is_finished())
     }
 
+    /// Read the address the running DNS listener is still serving during a migration check.
+    pub(crate) async fn local_resolver_address(&self, network_id: Uuid) -> Option<IpAddr> {
+        self.servers
+            .lock()
+            .await
+            .get(&network_id)
+            .filter(|server| !server.task.is_finished())
+            .map(|server| server.resolver_ip)
+    }
+
+    /// Read programmed VIPs while the caller has paused address writes for this network.
+    pub(crate) async fn programmed_vips(&self, network_id: Uuid) -> Result<Vec<IpAddr>> {
+        let mut addresses = self.bpf_lb.programmed_vips(network_id)?;
+        let neighbors = self
+            .servers
+            .lock()
+            .await
+            .get(&network_id)
+            .map(|server| server.runtime.host_vip_neighbors.clone());
+        if let Some(neighbors) = neighbors {
+            addresses.extend(neighbors.lock().await.iter().copied());
+        }
+
+        Ok(addresses)
+    }
+
     /// Refresh local discovery and return whether one service dependency has routable backends.
     ///
     /// Target-side scheduler admission calls this after network realization. Returning false means
@@ -1310,6 +1336,7 @@ fn compute_service_vip(
     let Some(spec) = registry.get_spec(network_id)? else {
         return Ok(None);
     };
+    let spec = registry.address_exclusions().effective_spec(&spec);
     let subnet = match parse_overlay_cidr(&spec.subnet_cidr) {
         Ok(subnet) => subnet,
         Err(_) => return Ok(None),
@@ -1593,6 +1620,14 @@ async fn refresh_network_services(runtime: &DiscoveryRuntime) -> Result<()> {
     let mut nodeport_entries = Vec::with_capacity(entries.len().saturating_mul(2));
     let mut public_endpoint_observations = Vec::with_capacity(entries.len());
     let mut host_vips = HashSet::with_capacity(entries.len());
+
+    // Keep an address in use through publication, even if a migration starts
+    // between programming a VIP and publishing the public port that uses it.
+    let writers = runtime
+        .registry
+        .address_exclusions()
+        .writers(runtime.network_id);
+    let _writer = writers.allocations.read().await;
 
     for entry in entries {
         let result = refresh_single_service(runtime, &entry).await?;

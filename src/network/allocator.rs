@@ -79,6 +79,7 @@ impl<'a> OverlayAddressAllocator<'a> {
             self.network,
             task_id,
             self.occupied.len() as u128,
+            None,
             |address| self.occupied.contains(address),
         )?;
         let assigned = allocation
@@ -106,6 +107,7 @@ pub(crate) fn allocate_overlay_address_avoiding(
     network: &NetworkSpecValue,
     task_id: Uuid,
     occupied_count: u128,
+    previous: Option<IpAddr>,
     is_occupied: impl Fn(&IpAddr) -> bool,
 ) -> Result<AttachmentAllocation> {
     let layout = overlay_layout(network)?;
@@ -121,6 +123,15 @@ pub(crate) fn allocate_overlay_address_avoiding(
     let mut digest_words = [0u8; 16];
     digest_words.copy_from_slice(&digest.as_bytes()[..16]);
     let digest_value = u128::from_le_bytes(digest_words);
+
+    // Adding an exclusion changes the order of free slots. A task that still owns
+    // its address can keep it without disconnecting from the overlay.
+    if let Some(address) = previous
+        && slots.contains(address)
+        && !is_occupied(&address)
+    {
+        return Ok(allocation_from_digest(address, &digest));
+    }
 
     let available = slots.available();
     if available == 0 {
@@ -337,6 +348,20 @@ impl OverlayAddressSlots {
     /// Count usable slots before picking a probe stride or checking for exhaustion.
     pub(crate) fn available(&self) -> u128 {
         self.available
+    }
+
+    /// Check whether an existing address still belongs to this allocation class.
+    fn contains(&self, address: IpAddr) -> bool {
+        let raw = match (self.layout.family, address) {
+            (OverlayIpFamily::Ipv4, IpAddr::V4(address)) => u128::from(u32::from(address)),
+            (OverlayIpFamily::Ipv6, IpAddr::V6(address)) => u128::from(address),
+            _ => return false,
+        };
+        let Some(offset) = raw.checked_sub(self.layout.base + self.first) else {
+            return false;
+        };
+        let slot = offset / self.stride;
+        offset.is_multiple_of(self.stride) && slot < self.count && self.skip_reserved(slot) == slot
     }
 
     /// Keep a hashed resolver or VIP slot when it remains outside the reservation.

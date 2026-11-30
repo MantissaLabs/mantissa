@@ -34,6 +34,7 @@ use anyhow::{Context, Result, anyhow};
 use async_channel::Sender;
 #[cfg(target_os = "linux")]
 use aya::{programs::ProgramError, sys::SyscallError};
+use mantissa_client::networks::SnatReservationChange;
 use mantissa_health::Status as HealthStatus;
 use std::collections::{HashMap, HashSet};
 use std::future;
@@ -155,6 +156,34 @@ fn default_bpf_programs() -> Vec<BpfProgramSpec> {
     Vec::new()
 }
 
+/// Inspect the resolver link even if discovery has yet to start after a daemon restart.
+#[cfg(target_os = "linux")]
+async fn local_host_access_addresses(network_id: Uuid) -> Result<Vec<IpAddr>> {
+    use crate::network::attachment::host_access_host_iface_name;
+    use nlink::netlink::{Connection, Route};
+
+    let interface = host_access_host_iface_name(network_id);
+    if !std::path::Path::new("/sys/class/net")
+        .join(&interface)
+        .try_exists()?
+    {
+        return Ok(Vec::new());
+    }
+
+    let route = Connection::<Route>::new()?;
+    let addresses = route.get_addresses_by_name(interface.as_str()).await?;
+    Ok(addresses
+        .iter()
+        .filter_map(|entry| entry.primary_address().copied())
+        .collect())
+}
+
+/// Hosts without a kernel overlay provisioner have no resolver link to inspect.
+#[cfg(not(target_os = "linux"))]
+async fn local_host_access_addresses(_network_id: Uuid) -> Result<Vec<IpAddr>> {
+    Ok(Vec::new())
+}
+
 impl NetworkController {
     /// Identify the publisher whose local assignment is read by network inspection.
     pub(crate) fn reporting_node_id(&self) -> Uuid {
@@ -170,6 +199,60 @@ impl NetworkController {
             .get(&network_id)
             .cloned()
             .unwrap_or_default()
+    }
+
+    /// Check the local overlay with every address writer paused. Save the exclusion
+    /// under those same locks so no writer can allocate between the scan and installation.
+    pub(crate) async fn check_snat_reservation(
+        &self,
+        change: &SnatReservationChange,
+        install: bool,
+    ) -> Result<()> {
+        let network_id = change.network_id;
+        let realization = self.realization_lock(network_id).await;
+        let _realization = realization.lock().await;
+        let exclusions = self.inner.registry.address_exclusions();
+        let writers = exclusions.writers(network_id);
+        let _writers = writers.allocations.write().await;
+
+        let spec = self
+            .inner
+            .registry
+            .get_spec(network_id)?
+            .context("network not found")?;
+        crate::network::snat::migration::check_spec(change, &spec)?;
+        exclusions.check(change)?;
+
+        let blocks = crate::network::snat::migration::blocks(&change.cidrs)?;
+        writers.check_applications(&blocks)?;
+        self.inner
+            .registry
+            .check_snat_task_addresses(network_id, self.inner.node_id, &blocks)?;
+
+        let mut resolvers = local_host_access_addresses(network_id).await?;
+        resolvers.extend(
+            self.inner
+                .discovery
+                .local_resolver_address(network_id)
+                .await,
+        );
+        for address in resolvers {
+            if blocks.iter().any(|block| block.contains_address(address)) {
+                anyhow::bail!("resolver still uses address {address}");
+            }
+        }
+
+        for address in self.inner.discovery.programmed_vips(network_id).await? {
+            if blocks.iter().any(|block| block.contains_address(address)) {
+                anyhow::bail!("service VIP still uses address {address}");
+            }
+        }
+
+        if install {
+            exclusions.install(change)?;
+        }
+
+        Ok(())
     }
 
     #[allow(clippy::arc_with_non_send_sync)]
@@ -2685,7 +2768,12 @@ impl NetworkController {
         }
         spec.bpf_programs.sort();
 
-        let resolver_ip = match resolver_ip_address(spec, self.inner.node_id) {
+        let effective = self
+            .inner
+            .registry
+            .address_exclusions()
+            .effective_spec(spec);
+        let resolver_ip = match resolver_ip_address(&effective, self.inner.node_id) {
             Ok(ip) => Some(ip),
             Err(err) => {
                 warn!(

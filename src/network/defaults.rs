@@ -96,6 +96,18 @@ impl CidrBlock {
         self.prefix <= other.prefix && self.overlaps(other)
     }
 
+    /// Check a concrete allocation against this prefix without rebuilding a CIDR string.
+    pub(crate) fn contains_address(self, address: IpAddr) -> bool {
+        let value = match (self.family, address) {
+            (DefaultNetworkIpFamily::Ipv4, IpAddr::V4(address)) => u128::from(u32::from(address)),
+            (DefaultNetworkIpFamily::Ipv6, IpAddr::V6(address)) => u128::from(address),
+            _ => return false,
+        };
+
+        let (first, last) = self.bounds();
+        (first..=last).contains(&value)
+    }
+
     /// Return the inclusive address bounds without expanding even a large IPv6 prefix.
     pub(crate) fn bounds(self) -> (u128, u128) {
         let host_bits = self.family.address_bits() - self.prefix;

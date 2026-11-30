@@ -18,6 +18,20 @@ interface Networks {
 
   attachments @5 (id :Data) -> (attachments :List(NetworkAttachmentSpec));
   # List attachment specs for the network.
+
+  checkSnatReservation @6 (
+    change :SnatReservationChange,
+    install :Bool
+  ) -> (witness :SnatReservationWitness);
+  # Check this node for allocations in the proposed reservation. When install
+  # is true, save the exclusion locally before signing the acknowledgement.
+
+  commitSnatReservation @7 (
+    change :SnatReservationChange,
+    witnesses :List(SnatReservationWitness)
+  );
+  # Verify the acknowledgement from each address writer before publishing the
+  # reservation in the network spec.
 }
 
 enum NetworkDriver {
@@ -195,6 +209,36 @@ struct NetworkSpec {
 
   snatSourceCidrs @13 :List(Text);
   # Overlay prefixes reserved for NodePort source translation.
+}
+
+struct SnatReservationChange {
+  networkId @0 :Data;
+  # 16-byte UUID of the VXLAN network whose reservation is changing.
+
+  subnetCidr @1 :Text;
+  # Overlay subnet expected on each writer. A writer rejects the change if its
+  # subnet differs.
+
+  previousCidrs @2 :List(Text);
+  # Reservation already published in the network spec. Empty when adding the
+  # network's first reservation.
+
+  cidrs @3 :List(Text);
+  # Complete proposed reservation as sorted, canonical CIDRs. Include all
+  # previously reserved prefixes along with the new ones.
+
+  writerDigest @4 :Data;
+  # 32-byte BLAKE3 digest of the sorted writer UUIDs, including nodes outside
+  # the local cluster view. Each writer checks that it sees the same membership.
+}
+
+struct SnatReservationWitness {
+  nodeId @0 :Data;
+  # 16-byte UUID of the node that checked the proposed reservation.
+
+  signature @1 :Data;
+  # 64-byte Ed25519 signature from the writer after it saves the exclusion.
+  # A check that only looks for conflicts returns empty data.
 }
 
 struct NetworkSummary {

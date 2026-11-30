@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use crate::config;
 use crate::gossip::Message;
-use crate::network::allocator::{AttachmentAllocation, parse_overlay_cidr};
+use crate::network::allocator::{parse_overlay_cidr, resolver_ip_address};
 use crate::network::attachment::{AttachmentProvisioningRequest, bridge_name};
 use crate::network::controller::{DEFAULT_BRIDGE_MTU, DEFAULT_MTU};
 use crate::network::events::ForwardingEvent;
@@ -792,38 +792,6 @@ fn conflicting_overlay_attachment_ids(attachments: &[NetworkAttachmentValue]) ->
 }
 
 impl WorkloadManager {
-    /// Allocate one overlay address and reclaim stale rows only after indexed allocation fails.
-    ///
-    /// Normal task starts use the registry's address index directly. The slower orphan scan is a
-    /// recovery path so stale rows can still release an address before allocation is rejected.
-    async fn allocate_overlay_address_for_attachment(
-        &self,
-        network: &crate::network::types::NetworkSpecValue,
-        task_id: Uuid,
-        attachment_id: Uuid,
-    ) -> Result<AttachmentAllocation> {
-        match self.networking.network_registry.allocate_overlay_address(
-            network,
-            task_id,
-            attachment_id,
-        ) {
-            Ok(allocation) => Ok(allocation),
-            Err(initial_error) => {
-                self.cleanup_orphaned_local_attachments()
-                    .await
-                    .context("cleanup orphaned attachments before retrying address allocation")?;
-                self.networking
-                    .network_registry
-                    .allocate_overlay_address(network, task_id, attachment_id)
-                    .with_context(|| {
-                        format!(
-                            "address allocation failed before and after orphan cleanup; first failure: {initial_error:#}"
-                        )
-                    })
-            }
-        }
-    }
-
     /// Reserves network addresses before runtime creation and returns the same settings
     /// that host provisioning and guest configuration must apply during this launch.
     pub(super) async fn plan_runtime_networks(
@@ -879,6 +847,8 @@ impl WorkloadManager {
 
         let mut ordered_networks: Vec<_> = desired.iter().copied().collect();
         ordered_networks.sort_unstable();
+        let registry = &self.networking.network_registry;
+        let exclusions = registry.address_exclusions();
 
         for network_id in &ordered_networks {
             let (
@@ -980,45 +950,53 @@ impl WorkloadManager {
 
             let metadata_changed = location_changed || label_changed;
 
-            let allocation;
-            let assignment_changed;
-            let needs_reconfigure;
+            let writers = exclusions.writers(*network_id);
+            let mut assignment = writers.task_assignments.lock().await;
+            let mut writer = writers.allocations.read().await;
+            let allocation = match registry.allocate_overlay_address(&spec, task_id, attachment.id)
             {
-                let _assignment_guard = self.local_state.attachment_assignment_lock.lock().await;
-                allocation = self
-                    .allocate_overlay_address_for_attachment(&spec, task_id, attachment.id)
-                    .await
-                    .context("failed to allocate overlay address")?;
-
-                attachment.set_assignment(
-                    Some(allocation.assigned_ip.clone()),
-                    Some(allocation.mac_address.clone()),
-                );
-                assignment_changed =
-                    previous_ip != attachment.assigned_ip || previous_mac != attachment.mac;
-                needs_reconfigure = assignment_changed
-                    || location_changed
-                    || !matches!(previous_state, Some(NetworkAttachmentState::Ready));
-
-                // Reserve the address before runtime creation so concurrent launches cannot
-                // choose it while the backend is preparing its devices.
-                if needs_reconfigure {
-                    attachment.set_state(NetworkAttachmentState::Configuring, None);
-                    self.networking
-                        .network_registry
-                        .upsert_attachment(attachment.clone())
-                        .await
-                        .context("persist configuring attachment state")?;
+                Ok(allocation) => allocation,
+                Err(initial_error) => {
+                    // Orphan cleanup can take the realization lock. Let migration finish
+                    // before cleanup tries to release or repair an idle overlay.
+                    drop(writer);
+                    drop(assignment);
+                    self.cleanup_orphaned_local_attachments().await.context(
+                        "clean up orphaned attachments before retrying address allocation",
+                    )?;
+                    assignment = writers.task_assignments.lock().await;
+                    writer = writers.allocations.read().await;
+                    registry.allocate_overlay_address(&spec, task_id, attachment.id)
+                        .with_context(|| format!("address allocation still failed after orphan cleanup. First failure: {initial_error:#}"))?
                 }
-            }
+            };
 
-            if metadata_changed && !needs_reconfigure {
-                self.networking
-                    .network_registry
+            attachment.set_assignment(
+                Some(allocation.assigned_ip.clone()),
+                Some(allocation.mac_address.clone()),
+            );
+            let assignment_changed =
+                previous_ip != attachment.assigned_ip || previous_mac != attachment.mac;
+            let needs_reconfigure = assignment_changed
+                || location_changed
+                || !matches!(previous_state, Some(NetworkAttachmentState::Ready));
+
+            // Save the address before releasing the writer lock. Other launches and a
+            // migration must see it while the backend is still preparing its devices.
+            if needs_reconfigure {
+                attachment.set_state(NetworkAttachmentState::Configuring, None);
+            }
+            if needs_reconfigure || metadata_changed {
+                registry
                     .upsert_attachment(attachment.clone())
                     .await
-                    .context("persist attachment metadata while planning runtime networks")?;
+                    .context("save attachment before runtime network setup")?;
             }
+
+            let resolver =
+                resolver_ip_address(&exclusions.effective_spec(&spec), self.local_node_id)?;
+            drop(writer);
+            drop(assignment);
 
             configurations.push(RuntimeNetworkConfig {
                 network_id: spec.id,
@@ -1031,10 +1009,7 @@ impl WorkloadManager {
                 prefix: prefix.prefix,
                 mac: allocation.mac_address,
                 mtu,
-                resolver: crate::network::allocator::resolver_ip_address(
-                    &spec,
-                    self.local_node_id,
-                )?,
+                resolver,
             });
         }
 
@@ -1066,6 +1041,32 @@ impl WorkloadManager {
         networks: &[RuntimeNetworkConfig],
         deadline: StartupDeadline,
     ) -> Result<()> {
+        // Check a plan again before applying it, then keep the address visible to a
+        // migration while backend setup takes the controller's realization lock.
+        let registry = &self.networking.network_registry;
+        let exclusions = registry.address_exclusions();
+        let mut applications = Vec::with_capacity(networks.len());
+
+        for network in networks {
+            let writers = exclusions.writers(network.network_id);
+            let _writer = writers.allocations.read().await;
+            let spec = registry
+                .get_spec(network.network_id)?
+                .context("network removed before applying attachment")?;
+            let spec = exclusions.effective_spec(&spec);
+            let blocks = crate::network::snat::migration::blocks(&spec.snat_source_cidrs)?;
+            if blocks.iter().any(|block| {
+                block.contains_address(network.address) || block.contains_address(network.resolver)
+            }) {
+                anyhow::bail!(
+                    "attachment {} must be replanned after SNAT reservation changed",
+                    network.attachment_id
+                );
+            }
+
+            applications.push(writers.track_application(network.address, network.resolver));
+        }
+
         let provisioning = async {
             let mut attachments: HashMap<_, _> = self
                 .networking
@@ -1197,6 +1198,8 @@ impl WorkloadManager {
                 let _ = sender.send(ForwardingEvent::AttachmentReady { network_id });
             }
         }
+
+        drop(applications);
 
         let desired = networks.iter().map(|network| network.network_id).collect();
         self.teardown_runtime_attachments(task_id, desired, false)

@@ -121,7 +121,8 @@ impl RuntimeBuilder<'_> {
             self.stores.networks.clone(),
             self.stores.network_peers.clone(),
             self.stores.network_attachments.clone(),
-        );
+            self.ctx.db.clone(),
+        )?;
         let workload_registry = WorkloadRegistry::new(self.stores.workloads.clone());
         let service_registry = ServiceRegistry::new(self.stores.services.clone());
         let service_reconcile_trigger = ServiceReconcileTrigger::new();

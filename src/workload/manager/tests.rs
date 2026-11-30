@@ -1339,7 +1339,9 @@ async fn setup_manager_with_workload_database(
         network_spec_store,
         network_peer_store,
         network_attachment_store,
-    );
+        network_db,
+    )
+    .expect("restore local network state");
 
     let attachment = attachment_override.unwrap_or_else(|| {
         Arc::new(FakeAttachmentProvisioner::default()) as Arc<dyn AttachmentProvisionerApi>
@@ -9185,7 +9187,9 @@ impl RetiredServiceAttachmentFixture {
             open_network_spec_store(database.clone(), node_id).unwrap(),
             open_network_peer_store(database.clone(), node_id).unwrap(),
             attachment_store.clone(),
-        );
+            database.clone(),
+        )
+        .expect("restore local network state");
         manager.networking.network_registry = network_registry.clone();
         let ingress_pools = crate::ingress::registry::IngressPoolRegistry::new(
             crate::store::replicated::ingress::open_ingress_pool_store(database, node_id).unwrap(),

@@ -2,6 +2,9 @@ use crate::network::controller::NetworkController;
 use crate::network::defaults::{default_network_ip_family, merge_driver_default_bpf_programs};
 use crate::network::gossip::NetworkGossiper;
 use crate::network::registry::NetworkRegistry;
+use crate::network::snat::migration::{
+    check_spec, verify_witnesses, witness_payload, writer_digest,
+};
 use crate::network::snat::{default_reservation, validate_reservation};
 use crate::network::types::{
     BpfProgramSpec, NetworkAttachmentDraft, NetworkAttachmentState, NetworkAttachmentValue,
@@ -10,6 +13,8 @@ use crate::network::types::{
 };
 use crate::topology::Topology;
 use capnp::Error;
+use ed25519_dalek::VerifyingKey;
+use mantissa_client::networks::{SnatReservationChange, SnatReservationWitness};
 use mantissa_protocol::network::{
     network_attachment_spec, network_create_spec, network_event, network_peer_status, network_spec,
     network_summary, networks,
@@ -87,6 +92,23 @@ impl NetworksRpc {
             .get_driver()
             .map_err(|_| Error::failed("unsupported network driver".to_string()))?;
         Ok(convert_driver(driver))
+    }
+
+    /// Include writers outside the local cluster view as well as reachable peers.
+    fn reservation_writers(&self, change: &SnatReservationChange) -> Result<Vec<Uuid>, Error> {
+        let mut writers = self
+            .topology
+            .registry()
+            .known_peers_unscoped()
+            .map_err(to_capnp)?;
+        writers.push(self.controller.reporting_node_id());
+        if writer_digest(writers.clone()) != change.writer_digest {
+            return Err(Error::failed(
+                "SNAT reservation writer list does not match node membership".into(),
+            ));
+        }
+
+        Ok(writers)
     }
 }
 
@@ -610,6 +632,96 @@ pub(crate) fn read_network_event(reader: network_event::Reader<'_>) -> Result<Ne
 }
 
 impl networks::Server for NetworksRpc {
+    /// Return a signed acknowledgement only after the local writer saved the exclusion.
+    async fn check_snat_reservation(
+        self: Rc<Self>,
+        params: networks::CheckSnatReservationParams,
+        mut results: networks::CheckSnatReservationResults,
+    ) -> Result<(), Error> {
+        let params = params.get()?;
+        let change = SnatReservationChange::from_reader(params.get_change()?).map_err(to_capnp)?;
+        let install = params.get_install();
+        self.reservation_writers(&change)?;
+
+        self.controller
+            .check_snat_reservation(&change, install)
+            .await
+            .map_err(to_capnp)?;
+        self.reservation_writers(&change)?;
+
+        let node_id = self.controller.reporting_node_id();
+        let signature = if install {
+            self.topology
+                .registry()
+                .sign_snat_reservation(&witness_payload(&change, node_id))
+                .await
+        } else {
+            Vec::new()
+        };
+        SnatReservationWitness { node_id, signature }.write(results.get().init_witness());
+        Ok(())
+    }
+
+    /// Publish the complete reservation after verifying every writer's durable exclusion.
+    async fn commit_snat_reservation(
+        self: Rc<Self>,
+        params: networks::CommitSnatReservationParams,
+        _results: networks::CommitSnatReservationResults,
+    ) -> Result<(), Error> {
+        let params = params.get()?;
+        let change = SnatReservationChange::from_reader(params.get_change()?).map_err(to_capnp)?;
+        let writers = self.reservation_writers(&change)?;
+        let witnesses = params
+            .get_witnesses()?
+            .iter()
+            .map(SnatReservationWitness::from_reader)
+            .collect::<anyhow::Result<Vec<_>>>()
+            .map_err(to_capnp)?;
+
+        let cluster = self.topology.registry();
+        verify_witnesses(&change, writers, &witnesses, |id| {
+            let peer = cluster.peer_value_unscoped(id)?;
+            if !peer.is_active() {
+                return None;
+            }
+            VerifyingKey::from_bytes(&peer.signing_pub).ok()
+        })
+        .map_err(to_capnp)?;
+
+        let current = self
+            .registry
+            .get_spec(change.network_id)
+            .map_err(to_capnp)?
+            .ok_or_else(|| Error::failed("network not found".into()))?;
+        check_spec(&change, &current).map_err(to_capnp)?;
+
+        let mut updated = current.clone();
+        if current.snat_source_cidrs != change.cidrs {
+            updated.snat_source_cidrs = change.cidrs;
+            updated = self
+                .registry
+                .update_spec_if_current(&current, updated)
+                .await
+                .map_err(to_capnp)?
+                .ok_or_else(|| {
+                    Error::failed(
+                        "network changed while committing SNAT reservation. Retry the migration"
+                            .into(),
+                    )
+                })?;
+        }
+
+        self.gossiper
+            .broadcast(
+                self.topology.active_cluster_view(),
+                NetworkEvent::Upsert(updated.clone()),
+            )
+            .await
+            .map_err(to_capnp)?;
+        self.controller.schedule_spec_change(updated.id).await;
+        Ok(())
+    }
+
     /// Handle network create/update requests and trigger local plus gossiped reconciliation.
     async fn create(
         self: Rc<Self>,
@@ -1063,8 +1175,11 @@ mod tests {
         NetworkRegistry::new(
             open_network_spec_store(db.clone(), actor).expect("open network spec store"),
             open_network_peer_store(db.clone(), actor).expect("open network peer store"),
-            open_network_attachment_store(db, actor).expect("open network attachment store"),
+            open_network_attachment_store(db.clone(), actor)
+                .expect("open network attachment store"),
+            db,
         )
+        .expect("restore local network state")
     }
 
     /// Deleting an attached network must fail before mutating the network spec.

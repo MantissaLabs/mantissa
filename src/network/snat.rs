@@ -16,6 +16,7 @@ use super::types::NetworkDriver;
 #[cfg(target_os = "linux")]
 pub(crate) mod endpoint;
 mod inventory;
+pub mod migration;
 
 pub use inventory::SnatInventory;
 

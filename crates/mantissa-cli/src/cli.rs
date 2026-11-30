@@ -1769,6 +1769,18 @@ pub enum NetworkProvisionCommand {
         #[arg(long)]
         inventory: PathBuf,
     },
+    /// Add verified free prefixes to an existing VXLAN reservation
+    Migrate {
+        #[arg(long)]
+        inventory: PathBuf,
+        #[arg(long)]
+        network_id: Uuid,
+        #[arg(long = "cidr", required = true)]
+        cidrs: Vec<String>,
+        /// Local admin socket for each other writer as NODE_ID=SOCKET (repeat flag)
+        #[arg(long = "writer")]
+        writers: Vec<String>,
+    },
     /// Append a reserved address block to a publisher's assignment
     Assign {
         #[arg(long)]

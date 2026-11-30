@@ -647,13 +647,14 @@ async fn setup_catalog_harness_with_driver(driver: NetworkDriver) -> CatalogHarn
         .rebuild_mst_from_disk()
         .await
         .expect("rebuild network peer store");
-    let attachment_store =
-        open_network_attachment_store(network_db, actor).expect("open network attachment store");
+    let attachment_store = open_network_attachment_store(network_db.clone(), actor)
+        .expect("open network attachment store");
     attachment_store
         .rebuild_mst_from_disk()
         .await
         .expect("rebuild network attachment store");
-    let registry = NetworkRegistry::new(spec_store, peer_store, attachment_store);
+    let registry = NetworkRegistry::new(spec_store, peer_store, attachment_store, network_db)
+        .expect("restore local network state");
 
     let task_dir = tempdir().expect("task tempdir");
     let task_path = task_dir

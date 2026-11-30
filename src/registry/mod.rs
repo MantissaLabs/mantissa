@@ -9,7 +9,7 @@ use crate::topology::peers::{
 use crate::workload::model::{ExecutionPlatform, IsolationMode};
 use ::mantissa_health::HealthMonitor;
 use anyhow::{Result as AnyResult, anyhow};
-use ed25519_dalek::SigningKey;
+use ed25519_dalek::{Signer, SigningKey};
 use mantissa_net::noise::NoiseKeys;
 use mantissa_protocol::gossip::gossip::Client as GossipClient;
 use mantissa_protocol::health;
@@ -623,6 +623,16 @@ impl Registry {
             .copied()
             .filter(|peer_id| *peer_id != self.node_id)
             .collect())
+    }
+
+    /// Sign a migration acknowledgement after the network controller saves its local exclusion.
+    pub(crate) async fn sign_snat_reservation(&self, payload: &[u8; 32]) -> Vec<u8> {
+        self.signing_key
+            .lock()
+            .await
+            .sign(payload)
+            .to_bytes()
+            .to_vec()
     }
 
     /// Returns the last recorded hostname for the provided `peer_id`, if available.
