@@ -432,6 +432,8 @@ pub struct NetworkSpecValue {
     pub description: String,
     pub driver: NetworkDriver,
     pub subnet_cidr: String,
+    #[serde(default)]
+    pub snat_source_cidrs: Vec<String>,
     pub vni: u32,
     pub mtu: u32,
     pub created_at: String,
@@ -482,6 +484,7 @@ impl NetworkSpecValue {
             description: draft.description,
             driver: draft.driver,
             subnet_cidr: draft.subnet_cidr,
+            snat_source_cidrs: Vec::new(),
             vni: draft.vni,
             mtu: draft.mtu,
             created_at: created_at.clone(),
@@ -586,6 +589,8 @@ pub struct NetworkPeerStateValue {
     pub peer_name: String,
     pub state: NetworkPeerState,
     pub error: Option<String>,
+    #[serde(default)]
+    pub snat_endpoint_ready: bool,
     pub updated_at: String,
 }
 
@@ -606,6 +611,7 @@ impl NetworkPeerStateValue {
             peer_name: peer_name.into(),
             state,
             error,
+            snat_endpoint_ready: false,
             updated_at: now,
         }
     }

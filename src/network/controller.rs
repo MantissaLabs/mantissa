@@ -91,6 +91,9 @@ struct NetworkControllerInner {
     provisioner: platform::NetworkProvisioner,
     bpf: NetworkBpfManager,
     discovery: ServiceDiscovery,
+    snat_addresses: AsyncMutex<HashMap<Uuid, Vec<IpAddr>>>,
+    #[cfg(target_os = "linux")]
+    snat_assignments: tokio::sync::OnceCell<mantissa_store::database::Database>,
     active_networks: AsyncMutex<HashSet<Uuid>>,
     local_demand: AsyncMutex<HashSet<Uuid>>,
     realization_locks: AsyncMutex<HashMap<Uuid, Arc<AsyncMutex<()>>>>,
@@ -153,6 +156,22 @@ fn default_bpf_programs() -> Vec<BpfProgramSpec> {
 }
 
 impl NetworkController {
+    /// Identify the publisher whose local assignment is read by network inspection.
+    pub(crate) fn reporting_node_id(&self) -> Uuid {
+        self.inner.node_id
+    }
+
+    /// Read addresses installed by the publisher for network inspection and forwarding.
+    pub(crate) async fn active_snat_addresses(&self, network_id: Uuid) -> Vec<IpAddr> {
+        self.inner
+            .snat_addresses
+            .lock()
+            .await
+            .get(&network_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
     #[allow(clippy::arc_with_non_send_sync)]
     /// Construct the network controller and all local platform adapters used by reconciliation.
     pub fn new(init: NetworkControllerInit) -> Result<Self> {
@@ -219,6 +238,9 @@ impl NetworkController {
                 provisioner,
                 bpf,
                 discovery,
+                snat_addresses: AsyncMutex::new(HashMap::new()),
+                #[cfg(target_os = "linux")]
+                snat_assignments: tokio::sync::OnceCell::new(),
                 active_networks: AsyncMutex::new(HashSet::new()),
                 local_demand: AsyncMutex::new(HashSet::new()),
                 realization_locks: AsyncMutex::new(HashMap::new()),
@@ -2227,6 +2249,20 @@ impl NetworkController {
         }
 
         if spec.driver.supports_remote_forwarding() {
+            #[cfg(target_os = "linux")]
+            if let Err(error) = self.prepare_snat_endpoint(&spec, &plan).await {
+                warn!(
+                    target: "network",
+                    network = %spec.id,
+                    "SNAT endpoint provisioning failed: {error:#}"
+                );
+
+                // An endpoint can survive a daemon restart. Withdraw it if this
+                // process could not verify any assignment before using it.
+                if self.active_snat_addresses(spec.id).await.is_empty() {
+                    self.remove_snat_endpoint(spec.id).await?;
+                }
+            }
             self.reconcile_remote_forwarding(&plan).await?;
         } else {
             self.clear_forwarding_caches(plan.network_id).await;
@@ -2239,6 +2275,68 @@ impl NetworkController {
 
         let mut active = self.inner.active_networks.lock().await;
         active.insert(plan.network_id);
+        Ok(())
+    }
+
+    /// Install the private endpoint only for an assignment contained in this
+    /// overlay. A provisioning failure leaves ordinary overlay traffic usable.
+    #[cfg(target_os = "linux")]
+    async fn prepare_snat_endpoint(
+        &self,
+        spec: &NetworkSpecValue,
+        plan: &NetworkPlan,
+    ) -> Result<()> {
+        let settings = config::global_config().network.nodeport;
+        if !self.inner.provisioner.supports_resolver_bind() {
+            return Ok(());
+        }
+        if !settings.enabled {
+            return self.remove_snat_endpoint(spec.id).await;
+        }
+        let Some(assignment) = settings
+            .snat_assignments
+            .iter()
+            .find(|entry| entry.network_id == spec.id)
+        else {
+            return self.remove_snat_endpoint(spec.id).await;
+        };
+
+        assignment.validate_for(self.inner.node_id, &spec.snat_source_cidrs)?;
+        let accepted = self
+            .inner
+            .snat_assignments
+            .get_or_try_init(|| async {
+                let directory = mantissa_net::paths::resolve_state_dir_path()?;
+                mantissa_store::database::Database::create(directory.join("snat-assignments.redb"))
+                    .context("open persisted SNAT assignments")
+            })
+            .await?;
+        crate::network::snat::record_local_assignment(accepted, assignment)?;
+
+        let prefix = plan
+            .subnet_prefix
+            .context("SNAT endpoint requires an overlay prefix")?;
+        let addresses = crate::network::snat::endpoint::prepare(
+            spec,
+            assignment,
+            &plan.bridge_name,
+            plan.mtu,
+            prefix,
+        )
+        .await?;
+        self.inner
+            .snat_addresses
+            .lock()
+            .await
+            .insert(spec.id, addresses);
+        Ok(())
+    }
+
+    /// Remove the private endpoint when this node stops realizing the overlay.
+    async fn remove_snat_endpoint(&self, network_id: Uuid) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        crate::network::snat::endpoint::remove(network_id)?;
+        self.inner.snat_addresses.lock().await.remove(&network_id);
         Ok(())
     }
 
@@ -2355,6 +2453,7 @@ impl NetworkController {
         }
 
         self.clear_local_network_runtime_state(network_id).await;
+        self.remove_snat_endpoint(network_id).await?;
         self.remove_local_peer_state(network_id).await
     }
 
@@ -2518,6 +2617,7 @@ impl NetworkController {
 
     /// Remove replicated attachment, peer, and in-memory forwarding state for a deleted network.
     async fn cleanup_network_state(&self, network_id: Uuid) -> Result<()> {
+        self.remove_snat_endpoint(network_id).await?;
         let view = self.inner.cluster_registry.cluster_view().active_view();
         self.inner
             .registry
@@ -2744,12 +2844,14 @@ impl NetworkController {
 
     /// Mark the local peer ready after network, BPF, discovery, and forwarding have converged.
     async fn mark_peer_ready(&self, network_id: Uuid) -> Result<()> {
+        let snat_endpoint_ready = !self.active_snat_addresses(network_id).await.is_empty();
         if let Some(existing) = self
             .inner
             .registry
             .get_peer_state(network_id, self.inner.node_id)?
             && existing.state == NetworkPeerState::Ready
             && existing.error.is_none()
+            && existing.snat_endpoint_ready == snat_endpoint_ready
         {
             return Ok(());
         }
@@ -2761,6 +2863,7 @@ impl NetworkController {
             NetworkPeerState::Ready,
             None,
         );
+        state.snat_endpoint_ready = snat_endpoint_ready;
         state.touch();
 
         let view = self.inner.cluster_registry.cluster_view().active_view();
@@ -3055,6 +3158,15 @@ impl NetworkController {
                     Some(ip) => ip,
                     None => continue,
                 };
+
+                if state.snat_endpoint_ready {
+                    let mac = format_mac(crate::network::snat::endpoint_mac(
+                        plan.network_id,
+                        state.peer_id,
+                    ));
+                    desired.entry(mac).or_insert(peer_ip);
+                    *flood_targets.entry(peer_ip).or_insert(0) += 1;
+                }
 
                 // Add deterministic host-access MACs so return traffic to resolver-originated
                 // flows stays unicast instead of flooding across every VXLAN peer.

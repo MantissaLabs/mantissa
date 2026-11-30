@@ -1754,6 +1754,56 @@ pub enum NetworksCommand {
 
     /// List network attachments and their assigned addresses
     Attachments(NetworksAttachmentsArgs),
+
+    /// Manage the deployment's durable NodePort address inventory
+    Provision {
+        #[command(subcommand)]
+        cmd: NetworkProvisionCommand,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum NetworkProvisionCommand {
+    /// Create a new inventory for a deployment
+    Init {
+        #[arg(long)]
+        inventory: PathBuf,
+    },
+    /// Append a reserved address block to a publisher's assignment
+    Assign {
+        #[arg(long)]
+        inventory: PathBuf,
+        #[arg(long)]
+        request_id: Uuid,
+        #[arg(long)]
+        network_id: Uuid,
+        #[arg(long)]
+        node_id: Uuid,
+        #[arg(long)]
+        cidr: String,
+    },
+    /// Retire an assigned block after fencing its owner and withdrawing its forwarding entries
+    Retire {
+        #[arg(long)]
+        inventory: PathBuf,
+        #[arg(long)]
+        request_id: Uuid,
+        #[arg(long)]
+        network_id: Uuid,
+        #[arg(long)]
+        node_id: Uuid,
+        #[arg(long)]
+        cidr: String,
+        #[arg(long)]
+        fence_evidence: String,
+    },
+    /// Print a publisher's complete assignment list in daemon RON format
+    Render {
+        #[arg(long)]
+        inventory: PathBuf,
+        #[arg(long)]
+        node_id: Uuid,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -1820,6 +1870,18 @@ pub struct NetworksCreateArgs {
     /// CIDR range allocated to the overlay (server selects a deterministic default when omitted).
     #[arg(long = "subnet", value_name = "CIDR")]
     pub subnet: Option<String>,
+
+    /// Reserve a prefix for NodePort source addresses (repeat flag).
+    #[arg(
+        long = "snat-source-cidr",
+        value_name = "CIDR",
+        conflicts_with = "no_snat_reservation"
+    )]
+    pub snat_source_cidrs: Vec<String>,
+
+    /// Create this overlay without reserving addresses for NodePort.
+    #[arg(long)]
+    pub no_snat_reservation: bool,
 
     /// Explicit VXLAN identifier (auto-assigned when omitted)
     #[arg(long = "vni", value_name = "VNI")]

@@ -3,7 +3,7 @@ use crate::ip_family::{IpFamily, infer_default_ip_family};
 use crate::network::bpf::overlay_bpf_program_specs;
 use crate::network::types::{BpfProgramSpec, NetworkDriver};
 use blake3::Hasher;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 /// IPv4 prefix used by deterministic server-selected overlay networks.
 const DEFAULT_NETWORK_SUBNET_PREFIX_V4: u8 = 20;
@@ -89,6 +89,55 @@ impl CidrBlock {
 
         let prefix = self.prefix.min(other.prefix);
         self.network_at_prefix(prefix) == other.network_at_prefix(prefix)
+    }
+
+    /// Check whether an entire allocation fits inside this reservation.
+    pub(crate) fn contains(self, other: Self) -> bool {
+        self.prefix <= other.prefix && self.overlaps(other)
+    }
+
+    /// Return the inclusive address bounds without expanding even a large IPv6 prefix.
+    pub(crate) fn bounds(self) -> (u128, u128) {
+        let host_bits = self.family.address_bits() - self.prefix;
+        let mask = match host_bits {
+            128 => u128::MAX,
+            bits => (1u128 << bits) - 1,
+        };
+        (self.network, self.network | mask)
+    }
+
+    /// Separate IPv4 and IPv6 when their numeric bounds happen to be equal.
+    pub(crate) fn address_bits(self) -> u8 {
+        self.family.address_bits()
+    }
+
+    /// Render the normalized prefix for storage and comparison across nodes.
+    pub(crate) fn canonical(self) -> String {
+        let address = self.address_at(self.network);
+        format!("{address}/{}", self.prefix)
+    }
+
+    /// Convert an address bound or a selected address back to the prefix's family.
+    pub(crate) fn address_at(self, address: u128) -> IpAddr {
+        match self.family {
+            DefaultNetworkIpFamily::Ipv4 => Ipv4Addr::from(address as u32).into(),
+            DefaultNetworkIpFamily::Ipv6 => Ipv6Addr::from(address).into(),
+        }
+    }
+
+    /// Reserve the last part of an overlay so earlier addresses remain available to workloads.
+    pub(crate) fn tail(self, additional_prefix_bits: u8) -> Option<Self> {
+        let prefix = self.prefix.checked_add(additional_prefix_bits)?;
+        if prefix > self.family.address_bits() {
+            return None;
+        }
+
+        let (_, last_address) = self.bounds();
+        Some(Self {
+            network: normalize_network(last_address, prefix, self.family.address_bits()),
+            prefix,
+            ..self
+        })
     }
 
     /// Read one prefix bit from the normalized network address, starting at the most significant.

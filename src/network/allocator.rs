@@ -1,10 +1,12 @@
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::ops::Range;
 use std::str::FromStr;
 
 use anyhow::{Context, Result, anyhow, bail};
 use uuid::Uuid;
 
+use crate::network::defaults::CidrBlock;
 use crate::network::types::NetworkSpecValue;
 
 /// Supported address families for Mantissa overlay networks.
@@ -107,6 +109,7 @@ pub(crate) fn allocate_overlay_address_avoiding(
     is_occupied: impl Fn(&IpAddr) -> bool,
 ) -> Result<AttachmentAllocation> {
     let layout = overlay_layout(network)?;
+    let slots = OverlayAddressSlots::new(network, layout, 2, 4, layout.task_slots)?;
 
     let digest = {
         let mut hasher = blake3::Hasher::new();
@@ -119,29 +122,30 @@ pub(crate) fn allocate_overlay_address_avoiding(
     digest_words.copy_from_slice(&digest.as_bytes()[..16]);
     let digest_value = u128::from_le_bytes(digest_words);
 
-    if layout.task_slots == 0 {
+    let available = slots.available();
+    if available == 0 {
         bail!(
             "subnet {} lacks capacity for workload addresses",
             network.subnet_cidr
         );
     }
 
-    if occupied_count >= layout.task_slots {
+    if occupied_count >= available {
         bail!(
             "subnet {} has no free workload addresses",
             network.subnet_cidr
         );
     }
 
-    let start_slot = digest_value % layout.task_slots;
-    let step = probe_step(&digest, layout.task_slots);
+    let mut slot = digest_value % available;
+    let step = probe_step(&digest, available);
     let probe_count = occupied_count.saturating_add(1);
-    for probe in 0..probe_count {
-        let slot = (start_slot + probe.saturating_mul(step)) % layout.task_slots;
-        let assigned = layout.address_for_task_slot(slot);
+    for _ in 0..probe_count {
+        let assigned = slots.address_at_rank(slot);
         if !is_occupied(&assigned) {
             return Ok(allocation_from_digest(assigned, &digest));
         }
+        slot = (slot + step) % available;
     }
 
     bail!(
@@ -201,7 +205,8 @@ fn gcd(mut left: u128, mut right: u128) -> u128 {
 /// Compute a deterministic resolver address for the provided network and node combination.
 pub fn resolver_ip_address(network: &NetworkSpecValue, node_id: Uuid) -> Result<IpAddr> {
     let layout = overlay_layout(network)?;
-    if layout.node_slots == 0 {
+    let slots = OverlayAddressSlots::new(network, layout, 1, 2, layout.node_slots)?;
+    if slots.available() == 0 {
         bail!(
             "subnet {} lacks capacity for resolver addresses",
             network.subnet_cidr
@@ -220,8 +225,7 @@ pub fn resolver_ip_address(network: &NetworkSpecValue, node_id: Uuid) -> Result<
     digest_words.copy_from_slice(&digest.as_bytes()[..16]);
     let digest_value = u128::from_le_bytes(digest_words);
     let slot = digest_value % layout.node_slots;
-    let offset = 1u128 + slot.saturating_mul(2);
-    Ok(layout.address_at(offset))
+    Ok(slots.at_or_after(slot).1)
 }
 
 /// Parse an overlay subnet CIDR into a strongly typed base address, prefix, and family.
@@ -271,11 +275,115 @@ impl OverlayLayout {
             OverlayIpFamily::Ipv6 => IpAddr::V6(Ipv6Addr::from(raw)),
         }
     }
+}
 
-    /// Convert one workload slot into the host address class reserved for task attachments.
-    fn address_for_task_slot(self, slot: u128) -> IpAddr {
-        self.address_at(2u128 + slot.saturating_mul(4))
+/// Steps through one existing address class while skipping whole reserved prefixes.
+/// The index stores ranges of slots, so large IPv6 blocks cost the same as IPv4 blocks.
+pub(crate) struct OverlayAddressSlots {
+    layout: OverlayLayout,
+    first: u128,
+    stride: u128,
+    pub(crate) count: u128,
+    reserved: Vec<Range<u128>>,
+    available: u128,
+}
+
+impl OverlayAddressSlots {
+    /// Intersect the SNAT prefixes with this address class before selecting candidates.
+    fn new(
+        network: &NetworkSpecValue,
+        layout: OverlayLayout,
+        first: u128,
+        stride: u128,
+        count: u128,
+    ) -> Result<Self> {
+        let start = layout.base + first;
+        let mut reserved = Vec::with_capacity(network.snat_source_cidrs.len());
+        for cidr in &network.snat_source_cidrs {
+            let block = CidrBlock::parse(cidr).map_err(|error| anyhow!(error))?;
+            let (low, high) = block.bounds();
+            if high < start {
+                continue;
+            }
+
+            let first_slot = low.saturating_sub(start).div_ceil(stride).min(count);
+            let end_slot = ((high - start) / stride + 1).min(count);
+            if first_slot < end_slot {
+                reserved.push(first_slot..end_slot);
+            }
+        }
+
+        reserved.sort_unstable_by_key(|range| range.start);
+        let mut reserved_end = 0;
+        let mut available = count;
+        for range in &reserved {
+            if range.start < reserved_end {
+                bail!("overlapping SNAT address reservations");
+            }
+            available -= range.end - range.start;
+            reserved_end = range.end;
+        }
+
+        Ok(Self {
+            layout,
+            first,
+            stride,
+            count,
+            reserved,
+            available,
+        })
     }
+
+    /// Count usable slots before picking a probe stride or checking for exhaustion.
+    pub(crate) fn available(&self) -> u128 {
+        self.available
+    }
+
+    /// Keep a hashed resolver or VIP slot when it remains outside the reservation.
+    /// If it is reserved, jump to the end of that range and wrap when necessary.
+    pub(crate) fn at_or_after(&self, index: u128) -> (u128, IpAddr) {
+        let mut index = self.skip_reserved(index);
+        if index == self.count {
+            index = self.skip_reserved(0);
+        }
+
+        (
+            index,
+            self.layout.address_at(self.first + index * self.stride),
+        )
+    }
+
+    /// Advance past all reserved ranges that touch the current candidate.
+    fn skip_reserved(&self, mut index: u128) -> u128 {
+        for range in &self.reserved {
+            if index < range.start {
+                break;
+            }
+            index = index.max(range.end);
+        }
+        index
+    }
+
+    /// Map a rank in the free slots back to its overlay address for workload probing.
+    fn address_at_rank(&self, mut rank: u128) -> IpAddr {
+        for range in &self.reserved {
+            if rank < range.start {
+                break;
+            }
+            rank += range.end - range.start;
+        }
+
+        self.layout.address_at(self.first + rank * self.stride)
+    }
+}
+
+/// Use the same exclusion rules for VIPs while retaining their existing address class.
+pub(crate) fn vip_address_slots(network: &NetworkSpecValue) -> Result<OverlayAddressSlots> {
+    let layout = overlay_layout(network)?;
+    let subnet = CidrBlock::parse(&network.subnet_cidr).map_err(|error| anyhow!(error))?;
+    let (first, last) = subnet.bounds();
+    let count = (last - first).saturating_sub(15) / 4;
+    OverlayAddressSlots::new(network, layout, 8, 4, count)
 }
 
 /// Derive the allocation layout for one overlay subnet.
@@ -386,5 +494,44 @@ mod tests {
 
         assert_ne!(assigned, occupied_ip);
         assert!(!occupied.contains(&assigned));
+    }
+
+    /// Keep all three address classes out of the reservation, including on IPv6.
+    #[test]
+    fn snat_reservation_excludes_every_overlay_address_class() -> Result<()> {
+        for (subnet, reservation) in [
+            ("10.90.0.0/24", "10.90.0.128/25"),
+            ("fd90::/64", "fd90::8000:0:0:0/65"),
+        ] {
+            let mut network = test_network();
+            network.subnet_cidr = subnet.to_owned();
+            network.snat_source_cidrs = vec![reservation.to_owned()];
+            let reserved = CidrBlock::parse(reservation).map_err(anyhow::Error::msg)?;
+
+            for raw in 1..65 {
+                let id = Uuid::from_u128(raw);
+                let task = allocate_overlay_address(&network, id)?;
+                let resolver = resolver_ip_address(&network, id)?;
+                let vip_slots = vip_address_slots(&network)?;
+                let slot = vip_slots.count - 1 - (raw - 1) % vip_slots.count;
+                let (_, vip) = vip_slots.at_or_after(slot);
+
+                for (kind, address) in [
+                    ("task", task.assigned_ip.parse()?),
+                    ("resolver", resolver),
+                    ("service VIP", vip),
+                ] {
+                    let prefix = if address.is_ipv4() { 32 } else { 128 };
+                    let host = CidrBlock::parse(&format!("{address}/{prefix}"))
+                        .map_err(anyhow::Error::msg)?;
+                    assert!(
+                        !reserved.contains(host),
+                        "{kind} {address} overlaps {reservation}"
+                    );
+                }
+            }
+        }
+
+        Ok(())
     }
 }

@@ -344,6 +344,18 @@ publishes for services with `public_port`.
 - `network.nodeport.flow_capacity`
   Sets the pinned NodePort conntrack flow-map size. The default is `2048`
   entries per forward or reverse map.
+- `network.nodeport.default_snat_prefix_bits`
+  Sets how much of a new VXLAN subnet Mantissa reserves for private NodePort
+  addresses. The default adds two bits to the overlay prefix, reserving the last
+  quarter of the subnet. Overlays with fewer than 16 addresses have no default
+  reservation. Override the default at creation with `--snat-source-cidr` or
+  use `--no-snat-reservation` to leave the whole subnet available to the overlay.
+- `network.nodeport.snat_assignments`
+  Holds the address blocks provisioned for this node. Use the list from
+  `mantissa networks provision render` as the value of this field. Mantissa
+  can reload a higher revision that keeps every previously installed block.
+  `mantissa networks inspect` shows the reservation, the local assignment, and
+  the addresses installed on the private endpoint.
 - `network.advertise_addr`
   This is the peer address published to the cluster. When `network.nodeport.ip`
   is unset, Mantissa reuses the IP portion of `network.advertise_addr` for
@@ -351,6 +363,18 @@ publishes for services with `public_port`.
   interface actually owns that address. If neither value is set, Mantissa
   falls back to the first up, non-loopback, non-WireGuard interface with a
   usable address in the preferred family.
+
+Keep one SNAT inventory with deployment provisioning. Run
+`mantissa networks provision init` once and back up the resulting file. Use
+`provision assign` with the network ID, node ID, and a CIDR inside the network
+reservation. Retry a request with the same request ID. Render the node's full
+assignment and install it as one configuration update. The network controller
+installs the addresses on its next reconciliation.
+
+Retire a block only after its former owner can no longer use it and other nodes
+have withdrawn its forwarding entries. Provide evidence of both steps to
+`provision retire`. The inventory records the retirement and delays reuse while
+old packets could still arrive.
 
 Recommended production pattern:
 

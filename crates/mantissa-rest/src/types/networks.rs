@@ -19,6 +19,8 @@ pub struct NetworkCreateRequest {
     #[serde(default)]
     pub subnet_cidr: Option<String>,
     #[serde(default)]
+    pub snat_source_cidrs: Option<Vec<String>>,
+    #[serde(default)]
     pub vni: Option<u32>,
     #[serde(default)]
     pub mtu: Option<u32>,
@@ -38,6 +40,7 @@ impl From<NetworkCreateRequest> for ClientNetworkCreateRequest {
             description: value.description,
             driver: value.driver,
             subnet_cidr: value.subnet_cidr,
+            snat_source_cidrs: value.snat_source_cidrs,
             vni: value.vni,
             mtu: value.mtu,
             bpf_programs: value.bpf_programs,
@@ -102,6 +105,7 @@ pub struct NetworkSpec {
     pub description: String,
     pub driver: String,
     pub subnet_cidr: String,
+    pub snat_source_cidrs: Vec<String>,
     pub vni: u32,
     pub mtu: u32,
     pub created_at: String,
@@ -121,6 +125,7 @@ impl From<ClientNetworkSpec> for NetworkSpec {
             description: value.description,
             driver: value.driver.to_string(),
             subnet_cidr: value.subnet_cidr,
+            snat_source_cidrs: value.snat_source_cidrs,
             vni: value.vni,
             mtu: value.mtu,
             created_at: value.created_at,
@@ -202,6 +207,10 @@ pub struct NetworkInspect {
     pub local_realization_state: String,
     pub peers: Vec<NetworkPeerStatus>,
     pub attachment_count: u32,
+    pub assigned_snat_cidrs: Option<Vec<String>>,
+    pub active_snat_addresses: Option<Vec<String>>,
+    pub reporting_node_id: Option<String>,
+    pub snat_readiness_error: Option<String>,
 }
 
 impl From<ClientNetworkInspect> for NetworkInspect {
@@ -216,6 +225,10 @@ impl From<ClientNetworkInspect> for NetworkInspect {
                 .map(NetworkPeerStatus::from)
                 .collect(),
             attachment_count: value.attachment_count,
+            assigned_snat_cidrs: value.assigned_snat_cidrs,
+            active_snat_addresses: value.active_snat_addresses,
+            reporting_node_id: value.reporting_node_id.map(|id| id.to_string()),
+            snat_readiness_error: value.snat_readiness_error,
         }
     }
 }

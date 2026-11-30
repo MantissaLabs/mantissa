@@ -4,7 +4,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use mantissa_net::paths::ensure_state_dir;
@@ -781,6 +781,10 @@ pub struct NodePortConfig {
     pub host_capacity: usize,
     #[serde(default = "default_nodeport_flow_capacity")]
     pub flow_capacity: usize,
+    #[serde(default = "default_snat_prefix_bits")]
+    pub default_snat_prefix_bits: u8,
+    #[serde(default)]
+    pub snat_assignments: Vec<crate::network::snat::SnatAssignment>,
 }
 
 impl Default for NodePortConfig {
@@ -796,6 +800,8 @@ impl Default for NodePortConfig {
             vip_capacity: default_nodeport_vip_capacity(),
             host_capacity: default_nodeport_host_capacity(),
             flow_capacity: default_nodeport_flow_capacity(),
+            default_snat_prefix_bits: default_snat_prefix_bits(),
+            snat_assignments: Vec::new(),
         }
     }
 }
@@ -1805,6 +1811,11 @@ fn default_nodeport_flow_capacity() -> usize {
     DEFAULT_NODEPORT_FLOW_CAPACITY
 }
 
+/// Keep three quarters of each new overlay available to ordinary address writers.
+fn default_snat_prefix_bits() -> u8 {
+    2
+}
+
 /// # Description:
 ///
 /// Returns the default SWIM operator floor for indirect helper fanout.
@@ -2321,6 +2332,12 @@ impl Config {
             self.network.nodeport.flow_capacity,
         )?;
 
+        if self.network.nodeport.default_snat_prefix_bits == 0 {
+            anyhow::bail!("network.nodeport.default_snat_prefix_bits must be positive");
+        }
+        crate::network::snat::validate_assignments(&self.network.nodeport.snat_assignments)
+            .context("validate network.nodeport.snat_assignments")?;
+
         if let Some(ref ip) = self.network.nodeport.ip
             && ip.parse::<IpAddr>().is_err()
         {
@@ -2628,6 +2645,9 @@ fn apply_positive_u64_env_override(name: &str, dest: &mut u64) -> bool {
 ///
 /// Start a watcher thread for the provided config path and reload on changes.
 fn start_config_watch_thread(path: PathBuf) -> std::io::Result<std::thread::JoinHandle<()>> {
+    let path = std::fs::canonicalize(path)?;
+    let directory = path.parent().context("config path has no parent");
+    let directory = directory.map_err(std::io::Error::other)?.to_path_buf();
     std::thread::Builder::new()
         .name("mantissa-config-watch".to_string())
         .spawn(move || {
@@ -2640,7 +2660,9 @@ fn start_config_watch_thread(path: PathBuf) -> std::io::Result<std::thread::Join
                 }
             };
 
-            if let Err(err) = watcher.watch(&path, RecursiveMode::NonRecursive) {
+            // Provisioning installs a complete file with a rename. Watch its
+            // directory so subsequent replacements are also observed.
+            if let Err(err) = watcher.watch(&directory, RecursiveMode::NonRecursive) {
                 warn!(
                     target: "config",
                     path = %path.display(),
@@ -2648,10 +2670,6 @@ fn start_config_watch_thread(path: PathBuf) -> std::io::Result<std::thread::Join
                 );
                 return;
             }
-
-            let mut last_reload = Instant::now()
-                .checked_sub(Duration::from_secs(5))
-                .unwrap_or_else(Instant::now);
 
             loop {
                 let event = match rx.recv() {
@@ -2666,18 +2684,21 @@ fn start_config_watch_thread(path: PathBuf) -> std::io::Result<std::thread::Join
                     }
                 };
 
-                if !should_reload_for_event(&event.kind) {
+                if !should_reload_for_event(&event.kind) || !event.paths.contains(&path) {
                     continue;
                 }
-
-                if last_reload.elapsed() < Duration::from_millis(200) {
-                    continue;
-                }
-                last_reload = Instant::now();
 
                 match load_config_with_source(Some(&path)) {
                     Ok((new_config, new_source)) => {
                         let previous = global_config();
+                        if let Err(err) = crate::network::snat::validate_assignment_reload(
+                            &previous.network.nodeport.snat_assignments,
+                            &new_config.network.nodeport.snat_assignments,
+                        ) {
+                            warn!(target: "config", "failed to reload SNAT assignments: {err:#}");
+                            continue;
+                        }
+
                         let restart_required = restart_required_changes(&previous, &new_config);
                         if !restart_required.is_empty() {
                             warn!(

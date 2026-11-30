@@ -776,6 +776,9 @@ pub async fn run_cli_with_args(args: MantissaCli) -> Result<()> {
                     description: args.description.clone(),
                     driver,
                     subnet_cidr: args.subnet.clone(),
+                    snat_source_cidrs: (args.no_snat_reservation
+                        || !args.snat_source_cidrs.is_empty())
+                    .then(|| args.snat_source_cidrs.clone()),
                     vni: args.vni,
                     mtu: args.mtu,
                     bpf_programs: args.bpf_programs.clone(),
@@ -808,6 +811,11 @@ pub async fn run_cli_with_args(args: MantissaCli) -> Result<()> {
             NetworksCommand::Attachments(args) => {
                 local
                     .run_until(crate::networks::attachments(&cfg, &args.id))
+                    .await?;
+            }
+            NetworksCommand::Provision { cmd } => {
+                local
+                    .run_until(crate::networks::provision(&cfg, cmd))
                     .await?;
             }
         },

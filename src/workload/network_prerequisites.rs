@@ -5,6 +5,7 @@ use crate::network::defaults::{
     default_network_ip_family, default_network_subnet_with_conflict_check,
 };
 use crate::network::registry::NetworkRegistry;
+use crate::network::snat::default_reservation;
 use crate::network::types::{
     NetworkDriver, NetworkEvent, NetworkPeerStateValue, NetworkRealizationPolicy, NetworkSpecDraft,
     NetworkSpecUpdate, NetworkSpecValue, NetworkStatus,
@@ -89,17 +90,17 @@ impl WorkloadNetworkPrerequisites {
         }
 
         for requested in required {
-            if let Some(existing) = existing_by_name.get(&requested.name)
+            let previous = existing_by_name.get(&requested.name);
+            if let Some(existing) = previous
                 && !existing.is_deleted()
             {
                 validate_existing_required_network(context, existing, &requested)?;
                 continue;
             }
 
-            let mut spec = build_required_network_spec(&requested, &known_subnets)?;
-            if let Some(mut deleted) = existing_by_name.get(&requested.name).cloned()
-                && deleted.is_deleted()
-            {
+            let mut spec = build_required_network_spec(&requested, &known_subnets, previous)?;
+            if let Some(mut deleted) = previous.cloned() {
+                deleted.snat_source_cidrs = spec.snat_source_cidrs;
                 deleted.reset_for_recreate(NetworkSpecUpdate {
                     description: spec.description.clone(),
                     driver: spec.driver,
@@ -354,25 +355,47 @@ fn validate_existing_required_network(
 fn build_required_network_spec(
     requested: &WorkloadNetworkRequirement,
     known_subnets: &CidrOverlapIndex,
+    previous: Option<&NetworkSpecValue>,
 ) -> Result<NetworkSpecValue> {
     let family = default_subnet_family_for_requirement(requested.ip_family);
     let bpf_programs = default_bpf_programs_for_driver(requested.driver);
-    let subnet_cidr =
-        default_network_subnet_with_conflict_check(&requested.name, family, |candidate| {
-            known_subnets.overlaps_cidr(candidate)
-        })
-        .ok_or_else(|| {
-            anyhow!(
-                "failed to auto-provision network '{}': no default subnet is available",
-                requested.name
-            )
-        })?;
+    let (subnet_cidr, snat_source_cidrs) = if let Some(retained) =
+        previous.filter(|spec| !spec.snat_source_cidrs.is_empty())
+    {
+        // A deleted name can still have issued blocks in the inventory. Reuse
+        // its subnet only if it is still available to the recreated overlay.
+        if retained.driver != requested.driver || known_subnets.overlaps_cidr(&retained.subnet_cidr)
+        {
+            return Err(anyhow!(
+                "network '{}' cannot reuse its reserved SNAT subnet {}",
+                requested.name,
+                retained.subnet_cidr
+            ));
+        }
+        (
+            retained.subnet_cidr.clone(),
+            retained.snat_source_cidrs.clone(),
+        )
+    } else {
+        let subnet =
+            default_network_subnet_with_conflict_check(&requested.name, family, |candidate| {
+                known_subnets.overlaps_cidr(candidate)
+            })
+            .ok_or_else(|| {
+                anyhow!(
+                    "failed to auto-provision network '{}': no default subnet is available",
+                    requested.name
+                )
+            })?;
+        let reservation = default_reservation(&subnet, requested.driver)?;
+        (subnet, reservation)
+    };
 
     let realization = requested
         .realization
         .unwrap_or_else(crate::config::network_realization_default);
 
-    Ok(NetworkSpecValue::new_with_realization(
+    let mut spec = NetworkSpecValue::new_with_realization(
         NetworkSpecDraft {
             name: requested.name.clone(),
             description: String::new(),
@@ -384,7 +407,9 @@ fn build_required_network_spec(
             bpf_programs,
         },
         realization,
-    ))
+    );
+    spec.snat_source_cidrs = snat_source_cidrs;
+    Ok(spec)
 }
 
 /// Deduplicates required networks while rejecting conflicting driver or family requests.

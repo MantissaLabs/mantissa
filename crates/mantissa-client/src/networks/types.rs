@@ -288,6 +288,7 @@ pub struct NetworkSpec {
     pub description: String,
     pub driver: NetworkDriver,
     pub subnet_cidr: String,
+    pub snat_source_cidrs: Vec<String>,
     pub vni: u32,
     pub mtu: u32,
     pub created_at: String,
@@ -305,6 +306,11 @@ impl NetworkSpec {
         for entry in reader.get_bpf_programs()?.iter() {
             programs.push(entry?.to_str()?.to_string());
         }
+        let snat_source_cidrs = reader
+            .get_snat_source_cidrs()?
+            .iter()
+            .map(|cidr| Ok(cidr?.to_str()?.to_owned()))
+            .collect::<Result<Vec<_>, CapnpError>>()?;
 
         Ok(Self {
             id: read_uuid(reader.get_id()?)?,
@@ -312,6 +318,7 @@ impl NetworkSpec {
             description: reader.get_description()?.to_str()?.to_string(),
             driver: reader.get_driver()?.into(),
             subnet_cidr: reader.get_subnet_cidr()?.to_str()?.to_string(),
+            snat_source_cidrs,
             vni: reader.get_vni(),
             mtu: reader.get_mtu(),
             created_at: reader.get_created_at()?.to_str()?.to_string(),
@@ -354,6 +361,10 @@ pub struct NetworkInspect {
     pub peers: Vec<NetworkPeerStatus>,
     pub attachment_count: u32,
     pub local_realization_state: NetworkLocalRealizationState,
+    pub assigned_snat_cidrs: Option<Vec<String>>,
+    pub active_snat_addresses: Option<Vec<String>>,
+    pub reporting_node_id: Option<Uuid>,
+    pub snat_readiness_error: Option<String>,
 }
 
 impl NetworkInspect {
@@ -365,14 +376,38 @@ impl NetworkInspect {
         for entry in reader.get_peers()?.iter() {
             peers.push(NetworkPeerStatus::from_reader(entry)?);
         }
+        let assigned_snat_cidrs = reader
+            .has_assigned_snat_cidrs()
+            .then(|| read_snat_values(reader.get_assigned_snat_cidrs()?))
+            .transpose()?;
+        let active_snat_addresses = reader
+            .has_active_snat_addresses()
+            .then(|| read_snat_values(reader.get_active_snat_addresses()?))
+            .transpose()?;
+        let reporting_node_id = reader
+            .has_reporting_node_id()
+            .then(|| read_uuid(reader.get_reporting_node_id()?))
+            .transpose()?;
 
         Ok(Self {
             spec,
             peers,
             attachment_count: reader.get_attachment_count(),
             local_realization_state: reader.get_local_realization_state()?.into(),
+            assigned_snat_cidrs,
+            active_snat_addresses,
+            reporting_node_id,
+            snat_readiness_error: optional_text(reader.get_snat_readiness_error()?)?,
         })
     }
+}
+
+/// Decode one observed address list while preserving its separate presence flag.
+fn read_snat_values(reader: capnp::text_list::Reader<'_>) -> Result<Vec<String>, CapnpError> {
+    reader
+        .iter()
+        .map(|entry| Ok(entry?.to_str()?.to_owned()))
+        .collect()
 }
 
 /// Attachment record describing how a workload connects to the overlay.

@@ -1,6 +1,6 @@
 use crate::ingress::registry::IngressPoolRegistry;
 use crate::ingress::types::IngressPoolSpecValue;
-use crate::network::allocator::{OverlayIpFamily, parse_overlay_cidr};
+use crate::network::allocator::{OverlayIpFamily, parse_overlay_cidr, vip_address_slots};
 #[cfg(target_os = "linux")]
 use crate::network::attachment::host_access_host_iface_name;
 use crate::network::attachment::{bridge_name, vxlan_name};
@@ -31,7 +31,7 @@ use hickory_proto::op::{Message, MessageType, Query, ResponseCode};
 use hickory_proto::rr::{Name, RData, Record, RecordType};
 use mantissa_store::uuid_key::UuidKey;
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
@@ -1318,12 +1318,8 @@ fn compute_service_vip(
         OverlayIpFamily::Ipv4 => 32u8,
         OverlayIpFamily::Ipv6 => 128u8,
     };
-    let base_ip = match subnet.base_ip {
-        IpAddr::V4(ip) => u32::from(ip) as u128,
-        IpAddr::V6(ip) => u128::from(ip),
-    };
     let host_bits = address_bits.saturating_sub(subnet.prefix);
-    if host_bits < 4 {
+    if host_bits < 4 || host_bits == 128 {
         return Ok(None);
     }
 
@@ -1337,15 +1333,8 @@ fn compute_service_vip(
     slot_seed.copy_from_slice(&digest.as_bytes()[..16]);
     let slot_seed = u128::from_le_bytes(slot_seed);
 
-    // Constrain VIPs to the `0 mod 4` overlay offsets so they cannot collide with resolver
-    // addresses (`1 mod 2`) or automatically assigned task attachments (`2 mod 4`).
-    let max_hosts: u128 = match (subnet.family, host_bits) {
-        (OverlayIpFamily::Ipv4, 32) => u32::MAX as u128 + 1,
-        (OverlayIpFamily::Ipv6, 128) => return Ok(None),
-        _ => 1u128 << host_bits,
-    };
-    let available_vips = max_hosts.saturating_sub(16) / 4;
-    if available_vips == 0 {
+    let slots = vip_address_slots(&spec)?;
+    if slots.available() == 0 {
         return Ok(None);
     }
 
@@ -1361,14 +1350,10 @@ fn compute_service_vip(
         return Ok(None);
     }
 
-    let mut slot = (slot_seed % available_vips) * 4 + 8;
-    let probe_budget = usize::try_from(available_vips.min(16)).unwrap_or(16);
+    let mut slot = slot_seed % slots.count;
+    let probe_budget = slots.available().min(16);
     for _ in 0..probe_budget {
-        let candidate = base_ip.saturating_add(slot);
-        let vip = match subnet.family {
-            OverlayIpFamily::Ipv4 => IpAddr::V4(Ipv4Addr::from(candidate as u32)),
-            OverlayIpFamily::Ipv6 => IpAddr::V6(Ipv6Addr::from(candidate)),
-        };
+        let (selected, vip) = slots.at_or_after(slot);
         if !backend_ips.contains(&vip) {
             let mut mac = [0u8; 6];
             mac[0] = 0x02;
@@ -1377,11 +1362,8 @@ fn compute_service_vip(
             return Ok(Some((vip, mac)));
         }
 
-        // Walk forward to the next VIP slot if a nonstandard backend already uses this address.
-        slot = slot.wrapping_add(4) % (available_vips * 4);
-        if slot < 8 {
-            slot = 8;
-        }
+        // Walk to the next usable VIP if an existing backend occupies this address.
+        slot = (selected + 1) % slots.count;
     }
 
     Ok(None)

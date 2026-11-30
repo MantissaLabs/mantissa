@@ -11,6 +11,7 @@ pub struct NetworkCreateRequest {
     pub description: Option<String>,
     pub driver: NetworkDriver,
     pub subnet_cidr: Option<String>,
+    pub snat_source_cidrs: Option<Vec<String>>,
     pub vni: Option<u32>,
     pub mtu: Option<u32>,
     pub bpf_programs: Vec<String>,
@@ -36,6 +37,13 @@ pub async fn create(cfg: &ClientConfig, request: &NetworkCreateRequest) -> Resul
         spec.set_sealed(request.sealed);
         if let Some(realization) = request.realization {
             spec.set_realization(realization.into());
+        }
+
+        if let Some(cidrs) = &request.snat_source_cidrs {
+            let mut reserved = spec.reborrow().init_snat_source_cidrs(cidrs.len() as u32);
+            for (index, cidr) in cidrs.iter().enumerate() {
+                reserved.set(index as u32, cidr);
+            }
         }
 
         let mut programs = spec

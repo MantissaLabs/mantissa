@@ -27,6 +27,7 @@ use crate::workload::types::ExecutionSpec;
 use ed25519_dalek::SigningKey;
 use mantissa_net::noise::NoiseKeys;
 use mantissa_store::uuid_key::UuidKey;
+use std::net::Ipv4Addr;
 use std::sync::Arc;
 use tempfile::tempdir;
 

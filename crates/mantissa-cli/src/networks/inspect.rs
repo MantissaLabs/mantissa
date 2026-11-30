@@ -24,6 +24,31 @@ fn render_inspect(info: &NetworkInspect) {
         info.local_realization_state
     ));
     output::emit_line(format!("  subnet: {}", info.spec.subnet_cidr));
+    if !info.spec.snat_source_cidrs.is_empty() {
+        output::emit_line(format!(
+            "  SNAT reservation: {}",
+            info.spec.snat_source_cidrs.join(", ")
+        ));
+    }
+    if let Some(node) = info.reporting_node_id {
+        if let Some(cidrs) = info
+            .assigned_snat_cidrs
+            .as_ref()
+            .filter(|cidrs| !cidrs.is_empty())
+        {
+            output::emit_line(format!("  SNAT blocks for {node}: {}", cidrs.join(", ")));
+        }
+        if let Some(addresses) = info
+            .active_snat_addresses
+            .as_ref()
+            .filter(|ips| !ips.is_empty())
+        {
+            output::emit_line(format!("  Active SNAT addresses: {}", addresses.join(", ")));
+        }
+        if let Some(reason) = &info.snat_readiness_error {
+            output::emit_line(format!("  SNAT endpoint on {node}: {reason}"));
+        }
+    }
     if !info.spec.description.is_empty() {
         output::emit_line(format!("  description: {}", info.spec.description));
     }

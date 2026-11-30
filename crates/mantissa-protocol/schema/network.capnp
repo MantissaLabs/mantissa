@@ -148,6 +148,9 @@ struct NetworkCreateSpec {
 
   realization @8 :NetworkRealizationSelection;
   # Local dataplane realization policy requested for the replicated spec.
+
+  snatSourceCidrs @9 :List(Text);
+  # Reserved overlay prefixes. An unset list selects the deployment default.
 }
 
 struct NetworkSpec {
@@ -189,6 +192,9 @@ struct NetworkSpec {
 
   realization @12 :NetworkRealizationPolicy;
   # Policy that decides which nodes realize local dataplane resources.
+
+  snatSourceCidrs @13 :List(Text);
+  # Overlay prefixes reserved for NodePort source translation.
 }
 
 struct NetworkSummary {
@@ -241,6 +247,9 @@ struct NetworkPeerStatus {
 
   updatedAt @4 :Text;
   # RFC3339 timestamp of last peer status update.
+
+  snatEndpointReady @5 :Bool;
+  # The peer has a protected private endpoint ready to answer neighbor discovery.
 }
 
 struct NetworkInspect {
@@ -255,6 +264,18 @@ struct NetworkInspect {
 
   localRealizationState @3 :NetworkLocalRealizationState;
   # Derived node-local dataplane state for the responding daemon.
+
+  assignedSnatCidrs @4 :List(Text);
+  # Blocks assigned to the node answering this inspection.
+
+  activeSnatAddresses @5 :List(Text);
+  # Addresses installed on this node's private SNAT endpoint.
+
+  reportingNodeId @6 :Data;
+  # 16-byte UUID of the node whose assignment is reported.
+
+  snatReadinessError @7 :Text;
+  # Why a VXLAN network's private SNAT endpoint is unavailable on this node.
 }
 
 struct NetworkAttachmentSpec {

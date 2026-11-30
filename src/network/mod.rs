@@ -14,6 +14,7 @@ pub(crate) mod naming;
 pub mod nodeport;
 pub mod registry;
 pub mod service;
+pub mod snat;
 pub mod transition;
 pub mod types;
 pub mod wireguard;

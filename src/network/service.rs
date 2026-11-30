@@ -2,6 +2,7 @@ use crate::network::controller::NetworkController;
 use crate::network::defaults::{default_network_ip_family, merge_driver_default_bpf_programs};
 use crate::network::gossip::NetworkGossiper;
 use crate::network::registry::NetworkRegistry;
+use crate::network::snat::{default_reservation, validate_reservation};
 use crate::network::types::{
     BpfProgramSpec, NetworkAttachmentDraft, NetworkAttachmentState, NetworkAttachmentValue,
     NetworkDriver, NetworkEvent, NetworkPeerState, NetworkPeerStateValue, NetworkRealizationPolicy,
@@ -175,7 +176,8 @@ fn validate_driver_transition(
     Ok(())
 }
 
-/// Resolve a caller-supplied or existing subnet before falling back to server defaulting.
+/// Use the requested subnet or keep the existing one when a reservation may
+/// still have assignments in the provisioning inventory.
 fn explicit_or_existing_create_subnet(
     requested_subnet: Option<String>,
     existing_spec: Option<&NetworkSpecValue>,
@@ -185,7 +187,7 @@ fn explicit_or_existing_create_subnet(
     }
 
     existing_spec
-        .filter(|spec| !spec.is_deleted())
+        .filter(|spec| !spec.is_deleted() || !spec.snat_source_cidrs.is_empty())
         .map(|spec| spec.subnet_cidr.clone())
 }
 
@@ -214,6 +216,41 @@ fn validate_create_subnet_available(
     Ok(())
 }
 
+/// Resolve the creation default and keep an existing reservation in force. Live
+/// expansion needs a separate operation that can check every address writer.
+fn resolve_create_reservation(
+    request: &network_create_spec::Reader<'_>,
+    driver: NetworkDriver,
+    subnet: &str,
+    existing: Option<&NetworkSpecValue>,
+) -> Result<Vec<String>, Error> {
+    let retained = existing.filter(|spec| !spec.is_deleted() || !spec.snat_source_cidrs.is_empty());
+    let cidrs = if request.has_snat_source_cidrs() {
+        request
+            .get_snat_source_cidrs()?
+            .iter()
+            .map(|cidr| Ok(cidr?.to_str()?.to_owned()))
+            .collect::<Result<Vec<_>, Error>>()?
+    } else if let Some(spec) = retained {
+        spec.snat_source_cidrs.clone()
+    } else {
+        default_reservation(subnet, driver).map_err(to_capnp)?
+    };
+
+    let reservation = validate_reservation(subnet, driver, &cidrs).map_err(to_capnp)?;
+    if let Some(spec) = retained
+        && (reservation != spec.snat_source_cidrs
+            || (!reservation.is_empty() && subnet != spec.subnet_cidr))
+    {
+        return Err(Error::failed(format!(
+            "network '{}' requires a checked SNAT reservation migration",
+            spec.name
+        )));
+    }
+
+    Ok(reservation)
+}
+
 /// Serialize one replicated network spec into the Cap'n Proto response shape.
 fn write_network_spec(mut builder: network_spec::Builder<'_>, spec: &NetworkSpecValue) {
     builder.set_id(spec.id.as_bytes());
@@ -235,6 +272,10 @@ fn write_network_spec(mut builder: network_spec::Builder<'_>, spec: &NetworkSpec
     for (idx, program) in spec.bpf_programs.iter().enumerate() {
         let encoded = program.to_wire();
         programs.set(idx as u32, &encoded);
+    }
+    let mut reservations = builder.init_snat_source_cidrs(spec.snat_source_cidrs.len() as u32);
+    for (index, cidr) in spec.snat_source_cidrs.iter().enumerate() {
+        reservations.set(index as u32, cidr);
     }
 }
 
@@ -266,6 +307,7 @@ fn write_network_peer_status(
     builder.set_peer_name(&state.peer_name);
     builder.set_state(state.state.to_proto());
     builder.set_updated_at(&state.updated_at);
+    builder.set_snat_endpoint_ready(state.snat_endpoint_ready);
     if let Some(err) = &state.error {
         builder.set_error(err);
     } else {
@@ -326,6 +368,11 @@ fn read_network_spec(reader: network_spec::Reader<'_>) -> Result<NetworkSpecValu
     let status = NetworkStatus::from_proto(reader.get_status()?);
     let sealed = reader.get_sealed();
     let realization = NetworkRealizationPolicy::from_proto(reader.get_realization()?);
+    let snat_source_cidrs = reader
+        .get_snat_source_cidrs()?
+        .iter()
+        .map(|cidr| Ok(cidr?.to_str()?.to_owned()))
+        .collect::<Result<Vec<_>, Error>>()?;
 
     let mut bpf_programs = Vec::new();
     for entry in reader.get_bpf_programs()?.iter() {
@@ -339,6 +386,7 @@ fn read_network_spec(reader: network_spec::Reader<'_>) -> Result<NetworkSpecValu
         description,
         driver,
         subnet_cidr,
+        snat_source_cidrs,
         vni,
         mtu,
         created_at,
@@ -376,6 +424,7 @@ fn read_peer_state(
         peer_name,
         state,
         error,
+        snat_endpoint_ready: reader.get_snat_endpoint_ready(),
         updated_at,
     })
 }
@@ -594,7 +643,10 @@ impl networks::Server for NetworksRpc {
         let subnet =
             match explicit_or_existing_create_subnet(requested_subnet, existing_spec.as_ref()) {
                 Some(subnet) => {
-                    if has_requested_subnet {
+                    let recreating = existing_spec
+                        .as_ref()
+                        .is_some_and(NetworkSpecValue::is_deleted);
+                    if has_requested_subnet || recreating {
                         validate_create_subnet_available(&self.registry, network_id, &subnet)?;
                     }
                     subnet
@@ -602,6 +654,8 @@ impl networks::Server for NetworksRpc {
                 None => default_create_subnet(&name, &self.registry)?,
             };
 
+        let snat_source_cidrs =
+            resolve_create_reservation(&spec_reader, driver, &subnet, existing_spec.as_ref())?;
         let update = NetworkSpecUpdate {
             description: description.clone(),
             driver,
@@ -612,7 +666,6 @@ impl networks::Server for NetworksRpc {
             realization,
             bpf_programs: programs.clone(),
         };
-
         let (mut spec_value, is_new) = match existing_spec {
             Some(mut current) if current.is_deleted() => {
                 current.reset_for_recreate(update.clone());
@@ -646,6 +699,7 @@ impl networks::Server for NetworksRpc {
                 true,
             ),
         };
+        spec_value.snat_source_cidrs = snat_source_cidrs;
 
         // Newly created or revived specs are ready once accepted into the registry; per-node
         // dataplane readiness is tracked by NetworkPeerState.
@@ -770,6 +824,43 @@ impl networks::Server for NetworksRpc {
 
         builder.set_attachment_count(attachment_count);
         builder.set_local_realization_state(local_realization_state.to_proto());
+        let node_id = self.controller.reporting_node_id();
+        builder.set_reporting_node_id(node_id.as_bytes());
+        let settings = crate::config::global_config().network.nodeport;
+        let assignment = settings
+            .snat_assignments
+            .iter()
+            .find(|entry| entry.network_id == id);
+        match assignment {
+            None => {
+                builder.reborrow().init_assigned_snat_cidrs(0);
+            }
+            Some(entry) if entry.validate_for(node_id, &spec.snat_source_cidrs).is_ok() => {
+                let mut assigned = builder
+                    .reborrow()
+                    .init_assigned_snat_cidrs(entry.cidrs.len() as u32);
+                for (index, cidr) in entry.cidrs.iter().enumerate() {
+                    assigned.set(index as u32, cidr);
+                }
+            }
+            Some(_) => {}
+        }
+        let active = self.controller.active_snat_addresses(id).await;
+
+        if spec.driver.supports_remote_forwarding() && settings.enabled && active.is_empty() {
+            let reason = match assignment {
+                _ if spec.snat_source_cidrs.is_empty() => "snat_reservation_missing",
+                None => "snat_assignment_missing",
+                Some(entry) if entry.cidrs.is_empty() => "snat_assignment_missing",
+                Some(_) => "snat_endpoint_unavailable",
+            };
+            builder.set_snat_readiness_error(reason);
+        }
+
+        let mut observed = builder.init_active_snat_addresses(active.len() as u32);
+        for (index, address) in active.iter().enumerate() {
+            observed.set(index as u32, address.to_string());
+        }
         Ok(())
     }
 
@@ -830,6 +921,7 @@ mod tests {
             description: "frontend overlay".to_string(),
             driver: NetworkDriver::Vxlan,
             subnet_cidr: "10.42.0.0/24".to_string(),
+            snat_source_cidrs: vec!["10.42.0.192/27".to_string()],
             vni: 42,
             mtu: 1450,
             created_at: "2026-03-25T12:00:00Z".to_string(),
@@ -933,6 +1025,7 @@ mod tests {
             peer_name: "node-a".to_string(),
             state: NetworkPeerState::Ready,
             error: None,
+            snat_endpoint_ready: true,
             updated_at: "2026-03-25T12:02:00Z".to_string(),
         }
     }
