@@ -1,20 +1,21 @@
 use super::{
-    NODEPORT_HTTP_PORT, NODEPORT_HTTP_REMAP_PORT, NODEPORT_RESPONSE, http_get,
-    privileged_nodeport_artifact_dir, privileged_nodeport_task_template, remove_service_via_rpc,
-    send_ipv4_on_link,
+    NODEPORT_HTTP_PORT, NODEPORT_HTTP_REMAP_PORT, NODEPORT_RESPONSE, NODEPORT_UDP_PORT, http_get,
+    privileged_nodeport_artifact_dir, privileged_nodeport_task_template,
+    privileged_nodeport_udp_task_template, remove_service_via_rpc, send_ipv4_on_link,
+    udp_echo_with_socket,
 };
 use crate::common;
 use anyhow::Context;
 use common::convergence::wait_until;
 use common::privileged_networking::{
-    PrivilegedTestGuard, add_interface_address, create_privileged_network, create_privileged_node,
-    delete_interface_address, delete_privileged_network, privileged_network_interfaces,
-    privileged_test_network, privileged_test_subnet, privileged_test_subnet_v6,
-    run_isolated_privileged_test,
+    PrivilegedBpfArtifacts, PrivilegedTestGuard, add_interface_address, create_privileged_network,
+    create_privileged_node, delete_interface_address, delete_privileged_network,
+    privileged_network_interfaces, privileged_test_network, privileged_test_subnet,
+    privileged_test_subnet_v6, run_isolated_privileged_test,
 };
 use etherparse::PacketBuilder;
 use mantissa::config::NodePortSourceMode;
-use mantissa::network::nodeport::NodePortRuntimeState;
+use mantissa::network::nodeport::{NodePortProtocol, NodePortRuntimeState, NodePortSelector};
 use mantissa::network::types::NetworkStatus;
 use mantissa::server::headless::HeadlessNode;
 use mantissa_client::ingress::IngressEndpoint;
@@ -27,7 +28,7 @@ use nlink::netlink::route::{Ipv4Route, RouteType};
 use nlink::netlink::{Connection, Nftables, Route};
 use socket2::{Domain, Socket, Type};
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -110,6 +111,26 @@ async fn connect_external_client() -> anyhow::Result<Netns> {
     Ok(client)
 }
 
+/// Start the IPv4 test publisher on the veth that receives traffic from the client namespace.
+/// Keep the guard alive while the node uses the private config and state directory.
+async fn start_ipv4_publisher(
+    artifacts: &PrivilegedBpfArtifacts,
+) -> (PrivilegedTestGuard, Box<HeadlessNode>) {
+    let config = PrivilegedTestGuard::apply(|config| {
+        config.network.wireguard.enabled = false;
+        config.network.wireguard.manage_firewall = false;
+        config.network.bpf.attach = true;
+        artifacts.apply_to(config);
+        config.network.nodeport.enabled = true;
+        config.network.nodeport.iface = Some(UPLINK.to_string());
+        config.network.nodeport.ip = Some(PUBLIC_IP.to_string());
+        config.network.nodeport.source_mode = NodePortSourceMode::SnatHostAccess;
+        config.network.advertise_addr = Some("127.0.0.1:6578".to_string());
+    });
+    let node = create_privileged_node().await;
+    (config, node)
+}
+
 /// Connect and read in the client namespace, where the public IP is reached through the veth.
 fn get_from_external_client(
     client: &Netns,
@@ -160,6 +181,7 @@ fn write_http_request(stream: &mut TcpStream, addr: SocketAddr) -> io::Result<()
 async fn install_forwarding_drops(
     firewall: &Connection<Nftables>,
     host_access: &str,
+    selector: NodePortSelector,
 ) -> anyhow::Result<()> {
     let forward = Chain::new(FIREWALL_TABLE, FORWARD_CHAIN)?
         .family(Family::Ip)
@@ -169,10 +191,13 @@ async fn install_forwarding_drops(
         .match_iif(host_access)
         .match_oif(UPLINK)
         .match_saddr_v4(PUBLIC_IP, 32)
-        .match_daddr_v4(CLIENT_IP, 32)
-        .match_tcp_sport(NODEPORT_HTTP_REMAP_PORT)
-        .counter()
-        .drop();
+        .match_daddr_v4(CLIENT_IP, 32);
+    let drop_reply = match selector.protocol {
+        NodePortProtocol::Tcp => drop_reply.match_tcp_sport(selector.port),
+        NodePortProtocol::Udp => drop_reply.match_udp_sport(selector.port),
+    }
+    .counter()
+    .drop();
     let drop_control = Rule::new(FIREWALL_TABLE, FORWARD_CHAIN)
         .family(Family::Ip)
         .match_iif(host_access)
@@ -192,6 +217,30 @@ async fn install_forwarding_drops(
         .commit(firewall)
         .await?;
     Ok(())
+}
+
+/// Verify the forwarding rules saw the control packet and no restored NodePort reply.
+async fn assert_only_control_reached_forwarding(firewall: &Connection<Nftables>) {
+    let rules = firewall
+        .list_rules(FIREWALL_TABLE, Family::Ip)
+        .await
+        .expect("read the two forwarding counters");
+    let [reply_rule, control_rule] = rules.as_slice() else {
+        panic!(
+            "expected a reply rule and a control rule, found {}",
+            rules.len()
+        );
+    };
+
+    assert_eq!(
+        reply_rule.counter().expect("read the reply counter").0,
+        0,
+        "the restored reply should leave before the forwarding chain"
+    );
+    assert!(
+        control_rule.counter().expect("read the control counter").0 > 0,
+        "the unrelated packet should still hit the forwarding drop"
+    );
 }
 
 /// Send a UDP packet across the host-access veth, like a backend reply, without a NodePort
@@ -393,18 +442,7 @@ local_test!(nodeport_external_reply_survives_forwarding_drop, {
     let addr = SocketAddr::from((PUBLIC_IP, NODEPORT_HTTP_REMAP_PORT));
     let addr_text = addr.to_string();
 
-    let _config = PrivilegedTestGuard::apply(|config| {
-        config.network.wireguard.enabled = false;
-        config.network.wireguard.manage_firewall = false;
-        config.network.bpf.attach = true;
-        artifacts.apply_to(config);
-        config.network.nodeport.enabled = true;
-        config.network.nodeport.iface = Some(UPLINK.to_string());
-        config.network.nodeport.ip = Some(PUBLIC_IP.to_string());
-        config.network.nodeport.source_mode = NodePortSourceMode::SnatHostAccess;
-        config.network.advertise_addr = Some("127.0.0.1:6578".to_string());
-    });
-    let node = create_privileged_node().await;
+    let (_config, node) = start_ipv4_publisher(&artifacts).await;
     let network = create_privileged_network(
         &node,
         privileged_test_network(
@@ -574,7 +612,8 @@ local_test!(nodeport_external_reply_survives_forwarding_drop, {
 
     let [_vxlan, _bridge, host_peer, host_access] = privileged_network_interfaces(network.id);
     let firewall = Connection::<Nftables>::new().expect("open publisher firewall");
-    install_forwarding_drops(&firewall, &host_access)
+    let selector = NodePortSelector::new(NODEPORT_HTTP_REMAP_PORT, NodePortProtocol::Tcp);
+    install_forwarding_drops(&firewall, &host_access, selector)
         .await
         .expect("install the controlled forwarding drop");
 
@@ -592,17 +631,6 @@ local_test!(nodeport_external_reply_survives_forwarding_drop, {
     let local_reply = http_get(&addr_text)
         .await
         .expect("the publisher should still reach the backend");
-    let rules = firewall
-        .list_rules(FIREWALL_TABLE, Family::Ip)
-        .await
-        .expect("read the reply rule counter");
-    let [reply_rule, control_rule] = rules.as_slice() else {
-        panic!(
-            "expected a reply rule and a control rule, found {}",
-            rules.len()
-        );
-    };
-
     assert!(
         external_reply.contains(NODEPORT_RESPONSE),
         "unexpected external reply: {external_reply}"
@@ -611,15 +639,7 @@ local_test!(nodeport_external_reply_survives_forwarding_drop, {
         local_reply.contains(NODEPORT_RESPONSE),
         "unexpected local reply: {local_reply}"
     );
-    assert_eq!(
-        reply_rule.counter().expect("read the reply counter").0,
-        0,
-        "the restored reply should leave before the forwarding chain"
-    );
-    assert!(
-        control_rule.counter().expect("read the control counter").0 > 0,
-        "the unrelated packet should still hit the forwarding drop"
-    );
+    assert_only_control_reached_forwarding(&firewall).await;
 
     let mut live_connection = client
         .run(|| connect_from(SocketAddr::from((CLIENT_IP, 0)), addr))
@@ -849,6 +869,116 @@ local_test!(nodeport_external_ipv6_reply_survives_forwarding_drop, {
         addr,
     )
     .await;
+
+    remove_service_via_rpc(&node.clients.cluster.services, service_id).await;
+    delete_privileged_network(&node, network.id).await;
+});
+
+// Verify that an admitted UDP client receives its datagram while unrelated traffic is dropped.
+local_test!(nodeport_external_udp_reply_survives_forwarding_drop, {
+    let Some(artifacts) = privileged_nodeport_artifact_dir() else {
+        return;
+    };
+    if std::env::var_os(TEST_CHILD).is_none() {
+        run_isolated_privileged_test(
+            "forwarding::nodeport_external_udp_reply_survives_forwarding_drop",
+            TEST_CHILD,
+        );
+        return;
+    }
+
+    isolate_publisher()
+        .await
+        .expect("isolate the UDP publisher");
+    let client = connect_external_client()
+        .await
+        .expect("connect the UDP client namespace");
+    let (_config, node) = start_ipv4_publisher(&artifacts).await;
+    let network = create_privileged_network(
+        &node,
+        privileged_test_network(
+            "nodeport-forwarding-udp",
+            "NodePort UDP forwarding test network",
+            &privileged_test_subnet(),
+            1450,
+            Vec::new(),
+        ),
+        NetworkStatus::Ready,
+    )
+    .await;
+
+    let mut template = privileged_nodeport_udp_task_template(
+        network.id,
+        "echo",
+        NODEPORT_UDP_PORT,
+        NODEPORT_UDP_PORT,
+    );
+    template.public_source_cidrs = vec![format!("{CLIENT_IP}/32")];
+    let service_id = node
+        .controllers
+        .services
+        .submit_deployment(
+            Uuid::new_v4(),
+            "nodeport-forwarding-udp",
+            "NodePort UDP forwarding test",
+            vec![template],
+        )
+        .await
+        .expect("deploy the public UDP echo service");
+
+    let addr = SocketAddr::from((PUBLIC_IP, NODEPORT_UDP_PORT));
+    let addr_text = addr.to_string();
+    let external = client
+        .run(|| -> io::Result<UdpSocket> {
+            let socket = UdpSocket::bind((CLIENT_IP, 0))?;
+            socket.connect(addr)?;
+            socket.set_nonblocking(true)?;
+            Ok(socket)
+        })
+        .expect("enter the external UDP client namespace")
+        .expect("bind the external UDP client");
+    let external = tokio::net::UdpSocket::from_std(external).expect("poll the client socket");
+
+    // The echo command connects to the first peer. Keep the same client socket when the
+    // rule goes in, so the backend is ready to answer the next datagram.
+    let first_payload = b"UDP reply before installing the drop";
+    let backend_ready = wait_until(
+        Duration::from_secs(60),
+        Duration::from_millis(100),
+        || async {
+            udp_echo_with_socket(&external, &addr_text, first_payload)
+                .await
+                .is_ok_and(|reply| reply == first_payload)
+        },
+    )
+    .await;
+    if !backend_ready {
+        let status = node.controllers.networks.nodeport_manager().status().await;
+        let last_probe = udp_echo_with_socket(&external, &addr_text, first_payload).await;
+        panic!("UDP backend should answer the client. NodePort {status:?}. Probe {last_probe:?}");
+    }
+
+    let [_vxlan, _bridge, host_peer, host_access] = privileged_network_interfaces(network.id);
+    let firewall = Connection::<Nftables>::new().expect("open the publisher firewall");
+    let selector = NodePortSelector::new(NODEPORT_UDP_PORT, NodePortProtocol::Udp);
+    install_forwarding_drops(&firewall, &host_access, selector)
+        .await
+        .expect("drop UDP replies that reach FORWARD");
+    let route = Connection::<Route>::new().expect("open the publisher route socket");
+    send_forwarding_control(&route, &host_peer, &host_access)
+        .await
+        .expect("send a packet that should still reach FORWARD");
+
+    let payload = b"UDP reply under a forwarding drop";
+    let reply = udp_echo_with_socket(&external, &addr_text, payload)
+        .await
+        .expect("receive the echo while the forwarding drop is active");
+
+    assert_eq!(
+        reply, payload,
+        "the external client should receive its original datagram"
+    );
+    assert_only_control_reached_forwarding(&firewall).await;
 
     remove_service_via_rpc(&node.clients.cluster.services, service_id).await;
     delete_privileged_network(&node, network.id).await;
