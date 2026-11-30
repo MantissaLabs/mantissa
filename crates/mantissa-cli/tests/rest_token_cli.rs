@@ -79,6 +79,15 @@ async fn unused_unspecified_addr() -> (SocketAddr, SocketAddr) {
     )
 }
 
+/// Give each REST test daemon a config that keeps it from starting the host's image registry.
+/// Both tests can then start their daemons at the same time with separate listener addresses.
+fn write_daemon_config(state_dir: &Path) -> PathBuf {
+    let path = state_dir.join("config.ron");
+    fs::write(&path, "(registry: None)\n").expect("write REST test daemon config");
+
+    path
+}
+
 /// Writes an owner-only passphrase file for non-interactive daemon startup.
 fn write_passphrase_file(state_dir: &Path) -> PathBuf {
     let path = state_dir.join("master-key-passphrase");
@@ -421,11 +430,14 @@ async fn init_with_rest_starts_embedded_listener_and_serves_health() {
 
     let binary = env!("CARGO_BIN_EXE_mantissa");
     let state_dir = tempfile::tempdir().expect("create embedded REST state dir");
+    let config = write_daemon_config(state_dir.path());
     let passphrase = write_passphrase_file(state_dir.path());
     let rest_addr = unused_loopback_addr().await;
     let listen_addr = unused_loopback_addr().await;
 
     let output = TokioCommand::new(binary)
+        .arg("--config")
+        .arg(&config)
         .arg("--listen")
         .arg(listen_addr.to_string())
         .arg("init")
@@ -473,12 +485,15 @@ async fn init_with_non_loopback_rest_requires_mtls_and_pinned_client_certificate
 
     let binary = env!("CARGO_BIN_EXE_mantissa");
     let state_dir = tempfile::tempdir().expect("create embedded REST mTLS state dir");
+    let config = write_daemon_config(state_dir.path());
     let passphrase = write_passphrase_file(state_dir.path());
     let (rest_bind_addr, rest_connect_addr) = unused_unspecified_addr().await;
     let listen_addr = unused_loopback_addr().await;
     let tls = RestTlsFixture::new();
 
     let output = TokioCommand::new(binary)
+        .arg("--config")
+        .arg(&config)
         .arg("--listen")
         .arg(listen_addr.to_string())
         .arg("init")
