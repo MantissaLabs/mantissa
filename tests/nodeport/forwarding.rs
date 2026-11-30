@@ -1,3 +1,6 @@
+#[path = "capacity.rs"]
+mod capacity;
+
 use super::{
     NODEPORT_HTTP_PORT, NODEPORT_HTTP_REMAP_PORT, NODEPORT_RESPONSE, NODEPORT_UDP_PORT, http_get,
     privileged_nodeport_artifact_dir, privileged_nodeport_task_template,

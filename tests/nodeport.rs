@@ -62,13 +62,12 @@ fn privileged_nodeport_artifact_dir() -> Option<PrivilegedBpfArtifacts> {
     )
 }
 
-/// Builds one real TCP echo service attached to the test overlay and published through NodePort.
-fn privileged_nodeport_task_template(
+/// Attach a fixture task to the overlay with the resource limits used by NodePort tests.
+fn privileged_nodeport_overlay_task_template(
     network_id: Uuid,
     template_name: &str,
-    response: &str,
-    listen_port: u16,
-    public_port: u16,
+    image: &str,
+    command: Vec<String>,
 ) -> TaskTemplateSpecValue {
     TaskTemplateSpecValue {
         name: template_name.to_string(),
@@ -78,13 +77,8 @@ fn privileged_nodeport_task_template(
         execution: ExecutionSpec {
             resolved_execution: None,
             sandbox_policy: None,
-            image: "hashicorp/http-echo:1.0.0".to_string(),
-            command: vec![
-                "-listen".to_string(),
-                format!(":{listen_port}"),
-                "-text".to_string(),
-                response.to_string(),
-            ],
+            image: image.to_string(),
+            command,
             tty: false,
             cpu_millis: 200,
             memory_bytes: 64 * 1024 * 1024,
@@ -103,6 +97,25 @@ fn privileged_nodeport_task_template(
         },
         depends_on: Vec::new(),
         replicas: 1,
+        readiness: None,
+        public_port: None,
+        public_protocol: None,
+        public_source_cidrs: Vec::new(),
+        public_ingress: Default::default(),
+        placement_preferences: Vec::new(),
+        autoscale: None,
+    }
+}
+
+/// Build an HTTP backend whose readiness probe also selects the NodePort target port.
+fn privileged_nodeport_task_template(
+    network_id: Uuid,
+    template_name: &str,
+    response: &str,
+    listen_port: u16,
+    public_port: u16,
+) -> TaskTemplateSpecValue {
+    TaskTemplateSpecValue {
         readiness: Some(ServiceReadinessProbe {
             kind: ServiceReadinessProbeKind::Http,
             port: listen_port,
@@ -113,10 +126,17 @@ fn privileged_nodeport_task_template(
         }),
         public_port: Some(public_port),
         public_protocol: Some(ServicePortProtocol::Tcp),
-        public_source_cidrs: Vec::new(),
-        public_ingress: Default::default(),
-        placement_preferences: Vec::new(),
-        autoscale: None,
+        ..privileged_nodeport_overlay_task_template(
+            network_id,
+            template_name,
+            "hashicorp/http-echo:1.0.0",
+            vec![
+                "-listen".to_string(),
+                format!(":{listen_port}"),
+                "-text".to_string(),
+                response.to_string(),
+            ],
+        )
     }
 }
 
@@ -131,46 +151,19 @@ fn privileged_nodeport_frontend_task_template(
     target_port: u16,
 ) -> TaskTemplateSpecValue {
     TaskTemplateSpecValue {
-        name: "frontend".to_string(),
-        execution_platform: Default::default(),
-        isolation_mode: Default::default(),
-        isolation_profile: None,
-        execution: ExecutionSpec {
-            resolved_execution: None,
-            sandbox_policy: None,
-            image: "busybox:1.36".to_string(),
-            command: vec![
+        depends_on: vec!["backend".to_string()],
+        ..privileged_nodeport_overlay_task_template(
+            network_id,
+            "frontend",
+            "busybox:1.36",
+            vec![
                 "sh".to_string(),
                 "-c".to_string(),
                 format!(
                     "while true; do wget -T 2 -q -O - http://backend.{service_name}.{network_name}.svc.mantissa:{target_port} >/dev/null 2>&1; sleep 1; done"
                 ),
             ],
-            tty: false,
-            cpu_millis: 200,
-            memory_bytes: 64 * 1024 * 1024,
-            gpu_count: 0,
-            restart_policy: None,
-            termination_grace_period_secs: None,
-            pre_stop_command: None,
-            liveness: None,
-            env: Vec::new(),
-            registry_auth: None,
-            secret_files: Vec::new(),
-            volumes: Vec::new(),
-            networks: vec![TaskTemplateNetworkRequirement::new("default", network_id)],
-            ports: Vec::new(),
-            placement: Default::default(),
-        },
-        depends_on: vec!["backend".to_string()],
-        replicas: 1,
-        readiness: None,
-        public_port: None,
-        public_protocol: None,
-        public_source_cidrs: Vec::new(),
-        public_ingress: Default::default(),
-        placement_preferences: Vec::new(),
-        autoscale: None,
+        )
     }
 }
 
@@ -182,44 +175,18 @@ fn privileged_nodeport_udp_task_template(
     public_port: u16,
 ) -> TaskTemplateSpecValue {
     TaskTemplateSpecValue {
-        name: template_name.to_string(),
-        execution_platform: Default::default(),
-        isolation_mode: Default::default(),
-        isolation_profile: None,
-        execution: ExecutionSpec {
-            resolved_execution: None,
-            sandbox_policy: None,
-            image: "busybox:1.36".to_string(),
-            command: vec![
+        public_port: Some(public_port),
+        public_protocol: Some(ServicePortProtocol::Udp),
+        ..privileged_nodeport_overlay_task_template(
+            network_id,
+            template_name,
+            "busybox:1.36",
+            vec![
                 "sh".to_string(),
                 "-c".to_string(),
                 format!("exec nc -u -lk -p {listen_port} -e cat"),
             ],
-            tty: false,
-            cpu_millis: 200,
-            memory_bytes: 64 * 1024 * 1024,
-            gpu_count: 0,
-            restart_policy: None,
-            termination_grace_period_secs: None,
-            pre_stop_command: None,
-            liveness: None,
-            env: Vec::new(),
-            registry_auth: None,
-            secret_files: Vec::new(),
-            volumes: Vec::new(),
-            networks: vec![TaskTemplateNetworkRequirement::new("default", network_id)],
-            ports: Vec::new(),
-            placement: Default::default(),
-        },
-        depends_on: Vec::new(),
-        replicas: 1,
-        readiness: None,
-        public_port: Some(public_port),
-        public_protocol: Some(ServicePortProtocol::Udp),
-        public_source_cidrs: Vec::new(),
-        public_ingress: Default::default(),
-        placement_preferences: Vec::new(),
-        autoscale: None,
+        )
     }
 }
 
