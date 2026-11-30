@@ -319,7 +319,7 @@ Compiled BPF objects live under `target/bpf/*.bpf.o` (built automatically on Lin
 | --- | --- | --- | --- |
 | `vxlan_xdp` | XDP on `mvx-*` | Frame sanity checks for VXLAN ingress; drops non IPv4/IPv6/ARP or non-unicast sources. | `VXLAN_STATS` |
 | `bridge_xdp` | XDP on `mnt-br-*` | L2 sanity checks for bridged traffic. | `BRIDGE_XDP_STATS` |
-| `bridge_tc_ingress` | TC ingress on `mnhp-*` (fallback: `mnt-br-*`) | VIP ARP/NDP responder + DNAT (VIP→backend) + TCP SYN MSS clamping + flow-cache seeding for TCP/UDP. | `BRIDGE_TC_INGRESS_STATS`, `LB_VIPS`, `LB_BACKENDS`, `LB_FWD`, `LB_REV`, `LB_RUNTIME_V4`, plus the `*_V6` map family for IPv6 overlays |
+| `bridge_tc_ingress` | TC ingress on `mnhp-*` (fallback: `mnt-br-*`) | VIP ARP/NDP responder + DNAT (VIP→backend) + TCP SYN MSS clamping + flow-cache seeding for TCP/UDP. | `BRIDGE_TC_INGRESS_STATS`, `LB_VIPS`, `LB_BACKEND_SETS`, `LB_FWD`, `LB_REV`, `LB_RUNTIME_V4`, plus the `*_V6` map family for IPv6 overlays |
 | `bridge_tc_egress` | TC egress on `mnhp-*` (fallback: `mnt-br-*`) | SNAT return path (backend→VIP) using cached reverse mapping. | `BRIDGE_TC_EGRESS_STATS`, `LB_REV`, `LB_REV_V6` |
 | `nodeport_tc_ingress` | TC ingress on `network.nodeport.iface` and `lo` | Matches the public socket, checks external client addresses, clamps TCP SYN MSS to the host-access MTU, and translates and redirects admitted packets to the service VIP. | `NODEPORT_TC_INGRESS_STATS`, `NODEPORT_TC_FLOW_EVENTS`, `NODEPORT_SOURCE_RULES`, `NODEPORT_VIPS`, `NODEPORT_FWD`, `NODEPORT_REV`, `NODEPORT_HOST`, plus the `*_V6` map family for IPv6 publication |
 | `nodeport_tc_egress` | TC egress on `network.nodeport.iface` and TC ingress on `mnhost-*` | Matches cached replies, checks the current rule for external clients, and restores the public socket and client addresses. | `NODEPORT_TC_EGRESS_STATS`, `NODEPORT_TC_FLOW_EVENTS`, `NODEPORT_SOURCE_RULES`, `NODEPORT_RETURNS`, `NODEPORT_REV`, plus the `*_V6` map family for IPv6 publication |
@@ -347,27 +347,26 @@ Pinning is important because:
 - NodePort diagnostics read the pinned per-CPU stats maps from bpffs instead of
   relying on in-process loader state.
 
-Mantissa uses `EbpfLoader::map_pin_path(...)` and additionally pins the LB maps
-by name (see `ensure_lb_maps_pinned` in `src/network/bpf/mod.rs`). NodePort uses
-the same bpffs approach for `NODEPORT_*` maps under the fixed node-local pin
-directory. Userspace opens pinned maps with a small set of fallback paths
-because some kernels/Aya configurations pin TC maps under `tc/globals` (see
-`open_map` in `src/network/lb.rs` and `src/network/nodeport.rs`).
+Mantissa pins each backend table index in its overlay directory. Discovery and
+the bridge classifier open that same pin. Other LB maps can also be found
+under `tc/globals` on some kernels. NodePort pins `NODEPORT_*` maps in a fixed
+node-local directory.
 
 ### LB maps (layout)
 
-Shared structs are defined in `crates/mantissa-ebpf/src/lib.rs` under the `lb` module.
+The `lb` module defines the flow and VIP layouts. `backend_table_layout.rs`
+defines the backend slots shared by discovery and the eBPF programs.
 
 - `LB_VIPS` (`HashMap<VipKey, VipEntry>`)
   - Key: `VipKey { vip: u32 }`
-  - Value: `VipEntry { vip_mac, backend_count, ... }` where `backend_count` is the number of
-    precomputed lookup slots for the VIP.
+  - Value: the virtual MAC used for neighbor replies and return traffic.
   - Max VIPs: `MAX_VIPS = 4096`
-- `LB_BACKENDS` (`HashMap<VipBackendKey, Backend>`)
-  - Key: `VipBackendKey { vip: u32, slot: u32 }` where `slot` is `0..backend_count-1`
-  - Value: `Backend { ip: u32, mac: [u8;6], ... }`
-  - Slots are precomputed in userspace as a deterministic backend ring.
-  - Max slots per VIP: `MAX_BACKENDS_PER_VIP = 1024`
+- `LB_BACKEND_SETS` (`HashOfMaps<VipKey, BackendTable>`)
+  - Each VIP points to one array. Slot zero contains the backend count and a digest that identifies
+    the table contents. Each remaining slot contains one backend IP and MAC.
+  - Discovery fills a new array before replacing the VIP's reference. A packet reads the count and
+    selected backend from the same array even when discovery publishes an update during lookup.
+  - Max backends per VIP: 1,024.
 - `LB_FWD` / `LB_REV` (`LruHashMap<Flow4, NatEntry>`, 1024 entries each)
   - `Flow4` is the normalized 5‑tuple.
   - `NatEntry` contains VIP and backend IP/MAC for rewrites.
@@ -393,8 +392,7 @@ Both ingress/egress programs explicitly set the padding to zero when constructin
 1. Accepts only IPv4 TCP/UDP packets whose first fragment carries the complete
    transport header.
 2. Builds a `Flow4` key from the pre-NAT 5‑tuple and looks in `LB_FWD`.
-3. On cache miss, hashes the flow into the precomputed per-VIP backend ring and performs one map
-   lookup.
+3. On cache miss, reads the VIP's current backend table and hashes the flow to choose a slot.
 4. Applies DNAT:
    - `eth.dst = backend_mac`
    - `ip.dst = backend_ip`
@@ -407,19 +405,9 @@ It also contains a VIP ARP responder that synthesizes ARP replies for configured
 
 ### Load-balancing policy
 
-Mantissa does **not** use round-robin selection for VIP traffic.
-
-Backend choice is flow-hash based:
-
-- userspace precomputes one backend lookup ring per VIP,
-- the tc ingress program hashes the packet 5-tuple plus the VIP,
-- the hash selects one ring slot in O(1),
-- the selected backend is cached for the return path.
-
-That means repeated requests can legitimately hit the same replica several
-times in a row, especially with small samples. The intended guarantee is
-distributed per-flow spreading and stable selection semantics, not a strict
-`A, B, C, D` rotation order.
+The TC ingress program hashes the flow's five-tuple and uses the result to select one backend
+from the VIP's current table. It saves the selected backend so subsequent packets and replies use
+the same connection state. Separate connections can select the same backend in a row.
 
 ### Egress (backend → VIP SNAT)
 
@@ -437,8 +425,10 @@ distributed per-flow spreading and stable selection semantics, not a strict
 
 `src/network/lb.rs` (`BpfLoadBalancer::sync_vip`) is called from service discovery refresh loops:
 
-- Writes/updates `LB_VIPS` and `LB_BACKENDS`.
-- Does not clear `LB_FWD` / `LB_REV` during normal VIP refreshes (so existing connections keep working).
+- Publishes the virtual MAC in `LB_VIPS` and replaces the VIP's reference in `LB_BACKEND_SETS`
+  when healthy backends change. If no backends are healthy, it removes the reference.
+- Keeps `LB_FWD` and `LB_REV` during unchanged refreshes. Changes to the published VIP or backend
+  set still clear that VIP's cached flows.
 
 ## Failure semantics and diagnostics
 
@@ -560,7 +550,8 @@ Prerequisites: Linux host, kernel with XDP+TC and BPF enabled, and `bpf-linker` 
 - Inspect pinned overlay maps:
   - `sudo ls -la /sys/fs/bpf/mantissa/<network-uuid>/`
   - `sudo bpftool map dump pinned /sys/fs/bpf/mantissa/<network-uuid>/LB_VIPS`
-  - `sudo bpftool map dump pinned /sys/fs/bpf/mantissa/<network-uuid>/LB_BACKENDS`
+  - `sudo bpftool map dump pinned /sys/fs/bpf/mantissa/<network-uuid>/LB_BACKEND_SETS`
+  - Use `sudo bpftool map dump id <backend-table-id>` to read a VIP's selected table.
   - `sudo bpftool map dump pinned /sys/fs/bpf/mantissa/<network-uuid>/LB_FWD`
   - `sudo bpftool map dump pinned /sys/fs/bpf/mantissa/<network-uuid>/LB_REV`
   - `sudo bpftool map dump pinned /sys/fs/bpf/mantissa/<network-uuid>/LB_RUNTIME_V4`

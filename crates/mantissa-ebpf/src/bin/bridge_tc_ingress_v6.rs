@@ -6,16 +6,18 @@ use core::{mem, ptr};
 
 use aya_ebpf::{
     bindings::{BPF_F_NO_PREALLOC, BPF_F_PSEUDO_HDR, TC_ACT_OK, TC_ACT_SHOT},
+    btf_maps::HashOfMaps,
     helpers::bpf_csum_diff,
     helpers::bpf_ktime_get_ns,
-    macros::{classifier, map},
+    macros::{btf_map, classifier, map},
     maps::{HashMap, LruHashMap, PerCpuArray},
     programs::TcContext,
 };
 use mantissa_ebpf::{
+    backend_table::{hash_flow_v6, select_backend, BackendTable},
     lb::{
-        Backend6, BridgeRuntimeConfig, ConntrackMetadata, ConntrackVerdict, Flow6, NatEntry6,
-        VipBackendKey6, VipEntry, VipKey6, MAX_BACKENDS_PER_VIP, MAX_VIPS,
+        BridgeRuntimeConfig, ConntrackMetadata, ConntrackVerdict, Flow6, NatEntry6, VipEntry,
+        VipKey6, MAX_VIPS,
     },
     net::{
         self, EthernetHeader, Icmpv6NeighborMessage, Icmpv6NeighborTarget, Ipv6Header, TcpHeader,
@@ -55,9 +57,13 @@ static mut BRIDGE_TC_INGRESS_STATS: PerCpuArray<PacketStats> = PerCpuArray::with
 static mut LB_VIPS_V6: HashMap<VipKey6, VipEntry> =
     HashMap::pinned(MAX_VIPS as u32, SPARSE_MAP_FLAGS);
 
-#[map(name = "LB_BACKENDS_V6")]
-static mut LB_BACKENDS_V6: HashMap<VipBackendKey6, Backend6> =
-    HashMap::pinned((MAX_BACKENDS_PER_VIP * MAX_VIPS) as u32, SPARSE_MAP_FLAGS);
+#[btf_map]
+static LB_BACKEND_SETS_V6: HashOfMaps<
+    VipKey6,
+    BackendTable,
+    MAX_VIPS,
+    { BPF_F_NO_PREALLOC as usize },
+> = HashOfMaps::new();
 
 #[map(name = "LB_FWD_V6")]
 static mut LB_FWD_V6: LruHashMap<Flow6, NatEntry6> = LruHashMap::pinned(1024, 0);
@@ -272,30 +278,20 @@ fn load_neighbor_target(ctx: &TcContext, l4_offset: usize) -> Result<[u8; 16], (
     Ok(solicitation.target)
 }
 
-/// Select one IPv6 backend for the provided VIP in O(1) by hashing into a precomputed ring.
+/// Choose a backend for a new IPv6 flow and keep its coordinates for subsequent packets.
 fn select_backend_v6(flow: &Flow6, vip: [u8; 16]) -> Option<NatEntry6> {
     let vip_key = VipKey6 { vip };
     let config = unsafe { *LB_VIPS_V6.get(&vip_key)? };
-    let count = config.backend_count as usize;
-    if count == 0 || count > MAX_BACKENDS_PER_VIP {
-        return None;
-    }
-
-    let ring_slot = (hash_flow_v6(flow, &vip) % (count as u64)) as u32;
-    let key = VipBackendKey6 {
-        vip,
-        slot: ring_slot,
-        _pad: [0u8; 4],
-    };
-    let backend = unsafe { *LB_BACKENDS_V6.get(&key)? };
+    let table = unsafe { LB_BACKEND_SETS_V6.get(&vip_key)? };
+    let backend = select_backend(table, hash_flow_v6(flow))?;
 
     Some(NatEntry6 {
         vip,
         vip_mac: config.vip_mac,
-        _pad0: [0u8; 2],
-        backend_ip: backend.ip,
+        _pad0: [0; 2],
+        backend_ip: backend.address,
         backend_mac: backend.mac,
-        _pad1: [0u8; 2],
+        _pad1: [0; 2],
         conntrack: ConntrackMetadata::untracked(flow.proto),
     })
 }
@@ -307,37 +303,6 @@ fn select_backend_v6(flow: &Flow6, vip: [u8; 16]) -> Option<NatEntry6> {
 #[inline(always)]
 fn flow_now_ns() -> u64 {
     unsafe { bpf_ktime_get_ns() }
-}
-
-/// Hash an IPv6 5-tuple plus VIP into one deterministic backend ring slot.
-fn hash_flow_v6(flow: &Flow6, vip: &[u8; 16]) -> u64 {
-    let src_mix = fold_u64_chunks(&flow.src);
-    let dst_mix = fold_u64_chunks(&flow.dst);
-    let vip_mix = fold_u64_chunks(vip);
-    let mut acc = src_mix ^ (dst_mix << 7);
-    acc ^= ((flow.src_port as u64) << 32) ^ ((flow.dst_port as u64) << 19);
-    acc ^= (flow.proto as u64) << 48;
-    acc ^= vip_mix << 5;
-    mix64(acc)
-}
-
-/// Fold a 16-byte IPv6 address into one stable 64-bit hash input.
-fn fold_u64_chunks(bytes: &[u8; 16]) -> u64 {
-    let mut head = [0u8; 8];
-    head.copy_from_slice(&bytes[..8]);
-    let mut tail = [0u8; 8];
-    tail.copy_from_slice(&bytes[8..]);
-    mix64(u64::from_be_bytes(head)) ^ mix64(u64::from_be_bytes(tail))
-}
-
-/// Apply a lightweight 64-bit mix to spread hash values for rendezvous hashing.
-fn mix64(mut x: u64) -> u64 {
-    x ^= x >> 33;
-    x = x.wrapping_mul(0xff51afd7ed558ccd);
-    x ^= x >> 33;
-    x = x.wrapping_mul(0xc4ceb9fe1a85ec53);
-    x ^= x >> 33;
-    x
 }
 
 /// Load and validate the fixed TCP header prefix at the provided transport offset.

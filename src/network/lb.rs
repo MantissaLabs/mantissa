@@ -1,6 +1,10 @@
 use std::net::IpAddr;
 use uuid::Uuid;
 
+#[cfg(target_os = "linux")]
+#[path = "../../crates/mantissa-ebpf/src/backend_table_layout.rs"]
+pub(super) mod backend_table_layout;
+
 /// Backend coordinates used when populating dataplane maps.
 #[derive(Clone, Debug)]
 pub struct BackendAddress {
@@ -67,13 +71,18 @@ impl BpfLoadBalancer {
 
 #[cfg(target_os = "linux")]
 mod platform {
+    use super::backend_table_layout::{
+        BACKEND_TABLE_FLAGS, BackendEndpoint, BackendTableHeader, BackendTableSlot,
+        FIRST_BACKEND_SLOT, HEADER_SLOT, IPV4_BACKEND_TABLE_MAP, IPV6_BACKEND_TABLE_MAP,
+        MAX_BACKENDS,
+    };
     use super::{BackendAddress, LoadBalancerFlowDiagnostics, LoadBalancerStatus};
     use crate::network::attachment::{
         bridge_name, host_access_host_iface_name, host_access_peer_iface_name, vxlan_name,
     };
     use anyhow::{Context, Result};
     use aya::Pod;
-    use aya::maps::MapData;
+    use aya::maps::{Array, HashMap, HashOfMaps, Map, MapData, MapError};
     use nix::mount::{MsFlags, mount};
     use nix::sys::statfs::{BPF_FS_MAGIC, statfs};
     use std::fs;
@@ -98,7 +107,7 @@ mod platform {
     /// Pinned map names used by the IPv4 overlay VIP dataplane.
     const IPV4_MAPS: LbMapNames = LbMapNames {
         vip_map: "LB_VIPS",
-        backend_map: "LB_BACKENDS",
+        backend_map: IPV4_BACKEND_TABLE_MAP,
         forward_map: "LB_FWD",
         reverse_map: "LB_REV",
     };
@@ -106,7 +115,7 @@ mod platform {
     /// Pinned map names used by the IPv6 overlay VIP dataplane.
     const IPV6_MAPS: LbMapNames = LbMapNames {
         vip_map: "LB_VIPS_V6",
-        backend_map: "LB_BACKENDS_V6",
+        backend_map: IPV6_BACKEND_TABLE_MAP,
         forward_map: "LB_FWD_V6",
         reverse_map: "LB_REV_V6",
     };
@@ -183,11 +192,7 @@ mod platform {
             status
         }
 
-        /// Synchronize one VIP into the pinned map family matching its IP address.
-        ///
-        /// Mantissa programs IPv4 and IPv6 service VIPs into separate BPF map sets so the bridge
-        /// classifiers can keep compact keys per family instead of inflating every lookup with a
-        /// tagged union layout.
+        /// Publish the healthy backends for one VIP in the overlay's address family.
         pub fn sync_vip(
             &self,
             network_id: Uuid,
@@ -195,174 +200,45 @@ mod platform {
             vip_mac: [u8; 6],
             backends: &[BackendAddress],
         ) -> Result<()> {
+            let base = map_pin_dir(network_id)?;
+            if backends.len() > MAX_BACKENDS {
+                warn!(
+                    target: "network",
+                    network_id = %network_id,
+                    vip = %vip,
+                    requested_backends = backends.len(),
+                    admitted_backends = MAX_BACKENDS,
+                    "service backend count exceeds the per-VIP limit"
+                );
+            }
+
+            let endpoints = backend_endpoints(vip, backends)?;
             match vip {
-                IpAddr::V4(vip) => self.sync_ipv4_vip(network_id, vip, vip_mac, backends),
-                IpAddr::V6(vip) => self.sync_ipv6_vip(network_id, vip, vip_mac, backends),
-            }
-        }
-
-        /// Program one IPv4 VIP plus its backend lookup ring.
-        ///
-        /// This retains the existing IPv4 map layout while sharing the higher-level `IpAddr`
-        /// surface with the new IPv6 path.
-        fn sync_ipv4_vip(
-            &self,
-            network_id: Uuid,
-            vip: Ipv4Addr,
-            vip_mac: [u8; 6],
-            backends: &[BackendAddress],
-        ) -> Result<()> {
-            let base = map_pin_dir(network_id)?;
-            let vip_map = open_map(&base, IPV4_MAPS.vip_map).context("open IPv4 LB_VIPS map")?;
-            let backend_map =
-                open_map(&base, IPV4_MAPS.backend_map).context("open IPv4 LB_BACKENDS map")?;
-            let requested_backends = backends.len();
-            let admitted_backends = requested_backends.min(MAX_BACKENDS_PER_VIP);
-
-            if requested_backends > MAX_BACKENDS_PER_VIP {
-                warn!(
-                    target: "network",
-                    network_id = %network_id,
-                    vip = %vip,
-                    requested_backends,
-                    admitted_backends,
-                    cap = MAX_BACKENDS_PER_VIP,
-                    "service backend fanout exceeds LB dataplane cap; truncating backend set"
-                );
+                IpAddr::V4(vip) => {
+                    let key = VipKey {
+                        vip: u32::from_ne_bytes(vip.octets()),
+                    };
+                    if publish_vip(&base, &IPV4_MAPS, &key, vip_mac, &endpoints)? {
+                        let _ = clear_vip_flows_v4(&base, key.vip);
+                    }
+                }
+                IpAddr::V6(vip) => {
+                    let key = VipKey6 { vip: vip.octets() };
+                    if publish_vip(&base, &IPV6_MAPS, &key, vip_mac, &endpoints)? {
+                        let _ = clear_vip_flows_v6(&base, key.vip);
+                    }
+                }
             }
 
-            let key = VipKey {
-                vip: u32::from_ne_bytes(vip.octets()),
-            };
-            let desired_ring = build_backend_lookup_ring_v4(backends, MAX_BACKENDS_PER_VIP)
-                .context("build backend ring")?;
-            let programmed_slots = desired_ring.len();
-            let existing_entry =
-                lookup_elem::<VipKey, VipEntry>(vip_map.fd().as_fd().as_raw_fd(), &key)
-                    .context("lookup existing VIP metadata")?;
-            let previous_slots = existing_entry
-                .map(|entry| entry.backend_count as usize)
-                .unwrap_or(0);
-
-            let mut clear_flows = programmed_slots == 0 && previous_slots > 0;
-            if programmed_slots > 0 {
-                clear_flows = match backend_state_matches_v4(
-                    backend_map.fd().as_fd().as_raw_fd(),
-                    &key,
-                    existing_entry,
-                    vip_mac,
-                    &desired_ring,
-                ) {
-                    Ok(matches) => !matches,
-                    Err(_) => true,
-                };
-            }
-
-            program_backends_v4(backend_map.fd().as_fd().as_raw_fd(), key.vip, &desired_ring)
-                .context("program IPv4 backends")?;
-            let entry = build_vip_entry(vip_mac, programmed_slots);
-            update_elem(vip_map.fd().as_fd().as_raw_fd(), &key, &entry)
-                .context("update IPv4 VIP metadata")?;
-            trim_vip_backends_v4(
-                backend_map.fd().as_fd().as_raw_fd(),
-                key.vip,
-                programmed_slots,
-                previous_slots,
-            )
-            .context("trim stale IPv4 backend slots")?;
-
-            if clear_flows {
-                let _ = clear_vip_flows_v4(&base, key.vip);
-            }
-            Ok(())
-        }
-
-        /// Program one IPv6 VIP plus its backend lookup ring.
-        ///
-        /// The IPv6 bridge dataplane uses dedicated 16-byte key maps so service discovery can
-        /// publish stable AAAA VIP records without expanding the existing IPv4 map ABI.
-        fn sync_ipv6_vip(
-            &self,
-            network_id: Uuid,
-            vip: Ipv6Addr,
-            vip_mac: [u8; 6],
-            backends: &[BackendAddress],
-        ) -> Result<()> {
-            let base = map_pin_dir(network_id)?;
-            let vip_map = open_map(&base, IPV6_MAPS.vip_map).context("open IPv6 LB_VIPS map")?;
-            let backend_map =
-                open_map(&base, IPV6_MAPS.backend_map).context("open IPv6 LB_BACKENDS map")?;
-            let requested_backends = backends.len();
-            let admitted_backends = requested_backends.min(MAX_BACKENDS_PER_VIP);
-
-            if requested_backends > MAX_BACKENDS_PER_VIP {
-                warn!(
-                    target: "network",
-                    network_id = %network_id,
-                    vip = %vip,
-                    requested_backends,
-                    admitted_backends,
-                    cap = MAX_BACKENDS_PER_VIP,
-                    "service backend fanout exceeds LB dataplane cap; truncating backend set"
-                );
-            }
-
-            let key = VipKey6 { vip: vip.octets() };
-            let desired_ring = build_backend_lookup_ring_v6(backends, MAX_BACKENDS_PER_VIP)
-                .context("build backend ring")?;
-            let programmed_slots = desired_ring.len();
-            let existing_entry =
-                lookup_elem::<VipKey6, VipEntry>(vip_map.fd().as_fd().as_raw_fd(), &key)
-                    .context("lookup existing IPv6 VIP metadata")?;
-            let previous_slots = existing_entry
-                .map(|entry| entry.backend_count as usize)
-                .unwrap_or(0);
-
-            let mut clear_flows = programmed_slots == 0 && previous_slots > 0;
-            if programmed_slots > 0 {
-                clear_flows = match backend_state_matches_v6(
-                    backend_map.fd().as_fd().as_raw_fd(),
-                    &key,
-                    existing_entry,
-                    vip_mac,
-                    &desired_ring,
-                ) {
-                    Ok(matches) => !matches,
-                    Err(_) => true,
-                };
-            }
-
-            program_backends_v6(backend_map.fd().as_fd().as_raw_fd(), key.vip, &desired_ring)
-                .context("program IPv6 backends")?;
-            let entry = build_vip_entry(vip_mac, programmed_slots);
-            update_elem(vip_map.fd().as_fd().as_raw_fd(), &key, &entry)
-                .context("update IPv6 VIP metadata")?;
-            trim_vip_backends_v6(
-                backend_map.fd().as_fd().as_raw_fd(),
-                key.vip,
-                programmed_slots,
-                previous_slots,
-            )
-            .context("trim stale IPv6 backend slots")?;
-
-            if clear_flows {
-                let _ = clear_vip_flows_v6(&base, key.vip);
-            }
             Ok(())
         }
     }
 
-    /// Maximum backends programmed per VIP in eBPF maps.
-    ///
-    /// Keep this in sync with `mantissa_ebpf::lb::MAX_BACKENDS_PER_VIP`.
-    const MAX_BACKENDS_PER_VIP: usize = 1024;
-    /// bpf(2) command used to upsert VIP and backend map entries.
-    const BPF_MAP_UPDATE_ELEM: libc::c_uint = 2;
-    /// bpf(2) command used to delete stale VIP, backend, and flow entries.
+    /// bpf(2) command used to delete stale flow entries.
     const BPF_MAP_DELETE_ELEM: libc::c_uint = 3;
     /// bpf(2) command used to iterate pinned map keys for diagnostics and cleanup.
     const BPF_MAP_GET_NEXT_KEY: libc::c_uint = 4;
-    /// bpf(2) command used to read current VIP metadata before deciding whether flows are stale.
+    /// bpf(2) command used to read a NAT record during stale flow cleanup.
     const BPF_MAP_LOOKUP_ELEM: libc::c_uint = 1;
 
     #[repr(C)]
@@ -374,45 +250,10 @@ mod platform {
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
-    struct VipBackendKey {
-        vip: u32,
-        slot: u32,
-    }
-    unsafe impl Pod for VipBackendKey {}
-
-    #[repr(C)]
-    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-    struct Backend {
-        ip: u32,
-        mac: [u8; 6],
-        _pad: u16,
-    }
-    unsafe impl Pod for Backend {}
-
-    #[repr(C)]
-    #[derive(Clone, Copy, Default)]
     struct VipKey6 {
         vip: [u8; 16],
     }
     unsafe impl Pod for VipKey6 {}
-
-    #[repr(C)]
-    #[derive(Clone, Copy, Default)]
-    struct VipBackendKey6 {
-        vip: [u8; 16],
-        slot: u32,
-        _pad: [u8; 4],
-    }
-    unsafe impl Pod for VipBackendKey6 {}
-
-    #[repr(C)]
-    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-    struct Backend6 {
-        ip: [u8; 16],
-        mac: [u8; 6],
-        _pad: [u8; 2],
-    }
-    unsafe impl Pod for Backend6 {}
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
@@ -480,282 +321,141 @@ mod platform {
     #[derive(Clone, Copy, Default)]
     struct VipEntry {
         vip_mac: [u8; 6],
-        backend_count: u16,
-        _pad: [u8; 2],
+        _pad: [u8; 4],
     }
     unsafe impl Pod for VipEntry {}
 
-    /// Determine whether the currently programmed VIP/backends match the desired inputs.
-    ///
-    /// This lets us avoid clearing flow state on every refresh, which would otherwise disrupt
-    /// stable connections even when the backend set is unchanged.
-    fn backend_state_matches_v4(
-        backend_fd: std::os::fd::RawFd,
-        vip_key: &VipKey,
-        existing_entry: Option<VipEntry>,
+    type BackendTable = Array<MapData, BackendTableSlot>;
+
+    // Both variants fill the entire slot and have explicit padding.
+    unsafe impl Pod for BackendTableSlot {}
+
+    /// Publish a replacement table and report whether the VIP's cached flows need clearing.
+    fn publish_vip<K: Pod>(
+        base: &Path,
+        maps: &LbMapNames,
+        key: &K,
         vip_mac: [u8; 6],
-        backends: &[Backend],
+        endpoints: &[BackendEndpoint],
     ) -> Result<bool> {
-        let Some(existing) = existing_entry else {
-            return Ok(false);
+        let vip_map = open_map(base, maps.vip_map).context("open VIP metadata map")?;
+        let mut vips = HashMap::<_, K, VipEntry>::try_from(Map::HashMap(vip_map))?;
+
+        let tables = MapData::from_pin(base.join(maps.backend_map))
+            .context("open VIP backend table index")?;
+        let mut tables = HashOfMaps::<_, K, BackendTable>::try_from(Map::HashOfMaps(tables))?;
+        let current_header = match tables.get(key, 0) {
+            Ok(table) => Some(unsafe { table.get(&HEADER_SLOT, 0)?.header }),
+            Err(MapError::KeyNotFound) => None,
+            Err(err) => return Err(err).context("read published backend table"),
         };
 
-        if existing.vip_mac != vip_mac {
-            return Ok(false);
-        }
-
-        let expected_count = backends.len();
-        if existing.backend_count as usize != expected_count {
-            return Ok(false);
-        }
-
-        for (idx, backend) in backends.iter().enumerate() {
-            let key = VipBackendKey {
-                vip: vip_key.vip,
-                slot: idx as u32,
-            };
-            let Some(existing_backend) = lookup_elem::<VipBackendKey, Backend>(backend_fd, &key)?
-            else {
-                return Ok(false);
-            };
-            if existing_backend != *backend {
-                return Ok(false);
-            }
-        }
-
-        Ok(true)
-    }
-
-    /// Determine whether the currently programmed IPv6 VIP/backends match the desired inputs.
-    ///
-    /// This lets refresh loops preserve sticky flow state when the backend membership is already
-    /// correct instead of blowing away the v6 flow caches on every pass.
-    fn backend_state_matches_v6(
-        backend_fd: std::os::fd::RawFd,
-        vip_key: &VipKey6,
-        existing_entry: Option<VipEntry>,
-        vip_mac: [u8; 6],
-        backends: &[Backend6],
-    ) -> Result<bool> {
-        let Some(existing) = existing_entry else {
-            return Ok(false);
+        let header = backend_table_header(endpoints);
+        let replacement = if endpoints.is_empty() || current_header == Some(header) {
+            None
+        } else {
+            Some(build_backend_table(header, endpoints)?)
         };
 
-        if existing.vip_mac != vip_mac {
-            return Ok(false);
-        }
+        let mac_changed = match vips.get(key, 0) {
+            Ok(entry) => entry.vip_mac != vip_mac,
+            Err(MapError::KeyNotFound) => true,
+            Err(err) => return Err(err).context("read VIP metadata"),
+        };
 
-        let expected_count = backends.len();
-        if existing.backend_count as usize != expected_count {
-            return Ok(false);
-        }
-
-        for (idx, backend) in backends.iter().enumerate() {
-            let key = VipBackendKey6 {
-                vip: vip_key.vip,
-                slot: idx as u32,
-                _pad: [0u8; 4],
+        // The bridge reads the virtual MAC when it starts a flow. Write it before exposing
+        // a new table so the first packet can use both records.
+        if mac_changed {
+            let entry = VipEntry {
+                vip_mac,
+                _pad: [0; 4],
             };
-            let Some(existing_backend) = lookup_elem::<VipBackendKey6, Backend6>(backend_fd, &key)?
-            else {
-                return Ok(false);
-            };
-            if existing_backend != *backend {
-                return Ok(false);
-            }
+            vips.insert(key, entry, 0).context("publish VIP metadata")?;
         }
 
-        Ok(true)
+        // A packet holds one table reference for both lookups. Keep the published table
+        // intact until the kernel can replace the reference in a single update.
+        if let Some(replacement) = replacement {
+            tables
+                .insert(key, &replacement, 0)
+                .context("publish backend table")?;
+            return Ok(true);
+        }
+
+        if endpoints.is_empty() && current_header.is_some() {
+            tables.remove(key).context("withdraw backend table")?;
+            return Ok(true);
+        }
+
+        Ok(mac_changed && current_header.is_some())
     }
 
-    /// Build the VIP metadata record written to `LB_VIPS`.
-    fn build_vip_entry(vip_mac: [u8; 6], programmed_slots: usize) -> VipEntry {
-        VipEntry {
-            vip_mac,
-            backend_count: programmed_slots as u16,
-            ..VipEntry::default()
-        }
-    }
-
-    /// Converts IPv4 backends to the map values used for constant-time flow selection.
-    fn build_backend_lookup_ring_v4(
-        backends: &[BackendAddress],
-        max_slots: usize,
-    ) -> Result<Vec<Backend>> {
-        let candidates: Vec<Backend> = backends
+    /// Convert discovery addresses into the layout shared by both IP families.
+    fn backend_endpoints(vip: IpAddr, backends: &[BackendAddress]) -> Result<Vec<BackendEndpoint>> {
+        backends
             .iter()
-            .take(max_slots)
-            .map(backend_to_map_value_v4)
-            .collect::<Result<Vec<_>>>()?;
+            .take(MAX_BACKENDS)
+            .map(|backend| {
+                let address = match (vip, backend.ip) {
+                    (IpAddr::V4(_), IpAddr::V4(ip)) => {
+                        let mut address = [0; 16];
+                        address[12..].copy_from_slice(&ip.octets());
+                        address
+                    }
+                    (IpAddr::V6(_), IpAddr::V6(ip)) => ip.octets(),
+                    _ => anyhow::bail!(
+                        "backend {} does not match VIP address family {vip}",
+                        backend.ip
+                    ),
+                };
 
-        Ok(build_backend_lookup_ring(&candidates, max_slots))
+                Ok(BackendEndpoint {
+                    address,
+                    mac: backend.mac,
+                    padding: [0; 2],
+                })
+            })
+            .collect()
     }
 
-    /// Converts IPv6 backends to the map values used for constant-time flow selection.
-    fn build_backend_lookup_ring_v6(
-        backends: &[BackendAddress],
-        max_slots: usize,
-    ) -> Result<Vec<Backend6>> {
-        let candidates: Vec<Backend6> = backends
-            .iter()
-            .take(max_slots)
-            .map(backend_to_map_value_v6)
-            .collect::<Result<Vec<_>>>()?;
+    /// Summarize the desired slots so an ordinary refresh only reads one entry from the kernel.
+    fn backend_table_header(endpoints: &[BackendEndpoint]) -> BackendTableHeader {
+        let mut hasher = blake3::Hasher::new();
+        for endpoint in endpoints {
+            hasher.update(&endpoint.address);
+            hasher.update(&endpoint.mac);
+        }
 
-        Ok(build_backend_lookup_ring(&candidates, max_slots))
-    }
+        let mut fingerprint = [0; 16];
+        fingerprint.copy_from_slice(&hasher.finalize().as_bytes()[..16]);
 
-    /// Gives every admitted backend an even share of the lookup slots so none is omitted.
-    /// The dataplane hashes each flow to one slot, keeping selection deterministic
-    /// for each connection.
-    fn build_backend_lookup_ring<T: Copy>(backends: &[T], max_slots: usize) -> Vec<T> {
-        let slot_count = desired_lookup_slots(backends.len(), max_slots);
-
-        backends.iter().copied().cycle().take(slot_count).collect()
-    }
-
-    /// Convert high-level IPv4 backend coordinates into the raw map value used by eBPF.
-    fn backend_to_map_value_v4(backend: &BackendAddress) -> Result<Backend> {
-        let ip = require_ipv4(backend.ip, "service backend")?;
-        Ok(Backend {
-            ip: u32::from_ne_bytes(ip.octets()),
-            mac: backend.mac,
-            _pad: 0,
-        })
-    }
-
-    /// Convert high-level IPv6 backend coordinates into the raw map value used by eBPF.
-    fn backend_to_map_value_v6(backend: &BackendAddress) -> Result<Backend6> {
-        let ip = require_ipv6(backend.ip, "service backend")?;
-        Ok(Backend6 {
-            ip: ip.octets(),
-            mac: backend.mac,
-            _pad: [0u8; 2],
-        })
-    }
-
-    /// Require IPv4 coordinates before programming the IPv4 dataplane maps.
-    fn require_ipv4(ip: IpAddr, context: &str) -> Result<Ipv4Addr> {
-        match ip {
-            IpAddr::V4(ip) => Ok(ip),
-            IpAddr::V6(ip) => anyhow::bail!("{context} {ip} requires IPv6 dataplane support"),
+        BackendTableHeader {
+            count: endpoints.len() as u32,
+            padding: [0; 4],
+            fingerprint,
         }
     }
 
-    /// Require IPv6 coordinates before programming the IPv6 dataplane maps.
-    fn require_ipv6(ip: IpAddr, context: &str) -> Result<Ipv6Addr> {
-        match ip {
-            IpAddr::V4(ip) => anyhow::bail!("{context} {ip} requires IPv4 dataplane support"),
-            IpAddr::V6(ip) => Ok(ip),
-        }
-    }
+    /// Fill an array before any packet can select a backend from it.
+    fn build_backend_table(
+        header: BackendTableHeader,
+        endpoints: &[BackendEndpoint],
+    ) -> Result<BackendTable> {
+        let mut table =
+            BackendTable::create(FIRST_BACKEND_SLOT + header.count, BACKEND_TABLE_FLAGS)
+                .context("allocate backend table")?;
+        table
+            .set(HEADER_SLOT, BackendTableSlot { header }, 0)
+            .context("write backend table header")?;
 
-    /// Determine the number of ring slots to precompute for the provided backend cardinality.
-    fn desired_lookup_slots(backend_count: usize, max_slots: usize) -> usize {
-        if backend_count == 0 || max_slots == 0 {
-            return 0;
-        }
-
-        let scaled = backend_count.saturating_mul(8);
-        let mut slots = scaled.next_power_of_two();
-        if slots > max_slots {
-            slots = max_slots;
-        }
-        if slots < backend_count {
-            slots = backend_count;
-        }
-        slots
-    }
-
-    /// Persist the IPv4 backend ring for one VIP.
-    fn program_backends_v4(fd: std::os::fd::RawFd, vip: u32, backends: &[Backend]) -> Result<()> {
-        for (idx, backend) in backends.iter().enumerate() {
-            let key = VipBackendKey {
-                vip,
-                slot: idx as u32,
-            };
-            update_elem(fd, &key, backend)
-                .with_context(|| format!("update backend slot {} for vip {:08x}", idx, vip))?;
+        for (index, endpoint) in endpoints.iter().enumerate() {
+            let slot = FIRST_BACKEND_SLOT + index as u32;
+            table
+                .set(slot, BackendTableSlot { backend: *endpoint }, 0)
+                .with_context(|| format!("write backend slot {slot}"))?;
         }
 
-        Ok(())
-    }
-
-    /// Persist the IPv6 backend ring for one VIP.
-    fn program_backends_v6(
-        fd: std::os::fd::RawFd,
-        vip: [u8; 16],
-        backends: &[Backend6],
-    ) -> Result<()> {
-        for (idx, backend) in backends.iter().enumerate() {
-            let key = VipBackendKey6 {
-                vip,
-                slot: idx as u32,
-                _pad: [0u8; 4],
-            };
-            update_elem(fd, &key, backend).with_context(|| {
-                format!(
-                    "update backend slot {} for vip {}",
-                    idx,
-                    Ipv6Addr::from(vip)
-                )
-            })?;
-        }
-
-        Ok(())
-    }
-
-    /// Remove stale backend slots that were part of a previous ring generation.
-    fn trim_vip_backends_v4(
-        fd: std::os::fd::RawFd,
-        vip: u32,
-        keep_slots: usize,
-        previous_slots: usize,
-    ) -> Result<()> {
-        if previous_slots <= keep_slots {
-            return Ok(());
-        }
-
-        for idx in keep_slots..previous_slots {
-            let key = VipBackendKey {
-                vip,
-                slot: idx as u32,
-            };
-            delete_elem(fd, &key).with_context(|| {
-                format!("delete stale backend slot {} for vip {:08x}", idx, vip)
-            })?;
-        }
-
-        Ok(())
-    }
-
-    /// Remove stale IPv6 backend slots that were part of a previous ring generation.
-    fn trim_vip_backends_v6(
-        fd: std::os::fd::RawFd,
-        vip: [u8; 16],
-        keep_slots: usize,
-        previous_slots: usize,
-    ) -> Result<()> {
-        if previous_slots <= keep_slots {
-            return Ok(());
-        }
-
-        for idx in keep_slots..previous_slots {
-            let key = VipBackendKey6 {
-                vip,
-                slot: idx as u32,
-                _pad: [0u8; 4],
-            };
-            delete_elem(fd, &key).with_context(|| {
-                format!(
-                    "delete stale backend slot {} for vip {}",
-                    idx,
-                    Ipv6Addr::from(vip)
-                )
-            })?;
-        }
-
-        Ok(())
+        Ok(table)
     }
 
     /// Clear cached flow mappings that still point to a VIP whose backend set has changed.
@@ -987,39 +687,6 @@ mod platform {
         Ok(path)
     }
 
-    /// Upsert one key/value pair into a pinned BPF map through a raw bpf syscall.
-    fn update_elem<K: Pod, V: Pod>(fd: std::os::fd::RawFd, key: &K, val: &V) -> Result<()> {
-        #[repr(C)]
-        struct BpfAttrUpsert {
-            map_fd: u32,
-            _pad: u32,
-            key: u64,
-            value: u64,
-            flags: u64,
-        }
-
-        let mut attr = BpfAttrUpsert {
-            map_fd: fd as u32,
-            _pad: 0,
-            key: key as *const _ as u64,
-            value: val as *const _ as u64,
-            flags: 0,
-        };
-
-        let ret = unsafe {
-            libc::syscall(
-                libc::SYS_bpf,
-                BPF_MAP_UPDATE_ELEM,
-                &mut attr as *mut _,
-                mem::size_of::<BpfAttrUpsert>(),
-            )
-        };
-        if ret < 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        Ok(())
-    }
-
     /// Look up an element from a pinned BPF map by key, returning None if it is absent.
     fn lookup_elem<K: Pod, V: Pod + Default>(fd: std::os::fd::RawFd, key: &K) -> Result<Option<V>> {
         #[repr(C)]
@@ -1193,7 +860,6 @@ mod platform {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use std::collections::BTreeSet;
         use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
         use tempfile::tempdir;
 
@@ -1208,194 +874,64 @@ mod platform {
             assert_eq!(diagnostics.ipv4_flow_pairs + diagnostics.ipv6_flow_pairs, 8);
         }
 
-        /// Build a synthetic backend value for deterministic ring-construction tests.
-        fn synthetic_backend(index: usize) -> BackendAddress {
-            BackendAddress {
-                ip: IpAddr::V4(Ipv4Addr::from(0x0a00_0001u32 + (index as u32))),
-                mac: [
-                    0x02,
-                    ((index >> 16) & 0xff) as u8,
-                    ((index >> 8) & 0xff) as u8,
-                    (index & 0xff) as u8,
-                    0xaa,
-                    0x55,
-                ],
-            }
-        }
-
-        /// Build a synthetic IPv6 backend for deterministic ring-construction tests.
-        fn synthetic_backend_v6(index: usize) -> BackendAddress {
-            BackendAddress {
-                ip: IpAddr::V6(Ipv6Addr::from(
-                    0xfd42_0000_0000_0000u128 + index as u128 + 1,
-                )),
-                mac: [
-                    0x02,
-                    ((index >> 16) & 0xff) as u8,
-                    ((index >> 8) & 0xff) as u8,
-                    (index & 0xff) as u8,
-                    0xbb,
-                    0x66,
-                ],
-            }
-        }
-
-        /// Ensure ring precomputation is stable when inputs are unchanged.
+        /// Ensure every admitted address gets its own slot, including at the existing limit.
         #[test]
-        fn backend_lookup_ring_is_deterministic() {
-            let backends: Vec<BackendAddress> = (0..16).map(synthetic_backend).collect();
-            let ring_a = build_backend_lookup_ring_v4(&backends, MAX_BACKENDS_PER_VIP)
-                .expect("build ring a");
-            let ring_b = build_backend_lookup_ring_v4(&backends, MAX_BACKENDS_PER_VIP)
-                .expect("build ring b");
-            assert_eq!(ring_a, ring_b);
-            assert!(!ring_a.is_empty());
-        }
-
-        /// Ensure ring precomputation never exceeds the per-VIP programming cap.
-        #[test]
-        fn backend_lookup_ring_respects_cap() {
-            let over_cap = MAX_BACKENDS_PER_VIP + 128;
-            let backends: Vec<BackendAddress> = (0..over_cap).map(synthetic_backend).collect();
-            let ring =
-                build_backend_lookup_ring_v4(&backends, MAX_BACKENDS_PER_VIP).expect("build ring");
-            assert!(ring.len() <= MAX_BACKENDS_PER_VIP);
-        }
-
-        /// Keeps every admitted backend reachable without adding another endpoint to the map.
-        #[test]
-        fn backend_lookup_ring_uses_only_admitted_backends() {
-            let backends: Vec<BackendAddress> = (0..12).map(synthetic_backend).collect();
-            let ring =
-                build_backend_lookup_ring_v4(&backends, MAX_BACKENDS_PER_VIP).expect("build ring");
-            let admitted: BTreeSet<(u32, [u8; 6])> = backends
-                .iter()
-                .map(backend_to_map_value_v4)
-                .collect::<Result<Vec<_>>>()
-                .expect("convert admitted backends")
-                .into_iter()
-                .map(|backend| (backend.ip, backend.mac))
+        fn backend_table_retains_every_admitted_endpoint() {
+            let vip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+            let backends: Vec<_> = (0..=MAX_BACKENDS)
+                .map(|index| BackendAddress {
+                    ip: IpAddr::V4(Ipv4Addr::new(
+                        10,
+                        1,
+                        (index / 256) as u8,
+                        (index % 256) as u8,
+                    )),
+                    mac: [2, 0, 0, 0, 0, 1],
+                })
                 .collect();
 
-            let selected: BTreeSet<_> = ring
-                .iter()
-                .map(|backend| (backend.ip, backend.mac))
-                .collect();
+            let endpoints = backend_endpoints(vip, &backends).expect("encode IPv4 backends");
 
-            assert_eq!(
-                selected, admitted,
-                "lookup slots must represent exactly the admitted backend set"
-            );
-        }
-
-        /// Preserves IPv6 flow choices across refreshes and keeps every admitted replica reachable.
-        #[test]
-        fn backend_lookup_ring_v6_is_deterministic() {
-            let backends: Vec<BackendAddress> = (0..16).map(synthetic_backend_v6).collect();
-            let ring_a = build_backend_lookup_ring_v6(&backends, MAX_BACKENDS_PER_VIP)
-                .expect("build IPv6 ring a");
-            let ring_b = build_backend_lookup_ring_v6(&backends, MAX_BACKENDS_PER_VIP)
-                .expect("build IPv6 ring b");
-            assert_eq!(ring_a, ring_b);
-            assert!(!ring_a.is_empty());
-
-            for backend in &backends {
-                let expected = backend_to_map_value_v6(backend).expect("convert IPv6 backend");
-
-                assert!(
-                    ring_a.contains(&expected),
-                    "IPv6 backend {} must own a lookup slot",
-                    backend.ip
-                );
-            }
-        }
-
-        /// Retains both replicas for real attachment addresses that previously
-        /// caused every lookup slot to select the first backend.
-        #[test]
-        fn backend_lookup_ring_keeps_both_replicas_after_starvation() {
-            let backends = [
-                BackendAddress {
-                    ip: IpAddr::V4(Ipv4Addr::new(10, 6, 129, 30)),
-                    mac: [0x02, 0x9c, 0x54, 0x5c, 0x62, 0xd6],
-                },
-                BackendAddress {
-                    ip: IpAddr::V4(Ipv4Addr::new(10, 6, 129, 174)),
-                    mac: [0x02, 0x0c, 0x7c, 0xd5, 0x50, 0xe6],
-                },
-            ];
-
-            let ring = build_backend_lookup_ring_v4(&backends, MAX_BACKENDS_PER_VIP)
-                .expect("build lookup slots for the previously starved replicas");
-
-            assert!(
-                !ring.is_empty(),
-                "two admitted replicas require lookup slots"
-            );
-
-            let slots_per_backend = ring.len() / backends.len();
-
-            for backend in &backends {
-                let expected = backend_to_map_value_v4(backend).expect("convert backend");
-                let slots = ring.iter().filter(|entry| **entry == expected).count();
-
+            assert_eq!(endpoints.len(), MAX_BACKENDS);
+            for (endpoint, backend) in endpoints.iter().zip(&backends) {
+                let address = &endpoint.address[12..];
                 assert_eq!(
-                    slots, slots_per_backend,
-                    "backend {} should receive an equal share of lookup slots",
+                    Ipv4Addr::new(address[0], address[1], address[2], address[3]),
                     backend.ip
                 );
+                assert_eq!(endpoint.mac, backend.mac);
             }
         }
 
-        /// Every admitted replica remains reachable, with slot counts differing by at most one.
-        /// The same builder supplies both IP families, including backend counts near the map limit.
+        /// Ensure discovery replaces a table when a backend's attachment changes.
         #[test]
-        fn backend_lookup_ring_gives_every_admitted_backend_an_even_share() {
-            let cases = [
-                ("empty backend set", 0),
-                ("single replica", 1),
-                ("two replicas", 2),
-                ("three replicas", 3),
-                ("thirteen replicas", 13),
-                (
-                    "more than half the map capacity",
-                    MAX_BACKENDS_PER_VIP / 2 + 1,
-                ),
-                ("full map capacity", MAX_BACKENDS_PER_VIP),
-            ];
+        fn backend_table_header_tracks_ipv6_addresses_and_macs() {
+            let vip = IpAddr::V6(Ipv6Addr::LOCALHOST);
+            let backend = BackendAddress {
+                ip: IpAddr::V6(Ipv6Addr::from_bits(
+                    0xfd42_0000_0000_0000_0000_0000_0000_0002,
+                )),
+                mac: [2, 0, 0, 0, 0, 1],
+            };
+            let mut endpoints = backend_endpoints(vip, &[backend]).expect("encode IPv6 backend");
 
-            for (case_name, backend_count) in cases {
-                let backends: Vec<_> = (0..backend_count).collect();
-                let ring = build_backend_lookup_ring(&backends, MAX_BACKENDS_PER_VIP);
+            let original = backend_table_header(&endpoints);
+            assert_eq!(original.count, 1);
+            assert_eq!(original, backend_table_header(&endpoints));
 
-                assert!(
-                    ring.len() <= MAX_BACKENDS_PER_VIP,
-                    "{case_name}: lookup slots must fit the map capacity"
-                );
+            endpoints[0].address[15] += 1;
+            let moved = backend_table_header(&endpoints);
+            assert_ne!(
+                original, moved,
+                "a new address requires a replacement array"
+            );
 
-                let mut counts = vec![0usize; backend_count];
-
-                for backend in &ring {
-                    let count = counts.get_mut(*backend).unwrap_or_else(|| {
-                        panic!("{case_name}: lookup slot selects unadmitted backend {backend}")
-                    });
-                    *count += 1;
-                }
-
-                if counts.is_empty() {
-                    assert!(ring.is_empty(), "{case_name}: no backend can own a slot");
-                    continue;
-                }
-
-                let minimum = counts.iter().copied().min().expect("nonempty backend set");
-                let maximum = counts.iter().copied().max().expect("nonempty backend set");
-
-                assert!(minimum > 0, "{case_name}: every backend must own a slot");
-                assert!(
-                    maximum - minimum <= 1,
-                    "{case_name}: lookup slots must be evenly distributed"
-                );
-            }
+            endpoints[0].mac[5] += 1;
+            assert_ne!(
+                moved,
+                backend_table_header(&endpoints),
+                "a new MAC requires a replacement array"
+            );
         }
 
         /// Ensure stale bpffs directories do not count as live overlay dataplane networks.

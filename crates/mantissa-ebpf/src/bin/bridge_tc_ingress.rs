@@ -6,15 +6,17 @@ use core::ptr;
 
 use aya_ebpf::{
     bindings::{BPF_F_NO_PREALLOC, BPF_F_PSEUDO_HDR, TC_ACT_OK, TC_ACT_SHOT},
+    btf_maps::HashOfMaps,
     helpers::bpf_ktime_get_ns,
-    macros::{classifier, map},
+    macros::{btf_map, classifier, map},
     maps::{HashMap, LruHashMap, PerCpuArray},
     programs::TcContext,
 };
 use mantissa_ebpf::{
+    backend_table::{hash_flow_v4, select_backend, BackendTable},
     lb::{
-        Backend, BridgeRuntimeConfig, ConntrackMetadata, ConntrackVerdict, Flow4, NatEntry,
-        VipBackendKey, VipEntry, VipKey, MAX_BACKENDS_PER_VIP, MAX_VIPS,
+        BridgeRuntimeConfig, ConntrackMetadata, ConntrackVerdict, Flow4, NatEntry, VipEntry,
+        VipKey, MAX_VIPS,
     },
     net::{self, EthernetHeader, Ipv4Header, TcpHeader, UdpHeader},
     stats::{self, PacketStats},
@@ -49,9 +51,9 @@ static mut BRIDGE_TC_INGRESS_STATS: PerCpuArray<PacketStats> = PerCpuArray::with
 #[map(name = "LB_VIPS")]
 static mut LB_VIPS: HashMap<VipKey, VipEntry> = HashMap::pinned(MAX_VIPS as u32, SPARSE_MAP_FLAGS);
 
-#[map(name = "LB_BACKENDS")]
-static mut LB_BACKENDS: HashMap<VipBackendKey, Backend> =
-    HashMap::pinned((MAX_BACKENDS_PER_VIP * MAX_VIPS) as u32, SPARSE_MAP_FLAGS);
+#[btf_map]
+static LB_BACKEND_SETS: HashOfMaps<VipKey, BackendTable, MAX_VIPS, { BPF_F_NO_PREALLOC as usize }> =
+    HashOfMaps::new();
 
 #[map(name = "LB_FWD")]
 static mut LB_FWD: LruHashMap<Flow4, NatEntry> = LruHashMap::pinned(1024, 0);
@@ -286,29 +288,21 @@ fn handle_arp(
     Ok(TC_ACT_OK)
 }
 
-/// Select one IPv4 backend for the provided VIP in O(1) by hashing into a precomputed ring.
+/// Choose a backend for a new IPv4 flow and keep its coordinates for subsequent packets.
 fn select_backend_v4(flow: &Flow4, vip: u32) -> Option<NatEntry> {
     let vip_key = VipKey { vip };
     let config = unsafe { *LB_VIPS.get(&vip_key)? };
-    let count = config.backend_count as usize;
-    if count == 0 || count > MAX_BACKENDS_PER_VIP {
-        return None;
-    }
-
-    let ring_slot = (hash_flow_v4(flow, vip) % (count as u64)) as u32;
-    let key = VipBackendKey {
-        vip,
-        slot: ring_slot,
-    };
-    let backend = unsafe { *LB_BACKENDS.get(&key)? };
+    let table = unsafe { LB_BACKEND_SETS.get(&vip_key)? };
+    let backend = select_backend(table, hash_flow_v4(flow))?;
+    let address = backend.address;
 
     Some(NatEntry {
         vip,
         vip_mac: config.vip_mac,
-        _pad0: [0u8; 2],
-        backend_ip: backend.ip,
+        _pad0: [0; 2],
+        backend_ip: u32::from_ne_bytes([address[12], address[13], address[14], address[15]]),
         backend_mac: backend.mac,
-        _pad1: [0u8; 2],
+        _pad1: [0; 2],
         conntrack: ConntrackMetadata::untracked(flow.proto),
     })
 }
@@ -320,25 +314,6 @@ fn select_backend_v4(flow: &Flow4, vip: u32) -> Option<NatEntry> {
 #[inline(always)]
 fn flow_now_ns() -> u64 {
     unsafe { bpf_ktime_get_ns() }
-}
-
-/// Hash an IPv4 5-tuple plus VIP into one deterministic backend ring slot.
-fn hash_flow_v4(flow: &Flow4, vip: u32) -> u64 {
-    let mut acc = (flow.src as u64) ^ ((flow.dst as u64) << 7);
-    acc ^= ((flow.src_port as u64) << 32) ^ ((flow.dst_port as u64) << 19);
-    acc ^= (flow.proto as u64) << 48;
-    acc ^= (vip as u64) << 5;
-    mix64(acc)
-}
-
-/// Apply a lightweight 64-bit mix to spread hash values for rendezvous hashing.
-fn mix64(mut x: u64) -> u64 {
-    x ^= x >> 33;
-    x = x.wrapping_mul(0xff51afd7ed558ccd);
-    x ^= x >> 33;
-    x = x.wrapping_mul(0xc4ceb9fe1a85ec53);
-    x ^= x >> 33;
-    x
 }
 
 /// Load and validate the fixed TCP header prefix at the provided transport offset.

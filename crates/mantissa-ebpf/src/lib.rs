@@ -1,6 +1,9 @@
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 #![no_std]
 
+pub mod backend_table;
+pub mod backend_table_layout;
+
 #[cfg(target_arch = "bpf")]
 pub mod nodeport_flow_events;
 #[cfg(target_arch = "bpf")]
@@ -528,8 +531,6 @@ pub mod net {
 pub mod lb {
     use super::net::{TCP_FLAG_ACK, TCP_FLAG_FIN, TCP_FLAG_RST, TCP_FLAG_SYN};
 
-    /// Maximum number of backend targets tracked per VIP entry.
-    pub const MAX_BACKENDS_PER_VIP: usize = 1024;
     /// Maximum number of VIPs tracked in LB maps.
     pub const MAX_VIPS: usize = 4096;
     /// Conntrack state value used before a flow has been classified beyond its protocol number.
@@ -556,31 +557,12 @@ pub mod lb {
         pub vip: u32,
     }
 
-    /// L2/L3 coordinates for a backend attachment.
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    pub struct Backend {
-        pub ip: u32,
-        pub mac: [u8; 6],
-        pub _pad: u16,
-    }
-
-    /// VIP metadata used when selecting a target; actual backends are stored in slot maps.
+    /// Virtual MAC used to answer neighbor requests and to translate flow replies.
     #[repr(C)]
     #[derive(Clone, Copy)]
     pub struct VipEntry {
         pub vip_mac: [u8; 6],
-        /// Number of precomputed backend lookup slots for this VIP.
-        pub backend_count: u16,
-        pub _pad: [u8; 2],
-    }
-
-    /// Composite key used to isolate backend lookup slots per VIP inside a flat hash map.
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    pub struct VipBackendKey {
-        pub vip: u32,
-        pub slot: u32,
+        pub _pad: [u8; 4],
     }
 
     /// Key for IPv6 VIP-backed routing decisions stored in eBPF maps.
@@ -588,24 +570,6 @@ pub mod lb {
     #[derive(Clone, Copy)]
     pub struct VipKey6 {
         pub vip: [u8; 16],
-    }
-
-    /// L2/L3 coordinates for an IPv6 backend attachment.
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    pub struct Backend6 {
-        pub ip: [u8; 16],
-        pub mac: [u8; 6],
-        pub _pad: [u8; 2],
-    }
-
-    /// Composite key used to isolate IPv6 backend lookup slots per VIP.
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    pub struct VipBackendKey6 {
-        pub vip: [u8; 16],
-        pub slot: u32,
-        pub _pad: [u8; 4],
     }
 
     /// Normalized 5-tuple used to maintain DNAT/SNAT state.

@@ -4,6 +4,9 @@ mod linux {
     use crate::config;
     use crate::network::allocator::{OverlayIpFamily, parse_overlay_cidr};
     use crate::network::embedded_bpf::{BpfObject, BpfObjectResolver};
+    use crate::network::lb::backend_table_layout::{
+        IPV4_BACKEND_TABLE_MAP, IPV6_BACKEND_TABLE_MAP,
+    };
     use crate::network::types::{BpfAttachPoint, BpfProgramSpec, NetworkSpecValue};
     use anyhow::{Context, Result, anyhow};
     use aya::maps::MapData;
@@ -894,14 +897,14 @@ mod linux {
         match family {
             OverlayIpFamily::Ipv4 => &[
                 "LB_VIPS",
-                "LB_BACKENDS",
+                IPV4_BACKEND_TABLE_MAP,
                 "LB_FWD",
                 "LB_REV",
                 "LB_RUNTIME_V4",
             ],
             OverlayIpFamily::Ipv6 => &[
                 "LB_VIPS_V6",
-                "LB_BACKENDS_V6",
+                IPV6_BACKEND_TABLE_MAP,
                 "LB_FWD_V6",
                 "LB_REV_V6",
                 "LB_RUNTIME_V6",
@@ -1078,14 +1081,19 @@ mod linux {
         }
     }
 
-    /// Remove pinned LB maps from the family that is not required by the current bridge artifact.
+    /// Remove the other family's maps and the flat backend maps replaced by per-VIP tables.
     fn prune_unused_lb_maps(base: &Path, required_family: OverlayIpFamily) -> Result<()> {
         let stale_family = match required_family {
             OverlayIpFamily::Ipv4 => OverlayIpFamily::Ipv6,
             OverlayIpFamily::Ipv6 => OverlayIpFamily::Ipv4,
         };
 
-        for name in lb_map_names(stale_family) {
+        let obsolete_backend_maps = ["LB_BACKENDS", "LB_BACKENDS_V6"];
+        for name in lb_map_names(stale_family)
+            .iter()
+            .copied()
+            .chain(obsolete_backend_maps)
+        {
             let path = base.join(name);
             if path.exists() {
                 fs::remove_file(&path)
@@ -1684,6 +1692,14 @@ mod linux {
         ) -> Result<ProgramHandle> {
             let mut loader = EbpfLoader::new();
             loader.default_map_pin_directory(map_pin_path);
+            if let Some(family) = lb_family {
+                let backend_tables = match family {
+                    OverlayIpFamily::Ipv4 => IPV4_BACKEND_TABLE_MAP,
+                    OverlayIpFamily::Ipv6 => IPV6_BACKEND_TABLE_MAP,
+                };
+                loader.map_pin_path(backend_tables, map_pin_path.join(backend_tables));
+            }
+
             configure_overlay_flow_map_capacities(&mut loader, lb_family)
                 .context("configure overlay bpf map capacities")?;
             let mut bpf = load_bpf_object(&mut loader, object)

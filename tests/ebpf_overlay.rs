@@ -115,14 +115,14 @@ fn assert_lb_maps_present(network_id: Uuid, family: OverlayIpFamily) {
         OverlayIpFamily::Ipv4 => (
             [
                 "LB_VIPS",
-                "LB_BACKENDS",
+                "LB_BACKEND_SETS",
                 "LB_FWD",
                 "LB_REV",
                 "LB_RUNTIME_V4",
             ],
             [
                 "LB_VIPS_V6",
-                "LB_BACKENDS_V6",
+                "LB_BACKEND_SETS_V6",
                 "LB_FWD_V6",
                 "LB_REV_V6",
                 "LB_RUNTIME_V6",
@@ -131,14 +131,14 @@ fn assert_lb_maps_present(network_id: Uuid, family: OverlayIpFamily) {
         OverlayIpFamily::Ipv6 => (
             [
                 "LB_VIPS_V6",
-                "LB_BACKENDS_V6",
+                "LB_BACKEND_SETS_V6",
                 "LB_FWD_V6",
                 "LB_REV_V6",
                 "LB_RUNTIME_V6",
             ],
             [
                 "LB_VIPS",
-                "LB_BACKENDS",
+                "LB_BACKEND_SETS",
                 "LB_FWD",
                 "LB_REV",
                 "LB_RUNTIME_V4",
