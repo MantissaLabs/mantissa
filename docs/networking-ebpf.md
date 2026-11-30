@@ -321,8 +321,8 @@ Compiled BPF objects live under `target/bpf/*.bpf.o` (built automatically on Lin
 | `bridge_xdp` | XDP on `mnt-br-*` | L2 sanity checks for bridged traffic. | `BRIDGE_XDP_STATS` |
 | `bridge_tc_ingress` | TC ingress on `mnhp-*` (fallback: `mnt-br-*`) | VIP ARP/NDP responder + DNAT (VIP→backend) + TCP SYN MSS clamping + flow-cache seeding for TCP/UDP. | `BRIDGE_TC_INGRESS_STATS`, `LB_VIPS`, `LB_BACKEND_SETS`, `LB_FWD`, `LB_REV`, `LB_RUNTIME_V4`, plus the `*_V6` map family for IPv6 overlays |
 | `bridge_tc_egress` | TC egress on `mnhp-*` (fallback: `mnt-br-*`) | SNAT return path (backend→VIP) using cached reverse mapping. | `BRIDGE_TC_EGRESS_STATS`, `LB_REV`, `LB_REV_V6` |
-| `nodeport_tc_ingress` | TC ingress on `network.nodeport.iface` and `lo` | Matches the public socket, checks external client addresses, clamps TCP SYN MSS to the host-access MTU, and translates and redirects admitted packets to the service VIP. | `NODEPORT_TC_INGRESS_STATS`, `NODEPORT_TC_FLOW_EVENTS`, `NODEPORT_SOURCE_RULES`, `NODEPORT_VIPS`, `NODEPORT_FWD`, `NODEPORT_REV`, `NODEPORT_HOST`, plus the `*_V6` map family for IPv6 publication |
-| `nodeport_tc_egress` | TC egress on `network.nodeport.iface` and TC ingress on `mnhost-*` | Matches cached replies, checks the current rule for external clients, and restores the public socket and client addresses. | `NODEPORT_TC_EGRESS_STATS`, `NODEPORT_TC_FLOW_EVENTS`, `NODEPORT_SOURCE_RULES`, `NODEPORT_RETURNS`, `NODEPORT_REV`, plus the `*_V6` map family for IPv6 publication |
+| `nodeport_tc_ingress` | TC ingress on `network.nodeport.iface` and `lo` | Checks the public socket and source rule, picks a backend, then translates and sends the request to that backend. | `NODEPORT_TC_INGRESS_STATS`, `NODEPORT_TC_FLOW_EVENTS`, `NODEPORT_SOURCE_RULES`, `NODEPORT_BACKENDS`, `NODEPORT_VIPS`, `NODEPORT_FWD`, `NODEPORT_REV`, `NODEPORT_HOST`, plus the `*_V6` map family for IPv6 publication |
+| `nodeport_tc_egress` | TC ingress on `mnhost-*` | Matches replies from the backend, checks the current rule for external clients, and restores the public socket and client addresses. | `NODEPORT_TC_EGRESS_STATS`, `NODEPORT_TC_FLOW_EVENTS`, `NODEPORT_SOURCE_RULES`, `NODEPORT_REV`, plus the `*_V6` map family for IPv6 publication |
 
 The “attach to `mnhp-*`” choice is what makes host-originated `curl http://<vip>:<port>` go through the eBPF load balancer reliably: it is the bridge port where host traffic enters/exits the overlay bridge.
 
@@ -476,17 +476,18 @@ This is the path you exercise with `curl http://<node_ip>:<public_port>`.
 1. Traffic arrives on the configured external interface, or on `lo` for a
    host-local curl.
 2. `nodeport_tc_ingress` matches `dst=node_ip` and `dst_port=public_port`.
-3. The program looks up the configured service VIP, rewrites the destination to
-   the VIP and inferred service port, rewrites the source to the network's
-   host-access address, records reverse NAT state, and redirects the packet
-   into the network's host-access path.
-4. The packet then traverses the existing overlay VIP datapath:
-   - `bridge_tc_ingress` DNATs VIP traffic to a chosen backend
-   - the bridge forwards locally or over VXLAN to a remote node
-5. Replies traverse the reverse path:
-   - `bridge_tc_egress` restores the VIP identity inside the overlay path
-   - `nodeport_tc_egress` restores the original `node_ip:public_port` view for
-     the external client
+3. On a new connection, ingress reads the same healthy backend table as the
+   bridge's internal VIP path. It saves the selected backend with the port
+   assignment so later packets use the same destination.
+4. Ingress rewrites the destination to the backend IP and port. It uses the
+   host-access address and a translated port for the source, then sends the
+   frame into the overlay. The bridge forwards it locally or over VXLAN.
+5. `nodeport_tc_egress` matches the reply from the backend at host-access ingress.
+   It restores the public address and port and sends the reply to the client.
+
+Each backend IP and port can use the full set of ports held by its publisher.
+Different backend IPs can use the same translated port because their replies
+arrive with different source addresses.
 
 For host-local IPv4 loopback curls, Mantissa also configures the host-access
 interface with `accept_local=1`, `route_localnet=1`, and `rp_filter=0` so the
@@ -560,8 +561,7 @@ Prerequisites: Linux host, kernel with XDP+TC and BPF enabled, and `bpf-linker` 
   - `sudo ls -la /sys/fs/bpf/mantissa/nodeport/`
   - `sudo bpftool map dump pinned /sys/fs/bpf/mantissa/nodeport/NODEPORT_VIPS`
   - `sudo bpftool map dump pinned /sys/fs/bpf/mantissa/nodeport/NODEPORT_VIPS_V6`
-  - `sudo bpftool map dump pinned /sys/fs/bpf/mantissa/nodeport/NODEPORT_RETURNS`
-  - `sudo bpftool map dump pinned /sys/fs/bpf/mantissa/nodeport/NODEPORT_RETURNS_V6`
+  - `sudo bpftool map dump pinned /sys/fs/bpf/mantissa/nodeport/NODEPORT_BACKENDS`
   - `sudo bpftool map dump pinned /sys/fs/bpf/mantissa/nodeport/NODEPORT_FWD`
   - `sudo bpftool map dump pinned /sys/fs/bpf/mantissa/nodeport/NODEPORT_FWD_V6`
   - `sudo bpftool map dump pinned /sys/fs/bpf/mantissa/nodeport/NODEPORT_REV`

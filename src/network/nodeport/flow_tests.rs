@@ -52,11 +52,11 @@ fn classifier(bpf: &Ebpf) -> &SchedClassifier {
     bpf.program(PROBE).unwrap().try_into().unwrap()
 }
 
-/// Create requests for one overlay with two VIPs sharing a backend port.
-fn request(client: &str, vip: &str, publication_id: u64, source_port: u16) -> FlowProbe {
+/// Create a test flow with a selected backend.
+fn request(client: &str, backend: &str, publication_id: u64, source_port: u16) -> FlowProbe {
     let client = client.parse::<IpAddr>().unwrap();
-    let vip = vip.parse::<IpAddr>().unwrap();
-    assert_eq!(client.is_ipv4(), vip.is_ipv4());
+    let backend = backend.parse::<IpAddr>().unwrap();
+    assert_eq!(client.is_ipv4(), backend.is_ipv4());
 
     FlowProbe {
         client: ClientFlow {
@@ -67,6 +67,7 @@ fn request(client: &str, vip: &str, publication_id: u64, source_port: u16) -> Fl
             padding: [0; 5],
         },
         port: TranslatedPort {
+            backend_ip: source_address(backend),
             overlay_ifindex: 42,
             source_port,
             target_port: 8080,
@@ -74,7 +75,6 @@ fn request(client: &str, vip: &str, publication_id: u64, source_port: u16) -> Fl
             family: if client.is_ipv4() { 4 } else { 6 },
             padding: [0; 2],
         },
-        vip: address_bytes(vip),
         operation: PROBE_REQUEST,
         now_ns: 100,
         idle_ns: 100,
@@ -148,15 +148,15 @@ fn reclaim(program: &SchedClassifier, mut probe: FlowProbe) -> bool {
     run(program, probe).0 == 1
 }
 
-/// Keep same-source-port clients and same-backend VIPs independent for both IP families.
+/// Allow reuse between backend addresses while keeping one owner per tuple on the wire.
 #[test]
-fn nodeport_flow_ports_belong_to_one_client_and_vip() {
+fn nodeport_translated_ports_can_be_reused_across_backends() {
     let Some(bpf) = load_probe(8) else {
         return;
     };
     let program = classifier(&bpf);
 
-    for (first_client, second_client, first_vip, second_vip) in [
+    for (first_client, second_client, first_backend, second_backend) in [
         ("192.0.2.1", "192.0.2.2", "198.51.100.1", "198.51.100.2"),
         (
             "2001:db8::1",
@@ -165,32 +165,31 @@ fn nodeport_flow_ports_belong_to_one_client_and_vip() {
             "2001:db8:1::2",
         ),
     ] {
-        let first = request(first_client, first_vip, 1, 52001);
-        let mut second = request(second_client, second_vip, 2, first.port.source_port);
+        let first = request(first_client, first_backend, 1, 52001);
+        let same_backend = request(second_client, first_backend, 2, first.port.source_port);
+        let other_backend = request(second_client, second_backend, 2, first.port.source_port);
         let mut local = first;
         local.client.origin = LOOPBACK;
 
         assert_eq!(claim(program, first), 52001, "first client must get a port");
         assert_eq!(
-            claim(program, second),
+            claim(program, local),
             0,
-            "a second VIP must use a different port"
+            "loopback needs a distinct assignment"
         );
-        assert_eq!(claim(program, local), 0, "loopback must have its own flow");
         assert_eq!(
-            reply(program, second),
-            None,
-            "the wrong VIP cannot use the first port"
+            claim(program, same_backend),
+            0,
+            "two publications targeting the same backend cannot share a tuple"
+        );
+        assert_eq!(
+            claim(program, other_backend),
+            52001,
+            "a different backend can reuse the same translated port"
         );
 
-        second.port.source_port = 52002;
-        assert_eq!(
-            claim(program, second),
-            52002,
-            "second client must get a free port"
-        );
-        assert_eq!(reply(program, second), Some(second.client));
         assert_eq!(reply(program, first), Some(first.client));
+        assert_eq!(reply(program, other_backend), Some(other_backend.client));
     }
 }
 
@@ -208,8 +207,8 @@ fn nodeport_allocator_uses_every_held_port() {
     .expect("open the allocator's private pool map");
 
     let client_ip = "192.0.2.1";
-    let vip = "198.51.100.1";
-    let mut probe = request(client_ip, vip, 1, 0);
+    let backend = "198.51.100.1";
+    let mut probe = request(client_ip, backend, 1, 0);
     probe.operation = PROBE_ALLOCATE;
     let key = PortPoolKey {
         overlay_ifindex: probe.port.overlay_ifindex,
@@ -220,7 +219,7 @@ fn nodeport_allocator_uses_every_held_port() {
     let first_held_port = 52_000u16;
     let held_ports = first_held_port..first_held_port + PORTS_PER_POOL as u16;
     let pool = PortPool {
-        address: address_bytes("10.42.0.1".parse().expect("parse the host-access address")),
+        address: source_address("10.42.0.1".parse().expect("parse the host-access address")),
         ports: std::array::from_fn(|index| (first_held_port + index as u16).to_be()),
     };
     pools.insert(key, pool, 0).expect("publish the test pool");
@@ -261,7 +260,7 @@ fn nodeport_allocator_uses_every_held_port() {
     }
 }
 
-/// Concurrent requests for one client keep the winning port, including on retransmit.
+/// Competing first packets converge on one backend and port, including on retransmit.
 #[test]
 fn nodeport_flow_concurrent_requests_keep_the_winner() {
     let Some(bpf) = load_probe(8) else {
@@ -269,8 +268,8 @@ fn nodeport_flow_concurrent_requests_keep_the_winner() {
     };
     let program = classifier(&bpf);
     let first = request("192.0.2.1", "198.51.100.1", 1, 52001);
-    let mut second = first;
-    second.port.source_port = 52002;
+    let mut second = request("192.0.2.1", "198.51.100.2", 1, 52002);
+    second.now_ns = first.now_ns + 1;
     let start = Barrier::new(2);
 
     let (first_port, second_port) = std::thread::scope(|scope| {
@@ -298,7 +297,7 @@ fn nodeport_flow_concurrent_requests_keep_the_winner() {
         assert_eq!(
             reply(program, candidate),
             expected,
-            "only the winning port accepts a reply"
+            "only the winning backend and port accept a reply"
         );
     }
 }

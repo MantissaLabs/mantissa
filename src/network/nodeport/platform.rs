@@ -10,11 +10,12 @@ use crate::config;
 use crate::ip_family::{IpFamily, infer_default_ip_family};
 use crate::network::attachment::host_access_host_iface_name;
 use crate::network::embedded_bpf::{BpfObject, BpfObjectResolver};
+use crate::network::lb::{BackendTable, service_backend_table};
 use crate::network::wireguard::MANTISSA_WIREGUARD_IFNAME;
 use crate::services::ServiceRegistry;
 use anyhow::{Context, Result, anyhow};
 use aya::Pod;
-use aya::maps::{Map, MapData, PerCpuArray};
+use aya::maps::{HashOfMaps, Map, MapData, MapError, PerCpuArray};
 use aya::programs::ProgramError;
 use aya::programs::tc::{
     NlOptions, SchedClassifier, TcAttachOptions, TcAttachType, TcError, qdisc_add_clsact,
@@ -65,11 +66,11 @@ unsafe impl Pod for NodePortKey {}
 #[derive(Clone, Copy, Default)]
 struct NodePortEntry {
     publication_id: u64,
-    vip: u32,
-    vip_port: u16,
-    _pad: u16,
+    target_port: u16,
+    padding: [u8; 2],
     overlay_ifindex: u32,
     node_ip: u32,
+    tail_padding: [u8; 4],
 }
 unsafe impl Pod for NodePortEntry {}
 
@@ -77,33 +78,12 @@ unsafe impl Pod for NodePortEntry {}
 #[derive(Clone, Copy, Default)]
 struct NodePortEntry6 {
     publication_id: u64,
-    vip: [u8; 16],
-    vip_port: u16,
-    _pad: u16,
+    target_port: u16,
+    padding: [u8; 2],
     overlay_ifindex: u32,
     node_ip: [u8; 16],
 }
 unsafe impl Pod for NodePortEntry6 {}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
-pub(super) struct NodePortReturnKey {
-    pub(super) vip: u32,
-    pub(super) vip_port: u16,
-    pub(super) proto: u8,
-    pub(super) _pad: u8,
-}
-unsafe impl Pod for NodePortReturnKey {}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
-pub(super) struct NodePortReturnKey6 {
-    pub(super) vip: [u8; 16],
-    pub(super) vip_port: u16,
-    pub(super) proto: u8,
-    pub(super) _pad: u8,
-}
-unsafe impl Pod for NodePortReturnKey6 {}
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -213,7 +193,6 @@ unsafe impl Pod for NodePortNat6 {}
 /// Pinned map names for one NodePort address family.
 struct NodePortMapNames {
     vip_map: &'static str,
-    return_map: &'static str,
     host_map: &'static str,
     forward_map: &'static str,
     reverse_map: &'static str,
@@ -222,7 +201,6 @@ struct NodePortMapNames {
 /// Pinned map names used by the IPv4 NodePort dataplane programs.
 const IPV4_MAPS: NodePortMapNames = NodePortMapNames {
     vip_map: "NODEPORT_VIPS",
-    return_map: "NODEPORT_RETURNS",
     host_map: "NODEPORT_HOST",
     forward_map: "NODEPORT_FWD",
     reverse_map: "NODEPORT_REV",
@@ -231,7 +209,6 @@ const IPV4_MAPS: NodePortMapNames = NodePortMapNames {
 /// Pinned map names used by the IPv6 NodePort dataplane programs.
 const IPV6_MAPS: NodePortMapNames = NodePortMapNames {
     vip_map: "NODEPORT_VIPS_V6",
-    return_map: "NODEPORT_RETURNS_V6",
     host_map: "NODEPORT_HOST_V6",
     forward_map: "NODEPORT_FWD_V6",
     reverse_map: "NODEPORT_REV_V6",
@@ -347,46 +324,8 @@ pub(super) fn stale_overlay_ifindices(
         .collect()
 }
 
-/// Return the published VIP/service-port tuples that should count as real NodePort return-path
-/// candidates for one sync snapshot.
-///
-/// The tc egress hook is attached to both the external interface and every host-access
-/// interface, so it sees unrelated traffic as well as real NodePort replies. Keeping one
-/// family-specific candidate set in bpffs lets the dataplane distinguish "ordinary traffic
-/// that passed through the hook" from "published return packet missing conntrack state"
-/// without scanning the publication map by value at packet time.
-pub(super) fn nodeport_return_keys(
-    mappings: &HashMap<NodePortSelector, NodePortPublishedMapping>,
-) -> (HashSet<NodePortReturnKey>, HashSet<NodePortReturnKey6>) {
-    let mut ipv4 = HashSet::new();
-    let mut ipv6 = HashSet::new();
+const BACKEND_TABLE_INDEX: &str = "NODEPORT_BACKENDS";
 
-    for (selector, mapping) in mappings {
-        match mapping.vip {
-            IpAddr::V4(vip) => {
-                ipv4.insert(NodePortReturnKey {
-                    vip: u32::from_ne_bytes(vip.octets()),
-                    vip_port: mapping.vip_port.to_be(),
-                    proto: selector.protocol.number(),
-                    _pad: 0,
-                });
-            }
-            IpAddr::V6(vip) => {
-                ipv6.insert(NodePortReturnKey6 {
-                    vip: vip.octets(),
-                    vip_port: mapping.vip_port.to_be(),
-                    proto: selector.protocol.number(),
-                    _pad: 0,
-                });
-            }
-        }
-    }
-
-    (ipv4, ipv6)
-}
-
-/// Open NodePort's pinned BPF maps and provide family-aware programming operations.
-///
 /// The raw tc programs keep IPv4 and IPv6 state in separate maps. This helper keeps that split
 /// close to the map operations so `sync_ports` can stay focused on sync ordering instead of
 /// interleaving publication logic for both families.
@@ -394,8 +333,7 @@ struct NodePortPinnedMaps {
     base: PathBuf,
     ipv4_vip_map: MapData,
     ipv6_vip_map: MapData,
-    ipv4_return_map: MapData,
-    ipv6_return_map: MapData,
+    backend_tables: HashOfMaps<MapData, u64, BackendTable>,
     ipv4_host_map: MapData,
     ipv6_host_map: MapData,
 }
@@ -404,14 +342,15 @@ impl NodePortPinnedMaps {
     /// Open all maps required for one NodePort sync while preserving their owning file handles.
     fn open() -> Result<Self> {
         let base = map_pin_dir()?;
+        let backend_tables = MapData::from_pin(base.join(BACKEND_TABLE_INDEX))
+            .context("open NodePort backend table index")?;
+        let backend_tables = HashOfMaps::try_from(Map::HashOfMaps(backend_tables))?;
+
         Ok(Self {
             ipv4_vip_map: open_map(&base, IPV4_MAPS.vip_map).context("open NODEPORT_VIPS map")?,
             ipv6_vip_map: open_map(&base, IPV6_MAPS.vip_map)
                 .context("open NODEPORT_VIPS_V6 map")?,
-            ipv4_return_map: open_map(&base, IPV4_MAPS.return_map)
-                .context("open NODEPORT_RETURNS map")?,
-            ipv6_return_map: open_map(&base, IPV6_MAPS.return_map)
-                .context("open NODEPORT_RETURNS_V6 map")?,
+            backend_tables,
             ipv4_host_map: open_map(&base, IPV4_MAPS.host_map).context("open NODEPORT_HOST map")?,
             ipv6_host_map: open_map(&base, IPV6_MAPS.host_map)
                 .context("open NODEPORT_HOST_V6 map")?,
@@ -424,29 +363,28 @@ impl NodePortPinnedMaps {
         map.fd().as_fd().as_raw_fd()
     }
 
-    /// Remove selectors and flow state that disappeared or changed during this sync.
+    /// Withdraw selectors before releasing their backend tables and cached flows.
     fn remove_stale_public_state(
-        &self,
+        &mut self,
         stale_mappings: &[(NodePortSelector, NodePortPublishedMapping)],
-        previous_mappings: &HashMap<NodePortSelector, NodePortPublishedMapping>,
-        desired_mappings: &HashMap<NodePortSelector, NodePortPublishedMapping>,
     ) -> Result<u64> {
-        let (previous_return_keys_v4, previous_return_keys_v6) =
-            nodeport_return_keys(previous_mappings);
-        let (desired_return_keys_v4, desired_return_keys_v6) =
-            nodeport_return_keys(desired_mappings);
-
-        for (selector, _) in stale_mappings {
+        for (selector, mapping) in stale_mappings {
             self.delete_public_selector_from_all_families(*selector)?;
+            self.remove_backend_table(mapping.publication_id)?;
         }
-        self.delete_removed_return_keys(
-            &previous_return_keys_v4,
-            &desired_return_keys_v4,
-            &previous_return_keys_v6,
-            &desired_return_keys_v6,
-        );
 
         clear_stale_nodeport_flows(&self.base, stale_mappings).context("clear stale nodeport flows")
+    }
+
+    /// Release a publication's reference after its selector is gone.
+    fn remove_backend_table(&mut self, publication_id: u64) -> Result<()> {
+        match self.backend_tables.remove(&publication_id) {
+            Ok(()) | Err(MapError::KeyNotFound) => Ok(()),
+            Err(MapError::SyscallError(err)) if err.io_error.kind() == io::ErrorKind::NotFound => {
+                Ok(())
+            }
+            Err(err) => Err(err).context("withdraw NodePort backend table"),
+        }
     }
 
     /// Delete one public selector from both family publication maps before flow cleanup runs.
@@ -455,22 +393,6 @@ impl NodePortPinnedMaps {
         delete_elem(Self::fd(&self.ipv4_vip_map), &key)
             .context("withdraw IPv4 NodePort selector")?;
         delete_elem(Self::fd(&self.ipv6_vip_map), &key).context("withdraw IPv6 NodePort selector")
-    }
-
-    /// Drop return-path candidates that are no longer part of the desired publication set.
-    fn delete_removed_return_keys(
-        &self,
-        previous_v4: &HashSet<NodePortReturnKey>,
-        desired_v4: &HashSet<NodePortReturnKey>,
-        previous_v6: &HashSet<NodePortReturnKey6>,
-        desired_v6: &HashSet<NodePortReturnKey6>,
-    ) {
-        for key in previous_v4.difference(desired_v4) {
-            let _ = delete_elem(Self::fd(&self.ipv4_return_map), key);
-        }
-        for key in previous_v6.difference(desired_v6) {
-            let _ = delete_elem(Self::fd(&self.ipv6_return_map), key);
-        }
     }
 
     /// Program the host-access map entries required by the current publication families.
@@ -580,34 +502,20 @@ impl NodePortPinnedMaps {
         let _ = delete_elem(Self::fd(&self.ipv6_host_map), &overlay_ifindex);
     }
 
-    /// Program the return-path candidate maps for the desired publication set.
-    fn program_return_keys(
-        &self,
-        desired_mappings: &HashMap<NodePortSelector, NodePortPublishedMapping>,
-    ) -> Result<()> {
-        let (desired_return_keys_v4, desired_return_keys_v6) =
-            nodeport_return_keys(desired_mappings);
-
-        for key in &desired_return_keys_v4 {
-            update_elem(Self::fd(&self.ipv4_return_map), key, &1u8)
-                .context("program IPv4 nodeport return candidate")?;
-        }
-        for key in &desired_return_keys_v6 {
-            update_elem(Self::fd(&self.ipv6_return_map), key, &1u8)
-                .context("program IPv6 nodeport return candidate")?;
-        }
-
-        Ok(())
-    }
-
-    /// Program every desired public selector into the matching family map.
+    /// Give each selector a reference to the discovery table before it can admit a request.
     fn program_public_mappings(
-        &self,
+        &mut self,
+        network_id: Uuid,
         desired_mappings: &HashMap<NodePortSelector, NodePortPublishedMapping>,
     ) -> Result<()> {
         for (selector, mapping) in desired_mappings {
+            let table = service_backend_table(network_id, mapping.vip)?;
+            self.backend_tables
+                .insert(mapping.publication_id, &table, 0)
+                .context("publish NodePort backend table")?;
             self.program_public_mapping(*selector, *mapping)?;
         }
+
         Ok(())
     }
 
@@ -619,26 +527,25 @@ impl NodePortPinnedMaps {
     ) -> Result<()> {
         let key = selector.map_key();
         match (mapping.vip, mapping.node_ip) {
-            (IpAddr::V4(vip), IpAddr::V4(node_ip)) => {
+            (IpAddr::V4(_), IpAddr::V4(node_ip)) => {
                 let value = NodePortEntry {
                     publication_id: mapping.publication_id,
-                    vip: u32::from_ne_bytes(vip.octets()),
-                    vip_port: mapping.vip_port.to_be(),
-                    _pad: 0,
+                    target_port: mapping.vip_port.to_be(),
+                    padding: [0; 2],
                     overlay_ifindex: mapping.overlay_ifindex,
                     node_ip: u32::from_ne_bytes(node_ip.octets()),
+                    tail_padding: [0; 4],
                 };
                 update_elem(Self::fd(&self.ipv4_vip_map), &key, &value)
                     .with_context(|| format!("program IPv4 nodeport {}", selector.port))?;
                 let _ = delete_elem(Self::fd(&self.ipv6_vip_map), &key);
                 Ok(())
             }
-            (IpAddr::V6(vip), IpAddr::V6(node_ip)) => {
+            (IpAddr::V6(_), IpAddr::V6(node_ip)) => {
                 let value = NodePortEntry6 {
                     publication_id: mapping.publication_id,
-                    vip: vip.octets(),
-                    vip_port: mapping.vip_port.to_be(),
-                    _pad: 0,
+                    target_port: mapping.vip_port.to_be(),
+                    padding: [0; 2],
                     overlay_ifindex: mapping.overlay_ifindex,
                     node_ip: node_ip.octets(),
                 };
@@ -825,7 +732,7 @@ impl PlatformNodePortManager {
             self.resolve_publications(&requested, overlay_index, &mut publications)
                 .await
         };
-        let maps = NodePortPinnedMaps::open()?;
+        let mut maps = NodePortPinnedMaps::open()?;
         self.assign_publication_ids(&previous_mappings, &mut desired_mappings)?;
         let mut socket_update = match self.attachment.as_mut() {
             Some(attachment) => {
@@ -854,8 +761,7 @@ impl PlatformNodePortManager {
             }
         }
 
-        let cleared_pairs =
-            maps.remove_stale_public_state(&stale_mappings, &previous_mappings, &desired_mappings)?;
+        let cleared_pairs = maps.remove_stale_public_state(&stale_mappings)?;
         self.userspace_flow_clears = self.userspace_flow_clears.saturating_add(cleared_pairs);
 
         if let Some((attachment, _)) = &mut socket_update {
@@ -881,7 +787,6 @@ impl PlatformNodePortManager {
 
         maps.sync_host_entries(network_id, &previous_mappings, &desired_mappings)
             .await?;
-        maps.program_return_keys(&desired_mappings)?;
 
         if let Some((attachment, update)) = &mut socket_update {
             attachment.public_sockets.install(update)?;
@@ -933,7 +838,7 @@ impl PlatformNodePortManager {
 
         // Requests can reach the backend as soon as the public selector is visible. By now
         // the reply hook has the host address, source ports, and policy it needs to handle them.
-        if let Err(err) = maps.program_public_mappings(&desired_mappings) {
+        if let Err(err) = maps.program_public_mappings(network_id, &desired_mappings) {
             for (selector, mapping) in &desired_mappings {
                 if let Some((attachment, _)) = &mut socket_update
                     && let Err(error) = attachment
@@ -947,6 +852,9 @@ impl PlatformNodePortManager {
                     maps.delete_public_selector_from_all_families(*selector)
                 {
                     warn!(target: "network", "failed to withdraw NodePort selector: {withdraw_error:#}");
+                }
+                if let Err(withdraw_error) = maps.remove_backend_table(mapping.publication_id) {
+                    warn!(target: "network", "failed to withdraw NodePort backend table: {withdraw_error:#}");
                 }
             }
             self.degrade_runtime(err.to_string(), "nodeport runtime degraded");
@@ -2207,12 +2115,7 @@ fn configure_nodeport_loader_capacities(
     let host_capacity = capacities.host_u32()?;
     let flow_capacity = capacities.flow_u32()?;
 
-    for map_name in [
-        IPV4_MAPS.vip_map,
-        IPV4_MAPS.return_map,
-        IPV6_MAPS.vip_map,
-        IPV6_MAPS.return_map,
-    ] {
+    for map_name in [IPV4_MAPS.vip_map, IPV6_MAPS.vip_map] {
         loader.map_max_entries(map_name, vip_capacity);
     }
 
@@ -2226,6 +2129,7 @@ fn configure_nodeport_loader_capacities(
             .saturating_add(reserved_ports),
     );
     loader.map_max_entries(SOURCE_POLICY_MAP_NAME, vip_capacity);
+    loader.map_max_entries(BACKEND_TABLE_INDEX, vip_capacity);
     loader.map_max_entries(POOL_MAP_NAME, pool_capacity);
     for map_name in [FLOW_CLIENTS_MAP, FLOW_PORTS_MAP] {
         loader.map_max_entries(map_name, flow_capacity.saturating_mul(4).max(256));
@@ -2261,6 +2165,7 @@ fn load_program(name: &str, capacities: NodePortMapCapacities) -> Result<Ebpf> {
     );
     for name in [
         SOCKET_MAP_NAME,
+        BACKEND_TABLE_INDEX,
         POOL_MAP_NAME,
         FLOW_CLIENTS_MAP,
         FLOW_PORTS_MAP,
@@ -2498,11 +2403,11 @@ fn clear_nodeport_flows(
     mapping: NodePortPublishedMapping,
 ) -> Result<u64> {
     match (mapping.vip, mapping.node_ip) {
-        (IpAddr::V4(vip), IpAddr::V4(node_ip)) => {
-            clear_nodeport_flows_v4(base, selector, vip, mapping.vip_port, node_ip)
+        (IpAddr::V4(_), IpAddr::V4(node_ip)) => {
+            clear_nodeport_flows_v4(base, selector, mapping.vip_port, node_ip)
         }
-        (IpAddr::V6(vip), IpAddr::V6(node_ip)) => {
-            clear_nodeport_flows_v6(base, selector, vip, mapping.vip_port, node_ip)
+        (IpAddr::V6(_), IpAddr::V6(node_ip)) => {
+            clear_nodeport_flows_v6(base, selector, mapping.vip_port, node_ip)
         }
         (vip, node_ip) => Err(anyhow!(
             "nodeport stale mapping used mixed IP families: vip={vip} node_ip={node_ip}"
@@ -2517,7 +2422,6 @@ fn clear_nodeport_flows(
 fn clear_nodeport_flows_v4(
     base: &Path,
     selector: NodePortSelector,
-    vip: std::net::Ipv4Addr,
     vip_port: u16,
     node_ip: std::net::Ipv4Addr,
 ) -> Result<u64> {
@@ -2526,7 +2430,6 @@ fn clear_nodeport_flows_v4(
         cleared_pairs = cleared_pairs.saturating_add(clear_nodeport_forward_flows_v4(
             fwd_map.fd().as_fd().as_raw_fd(),
             selector,
-            vip,
             vip_port,
             node_ip,
         )?);
@@ -2535,7 +2438,6 @@ fn clear_nodeport_flows_v4(
         clear_nodeport_reverse_flows_v4(
             rev_map.fd().as_fd().as_raw_fd(),
             selector,
-            vip,
             vip_port,
             node_ip,
         )?;
@@ -2550,7 +2452,6 @@ fn clear_nodeport_flows_v4(
 fn clear_nodeport_flows_v6(
     base: &Path,
     selector: NodePortSelector,
-    vip: std::net::Ipv6Addr,
     vip_port: u16,
     node_ip: std::net::Ipv6Addr,
 ) -> Result<u64> {
@@ -2559,7 +2460,6 @@ fn clear_nodeport_flows_v6(
         cleared_pairs = cleared_pairs.saturating_add(clear_nodeport_forward_flows_v6(
             fwd_map.fd().as_fd().as_raw_fd(),
             selector,
-            vip,
             vip_port,
             node_ip,
         )?);
@@ -2568,7 +2468,6 @@ fn clear_nodeport_flows_v6(
         clear_nodeport_reverse_flows_v6(
             rev_map.fd().as_fd().as_raw_fd(),
             selector,
-            vip,
             vip_port,
             node_ip,
         )?;
@@ -2578,13 +2477,11 @@ fn clear_nodeport_flows_v6(
 
 /// Remove IPv4 forward flows that still point at one stale public selector.
 ///
-/// Forward flow keys are shared by every packet that was already translated into the overlay
-/// VIP tuple, so cleanup also checks the cached public port and node IP before deleting an
-/// entry. That avoids clearing unrelated selectors that intentionally share a VIP target.
+/// The packet keys identify the backend. Check the cached public address and port so
+/// withdrawing this selector leaves other services on the same backend alone.
 fn clear_nodeport_forward_flows_v4(
     fd: std::os::fd::RawFd,
     selector: NodePortSelector,
-    vip: std::net::Ipv4Addr,
     vip_port: u16,
     node_ip: std::net::Ipv4Addr,
 ) -> Result<u64> {
@@ -2592,8 +2489,7 @@ fn clear_nodeport_forward_flows_v4(
     visit_map_keys::<Flow4, _>(fd, |next| {
         let matches_selector = lookup_elem::<Flow4, NodePortNat>(fd, &next)?
             .map(|entry| {
-                next.dst == u32::from_ne_bytes(vip.octets())
-                    && next.dst_port == vip_port.to_be()
+                next.dst_port == vip_port.to_be()
                     && next.proto == selector.protocol.number()
                     && entry.node_ip == u32::from_ne_bytes(node_ip.octets())
                     && entry.node_port == selector.port.to_be()
@@ -2609,20 +2505,17 @@ fn clear_nodeport_forward_flows_v4(
 
 /// Remove IPv4 reverse flows that still restore one stale public selector.
 ///
-/// Reverse keys already carry the VIP tuple, but the cached NAT value still disambiguates
-/// multiple public ports that intentionally share the same service target.
+/// The cached public address and port distinguish selectors that share the same backend.
 fn clear_nodeport_reverse_flows_v4(
     fd: std::os::fd::RawFd,
     selector: NodePortSelector,
-    vip: std::net::Ipv4Addr,
     vip_port: u16,
     node_ip: std::net::Ipv4Addr,
 ) -> Result<()> {
     visit_map_keys::<Flow4, _>(fd, |next| {
         let matches_selector = lookup_elem::<Flow4, NodePortNat>(fd, &next)?
             .map(|entry| {
-                next.src == u32::from_ne_bytes(vip.octets())
-                    && next.src_port == vip_port.to_be()
+                next.src_port == vip_port.to_be()
                     && next.proto == selector.protocol.number()
                     && entry.node_ip == u32::from_ne_bytes(node_ip.octets())
                     && entry.node_port == selector.port.to_be()
@@ -2639,7 +2532,6 @@ fn clear_nodeport_reverse_flows_v4(
 fn clear_nodeport_forward_flows_v6(
     fd: std::os::fd::RawFd,
     selector: NodePortSelector,
-    vip: std::net::Ipv6Addr,
     vip_port: u16,
     node_ip: std::net::Ipv6Addr,
 ) -> Result<u64> {
@@ -2647,8 +2539,7 @@ fn clear_nodeport_forward_flows_v6(
     visit_map_keys::<Flow6, _>(fd, |next| {
         let matches_selector = lookup_elem::<Flow6, NodePortNat6>(fd, &next)?
             .map(|entry| {
-                next.dst == vip.octets()
-                    && next.dst_port == vip_port.to_be()
+                next.dst_port == vip_port.to_be()
                     && next.proto == selector.protocol.number()
                     && entry.node_ip == node_ip.octets()
                     && entry.node_port == selector.port.to_be()
@@ -2669,15 +2560,13 @@ fn clear_nodeport_forward_flows_v6(
 fn clear_nodeport_reverse_flows_v6(
     fd: std::os::fd::RawFd,
     selector: NodePortSelector,
-    vip: std::net::Ipv6Addr,
     vip_port: u16,
     node_ip: std::net::Ipv6Addr,
 ) -> Result<()> {
     visit_map_keys::<Flow6, _>(fd, |next| {
         let matches_selector = lookup_elem::<Flow6, NodePortNat6>(fd, &next)?
             .map(|entry| {
-                next.src == vip.octets()
-                    && next.src_port == vip_port.to_be()
+                next.src_port == vip_port.to_be()
                     && next.proto == selector.protocol.number()
                     && entry.node_ip == node_ip.octets()
                     && entry.node_port == selector.port.to_be()
@@ -2780,6 +2669,7 @@ fn reset_nodeport_maps(root: &Path) -> Result<()> {
         "NODEPORT_TC_FLOW_EVENTS",
         SOURCE_POLICY_MAP_NAME,
         SOCKET_MAP_NAME,
+        BACKEND_TABLE_INDEX,
         POOL_MAP_NAME,
         FLOW_CLIENTS_MAP,
         FLOW_PORTS_MAP,

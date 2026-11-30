@@ -5,6 +5,9 @@ use uuid::Uuid;
 #[path = "../../crates/mantissa-ebpf/src/backend_table_layout.rs"]
 pub(super) mod backend_table_layout;
 
+#[cfg(target_os = "linux")]
+pub(super) use platform::{BackendTable, service_backend_table};
+
 /// Backend coordinates used when populating dataplane maps.
 #[derive(Clone, Debug)]
 pub struct BackendAddress {
@@ -325,10 +328,41 @@ mod platform {
     }
     unsafe impl Pod for VipEntry {}
 
-    type BackendTable = Array<MapData, BackendTableSlot>;
+    pub(in crate::network) type BackendTable = Array<MapData, BackendTableSlot>;
 
     // Both variants fill the entire slot and have explicit padding.
     unsafe impl Pod for BackendTableSlot {}
+
+    /// Open the exact array that the bridge uses for a service VIP. NodePort can
+    /// give its own publication a reference to the same array.
+    pub(in crate::network) fn service_backend_table(
+        network_id: Uuid,
+        vip: IpAddr,
+    ) -> Result<BackendTable> {
+        let base = map_root_dir()?.join(network_id.to_string());
+        let table = match vip {
+            IpAddr::V4(vip) => {
+                let key = VipKey {
+                    vip: u32::from_ne_bytes(vip.octets()),
+                };
+                open_backend_tables(&base, IPV4_MAPS.backend_map)?.get(&key, 0)
+            }
+            IpAddr::V6(vip) => {
+                let key = VipKey6 { vip: vip.octets() };
+                open_backend_tables(&base, IPV6_MAPS.backend_map)?.get(&key, 0)
+            }
+        };
+        table.with_context(|| format!("read backend table for VIP {vip}"))
+    }
+
+    /// Open the per-overlay map that points VIPs at their published arrays.
+    fn open_backend_tables<K: Pod>(
+        base: &Path,
+        name: &str,
+    ) -> Result<HashOfMaps<MapData, K, BackendTable>> {
+        let map = MapData::from_pin(base.join(name)).context("open VIP backend table index")?;
+        HashOfMaps::try_from(Map::HashOfMaps(map)).context("read VIP backend table index")
+    }
 
     /// Publish a replacement table and report whether the VIP's cached flows need clearing.
     fn publish_vip<K: Pod>(
@@ -341,9 +375,7 @@ mod platform {
         let vip_map = open_map(base, maps.vip_map).context("open VIP metadata map")?;
         let mut vips = HashMap::<_, K, VipEntry>::try_from(Map::HashMap(vip_map))?;
 
-        let tables = MapData::from_pin(base.join(maps.backend_map))
-            .context("open VIP backend table index")?;
-        let mut tables = HashOfMaps::<_, K, BackendTable>::try_from(Map::HashOfMaps(tables))?;
+        let mut tables = open_backend_tables(base, maps.backend_map)?;
         let current_header = match tables.get(key, 0) {
             Ok(table) => Some(unsafe { table.get(&HEADER_SLOT, 0)?.header }),
             Err(MapError::KeyNotFound) => None,

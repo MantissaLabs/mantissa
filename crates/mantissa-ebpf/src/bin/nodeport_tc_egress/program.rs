@@ -1,10 +1,10 @@
 use core::mem;
 
 use aya_ebpf::{
-    bindings::{BPF_F_NO_PREALLOC, BPF_F_PSEUDO_HDR, TC_ACT_OK, TC_ACT_REDIRECT, TC_ACT_SHOT},
+    bindings::{BPF_F_PSEUDO_HDR, TC_ACT_OK, TC_ACT_REDIRECT, TC_ACT_SHOT},
     helpers::{bpf_csum_diff, bpf_ktime_get_ns},
     macros::{classifier, map},
-    maps::{HashMap, LruHashMap, PerCpuArray},
+    maps::{LruHashMap, PerCpuArray},
     programs::TcContext,
 };
 use mantissa_ebpf::{
@@ -26,39 +26,12 @@ const ETH_P_IPV4: u16 = 0x0800;
 const ETH_P_IPV6: u16 = 0x86dd;
 const IPPROTO_TCP: u8 = 6;
 const IPPROTO_UDP: u8 = 17;
-const SPARSE_MAP_FLAGS: u32 = BPF_F_NO_PREALLOC;
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct NodePortReturnKey {
-    vip: u32,
-    vip_port: u16,
-    proto: u8,
-    _pad: u8,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct NodePortReturnKey6 {
-    vip: [u8; 16],
-    vip_port: u16,
-    proto: u8,
-    _pad: u8,
-}
 
 #[map(name = "NODEPORT_TC_EGRESS_STATS")]
 static mut NODEPORT_TC_EGRESS_STATS: PerCpuArray<PacketStats> = PerCpuArray::pinned(1, 0);
 
 #[map(name = "NODEPORT_TC_FLOW_EVENTS")]
 static mut NODEPORT_TC_FLOW_EVENTS: PerCpuArray<u64> = PerCpuArray::pinned(flow_events::COUNT, 0);
-
-#[map(name = "NODEPORT_RETURNS")]
-static mut NODEPORT_RETURNS: HashMap<NodePortReturnKey, u8> =
-    HashMap::pinned(1024, SPARSE_MAP_FLAGS);
-
-#[map(name = "NODEPORT_RETURNS_V6")]
-static mut NODEPORT_RETURNS_V6: HashMap<NodePortReturnKey6, u8> =
-    HashMap::pinned(1024, SPARSE_MAP_FLAGS);
 
 #[map(name = "NODEPORT_FWD")]
 static mut NODEPORT_FWD: LruHashMap<Flow4, NodePortNat> = LruHashMap::pinned(2048, 0);
@@ -164,6 +137,7 @@ fn handle_ipv4_packet(
     };
 
     let translated = TranslatedPort {
+        backend_ip: ipv4_source_bytes(reverse_key.src.to_ne_bytes()),
         overlay_ifindex: unsafe { (*ctx.skb.skb).ifindex },
         source_port: dst_port,
         target_port: src_port,
@@ -171,16 +145,17 @@ fn handle_ipv4_packet(
         family: 4,
         padding: [0; 2],
     };
-    let host_ip = ipv4_source_bytes(ip_hdr.dst.to_ne_bytes());
-
     let Some(mut entry) = (unsafe { NODEPORT_REV.get(reverse_key).copied() }) else {
-        record_reverse_miss_v4(ip_hdr.src, src_port, proto);
-
-        // A reply to a still-held port has no usable destination without its flow entry.
-        // On other ports, leave delivery to the host stack.
-        if pool_contains(&translated, &host_ip) && owns_ipv4_socket(ip_hdr.dst, dst_port, proto) {
+        if pool_contains(
+            &translated,
+            &ipv4_source_bytes(reverse_key.dst.to_ne_bytes()),
+        ) && owns_ipv4_socket(reverse_key.dst, dst_port, proto)
+        {
+            record_flow_event(flow_events::REVERSE_MISS);
             return Err(());
         }
+
+        record_flow_event(flow_events::RETURN_BYPASS);
         return Ok(ReplyDelivery::Unchanged);
     };
     if has_more_fragments {
@@ -201,7 +176,7 @@ fn handle_ipv4_packet(
         return Err(());
     }
 
-    if !verify_reply_v4(&translated, ip_hdr.src, &entry, now_ns) {
+    if !verify_reply_v4(&translated, &entry, now_ns) {
         return Err(());
     }
 
@@ -277,6 +252,7 @@ fn handle_ipv6_packet(
     };
 
     let translated = TranslatedPort {
+        backend_ip: reverse_key.src,
         overlay_ifindex: unsafe { (*ctx.skb.skb).ifindex },
         source_port: dst_port,
         target_port: src_port,
@@ -284,16 +260,17 @@ fn handle_ipv6_packet(
         family: 6,
         padding: [0; 2],
     };
-    let host_ip = ip_hdr.dst;
-
     let Some(mut entry) = (unsafe { NODEPORT_REV_V6.get(reverse_key).copied() }) else {
-        record_reverse_miss_v6(&ip_hdr.src, src_port, proto);
-        if pool_contains(&translated, &host_ip) && owns_ipv6_socket(&ip_hdr.dst, dst_port, proto) {
+        if pool_contains(&translated, &reverse_key.dst)
+            && owns_ipv6_socket(&reverse_key.dst, dst_port, proto)
+        {
+            record_flow_event(flow_events::REVERSE_MISS);
             return Err(());
         }
+
+        record_flow_event(flow_events::RETURN_BYPASS);
         return Ok(ReplyDelivery::Unchanged);
     };
-
     if !owns_ipv6_socket(&ip_hdr.dst, dst_port, proto) {
         return Ok(ReplyDelivery::Unchanged);
     }
@@ -305,7 +282,7 @@ fn handle_ipv6_packet(
         return Err(());
     }
 
-    if !verify_reply_v6(&translated, &ip_hdr.src, &entry, now_ns) {
+    if !verify_reply_v6(&translated, &entry, now_ns) {
         return Err(());
     }
 
@@ -351,7 +328,7 @@ fn handle_ipv6_packet(
 /// Match the cached IPv4 reply to the current public socket and port allocation. A stale
 /// cache entry cannot send a reply on behalf of a replacement service or a new client.
 #[inline(never)]
-fn verify_reply_v4(port: &TranslatedPort, vip: u32, entry: &NodePortNat, now_ns: u64) -> bool {
+fn verify_reply_v4(port: &TranslatedPort, entry: &NodePortNat, now_ns: u64) -> bool {
     let key = NodePortKey {
         port: entry.node_port,
         proto: port.protocol,
@@ -367,8 +344,7 @@ fn verify_reply_v4(port: &TranslatedPort, vip: u32, entry: &NodePortNat, now_ns:
         return false;
     }
 
-    let address = ipv4_source_bytes(vip.to_ne_bytes());
-    reply_owner(port, &address, now_ns, idle_timeout(port.protocol)).is_some_and(|owner| {
+    reply_owner(port, now_ns, idle_timeout(port.protocol)).is_some_and(|owner| {
         owner.issued_at_ns == entry.allocation
             && owner.client.publication_id == publication.publication_id
     })
@@ -377,12 +353,7 @@ fn verify_reply_v4(port: &TranslatedPort, vip: u32, entry: &NodePortNat, now_ns:
 /// Require the live IPv6 publication and allocation to match the cached reply. The socket
 /// and publication ID checks also cover withdrawal followed by reuse of the same public port.
 #[inline(never)]
-fn verify_reply_v6(
-    port: &TranslatedPort,
-    vip: &[u8; 16],
-    entry: &NodePortNat6,
-    now_ns: u64,
-) -> bool {
+fn verify_reply_v6(port: &TranslatedPort, entry: &NodePortNat6, now_ns: u64) -> bool {
     let key = NodePortKey {
         port: entry.node_port,
         proto: port.protocol,
@@ -398,7 +369,7 @@ fn verify_reply_v6(
         return false;
     }
 
-    reply_owner(port, vip, now_ns, idle_timeout(port.protocol)).is_some_and(|owner| {
+    reply_owner(port, now_ns, idle_timeout(port.protocol)).is_some_and(|owner| {
         owner.issued_at_ns == entry.allocation
             && owner.client.publication_id == publication.publication_id
     })
@@ -445,49 +416,6 @@ fn record_flow_event(event_index: u32) {
             event_index,
         );
     }
-}
-
-/// Record one reverse-path miss only when the packet still matches a published IPv4 return
-/// candidate.
-///
-/// The NodePort return hook also sees ordinary host-access and external-interface traffic. Those
-/// packets should be ignored for reverse-miss accounting unless their source tuple still matches a
-/// published VIP/service-port candidate that could legitimately require cached conntrack state.
-#[inline(always)]
-fn record_reverse_miss_v4(vip: u32, vip_port: u16, proto: u8) {
-    let candidate = NodePortReturnKey {
-        vip,
-        vip_port,
-        proto,
-        _pad: 0,
-    };
-    let event = if unsafe { NODEPORT_RETURNS.get(candidate) }.is_some() {
-        flow_events::REVERSE_MISS
-    } else {
-        flow_events::RETURN_BYPASS
-    };
-    record_flow_event(event);
-}
-
-/// Record one reverse-path miss only when the packet still matches a published IPv6 return
-/// candidate.
-///
-/// IPv6 return traffic shares the same egress hook and the same diagnostic contract as IPv4, so
-/// bypass traffic is separated from real reverse misses with one family-specific publication map.
-#[inline(always)]
-fn record_reverse_miss_v6(vip: &[u8; 16], vip_port: u16, proto: u8) {
-    let candidate = NodePortReturnKey6 {
-        vip: *vip,
-        vip_port,
-        proto,
-        _pad: 0,
-    };
-    let event = if unsafe { NODEPORT_RETURNS_V6.get(candidate) }.is_some() {
-        flow_events::REVERSE_MISS
-    } else {
-        flow_events::RETURN_BYPASS
-    };
-    record_flow_event(event);
 }
 
 /// Load and validate the fixed TCP header prefix at the provided transport offset.
@@ -634,7 +562,7 @@ fn l4_checksum_offset(proto: u8) -> usize {
 }
 
 /// Rewrite the destination IPv4 address back to the external client after NodePort SNAT.
-#[inline(always)]
+#[inline(never)]
 fn rewrite_destination_v4(
     ctx: &mut TcContext,
     ip_offset: usize,
@@ -661,7 +589,7 @@ fn rewrite_destination_v4(
 }
 
 /// Rewrite the source IPv4 address and port back to the published NodePort listener.
-#[inline(always)]
+#[inline(never)]
 fn rewrite_source_v4(
     ctx: &mut TcContext,
     ip_offset: usize,

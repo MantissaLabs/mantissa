@@ -5,7 +5,9 @@ use aya_ebpf::{macros::classifier, programs::TcContext};
 #[cfg(target_arch = "bpf")]
 use mantissa_ebpf::{
     net::ETH_HDR_LEN,
-    nodeport_flow_keys::{FlowProbe, PROBE_ALLOCATE, PROBE_RECLAIM, PROBE_REPLY, PROBE_REQUEST},
+    nodeport_flow_keys::{
+        FlowProbe, FlowTarget, PROBE_ALLOCATE, PROBE_RECLAIM, PROBE_REPLY, PROBE_REQUEST,
+    },
     nodeport_flows::{allocate, claim_flow, reclaim_port, reply_owner},
     nodeport_source_keys::SourcePolicyProbe,
     nodeport_source_policy::source_is_allowed,
@@ -22,26 +24,22 @@ pub fn nodeport_flow_probe(ctx: TcContext) -> i32 {
 
     match probe.operation {
         PROBE_REQUEST | PROBE_ALLOCATE => {
-            let mut port = probe.port;
+            let mut target = FlowTarget {
+                port: probe.port,
+                ..FlowTarget::default()
+            };
             let allocation = if probe.operation == PROBE_ALLOCATE {
-                allocate(&probe.client, &mut port, &probe.vip, probe.now_ns, true)
+                allocate(&probe.client, &mut target, probe.now_ns)
             } else {
-                claim_flow(
-                    &probe.client,
-                    &mut port,
-                    &probe.vip,
-                    probe.now_ns,
-                    probe.idle_ns,
-                )
+                claim_flow(&probe.client, &mut target, probe.now_ns, probe.idle_ns)
             };
             if allocation == 0 {
                 return 0;
             }
-            i32::from(ctx.store(ETH_HDR_LEN, &port.source_port, 0).is_ok())
+            i32::from(ctx.store(ETH_HDR_LEN, &target.port.source_port, 0).is_ok())
         }
         PROBE_REPLY => {
-            let Some(owner) = reply_owner(&probe.port, &probe.vip, probe.now_ns, probe.idle_ns)
-            else {
+            let Some(owner) = reply_owner(&probe.port, probe.now_ns, probe.idle_ns) else {
                 return 0;
             };
             i32::from(ctx.store(ETH_HDR_LEN, &owner.client, 0).is_ok())

@@ -14,8 +14,8 @@ use aya_ebpf::{
 };
 
 use crate::nodeport_flow_keys::{
-    ClientFlow, FlowIndex, PortPool, PortPoolKey, TranslatedPort, PORTS_PER_POOL, PORT_REUSE_NS,
-    TCP_IDLE_NS, UDP_IDLE_NS,
+    ClientFlow, FlowIndex, FlowTarget, PortPool, PortPoolKey, TranslatedPort, PORTS_PER_POOL,
+    PORT_REUSE_NS, TCP_IDLE_NS, UDP_IDLE_NS,
 };
 
 /// Holds exclusive ownership of a translated port until the reuse delay ends.
@@ -27,7 +27,8 @@ struct Translation {
     issued_at_ns: u64,
     deadline_ns: u64,
     client: ClientFlow,
-    vip: [u8; 16],
+    backend_mac: [u8; 6],
+    padding: [u8; 2],
 }
 
 const CAPACITY: usize = 8192;
@@ -53,8 +54,7 @@ pub struct FlowOwner {
 /// Carries the data for one port search and records the first successful assignment.
 struct PortSearch<'a> {
     client: &'a ClientFlow,
-    port: TranslatedPort,
-    vip: &'a [u8; 16],
+    target: &'a mut FlowTarget,
     pool: &'a PortPool,
     start: usize,
     now_ns: u64,
@@ -62,23 +62,22 @@ struct PortSearch<'a> {
     allocation: u64,
 }
 
-/// Reuse the client's assignment or look for a free port in the publisher's pool.
-/// Start at a slot derived from the client so new flows spread across the held ports.
+/// Look up the backend and port saved by the first request. The caller only reads
+/// discovery's current backend table when this lookup has no live assignment.
 #[inline(never)]
-pub fn allocate(
-    client: &ClientFlow,
-    port: &mut TranslatedPort,
-    vip: &[u8; 16],
-    now_ns: u64,
-    allow_new: bool,
-) -> u64 {
-    let idle_ns = idle_timeout(port.protocol);
-    if let Some(index) = unsafe { FLOW_CLIENTS.get(client).copied() } {
-        return use_assignment(client, &index, port, now_ns, idle_ns);
-    }
+pub fn lookup_assignment(client: &ClientFlow, target: &mut FlowTarget, now_ns: u64) -> u64 {
+    let idle_ns = idle_timeout(target.port.protocol);
+    find_winner(client, target, now_ns, idle_ns)
+}
 
-    if !allow_new {
-        return 0;
+/// Find a free port for the selected backend. Ports are held on the host-access address,
+/// but each backend can use the full set because replies carry the backend's address.
+#[inline(never)]
+pub fn allocate(client: &ClientFlow, target: &mut FlowTarget, now_ns: u64) -> u64 {
+    let port = &target.port;
+    let idle_ns = idle_timeout(port.protocol);
+    if let Some(index) = unsafe { FLOW_CLIENTS.get(client) } {
+        return use_assignment(client, index, target, now_ns, idle_ns);
     }
 
     let key = PortPoolKey {
@@ -94,11 +93,9 @@ pub fn allocate(
     // Convert from wire order so nearby client ports do not all start at the same slot.
     let client_port = usize::from(u16::from_be(client.client_port));
     let start = (client_port ^ usize::from(client.client_ip[15])) % PORTS_PER_POOL;
-
     let mut search = PortSearch {
         client,
-        port: *port,
-        vip,
+        target,
         pool,
         start,
         now_ns,
@@ -117,35 +114,29 @@ pub fn allocate(
         );
     }
 
-    port.source_port = search.port.source_port;
-    search.allocation
+    if search.allocation != 0 {
+        return search.allocation;
+    }
+
+    find_winner(client, search.target, now_ns, idle_ns)
 }
 
-/// Try one slot, wrapping around so clients that start at the same slot can still
-/// use every port. Tell the kernel to stop as soon as the client has an assignment.
+/// Try one port and stop as soon as the client has a complete assignment.
 unsafe extern "C" fn try_pool_port(offset: u32, context: *mut c_void) -> i64 {
     // The kernel calls this function while the search state is on the caller's stack.
     let search = unsafe { &mut *context.cast::<PortSearch<'_>>() };
     let slot = (search.start + offset as usize) % PORTS_PER_POOL;
-    let mut candidate = TranslatedPort {
-        source_port: search.pool.ports[slot],
-        ..search.port
-    };
+    search.target.port.source_port = search.pool.ports[slot];
 
-    let allocation = claim_flow(
-        search.client,
-        &mut candidate,
-        search.vip,
-        search.now_ns,
-        search.idle_ns,
-    );
-    if allocation == 0 {
-        return 0;
+    match claim_candidate(search.client, search.target, search.now_ns, search.idle_ns) {
+        PortClaim::Claimed => {
+            search.allocation = search.now_ns;
+            1
+        }
+        PortClaim::PortInUse => 0,
+        // Trying a different reverse tuple cannot resolve a failed client-index insert.
+        PortClaim::ClientIndexUnavailable => 1,
     }
-
-    search.port.source_port = candidate.source_port;
-    search.allocation = allocation;
-    1
 }
 
 /// Recognize replies addressed to the overlay's host-access pool. If the socket is still
@@ -174,50 +165,70 @@ pub const fn idle_timeout(protocol: u8) -> u64 {
     }
 }
 
-/// Claim a candidate port, then publish the client's lookup entry. Insert-if-absent prevents
-/// two clients from claiming the same port or two first packets from assigning one client twice.
+/// Test a single candidate under the same ownership rules as the production port search.
 #[inline(never)]
-pub fn claim_flow(
-    client: &ClientFlow,
-    candidate: &mut TranslatedPort,
-    vip: &[u8; 16],
-    now_ns: u64,
-    idle_ns: u64,
-) -> u64 {
-    if let Some(index) = unsafe { FLOW_CLIENTS.get(client).copied() } {
-        return use_assignment(client, &index, candidate, now_ns, idle_ns);
+pub fn claim_flow(client: &ClientFlow, target: &mut FlowTarget, now_ns: u64, idle_ns: u64) -> u64 {
+    if let Some(index) = unsafe { FLOW_CLIENTS.get(client) } {
+        return use_assignment(client, index, target, now_ns, idle_ns);
     }
 
+    if matches!(
+        claim_candidate(client, target, now_ns, idle_ns),
+        PortClaim::Claimed
+    ) {
+        return now_ns;
+    }
+    find_winner(client, target, now_ns, idle_ns)
+}
+
+/// Tells the port search whether trying another port could help.
+enum PortClaim {
+    Claimed,
+    PortInUse,
+    ClientIndexUnavailable,
+}
+
+/// Claim the reverse tuple before publishing the client's index. The caller can try another
+/// port when the tuple is occupied. A failed client insert ends the search because another
+/// packet may already have published the assignment.
+#[inline(never)]
+fn claim_candidate(
+    client: &ClientFlow,
+    target: &FlowTarget,
+    now_ns: u64,
+    idle_ns: u64,
+) -> PortClaim {
     let translation = Translation {
         lock: bpf_spin_lock { val: 0 },
         retired: 0,
         issued_at_ns: now_ns,
         deadline_ns: now_ns.saturating_add(idle_ns),
         client: *client,
-        vip: *vip,
+        backend_mac: target.backend_mac,
+        padding: [0; 2],
     };
     if FLOW_PORTS
-        .insert(*candidate, &translation, BPF_NOEXIST as u64)
+        .insert(&target.port, &translation, BPF_NOEXIST as u64)
         .is_err()
     {
-        return find_winner(client, candidate, now_ns, idle_ns);
+        return PortClaim::PortInUse;
     }
 
     let index = FlowIndex {
         issued_at_ns: now_ns,
-        port: *candidate,
+        port: target.port,
         padding: [0; 4],
     };
     if FLOW_CLIENTS
         .insert(client, index, BPF_NOEXIST as u64)
         .is_ok()
     {
-        return now_ns;
+        return PortClaim::Claimed;
     }
 
     // This invocation owns the unpublished candidate. It can be reclaimed immediately because
     // a failed forward insert leaves no packet that can reference the candidate.
-    if let Some(record) = FLOW_PORTS.get_ptr_mut(*candidate) {
+    if let Some(record) = FLOW_PORTS.get_ptr_mut(&target.port) {
         unsafe {
             let record_lock = addr_of_mut!((*record).lock);
             lock(record_lock);
@@ -229,17 +240,17 @@ pub fn claim_flow(
         }
     }
 
-    find_winner(client, candidate, now_ns, idle_ns)
+    PortClaim::ClientIndexUnavailable
 }
 
 /// Recover the winning assignment after an insert collision so concurrent packets for the
 /// same client can use one port. A collision with another client leaves this lookup empty.
 #[inline(always)]
-fn find_winner(client: &ClientFlow, port: &mut TranslatedPort, now_ns: u64, idle_ns: u64) -> u64 {
-    let Some(index) = (unsafe { FLOW_CLIENTS.get(client).copied() }) else {
+fn find_winner(client: &ClientFlow, target: &mut FlowTarget, now_ns: u64, idle_ns: u64) -> u64 {
+    let Some(index) = (unsafe { FLOW_CLIENTS.get(client) }) else {
         return 0;
     };
-    use_assignment(client, &index, port, now_ns, idle_ns)
+    use_assignment(client, index, target, now_ns, idle_ns)
 }
 
 /// Verify and renew the port named by the client index. A stale index is unsafe once the
@@ -248,14 +259,22 @@ fn find_winner(client: &ClientFlow, port: &mut TranslatedPort, now_ns: u64, idle
 fn use_assignment(
     client: &ClientFlow,
     index: &FlowIndex,
-    port: &mut TranslatedPort,
+    target: &mut FlowTarget,
     now_ns: u64,
     idle_ns: u64,
 ) -> u64 {
-    let Some(record) = FLOW_PORTS.get_ptr_mut(index.port) else {
+    let Some(record) = FLOW_PORTS.get_ptr_mut(&index.port) else {
         return 0;
     };
-    if unsafe { (*record).issued_at_ns != index.issued_at_ns || (*record).client != *client } {
+    let owner = unsafe { &(*record).client };
+    if owner.publication_id != client.publication_id
+        || owner.client_port != client.client_port
+        || owner.origin != client.origin
+        || owner.client_ip != client.client_ip
+    {
+        return 0;
+    }
+    if unsafe { (*record).issued_at_ns } != index.issued_at_ns {
         return 0;
     }
 
@@ -263,26 +282,18 @@ fn use_assignment(
         return 0;
     }
 
-    port.source_port = index.port.source_port;
+    target.port = index.port;
+    target.backend_mac = unsafe { (*record).backend_mac };
     index.issued_at_ns
 }
 
-/// Validate the backend's service address and both ownership records before returning the
-/// original client. This keeps a delayed reply from being translated using a stale index.
+/// Match the backend and translated port, then verify both ownership records. A delayed
+/// reply cannot use a stale client index after a different flow has claimed the tuple.
 #[inline(always)]
-pub fn reply_owner(
-    port: &TranslatedPort,
-    vip: &[u8; 16],
-    now_ns: u64,
-    idle_ns: u64,
-) -> Option<FlowOwner> {
+pub fn reply_owner(port: &TranslatedPort, now_ns: u64, idle_ns: u64) -> Option<FlowOwner> {
     let record = FLOW_PORTS.get_ptr_mut(port)?;
-    if unsafe { (*record).vip != *vip } {
-        return None;
-    }
-
-    let client = unsafe { (*record).client };
-    let index = unsafe { FLOW_CLIENTS.get(client).copied() }?;
+    let client = unsafe { &(*record).client };
+    let index = unsafe { FLOW_CLIENTS.get(client) }?;
     if index.port != *port || unsafe { index.issued_at_ns != (*record).issued_at_ns } {
         return None;
     }
@@ -291,7 +302,7 @@ pub fn reply_owner(
         return None;
     }
     Some(FlowOwner {
-        client,
+        client: *client,
         issued_at_ns: index.issued_at_ns,
     })
 }
@@ -343,7 +354,7 @@ pub fn reclaim_port(port: &TranslatedPort, now_ns: u64, reuse_delay_ns: u64) -> 
 
     let client = unsafe { (*record).client };
     let issued_at_ns = unsafe { (*record).issued_at_ns };
-    let published = unsafe { FLOW_CLIENTS.get(client).copied() }
+    let published = unsafe { FLOW_CLIENTS.get(client) }
         .is_some_and(|index| index.port == *port && index.issued_at_ns == issued_at_ns);
 
     // Leave a claim alone while its forward insert is pending. The claiming packet either

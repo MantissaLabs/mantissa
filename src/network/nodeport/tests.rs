@@ -1,8 +1,5 @@
 #[cfg(target_os = "linux")]
-use super::platform::{
-    NodePortPublishedMapping, NodePortReturnKey, NodePortReturnKey6, nodeport_return_keys,
-    stale_nodeport_mappings, stale_overlay_ifindices,
-};
+use super::platform::{NodePortPublishedMapping, stale_nodeport_mappings, stale_overlay_ifindices};
 use super::{
     NODEPORT_FLOW_CAPACITY, NODEPORT_HOST_CAPACITY, NODEPORT_VIP_CAPACITY, NodePortFlowDiagnostics,
     NodePortIdentitySource, NodePortMapCapacities, NodePortPacketCounters, NodePortRuntimeState,
@@ -101,61 +98,6 @@ fn stale_overlay_ifindices_only_report_detached_indices() {
     assert_eq!(stale_overlay_ifindices(&previous, &desired), vec![41]);
 }
 
-#[test]
-#[cfg(target_os = "linux")]
-fn nodeport_return_keys_dedupe_shared_vip_targets() {
-    let tcp_a = NodePortSelector::new(18080, NodePortProtocol::Tcp);
-    let tcp_b = NodePortSelector::new(18081, NodePortProtocol::Tcp);
-    let udp = NodePortSelector::new(18082, NodePortProtocol::Udp);
-    let ipv6 = NodePortSelector::new(18083, NodePortProtocol::Tcp);
-    let shared_ipv4 = NodePortPublishedMapping::new(
-        IpAddr::V4(Ipv4Addr::new(10, 0, 0, 10)),
-        8080,
-        IpAddr::V4(Ipv4Addr::new(192, 168, 10, 4)),
-        42,
-    );
-    let shared_ipv6 = NodePortPublishedMapping::new(
-        IpAddr::V6(Ipv6Addr::LOCALHOST),
-        8080,
-        IpAddr::V6(Ipv6Addr::LOCALHOST),
-        42,
-    );
-
-    let mappings = HashMap::from([
-        (tcp_a, shared_ipv4),
-        (tcp_b, shared_ipv4),
-        (udp, shared_ipv4),
-        (ipv6, shared_ipv6),
-    ]);
-
-    let (ipv4, ipv6_keys) = nodeport_return_keys(&mappings);
-    assert_eq!(
-        ipv4,
-        std::collections::HashSet::from([
-            NodePortReturnKey {
-                vip: u32::from_ne_bytes([10, 0, 0, 10]),
-                vip_port: 8080u16.to_be(),
-                proto: NodePortProtocol::Tcp.number(),
-                _pad: 0,
-            },
-            NodePortReturnKey {
-                vip: u32::from_ne_bytes([10, 0, 0, 10]),
-                vip_port: 8080u16.to_be(),
-                proto: NodePortProtocol::Udp.number(),
-                _pad: 0,
-            },
-        ])
-    );
-    assert_eq!(
-        ipv6_keys,
-        std::collections::HashSet::from([NodePortReturnKey6 {
-            vip: Ipv6Addr::LOCALHOST.octets(),
-            vip_port: 8080u16.to_be(),
-            proto: NodePortProtocol::Tcp.number(),
-            _pad: 0,
-        }])
-    );
-}
 #[test]
 fn resolve_advertise_ipv4_accepts_literal_ipv4_socket() {
     assert_eq!(

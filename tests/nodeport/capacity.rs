@@ -33,7 +33,7 @@ use tokio::time::timeout;
 use uuid::Uuid;
 
 const TEST_CHILD: &str = "MANTISSA_NODEPORT_CAPACITY_TEST_CHILD";
-const BASELINE_PORTS: usize = 64;
+const HELD_PORTS_PER_BACKEND: usize = 64;
 const BACKEND_PORT: u16 = 8080;
 const PUBLIC_PORTS: [u16; 2] = [18086, 18087];
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
@@ -54,10 +54,10 @@ local_test!(nodeport_baseline_limits_one_backend, {
     .await;
 });
 
-// Two different backend addresses share the limit when they listen on the same target port.
-local_test!(nodeport_baseline_limits_two_backends, {
+// Different backend addresses can each use every held port, even on the same target port.
+local_test!(nodeport_reuses_ports_across_backends, {
     run_capacity_case(
-        "forwarding::capacity::nodeport_baseline_limits_two_backends",
+        "forwarding::capacity::nodeport_reuses_ports_across_backends",
         "nodeport-two-backends",
         &PUBLIC_PORTS,
     )
@@ -84,7 +84,7 @@ async fn run_capacity_case(test_name: &str, name: &str, public_ports: &[u16]) {
         &node,
         privileged_test_network(
             name,
-            "NodePort live connection capacity baseline",
+            "NodePort live connection capacity test",
             &privileged_test_subnet(),
             1450,
             Vec::new(),
@@ -111,16 +111,22 @@ async fn run_capacity_case(test_name: &str, name: &str, public_ports: &[u16]) {
         public_ports.len(),
         "each public port should reach a different backend IP"
     );
-    assert!(
-        wait_until(SETUP_TIMEOUT, Duration::from_millis(100), || async {
-            let endpoints = ingress_endpoints(&node, service_id, true)
-                .await
-                .expect("read the ready capacity test endpoints");
-            endpoints.len() == 2 * backends.len()
-        })
-        .await,
-        "{name}: both TCP and UDP must be ready on every published port"
-    );
+    let ready = wait_until(SETUP_TIMEOUT, Duration::from_millis(100), || async {
+        let endpoints = ingress_endpoints(&node, service_id, true)
+            .await
+            .expect("read the ready capacity test endpoints");
+        endpoints.len() == 2 * backends.len()
+    })
+    .await;
+    if !ready {
+        let endpoints = ingress_endpoints(&node, service_id, false)
+            .await
+            .expect("read the capacity test endpoints and their errors");
+        let status = node.controllers.networks.nodeport_manager().status().await;
+        panic!(
+            "{name}: both TCP and UDP must be ready on every published port. Endpoints {endpoints:?}. NodePort status {status:?}"
+        );
+    }
 
     assert_tcp_capacity(&node, &client, &backends).await;
     assert_udp_capacity(&node, &client, &backends).await;
@@ -277,17 +283,27 @@ async fn serve_udp(socket: UdpSocket, ip: Ipv4Addr) -> io::Result<()> {
     }
 }
 
-/// Open and keep all 64 TCP streams, then check the first excess connection and
-/// verify that the existing clients can still exchange data.
+/// Fill each backend's ports with live TCP streams and keep exchanging data while
+/// the next client waits for a port.
 async fn assert_tcp_capacity(node: &HeadlessNode, client: &Netns, backends: &[EchoBackend]) {
+    let capacity = HELD_PORTS_PER_BACKEND * backends.len();
     let mut streams = Vec::new();
-    for index in 0..BASELINE_PORTS {
+    for index in 0..capacity {
         let backend = &backends[index % backends.len()];
         let socket = bind_tcp_client(client).expect("bind a TCP client in the external namespace");
-        let stream = timeout(IO_TIMEOUT, socket.connect(backend.public_address))
-            .await
-            .unwrap_or_else(|_| panic!("TCP client {} should connect to {}", index + 1, backend.ip))
-            .expect("establish the admitted TCP connection");
+        let connection = timeout(IO_TIMEOUT, socket.connect(backend.public_address)).await;
+        let stream = match connection {
+            Ok(Ok(stream)) => stream,
+            failed => {
+                let status = node.controllers.networks.nodeport_manager().status().await;
+                panic!(
+                    "TCP client {} should connect to {} at {}. Connection {failed:?}. NodePort status {status:?}",
+                    index + 1,
+                    backend.ip,
+                    backend.public_address
+                );
+            }
+        };
         let mut stream = BufReader::new(stream);
         check_tcp_reply(&mut stream, backend.ip, index + 1, "before").await;
         streams.push(stream);
@@ -297,12 +313,12 @@ async fn assert_tcp_capacity(node: &HeadlessNode, client: &Netns, backends: &[Ec
     let backend = backends
         .last()
         .expect("the case publishes at least one backend");
-    let extra = bind_tcp_client(client).expect("bind the 65th TCP client");
+    let extra = bind_tcp_client(client).expect("bind a TCP client after filling the held ports");
     assert!(
         timeout(IO_TIMEOUT, extra.connect(backend.public_address))
             .await
             .is_err(),
-        "TCP client 65 should time out with 64 live streams across {} backend(s)",
+        "the next TCP client should time out with {capacity} live streams across {} backend(s)",
         backends.len()
     );
     assert!(
@@ -354,10 +370,12 @@ async fn check_tcp_reply(
     );
 }
 
-/// Keep all 64 UDP peers active, then verify that only the excess peer loses its reply.
+/// Fill each backend's ports with UDP peers. Verify their replies after a new peer
+/// finds all the ports in use.
 async fn assert_udp_capacity(node: &HeadlessNode, client: &Netns, backends: &[EchoBackend]) {
+    let capacity = HELD_PORTS_PER_BACKEND * backends.len();
     let mut sockets = Vec::new();
-    for index in 0..BASELINE_PORTS {
+    for index in 0..capacity {
         let backend = &backends[index % backends.len()];
         let socket = bind_udp_client(client, backend.public_address)
             .expect("bind a UDP peer in the external namespace");
@@ -369,15 +387,16 @@ async fn assert_udp_capacity(node: &HeadlessNode, client: &Netns, backends: &[Ec
     let backend = backends
         .last()
         .expect("the case publishes at least one backend");
-    let extra = bind_udp_client(client, backend.public_address).expect("bind the 65th UDP peer");
+    let extra = bind_udp_client(client, backend.public_address)
+        .expect("bind a UDP peer after filling the held ports");
     extra
-        .send(b"UDP peer 65")
+        .send(b"UDP peer without an available port")
         .await
         .expect("send the excess datagram");
     let mut reply = [0; 256];
     assert!(
         timeout(IO_TIMEOUT, extra.recv(&mut reply)).await.is_err(),
-        "UDP peer 65 should time out with 64 active peers across {} backend(s)",
+        "the next UDP peer should time out with {capacity} active peers across {} backend(s)",
         backends.len()
     );
     assert!(

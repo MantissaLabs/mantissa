@@ -23,7 +23,8 @@ struct PortRecord {
     allocation: u64,
     deadline_ns: u64,
     client: ClientFlow,
-    vip: [u8; 16],
+    backend_mac: [u8; 6],
+    padding: [u8; 2],
 }
 
 unsafe impl Pod for PortRecord {}

@@ -21,20 +21,19 @@ pub struct NodePortKey {
 #[derive(Clone, Copy)]
 pub struct NodePortEntry {
     pub publication_id: u64,
-    pub vip: u32,
-    pub vip_port: u16,
-    pub _pad: u16,
+    pub target_port: u16,
+    pub padding: [u8; 2],
     pub overlay_ifindex: u32,
     pub node_ip: u32,
+    pub tail_padding: [u8; 4],
 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct NodePortEntry6 {
     pub publication_id: u64,
-    pub vip: [u8; 16],
-    pub vip_port: u16,
-    pub _pad: u16,
+    pub target_port: u16,
+    pub padding: [u8; 2],
     pub overlay_ifindex: u32,
     pub node_ip: [u8; 16],
 }

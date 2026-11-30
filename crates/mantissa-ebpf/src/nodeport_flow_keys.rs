@@ -10,11 +10,12 @@ pub struct ClientFlow {
     pub padding: [u8; 5],
 }
 
-/// Identifies an allocation by overlay, address family and transport ports. VIPs on the
-/// same overlay and target port compete for the same translated source port.
+/// Identifies a translated port on an overlay's host-access address. Include the backend
+/// IP so that different backends can reply to the same port without sharing an allocation.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TranslatedPort {
+    pub backend_ip: [u8; 16],
     pub overlay_ifindex: u32,
     pub source_port: u16,
     pub target_port: u16,
@@ -31,6 +32,17 @@ pub struct ReclaimRequest {
     pub allocation: u64,
     pub port: TranslatedPort,
     pub padding: [u8; 4],
+}
+
+/// Carries the destination saved when the first request picked a backend. Subsequent
+/// requests reuse it, including after discovery publishes a new backend table.
+#[cfg(target_arch = "bpf")]
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct FlowTarget {
+    pub port: TranslatedPort,
+    pub backend_mac: [u8; 6],
+    pub padding: [u8; 2],
 }
 
 /// Points to one allocation of a reusable translated port.
@@ -85,7 +97,6 @@ pub const PROBE_ALLOCATE: u32 = 4;
 pub struct FlowProbe {
     pub client: ClientFlow,
     pub port: TranslatedPort,
-    pub vip: [u8; 16],
     pub operation: u32,
     pub now_ns: u64,
     pub idle_ns: u64,

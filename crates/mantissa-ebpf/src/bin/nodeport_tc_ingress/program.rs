@@ -1,4 +1,4 @@
-use core::mem;
+use core::{ffi::c_void, mem};
 
 use aya_ebpf::{
     bindings::bpf_adj_room_mode::BPF_ADJ_ROOM_MAC,
@@ -6,17 +6,19 @@ use aya_ebpf::{
         BPF_F_ADJ_ROOM_ENCAP_L2_ETH, BPF_F_ADJ_ROOM_NO_CSUM_RESET, BPF_F_NO_PREALLOC,
         BPF_F_PSEUDO_HDR, TC_ACT_SHOT, TC_ACT_UNSPEC,
     },
-    helpers::{bpf_csum_diff, bpf_ktime_get_ns},
-    macros::{classifier, map},
+    btf_maps::HashOfMaps,
+    helpers::{bpf_csum_diff, bpf_ktime_get_ns, bpf_loop},
+    macros::{btf_map, classifier, map},
     maps::{HashMap, LruHashMap, PerCpuArray},
     programs::TcContext,
 };
 use mantissa_ebpf::{
+    backend_table::{hash_flow_v4, hash_flow_v6, select_backend, BackendTable},
     lb::{ConntrackMetadata, ConntrackVerdict, Flow4, Flow6, NodePortNat, NodePortNat6},
     net::{self, EthernetHeader, Ipv4Header, Ipv6Header, TcpHeader, UdpHeader},
     nodeport_flow_events as flow_events,
-    nodeport_flow_keys::{ClientFlow, ReclaimRequest, TranslatedPort},
-    nodeport_flows::{allocate, reclaim_port, retire_flow},
+    nodeport_flow_keys::{ClientFlow, FlowTarget, ReclaimRequest, TranslatedPort},
+    nodeport_flows::{allocate, lookup_assignment, reclaim_port, retire_flow},
     nodeport_publication::{
         owns_ipv4_socket, owns_ipv6_socket, NodePortEntry, NodePortEntry6, NodePortKey,
         NODEPORT_VIPS, NODEPORT_VIPS_V6,
@@ -34,6 +36,12 @@ const IPPROTO_UDP: u8 = 17;
 const LOOPBACK_HDR_LEN: usize = 4;
 const NODEPORT_INGRESS_DROP_REASON_COUNT: u32 = 6;
 const SPARSE_MAP_FLAGS: u32 = BPF_F_NO_PREALLOC;
+
+// The manager inserts the bridge's array for each live publication. A packet holds
+// that array while it reads the count and selected backend.
+#[btf_map]
+static NODEPORT_BACKENDS: HashOfMaps<u64, BackendTable, 1024, { BPF_F_NO_PREALLOC as usize }> =
+    HashOfMaps::new();
 
 #[repr(u32)]
 #[derive(Clone, Copy)]
@@ -136,7 +144,7 @@ fn is_host_local(ctx: &TcContext) -> bool {
     loopback != 0 && unsafe { (*ctx.skb.skb).ifindex } == loopback
 }
 
-/// Parse a packet, rewrite it to a service VIP, and redirect it into the host-access bridge port.
+/// Parse a public request and send it directly to the selected backend through host access.
 fn handle_packet(ctx: &mut TcContext) -> Result<IngressOutcome, IngressDropReason> {
     let data = ctx.data();
     let data_end = ctx.data_end();
@@ -153,8 +161,8 @@ fn handle_packet(ctx: &mut TcContext) -> Result<IngressOutcome, IngressDropReaso
     }
 }
 
-/// Admit an IPv4 request under the current source rule, then assign a source port before
-/// translating it into the overlay. The reply hook uses the assignment to find the client.
+/// Authorize the IPv4 request before choosing a backend or looking up its translated port.
+#[inline(never)]
 fn handle_ipv4_packet(
     ctx: &mut TcContext,
     data: usize,
@@ -226,39 +234,18 @@ fn handle_ipv4_packet(
             .get(entry.overlay_ifindex)
             .ok_or(IngressDropReason::MissingHostEntry)?
     };
-    let client = ClientFlow {
-        client_ip: ipv4_source_bytes(original_src.to_ne_bytes()),
-        publication_id: entry.publication_id,
-        client_port: src_port,
-        origin: host_local,
-        padding: [0; 5],
-    };
-    let mut translated = TranslatedPort {
-        overlay_ifindex: entry.overlay_ifindex,
-        source_port: 0,
-        target_port: entry.vip_port,
-        protocol: proto,
-        family: 4,
-        padding: [0; 2],
-    };
-    let allow_new = ConntrackMetadata::begin_flow(proto, tcp_flags, now_ns).is_some();
-    let allocation = allocate(
-        &client,
-        &mut translated,
-        &ipv4_source_bytes(entry.vip.to_ne_bytes()),
-        now_ns,
-        allow_new,
-    );
-    if allocation == 0 {
-        if !allow_new {
-            return Ok(IngressOutcome::Ignored);
-        }
-        return Err(IngressDropReason::NatInsertFailure);
-    }
-
-    let request = ForwardV4 {
-        allocation,
-        translated,
+    let mut request = ForwardV4 {
+        allocation: 0,
+        target: FlowTarget {
+            port: TranslatedPort {
+                overlay_ifindex: entry.overlay_ifindex,
+                target_port: entry.target_port,
+                protocol: proto,
+                family: 4,
+                ..TranslatedPort::default()
+            },
+            ..FlowTarget::default()
+        },
         original_src,
         src_port,
         dst_port,
@@ -267,15 +254,94 @@ fn handle_ipv4_packet(
         tcp_flags,
         l4_offset,
     };
+    if !resolve_v4_target(entry, &mut request, now_ns)? {
+        return Ok(IngressOutcome::Ignored);
+    }
+
     let Some(close_after_forward) = record_v4_flow(entry, host, &request)? else {
         return Ok(IngressOutcome::Ignored);
     };
-    forward_v4(ctx, ip_offset, entry, host, &request)?;
+    forward_v4(ctx, ip_offset, host, &request)?;
     if close_after_forward {
-        close_v4_flow(entry, host, &request);
+        close_v4_flow(host, &request);
     }
 
     Ok(IngressOutcome::Redirected)
+}
+
+/// Recover an existing IPv4 assignment before looking at discovery. Only the
+/// first request needs to choose a backend and reserve a port.
+#[inline(never)]
+fn resolve_v4_target(
+    entry: &NodePortEntry,
+    request: &mut ForwardV4,
+    now_ns: u64,
+) -> Result<bool, IngressDropReason> {
+    let client = ClientFlow {
+        client_ip: ipv4_source_bytes(request.original_src.to_ne_bytes()),
+        publication_id: entry.publication_id,
+        client_port: request.src_port,
+        origin: request.host_local,
+        padding: [0; 5],
+    };
+    request.allocation = lookup_assignment(&client, &mut request.target, now_ns);
+    if request.allocation != 0 {
+        return Ok(true);
+    }
+
+    let protocol = request.target.port.protocol;
+    if ConntrackMetadata::begin_flow(protocol, request.tcp_flags, now_ns).is_none() {
+        return Ok(false);
+    }
+    if !select_v4_backend(
+        &client,
+        entry.node_ip,
+        request.dst_port,
+        &mut request.target,
+    ) {
+        return Err(IngressDropReason::NatInsertFailure);
+    }
+
+    request.allocation = allocate(&client, &mut request.target, now_ns);
+    if request.allocation == 0 {
+        return Err(IngressDropReason::NatInsertFailure);
+    }
+
+    Ok(true)
+}
+
+/// Choose a backend for a new IPv4 flow before reserving any translated port.
+#[inline(never)]
+fn select_v4_backend(
+    client: &ClientFlow,
+    public_ip: u32,
+    public_port: u16,
+    target: &mut FlowTarget,
+) -> bool {
+    let flow = Flow4 {
+        src: ipv4_flow_address(&client.client_ip),
+        dst: public_ip,
+        src_port: client.client_port,
+        dst_port: public_port,
+        proto: target.port.protocol,
+        pad: 0,
+        padding: [0; 2],
+    };
+    let Some(table) = (unsafe { NODEPORT_BACKENDS.get(&client.publication_id) }) else {
+        return false;
+    };
+    let Some(backend) = select_backend(table, hash_flow_v4(&flow)) else {
+        return false;
+    };
+
+    target.port.backend_ip = ipv4_source_bytes([
+        backend.address[12],
+        backend.address[13],
+        backend.address[14],
+        backend.address[15],
+    ]);
+    target.backend_mac = backend.mac;
+    true
 }
 
 /// Carries the parsed packet and assigned port between flow recording and rewriting. Keeping
@@ -283,7 +349,7 @@ fn handle_ipv4_packet(
 /// after a rewrite.
 struct ForwardV4 {
     allocation: u64,
-    translated: TranslatedPort,
+    target: FlowTarget,
     original_src: u32,
     src_port: u16,
     dst_port: u16,
@@ -301,33 +367,25 @@ fn record_v4_flow(
     host: &NodePortHost,
     request: &ForwardV4,
 ) -> Result<Option<bool>, IngressDropReason> {
-    let ForwardV4 {
-        allocation,
-        translated,
-        original_src,
-        src_port,
-        dst_port,
-        host_local,
-        tcp_flags,
-        ..
-    } = *request;
+    let translated = &request.target.port;
+    let allocation = request.allocation;
     let now_ns = flow_now_ns();
     let proto = translated.protocol;
-    let initial_state = ConntrackMetadata::begin_flow(proto, tcp_flags, now_ns);
-    let client_flow = forward_key_v4(entry, host, request);
+    let initial_state = ConntrackMetadata::begin_flow(proto, request.tcp_flags, now_ns);
+    let client_flow = forward_key_v4(host, request);
     let reverse_flow = reverse_key_from_forward_flow(&client_flow);
 
     let mut created_new_flow = false;
     let mut remove_after_redirect = false;
     let cached = unsafe { NODEPORT_FWD.get(client_flow) };
     let conntrack = if let Some(nat) = cached.filter(|nat| nat.allocation == allocation) {
-        match nat.conntrack.advance_forward(tcp_flags, now_ns) {
+        match nat.conntrack.advance_forward(request.tcp_flags, now_ns) {
             ConntrackVerdict::Reject => {
                 record_flow_event(flow_events::INVALID_TRANSITION);
                 return Ok(None);
             }
             ConntrackVerdict::Remove => {
-                retire_flow(&translated, allocation, now_ns);
+                retire_flow(translated, allocation, now_ns);
                 remove_flow_pair(&client_flow, &reverse_flow);
                 return Ok(None);
             }
@@ -347,11 +405,11 @@ fn record_v4_flow(
     let choice = NodePortNat {
         allocation,
         node_ip: entry.node_ip,
-        node_port: dst_port,
-        host_local,
+        node_port: request.dst_port,
+        host_local: request.host_local,
         _pad: 0,
-        client_ip: original_src,
-        client_port: src_port,
+        client_ip: request.original_src,
+        client_port: request.src_port,
         _pad2: 0,
         conntrack,
     };
@@ -365,18 +423,18 @@ fn record_v4_flow(
     Ok(Some(remove_after_redirect))
 }
 
-/// Key the IPv4 cache by the addresses and ports the backend sees after translation. Close
-/// handling uses the same key to remove the entries created here.
+/// Key the IPv4 cache by the addresses and ports the backend sees after translation.
 #[inline(always)]
-fn forward_key_v4(entry: &NodePortEntry, host: &NodePortHost, request: &ForwardV4) -> Flow4 {
+fn forward_key_v4(host: &NodePortHost, request: &ForwardV4) -> Flow4 {
+    let port = &request.target.port;
     Flow4 {
         src: host.host_ip,
-        dst: entry.vip,
-        src_port: request.translated.source_port,
-        dst_port: entry.vip_port,
-        proto: request.translated.protocol,
+        dst: ipv4_flow_address(&port.backend_ip),
+        src_port: port.source_port,
+        dst_port: port.target_port,
+        proto: port.protocol,
         pad: 0,
-        padding: [0u8; 2],
+        padding: [0; 2],
     }
 }
 
@@ -386,20 +444,14 @@ fn forward_key_v4(entry: &NodePortEntry, host: &NodePortHost, request: &ForwardV
 fn forward_v4(
     ctx: &mut TcContext,
     ip_offset: usize,
-    entry: &NodePortEntry,
     host: &NodePortHost,
     request: &ForwardV4,
 ) -> Result<(), IngressDropReason> {
-    let ForwardV4 {
-        translated,
-        original_src,
-        src_port,
-        tcp_flags,
-        ..
-    } = *request;
+    let target = &request.target;
+    let translated = &target.port;
     let proto = translated.protocol;
     let l4_offset = request.l4_offset;
-    if proto == IPPROTO_TCP && (tcp_flags & net::TCP_FLAG_SYN) != 0 {
+    if proto == IPPROTO_TCP && (request.tcp_flags & net::TCP_FLAG_SYN) != 0 {
         clamp_tcp_mss(ctx, l4_offset, host.tcp_mss)
             .map_err(|_| IngressDropReason::InvalidL4Header)?;
     }
@@ -409,20 +461,33 @@ fn forward_v4(
             .map_err(|_| IngressDropReason::RewriteFailure)?;
     }
 
-    if original_src != host.host_ip {
-        rewrite_source_v4(ctx, ip_offset, l4_offset, proto, original_src, host.host_ip)
-            .map_err(|_| IngressDropReason::RewriteFailure)?;
+    if request.original_src != host.host_ip {
+        rewrite_source_v4(
+            ctx,
+            ip_offset,
+            l4_offset,
+            proto,
+            request.original_src,
+            host.host_ip,
+        )
+        .map_err(|_| IngressDropReason::RewriteFailure)?;
     }
-    rewrite_source_port(ctx, l4_offset, proto, src_port, translated.source_port)
+    rewrite_source_port(
+        ctx,
+        l4_offset,
+        proto,
+        request.src_port,
+        translated.source_port,
+    )
+    .map_err(|_| IngressDropReason::RewriteFailure)?;
+
+    rewrite_destination_v4(ctx, ip_offset, l4_offset, proto, translated)
+        .map_err(|_| IngressDropReason::RewriteFailure)?;
+    let overlay_header = EthernetHeader::ipv4(target.backend_mac, host.mac);
+    write_overlay_header(ctx, ip_offset, &overlay_header)
         .map_err(|_| IngressDropReason::RewriteFailure)?;
 
-    rewrite_destination_v4(ctx, ip_offset, l4_offset, proto, entry)
-        .map_err(|_| IngressDropReason::RewriteFailure)?;
-    let synthetic_eth = EthernetHeader::broadcast_ipv4(host.mac);
-    ensure_ethernet(ctx, ip_offset, synthetic_eth)
-        .map_err(|_| IngressDropReason::RewriteFailure)?;
-
-    ctx.clone_redirect(entry.overlay_ifindex, 0)
+    ctx.clone_redirect(translated.overlay_ifindex, 0)
         .map_err(|_| IngressDropReason::RewriteFailure)?;
     Ok(())
 }
@@ -430,15 +495,17 @@ fn forward_v4(
 /// Remove the IPv4 cache entries after forwarding the closing packet. The ownership record
 /// keeps the port assigned during the reuse delay, when late replies can still arrive.
 #[inline(never)]
-fn close_v4_flow(entry: &NodePortEntry, host: &NodePortHost, request: &ForwardV4) {
-    retire_flow(&request.translated, request.allocation, flow_now_ns());
-    let client_flow = forward_key_v4(entry, host, request);
+fn close_v4_flow(host: &NodePortHost, request: &ForwardV4) {
+    retire_flow(&request.target.port, request.allocation, flow_now_ns());
+
+    let client_flow = forward_key_v4(host, request);
     let reverse_flow = reverse_key_from_forward_flow(&client_flow);
     remove_flow_pair(&client_flow, &reverse_flow);
 }
 
 /// Admit an IPv6 request under the current source rule and assign its source port. The
 /// overlay sees the translated request only after the reply lookup is ready.
+#[inline(never)]
 fn handle_ipv6_packet(
     ctx: &mut TcContext,
     data: usize,
@@ -496,33 +563,18 @@ fn handle_ipv6_packet(
             .get(entry.overlay_ifindex)
             .ok_or(IngressDropReason::MissingHostEntry)?
     };
-    let client = ClientFlow {
-        client_ip: original_src,
-        publication_id: entry.publication_id,
-        client_port: src_port,
-        origin: host_local,
-        padding: [0; 5],
-    };
-    let mut translated = TranslatedPort {
-        overlay_ifindex: entry.overlay_ifindex,
-        source_port: 0,
-        target_port: entry.vip_port,
-        protocol: proto,
-        family: 6,
-        padding: [0; 2],
-    };
-    let allow_new = ConntrackMetadata::begin_flow(proto, tcp_flags, now_ns).is_some();
-    let allocation = allocate(&client, &mut translated, &entry.vip, now_ns, allow_new);
-    if allocation == 0 {
-        if !allow_new {
-            return Ok(IngressOutcome::Ignored);
-        }
-        return Err(IngressDropReason::NatInsertFailure);
-    }
-
-    let request = ForwardV6 {
-        allocation,
-        translated,
+    let mut request = ForwardV6 {
+        allocation: 0,
+        target: FlowTarget {
+            port: TranslatedPort {
+                overlay_ifindex: entry.overlay_ifindex,
+                target_port: entry.target_port,
+                protocol: proto,
+                family: 6,
+                ..TranslatedPort::default()
+            },
+            ..FlowTarget::default()
+        },
         original_src,
         src_port,
         dst_port,
@@ -530,21 +582,94 @@ fn handle_ipv6_packet(
         hop_limit,
         tcp_flags,
     };
+    if !resolve_v6_target(entry, &mut request, now_ns)? {
+        return Ok(IngressOutcome::Ignored);
+    }
+
     let Some(close_after_forward) = record_v6_flow(entry, host, &request)? else {
         return Ok(IngressOutcome::Ignored);
     };
-    forward_v6(ctx, ip_offset, entry, host, &request)?;
+    forward_v6(ctx, ip_offset, host, &request)?;
     if close_after_forward {
-        close_v6_flow(entry, host, &request);
+        close_v6_flow(host, &request);
     }
 
     Ok(IngressOutcome::Redirected)
 }
 
+/// Recover an existing IPv6 assignment before looking at discovery. Only the
+/// first request needs to choose a backend and reserve a port.
+#[inline(never)]
+fn resolve_v6_target(
+    entry: &NodePortEntry6,
+    request: &mut ForwardV6,
+    now_ns: u64,
+) -> Result<bool, IngressDropReason> {
+    let client = ClientFlow {
+        client_ip: request.original_src,
+        publication_id: entry.publication_id,
+        client_port: request.src_port,
+        origin: request.host_local,
+        padding: [0; 5],
+    };
+    request.allocation = lookup_assignment(&client, &mut request.target, now_ns);
+    if request.allocation != 0 {
+        return Ok(true);
+    }
+
+    let protocol = request.target.port.protocol;
+    if ConntrackMetadata::begin_flow(protocol, request.tcp_flags, now_ns).is_none() {
+        return Ok(false);
+    }
+    if !select_v6_backend(
+        &client,
+        &entry.node_ip,
+        request.dst_port,
+        &mut request.target,
+    ) {
+        return Err(IngressDropReason::NatInsertFailure);
+    }
+
+    request.allocation = allocate(&client, &mut request.target, now_ns);
+    if request.allocation == 0 {
+        return Err(IngressDropReason::NatInsertFailure);
+    }
+
+    Ok(true)
+}
+
+/// Choose a backend for a new IPv6 flow before reserving any translated port.
+#[inline(never)]
+fn select_v6_backend(
+    client: &ClientFlow,
+    public_ip: &[u8; 16],
+    public_port: u16,
+    target: &mut FlowTarget,
+) -> bool {
+    let flow = Flow6 {
+        src: client.client_ip,
+        dst: *public_ip,
+        src_port: client.client_port,
+        dst_port: public_port,
+        proto: target.port.protocol,
+        padding: [0; 3],
+    };
+    let Some(table) = (unsafe { NODEPORT_BACKENDS.get(&client.publication_id) }) else {
+        return false;
+    };
+    let Some(backend) = select_backend(table, hash_flow_v6(&flow)) else {
+        return false;
+    };
+
+    target.port.backend_ip = backend.address;
+    target.backend_mac = backend.mac;
+    true
+}
+
 /// Saves the IPv6 client address and assigned port across the helpers that rewrite the packet.
 struct ForwardV6 {
     allocation: u64,
-    translated: TranslatedPort,
+    target: FlowTarget,
     original_src: [u8; 16],
     src_port: u16,
     dst_port: u16,
@@ -561,33 +686,25 @@ fn record_v6_flow(
     host: &NodePortHost6,
     request: &ForwardV6,
 ) -> Result<Option<bool>, IngressDropReason> {
-    let ForwardV6 {
-        allocation,
-        translated,
-        original_src,
-        src_port,
-        dst_port,
-        host_local,
-        tcp_flags,
-        ..
-    } = *request;
+    let translated = &request.target.port;
+    let allocation = request.allocation;
     let now_ns = flow_now_ns();
     let proto = translated.protocol;
-    let initial_state = ConntrackMetadata::begin_flow(proto, tcp_flags, now_ns);
-    let client_flow = forward_key_v6(entry, host, request);
+    let initial_state = ConntrackMetadata::begin_flow(proto, request.tcp_flags, now_ns);
+    let client_flow = forward_key_v6(host, request);
     let reverse_flow = reverse_key_from_forward_flow_v6(&client_flow);
 
     let mut created_new_flow = false;
     let mut remove_after_redirect = false;
     let cached = unsafe { NODEPORT_FWD_V6.get(client_flow) };
     let conntrack = if let Some(nat) = cached.filter(|nat| nat.allocation == allocation) {
-        match nat.conntrack.advance_forward(tcp_flags, now_ns) {
+        match nat.conntrack.advance_forward(request.tcp_flags, now_ns) {
             ConntrackVerdict::Reject => {
                 record_flow_event(flow_events::INVALID_TRANSITION);
                 return Ok(None);
             }
             ConntrackVerdict::Remove => {
-                retire_flow(&translated, allocation, now_ns);
+                retire_flow(translated, allocation, now_ns);
                 remove_flow_pair_v6(&client_flow, &reverse_flow);
                 return Ok(None);
             }
@@ -607,11 +724,11 @@ fn record_v6_flow(
     let choice = NodePortNat6 {
         allocation,
         node_ip: entry.node_ip,
-        node_port: dst_port,
-        host_local,
+        node_port: request.dst_port,
+        host_local: request.host_local,
         _pad: 0,
-        client_ip: original_src,
-        client_port: src_port,
+        client_ip: request.original_src,
+        client_port: request.src_port,
         _pad2: 0,
         conntrack,
     };
@@ -625,16 +742,17 @@ fn record_v6_flow(
     Ok(Some(remove_after_redirect))
 }
 
-/// Use the translated IPv6 request as the shared key for recording and closing the flow.
+/// Key the IPv6 cache by the addresses and ports the backend sees after translation.
 #[inline(always)]
-fn forward_key_v6(entry: &NodePortEntry6, host: &NodePortHost6, request: &ForwardV6) -> Flow6 {
+fn forward_key_v6(host: &NodePortHost6, request: &ForwardV6) -> Flow6 {
+    let port = &request.target.port;
     Flow6 {
         src: host.host_ip,
-        dst: entry.vip,
-        src_port: request.translated.source_port,
-        dst_port: entry.vip_port,
-        proto: request.translated.protocol,
-        padding: [0u8; 3],
+        dst: port.backend_ip,
+        src_port: port.source_port,
+        dst_port: port.target_port,
+        proto: port.protocol,
+        padding: [0; 3],
     }
 }
 
@@ -644,20 +762,14 @@ fn forward_key_v6(entry: &NodePortEntry6, host: &NodePortHost6, request: &Forwar
 fn forward_v6(
     ctx: &mut TcContext,
     ip_offset: usize,
-    entry: &NodePortEntry6,
     host: &NodePortHost6,
     request: &ForwardV6,
 ) -> Result<(), IngressDropReason> {
-    let ForwardV6 {
-        translated,
-        original_src,
-        src_port,
-        tcp_flags,
-        ..
-    } = *request;
+    let target = &request.target;
+    let translated = &target.port;
     let proto = translated.protocol;
     let l4_offset = ip_offset + mem::size_of::<Ipv6Header>();
-    if proto == IPPROTO_TCP && (tcp_flags & net::TCP_FLAG_SYN) != 0 {
+    if proto == IPPROTO_TCP && (request.tcp_flags & net::TCP_FLAG_SYN) != 0 {
         clamp_tcp_mss(ctx, l4_offset, host.tcp_mss)
             .map_err(|_| IngressDropReason::InvalidL4Header)?;
     }
@@ -667,20 +779,26 @@ fn forward_v6(
             .map_err(|_| IngressDropReason::RewriteFailure)?;
     }
 
-    if original_src != host.host_ip {
-        rewrite_source_v6(ctx, ip_offset, proto, &original_src, &host.host_ip)
+    if request.original_src != host.host_ip {
+        rewrite_source_v6(ctx, ip_offset, proto, &request.original_src, &host.host_ip)
             .map_err(|_| IngressDropReason::RewriteFailure)?;
     }
-    rewrite_source_port(ctx, l4_offset, proto, src_port, translated.source_port)
+    rewrite_source_port(
+        ctx,
+        l4_offset,
+        proto,
+        request.src_port,
+        translated.source_port,
+    )
+    .map_err(|_| IngressDropReason::RewriteFailure)?;
+
+    rewrite_destination_v6(ctx, ip_offset, l4_offset, proto, translated)
+        .map_err(|_| IngressDropReason::RewriteFailure)?;
+    let overlay_header = EthernetHeader::ipv6(target.backend_mac, host.mac);
+    write_overlay_header(ctx, ip_offset, &overlay_header)
         .map_err(|_| IngressDropReason::RewriteFailure)?;
 
-    rewrite_destination_v6(ctx, ip_offset, l4_offset, proto, entry)
-        .map_err(|_| IngressDropReason::RewriteFailure)?;
-    let synthetic_eth = EthernetHeader::broadcast_ipv6(host.mac);
-    ensure_ethernet(ctx, ip_offset, synthetic_eth)
-        .map_err(|_| IngressDropReason::RewriteFailure)?;
-
-    ctx.clone_redirect(entry.overlay_ifindex, 0)
+    ctx.clone_redirect(translated.overlay_ifindex, 0)
         .map_err(|_| IngressDropReason::RewriteFailure)?;
     Ok(())
 }
@@ -688,11 +806,18 @@ fn forward_v6(
 /// Start the reuse delay after forwarding the IPv6 closing packet. Removing the cache entries
 /// now stops translation while the port remains reserved for late replies.
 #[inline(never)]
-fn close_v6_flow(entry: &NodePortEntry6, host: &NodePortHost6, request: &ForwardV6) {
-    retire_flow(&request.translated, request.allocation, flow_now_ns());
-    let client_flow = forward_key_v6(entry, host, request);
+fn close_v6_flow(host: &NodePortHost6, request: &ForwardV6) {
+    retire_flow(&request.target.port, request.allocation, flow_now_ns());
+
+    let client_flow = forward_key_v6(host, request);
     let reverse_flow = reverse_key_from_forward_flow_v6(&client_flow);
     remove_flow_pair_v6(&client_flow, &reverse_flow);
+}
+
+/// Read IPv4 from the fixed-width byte layout used for NodePort flow keys.
+#[inline(always)]
+fn ipv4_flow_address(address: &[u8; 16]) -> u32 {
+    u32::from_ne_bytes([address[0], address[1], address[2], address[3]])
 }
 
 /// Locate the L3 header offset, accounting for Ethernet and loopback layouts on both families.
@@ -825,56 +950,96 @@ fn clamp_tcp_mss(ctx: &mut TcContext, l4_offset: usize, max_mss: u16) -> Result<
     Ok(())
 }
 
-/// Scan one TCP header options block for the first MSS option using verifier-friendly `ctx.load`.
-///
-/// The generic pointer-based helper is convenient for unit tests, but the live tc verifier needs
-/// explicit packet loads on bounded offsets so it can prove every option read stays in range.
+/// Keep the current position and the value found by the kernel's TCP option loop.
+struct TcpMssScan<'a> {
+    ctx: &'a TcContext,
+    l4_offset: usize,
+    header_len: usize,
+    cursor: usize,
+    found: Option<(usize, u16)>,
+    invalid: bool,
+}
+
+/// Look for the MSS option before rewriting the packet. The kernel verifies
+/// one iteration of the scan instead of following every possible option sequence.
 fn find_tcp_mss_option(
     ctx: &TcContext,
     l4_offset: usize,
     header_len: usize,
 ) -> Result<Option<(usize, u16)>, ()> {
-    let mut cursor = core::mem::size_of::<TcpHeader>();
-
-    for _ in 0..net::TCP_OPTION_SCAN_LIMIT {
-        if cursor >= header_len {
-            return Ok(None);
-        }
-
-        let kind: u8 = ctx.load(l4_offset + cursor).map_err(|_| ())?;
-        match kind {
-            net::TCP_OPTION_END => return Ok(None),
-            net::TCP_OPTION_NOP => {
-                cursor = cursor.saturating_add(1);
-            }
-            net::TCP_OPTION_MSS => {
-                let len: u8 = ctx.load(l4_offset + cursor + 1).map_err(|_| ())?;
-                if len as usize != net::TCP_OPTION_MSS_LEN
-                    || cursor.saturating_add(net::TCP_OPTION_MSS_LEN) > header_len
-                {
-                    return Ok(None);
-                }
-                let mss_wire: u16 = ctx.load(l4_offset + cursor + 2).map_err(|_| ())?;
-                return Ok(Some((l4_offset + cursor + 2, u16::from_be(mss_wire))));
-            }
-            _ => {
-                let len: u8 = ctx.load(l4_offset + cursor + 1).map_err(|_| ())?;
-                if len < 2 {
-                    return Ok(None);
-                }
-                cursor = cursor.saturating_add(len as usize);
-            }
-        }
+    let mut scan = TcpMssScan {
+        ctx,
+        l4_offset,
+        header_len,
+        cursor: mem::size_of::<TcpHeader>(),
+        found: None,
+        invalid: false,
+    };
+    unsafe {
+        bpf_loop(
+            net::TCP_OPTION_SCAN_LIMIT as u32,
+            scan_tcp_option as *mut c_void,
+            (&raw mut scan).cast(),
+            0,
+        );
     }
 
-    Ok(None)
+    if scan.invalid {
+        return Err(());
+    }
+    Ok(scan.found)
+}
+
+/// Stop the scan on MSS, the end of the options, or an unreadable packet.
+unsafe extern "C" fn scan_tcp_option(_iteration: u32, context: *mut c_void) -> i64 {
+    let scan = unsafe { &mut *context.cast::<TcpMssScan<'_>>() };
+    match read_tcp_option(scan) {
+        Ok(keep_scanning) => i64::from(!keep_scanning),
+        Err(()) => {
+            scan.invalid = true;
+            1
+        }
+    }
+}
+
+/// Read one option and advance to the next position when the scan should continue.
+#[inline(always)]
+fn read_tcp_option(scan: &mut TcpMssScan<'_>) -> Result<bool, ()> {
+    if scan.cursor >= scan.header_len {
+        return Ok(false);
+    }
+
+    let offset = scan.l4_offset + scan.cursor;
+    let kind: u8 = scan.ctx.load(offset).map_err(|_| ())?;
+    if kind == net::TCP_OPTION_END {
+        return Ok(false);
+    }
+    if kind == net::TCP_OPTION_NOP {
+        scan.cursor += 1;
+        return Ok(true);
+    }
+
+    let len: u8 = scan.ctx.load(offset + 1).map_err(|_| ())?;
+    if kind == net::TCP_OPTION_MSS {
+        if usize::from(len) == net::TCP_OPTION_MSS_LEN
+            && scan.cursor + net::TCP_OPTION_MSS_LEN <= scan.header_len
+        {
+            let mss: u16 = scan.ctx.load(offset + 2).map_err(|_| ())?;
+            scan.found = Some((offset + 2, u16::from_be(mss)));
+        }
+        return Ok(false);
+    }
+    if len < 2 {
+        return Ok(false);
+    }
+
+    scan.cursor += usize::from(len);
+    Ok(true)
 }
 
 /// Derive the reverse cache key that pairs with one IPv4 NodePort forward flow.
 ///
-/// NodePort ingress rewrites the client-facing tuple into a VIP tuple before redirecting to the
-/// overlay, so both directions can reconstruct each other without storing extra key material in
-/// the map value.
+/// Both directions use the same addresses and ports with source and destination swapped.
 fn reverse_key_from_forward_flow(flow: &Flow4) -> Flow4 {
     Flow4 {
         src: flow.dst,
@@ -956,39 +1121,41 @@ fn remove_flow_pair_v6(forward_key: &Flow6, reverse_key: &Flow6) {
     }
 }
 
-/// Rewrite one IPv4 packet destination to the service VIP and backend service port.
+/// Rewrite one IPv4 packet destination to the selected backend address and port.
 #[inline(always)]
 fn rewrite_destination_v4(
     ctx: &mut TcContext,
     ip_offset: usize,
     l4_offset: usize,
     proto: u8,
-    entry: &NodePortEntry,
+    target: &TranslatedPort,
 ) -> Result<(), ()> {
+    let backend_ip = ipv4_flow_address(&target.backend_ip);
     let old_dst: u32 = ctx.load(ip_offset + 16).map_err(|_| ())?;
-    if old_dst != entry.vip {
-        ctx.store(ip_offset + 16, &entry.vip, 0).map_err(|_| ())?;
+    if old_dst != backend_ip {
+        ctx.store(ip_offset + 16, &backend_ip, 0).map_err(|_| ())?;
     }
-    ctx.l3_csum_replace(ip_offset + 10, old_dst as u64, entry.vip as u64, 4)
+    ctx.l3_csum_replace(ip_offset + 10, old_dst as u64, backend_ip as u64, 4)
         .map_err(|_| ())?;
 
     let checksum_offset = l4_checksum_offset(proto);
     ctx.l4_csum_replace(
         l4_offset + checksum_offset,
         old_dst as u64,
-        entry.vip as u64,
+        backend_ip as u64,
         (BPF_F_PSEUDO_HDR as u64) | 4,
     )
     .map_err(|_| ())?;
 
     let dest_offset = l4_offset + 2;
     let old_port: u16 = ctx.load(dest_offset).map_err(|_| ())?;
-    if old_port != entry.vip_port {
-        ctx.store(dest_offset, &entry.vip_port, 0).map_err(|_| ())?;
+    if old_port != target.target_port {
+        ctx.store(dest_offset, &target.target_port, 0)
+            .map_err(|_| ())?;
         ctx.l4_csum_replace(
             l4_offset + checksum_offset,
             old_port as u64,
-            entry.vip_port as u64,
+            target.target_port as u64,
             2,
         )
         .map_err(|_| ())?;
@@ -1025,20 +1192,21 @@ fn rewrite_source_v4(
     Ok(())
 }
 
-/// Rewrite one IPv6 packet destination to the service VIP and backend service port.
+/// Rewrite one IPv6 packet destination to the selected backend address and port.
 #[inline(never)]
 fn rewrite_destination_v6(
     ctx: &mut TcContext,
     ip_offset: usize,
     l4_offset: usize,
     proto: u8,
-    entry: &NodePortEntry6,
+    target: &TranslatedPort,
 ) -> Result<(), ()> {
     let address_offset = ip_offset + mem::offset_of!(Ipv6Header, dst);
     let old_dst: [u8; 16] = ctx.load(address_offset).map_err(|_| ())?;
-    ctx.store(address_offset, &entry.vip, 0).map_err(|_| ())?;
+    ctx.store(address_offset, &target.backend_ip, 0)
+        .map_err(|_| ())?;
 
-    let checksum_delta = ipv6_address_csum_diff(&old_dst, &entry.vip)?;
+    let checksum_delta = ipv6_address_csum_diff(&old_dst, &target.backend_ip)?;
     let checksum_offset = l4_checksum_offset(proto);
     ctx.l4_csum_replace(
         l4_offset + checksum_offset,
@@ -1050,12 +1218,13 @@ fn rewrite_destination_v6(
 
     let dest_offset = l4_offset + 2;
     let old_port: u16 = ctx.load(dest_offset).map_err(|_| ())?;
-    if old_port != entry.vip_port {
-        ctx.store(dest_offset, &entry.vip_port, 0).map_err(|_| ())?;
+    if old_port != target.target_port {
+        ctx.store(dest_offset, &target.target_port, 0)
+            .map_err(|_| ())?;
         ctx.l4_csum_replace(
             l4_offset + checksum_offset,
             old_port as u64,
-            entry.vip_port as u64,
+            target.target_port as u64,
             2,
         )
         .map_err(|_| ())?;
@@ -1157,30 +1326,19 @@ fn ipv6_address_csum_diff(old: &[u8; 16], new: &[u8; 16]) -> Result<u64, ()> {
     Ok(diff as u64)
 }
 
-/// Ensure NodePort packets expose a usable Ethernet header before redirecting them to the overlay.
-///
-/// Physical ingress packets already carry a real Ethernet header and should be preserved. Locally
-/// generated loopback traffic either lacks L2 entirely or exposes a zeroed placeholder slot. In
-/// those cases we materialize a synthetic Ethernet header so the bridge and overlay path can
-/// forward the skb like a normal frame.
-fn ensure_ethernet(
+/// Replace the public Ethernet addresses with the ones the overlay uses. The
+/// bridge needs the backend's MAC to send the request to its workload port.
+fn write_overlay_header(
     ctx: &mut TcContext,
     ip_offset: usize,
-    synthetic_eth: EthernetHeader,
+    header: &EthernetHeader,
 ) -> Result<(), ()> {
-    if ip_offset == net::ETH_HDR_LEN {
-        let eth: EthernetHeader = ctx.load(0).map_err(|_| ())?;
-        if !eth.has_zero_addresses() {
-            return Ok(());
-        }
-        ctx.store(0, &synthetic_eth, 0).map_err(|_| ())?;
-        return Ok(());
+    if ip_offset != net::ETH_HDR_LEN {
+        let delta = net::ETH_HDR_LEN as i32 - ip_offset as i32;
+        let flags = (BPF_F_ADJ_ROOM_ENCAP_L2_ETH | BPF_F_ADJ_ROOM_NO_CSUM_RESET) as u64;
+        ctx.adjust_room(delta, BPF_ADJ_ROOM_MAC, flags)
+            .map_err(|_| ())?;
     }
 
-    let delta = net::ETH_HDR_LEN as i32 - ip_offset as i32;
-    let flags = (BPF_F_ADJ_ROOM_ENCAP_L2_ETH | BPF_F_ADJ_ROOM_NO_CSUM_RESET) as u64;
-    ctx.adjust_room(delta, BPF_ADJ_ROOM_MAC, flags)
-        .map_err(|_| ())?;
-    ctx.store(0, &synthetic_eth, 0).map_err(|_| ())?;
-    Ok(())
+    ctx.store(0, header, 0).map_err(|_| ())
 }
