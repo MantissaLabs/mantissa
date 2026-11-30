@@ -783,19 +783,16 @@ impl PlatformNodePortManager {
                 .unwrap_or("nodeport runtime disabled");
             return Err(anyhow!("{message}"));
         }
-        let had_ports = self
+        let previous_mappings = self
             .ports_by_network
             .get(&network_id)
-            .is_some_and(|ports| !ports.is_empty());
+            .cloned()
+            .unwrap_or_default();
 
         let mut publications = HashMap::with_capacity(entries.len());
         let mut requested = self.collect_desired_ports(network_id, entries, &mut publications);
-        if requested.is_empty() && !had_ports {
-            self.report_publication_errors(&publications);
-            return Ok(publications);
-        }
 
-        if self.attachment.is_none() {
+        if self.attachment.is_none() && !requested.is_empty() {
             // Discovery may have queued this request before the service was removed. Check
             // before attaching so the old request cannot turn an idle runtime into a failure
             // while it waits for the released source ports to become reusable.
@@ -808,12 +805,16 @@ impl PlatformNodePortManager {
                     }
                 }
             });
-            if requested.is_empty() && !had_ports {
+            if requested.is_empty() && previous_mappings.is_empty() {
                 return Ok(publications);
             }
         }
 
-        self.ensure_sync_capacity(network_id, had_ports, requested.len())?;
+        self.limit_new_publications(&previous_mappings, &mut requested, &mut publications);
+        if requested.is_empty() && previous_mappings.is_empty() {
+            self.report_publication_errors(&publications);
+            return Ok(publications);
+        }
 
         // Withdrawal must work from the existing maps even if the public address is gone.
         let mut desired_mappings = if requested.is_empty() {
@@ -825,11 +826,6 @@ impl PlatformNodePortManager {
                 .await
         };
         let maps = NodePortPinnedMaps::open()?;
-        let previous_mappings = self
-            .ports_by_network
-            .get(&network_id)
-            .cloned()
-            .unwrap_or_default();
         self.assign_publication_ids(&previous_mappings, &mut desired_mappings)?;
         let mut socket_update = match self.attachment.as_mut() {
             Some(attachment) => {
@@ -1145,39 +1141,50 @@ impl PlatformNodePortManager {
         desired
     }
 
-    /// Fail fast when the requested sync would exceed the fixed NodePort map capacities.
-    fn ensure_sync_capacity(
-        &mut self,
-        network_id: Uuid,
-        had_ports: bool,
-        desired_ports: usize,
-    ) -> Result<()> {
-        let current_ports = self
-            .ports_by_network
-            .get(&network_id)
-            .map(HashMap::len)
-            .unwrap_or(0);
-        let projected_active_ports = self.port_owner.len() - current_ports + desired_ports;
-        let current_active_networks = self
-            .ports_by_network
-            .values()
-            .filter(|ports| !ports.is_empty())
-            .count();
+    /// Fit new sockets into the available map slots. Existing sockets must still reach the
+    /// rule update and withdrawal steps, where a manifest can revoke external access.
+    fn limit_new_publications(
+        &self,
+        previous: &HashMap<NodePortSelector, NodePortPublishedMapping>,
+        requested: &mut HashMap<NodePortSelector, &NodePortMapping>,
+        publications: &mut NodePortPublications,
+    ) {
+        let other_ports = self.port_owner.len() - previous.len();
+        let projected_active_ports = other_ports + requested.len();
         let projected_active_networks = projected_active_networks_after_sync(
-            current_active_networks,
-            had_ports,
-            desired_ports != 0,
+            self.ports_by_network.len(),
+            !previous.is_empty(),
+            !requested.is_empty(),
         );
-        if let Some(error) = nodeport_capacity_error(
+        let Some(error) = nodeport_capacity_error(
             projected_active_ports,
             projected_active_networks,
             self.capacities,
-        ) {
-            self.degrade_runtime(error.clone(), "nodeport runtime degraded");
-            return Err(anyhow!(error));
-        }
+        ) else {
+            return;
+        };
 
-        Ok(())
+        let mut new_selectors: Vec<_> = requested
+            .keys()
+            .filter(|selector| !previous.contains_key(selector))
+            .copied()
+            .collect();
+        let retained_ports = requested.len() - new_selectors.len();
+        let available_slots = if projected_active_networks > self.capacities.host {
+            0
+        } else {
+            self.capacities
+                .vip
+                .saturating_sub(other_ports + retained_ports)
+        };
+
+        // Count slots freed by withdrawals and pick new sockets in port order so a full
+        // network gets the same result regardless of the order discovery supplies them.
+        new_selectors.sort_unstable_by_key(|selector| (selector.port, selector.protocol.number()));
+        for selector in new_selectors.into_iter().skip(available_slots) {
+            requested.remove(&selector);
+            publications.insert(selector, Err(error.clone()));
+        }
     }
 
     /// Return the current runtime snapshot for diagnostics and future status plumbing.

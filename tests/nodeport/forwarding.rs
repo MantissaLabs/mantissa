@@ -2,7 +2,7 @@ use super::{
     NODEPORT_HTTP_PORT, NODEPORT_HTTP_REMAP_PORT, NODEPORT_RESPONSE, NODEPORT_UDP_PORT, http_get,
     privileged_nodeport_artifact_dir, privileged_nodeport_task_template,
     privileged_nodeport_udp_task_template, remove_service_via_rpc, send_ipv4_on_link,
-    udp_echo_with_socket,
+    udp_echo_with_socket, wait_for_service_status,
 };
 use crate::common;
 use anyhow::Context;
@@ -14,10 +14,11 @@ use common::privileged_networking::{
     privileged_test_subnet_v6, run_isolated_privileged_test,
 };
 use etherparse::PacketBuilder;
-use mantissa::config::NodePortSourceMode;
+use mantissa::config::{NodePortConfig, NodePortSourceMode};
 use mantissa::network::nodeport::{NodePortProtocol, NodePortRuntimeState, NodePortSelector};
 use mantissa::network::types::NetworkStatus;
 use mantissa::server::headless::HeadlessNode;
+use mantissa::services::types::{ServicePortProtocol, ServiceStatus};
 use mantissa_client::ingress::IngressEndpoint;
 use nix::mount::{MsFlags, mount};
 use nix::sched::{CloneFlags, unshare};
@@ -115,6 +116,7 @@ async fn connect_external_client() -> anyhow::Result<Netns> {
 /// Keep the guard alive while the node uses the private config and state directory.
 async fn start_ipv4_publisher(
     artifacts: &PrivilegedBpfArtifacts,
+    configure_nodeport: impl FnOnce(&mut NodePortConfig),
 ) -> (PrivilegedTestGuard, Box<HeadlessNode>) {
     let config = PrivilegedTestGuard::apply(|config| {
         config.network.wireguard.enabled = false;
@@ -125,6 +127,7 @@ async fn start_ipv4_publisher(
         config.network.nodeport.iface = Some(UPLINK.to_string());
         config.network.nodeport.ip = Some(PUBLIC_IP.to_string());
         config.network.nodeport.source_mode = NodePortSourceMode::SnatHostAccess;
+        configure_nodeport(&mut config.network.nodeport);
         config.network.advertise_addr = Some("127.0.0.1:6578".to_string());
     });
     let node = create_privileged_node().await;
@@ -442,7 +445,7 @@ local_test!(nodeport_external_reply_survives_forwarding_drop, {
     let addr = SocketAddr::from((PUBLIC_IP, NODEPORT_HTTP_REMAP_PORT));
     let addr_text = addr.to_string();
 
-    let (_config, node) = start_ipv4_publisher(&artifacts).await;
+    let (_config, node) = start_ipv4_publisher(&artifacts, |_| {}).await;
     let network = create_privileged_network(
         &node,
         privileged_test_network(
@@ -893,7 +896,7 @@ local_test!(nodeport_external_udp_reply_survives_forwarding_drop, {
     let client = connect_external_client()
         .await
         .expect("connect the UDP client namespace");
-    let (_config, node) = start_ipv4_publisher(&artifacts).await;
+    let (_config, node) = start_ipv4_publisher(&artifacts, |_| {}).await;
     let network = create_privileged_network(
         &node,
         privileged_test_network(
@@ -979,6 +982,186 @@ local_test!(nodeport_external_udp_reply_survives_forwarding_drop, {
         "the external client should receive its original datagram"
     );
     assert_only_control_reached_forwarding(&firewall).await;
+
+    remove_service_via_rpc(&node.clients.cluster.services, service_id).await;
+    delete_privileged_network(&node, network.id).await;
+});
+
+// A deploy can tighten the TCP source rule while asking for a UDP socket that does not fit.
+local_test!(nodeport_applies_source_rule_at_socket_capacity, {
+    let Some(artifacts) = privileged_nodeport_artifact_dir() else {
+        return;
+    };
+    if std::env::var_os(TEST_CHILD).is_none() {
+        run_isolated_privileged_test(
+            "forwarding::nodeport_applies_source_rule_at_socket_capacity",
+            TEST_CHILD,
+        );
+        return;
+    }
+
+    isolate_publisher().await.expect("isolate the publisher");
+    let client = connect_external_client()
+        .await
+        .expect("connect the client namespace");
+    let (_config, node) = start_ipv4_publisher(&artifacts, |config| {
+        config.vip_capacity = 1;
+    })
+    .await;
+    let service_name = "nodeport-source-rule-at-capacity";
+    let network = create_privileged_network(
+        &node,
+        privileged_test_network(
+            service_name,
+            "NodePort source rule update at socket capacity",
+            &privileged_test_subnet(),
+            1450,
+            Vec::new(),
+        ),
+        NetworkStatus::Ready,
+    )
+    .await;
+
+    let mut template = privileged_nodeport_task_template(
+        network.id,
+        "echo",
+        NODEPORT_RESPONSE,
+        NODEPORT_HTTP_PORT,
+        NODEPORT_HTTP_REMAP_PORT,
+    );
+    let retained_range = format!("{SECOND_ALLOWED_IP}/32");
+    template.public_source_cidrs = vec![format!("{CLIENT_IP}/32"), retained_range.clone()];
+    let services = &node.controllers.services;
+    let service_id = services
+        .submit_deployment(
+            Uuid::new_v4(),
+            service_name,
+            service_name,
+            vec![template.clone()],
+        )
+        .await
+        .expect("deploy a TCP service that uses the only public socket slot");
+
+    assert!(
+        wait_for_service_status(
+            services,
+            service_id,
+            ServiceStatus::Running,
+            Duration::from_secs(60)
+        )
+        .await,
+        "the first deployment should reach running before redeploy"
+    );
+    assert!(
+        wait_until(
+            Duration::from_secs(30),
+            Duration::from_millis(100),
+            || async {
+                !ingress_endpoints(&node, service_id, true)
+                    .await
+                    .expect("read ready endpoints for the first deployment")
+                    .is_empty()
+            }
+        )
+        .await,
+        "the original TCP socket should become ready"
+    );
+
+    let address = SocketAddr::from((PUBLIC_IP, NODEPORT_HTTP_REMAP_PORT));
+    let reply = get_from_external_client(&client, CLIENT_IP.into(), address)
+        .expect("the client should reach the backend before its range is removed");
+    assert!(
+        reply.contains(NODEPORT_RESPONSE),
+        "unexpected reply: {reply}"
+    );
+
+    template.public_source_cidrs = vec![retained_range.clone()];
+    template.public_protocol = Some(ServicePortProtocol::TcpUdp);
+    let new_manifest_id = Uuid::new_v4();
+    services
+        .submit_deployment(new_manifest_id, service_name, service_name, vec![template])
+        .await
+        .expect("remove the first client range and request a second public socket");
+
+    // The UDP error confirms the publisher has considered both sockets before we
+    // check the rule it installed for TCP.
+    let udp_rejected = wait_until(
+        Duration::from_secs(60),
+        Duration::from_millis(100),
+        || async {
+            ingress_endpoints(&node, service_id, false)
+                .await
+                .expect("read the updated TCP and UDP publication results")
+                .iter()
+                .any(|endpoint| {
+                    endpoint.protocol == "udp"
+                        && !endpoint.ready
+                        && endpoint.applied_source_cidrs.is_none()
+                        && endpoint
+                            .detail
+                            .as_deref()
+                            .is_some_and(|detail| detail.contains("VIP capacity exceeded"))
+                })
+        },
+    )
+    .await;
+    assert!(
+        udp_rejected,
+        "UDP should report the socket limit: {:?}",
+        ingress_endpoints(&node, service_id, false).await
+    );
+
+    let ready = ingress_endpoints(&node, service_id, true)
+        .await
+        .expect("read the ready socket after the capacity rejection");
+    let [tcp] = ready.as_slice() else {
+        panic!("TCP should stay ready when UDP exceeds capacity: {ready:?}");
+    };
+    assert_eq!(tcp.protocol, "tcp", "only TCP should remain ready");
+    assert_eq!(
+        tcp.applied_manifest_id,
+        Some(new_manifest_id),
+        "the TCP report should name the manifest that removed the client range"
+    );
+    assert_eq!(
+        tcp.applied_source_cidrs,
+        Some(vec![retained_range]),
+        "TCP should report only the remaining source range"
+    );
+
+    let nodeport = node.controllers.networks.nodeport_manager();
+    let before = nodeport
+        .status()
+        .await
+        .flow_diagnostics
+        .expect("read source policy drops");
+    let denied = get_from_external_client(&client, CLIENT_IP.into(), address)
+        .expect_err("the removed client range should no longer reach the backend");
+    assert_eq!(
+        denied.downcast_ref::<io::Error>().map(io::Error::kind),
+        Some(io::ErrorKind::TimedOut),
+        "the denied request should time out: {denied:#}"
+    );
+    let after = nodeport
+        .status()
+        .await
+        .flow_diagnostics
+        .expect("read source policy drops after the request");
+    assert!(
+        after.source_policy_drops > before.source_policy_drops,
+        "the new TCP rule should count the denied request"
+    );
+    assert_eq!(
+        after.flow_creates, before.flow_creates,
+        "the denied request should not create a flow"
+    );
+
+    let reply = get_from_external_client(&client, SECOND_ALLOWED_IP.into(), address)
+        .expect("the client in the retained range should still reach the backend");
+    assert!(
+        reply.contains(NODEPORT_RESPONSE),
+        "unexpected reply: {reply}"
+    );
 
     remove_service_via_rpc(&node.clients.cluster.services, service_id).await;
     delete_privileged_network(&node, network.id).await;
