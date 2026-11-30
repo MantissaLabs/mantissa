@@ -1,7 +1,3 @@
-#![no_std]
-#![allow(static_mut_refs)]
-#![cfg_attr(not(test), no_main)]
-
 use core::mem;
 
 use aya_ebpf::{
@@ -784,15 +780,4 @@ fn ipv6_address_csum_diff(old: &[u8; 16], new: &[u8; 16]) -> Result<u64, ()> {
         return Err(());
     }
     Ok(diff as u64)
-}
-
-#[cfg(test)]
-/// Provide a dummy entry point for host-side testing builds.
-fn main() {}
-
-#[cfg(not(test))]
-/// Trap panics in eBPF programs by spinning.
-#[panic_handler]
-fn panic(_info: &core::panic::PanicInfo) -> ! {
-    loop {}
 }

@@ -1,7 +1,3 @@
-#![no_std]
-#![allow(static_mut_refs)]
-#![cfg_attr(not(test), no_main)]
-
 use core::mem;
 
 use aya_ebpf::{
@@ -1187,15 +1183,4 @@ fn ensure_ethernet(
         .map_err(|_| ())?;
     ctx.store(0, &synthetic_eth, 0).map_err(|_| ())?;
     Ok(())
-}
-
-#[cfg(test)]
-/// Provide a dummy entry point for host-side testing builds.
-fn main() {}
-
-#[cfg(not(test))]
-/// Trap panics in eBPF programs by spinning.
-#[panic_handler]
-fn panic(_info: &core::panic::PanicInfo) -> ! {
-    loop {}
 }

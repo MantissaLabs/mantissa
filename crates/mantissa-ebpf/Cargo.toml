@@ -51,13 +51,13 @@ bench = false
 
 [[bin]]
 name = "nodeport_tc_ingress"
-path = "src/bin/nodeport_tc_ingress.rs"
+path = "src/bin/nodeport_tc_ingress/main.rs"
 test = false
 bench = false
 
 [[bin]]
 name = "nodeport_tc_egress"
-path = "src/bin/nodeport_tc_egress.rs"
+path = "src/bin/nodeport_tc_egress/main.rs"
 test = false
 bench = false
 
