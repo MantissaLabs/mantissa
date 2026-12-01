@@ -262,9 +262,9 @@ impl node::Server for Node {
                         flow_diagnostics
                             .set_ipv6_flow_pairs(usize_to_u32(diagnostics.ipv6_flow_pairs));
                         flow_diagnostics.set_flow_creates(diagnostics.flow_creates);
-                        flow_diagnostics.set_flow_clears(diagnostics.flow_clears);
+                        flow_diagnostics.set_flow_retires(diagnostics.flow_retires);
                         flow_diagnostics
-                            .set_estimated_flow_evictions(diagnostics.estimated_flow_evictions);
+                            .set_flow_map_insert_failures(diagnostics.flow_map_insert_failures);
                         flow_diagnostics.set_reverse_misses(diagnostics.reverse_misses);
                         flow_diagnostics.set_invalid_conntrack_transitions(
                             diagnostics.invalid_conntrack_transitions,

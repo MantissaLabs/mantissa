@@ -244,25 +244,25 @@ struct NodePortIngressDropReasons {
 
 struct NodePortFlowDiagnostics {
   ipv4FlowPairs @0 :UInt32;
-  # Number of live IPv4 forward flow entries currently cached in the NodePort dataplane.
+  # Number of active public IPv4 flows. Retired tuples do not count toward this value.
 
   ipv6FlowPairs @1 :UInt32;
-  # Number of live IPv6 forward flow entries currently cached in the NodePort dataplane.
+  # Number of active public IPv6 flows. Retired tuples do not count toward this value.
 
   flowCreates @2 :UInt64;
-  # Total number of successful NodePort flow-pair creations since the current attach.
+  # Flows that acquired both a client lookup and a translated tuple.
 
-  flowClears @3 :UInt64;
-  # Total number of explicit NodePort flow-pair removals since the current attach.
+  flowRetires @3 :UInt64;
+  # Flows that stopped forwarding while their translated tuple remained reserved.
 
-  estimatedFlowEvictions @4 :UInt64;
-  # Estimated number of LRU flow-pair evictions derived from creates, clears, and occupancy.
+  flowMapInsertFailures @4 :UInt64;
+  # New flow attempts that could not insert a record in one of the ownership maps.
 
   reverseMisses @5 :UInt64;
-  # Candidate NodePort return packets that reached the return path without a matching reverse flow entry.
+  # Candidate NodePort return packets that reached the return path without a live flow for the translated tuple.
 
   invalidConntrackTransitions @6 :UInt64;
-  # Cached NodePort flows rejected because they attempted an invalid conntrack state transition.
+  # Packets rejected because their TCP flags do not match the current flow state.
 
   returnPathBypassPackets @7 :UInt64;
   # Packets seen by the NodePort return hook that did not match any published return candidate and were ignored.

@@ -23,7 +23,7 @@ const EXTERNAL: u8 = 1;
 const LOOPBACK: u8 = 2;
 
 /// Load isolated maps so the kernel tests cannot change live NodePort state.
-fn load_probe(client_capacity: u32) -> Option<Ebpf> {
+fn load_probe(client_capacity: u32, port_capacity: u32) -> Option<Ebpf> {
     if std::env::var_os("MANTISSA_RUN_NETWORKING_TESTS").is_none() {
         eprintln!("set MANTISSA_RUN_NETWORKING_TESTS=1 to exercise NodePort flow maps");
         return None;
@@ -40,6 +40,7 @@ fn load_probe(client_capacity: u32) -> Option<Ebpf> {
     };
     let mut bpf = EbpfLoader::new()
         .map_max_entries("FLOW_CLIENTS", client_capacity)
+        .map_max_entries("FLOW_PORTS", port_capacity)
         .load(bytes)
         .expect("create private NodePort flow maps");
     let program: &mut SchedClassifier = bpf.program_mut(PROBE).unwrap().try_into().unwrap();
@@ -85,6 +86,8 @@ fn request(client: &str, backend: &str, publication_id: u64, source_port: u16) -
         now_ns: 100,
         idle_ns: 100,
         reuse_delay_ns: 50,
+        public_port: 8443_u16.to_be(),
+        padding: [0; 6],
     }
 }
 
@@ -120,7 +123,7 @@ fn run(program: &SchedClassifier, probe: FlowProbe) -> (u32, [u8; FRAME_LEN]) {
 }
 
 /// Read the port assigned to the request. Zero means the classifier rejected the request.
-fn claim(program: &SchedClassifier, probe: FlowProbe) -> u16 {
+pub(super) fn claim(program: &SchedClassifier, probe: FlowProbe) -> u16 {
     let (matched, frame) = run(program, probe);
     if matched == 0 {
         return 0;
@@ -157,7 +160,7 @@ fn reclaim(program: &SchedClassifier, mut probe: FlowProbe) -> bool {
 /// Allow reuse between backend addresses while keeping one owner per tuple on the wire.
 #[test]
 fn nodeport_translated_ports_can_be_reused_across_backends() {
-    let Some(bpf) = load_probe(8) else {
+    let Some(bpf) = load_probe(8, 8) else {
         return;
     };
     let program = classifier(&bpf);
@@ -206,7 +209,7 @@ fn nodeport_allocator_preserves_a_free_port_and_handles_collisions() {
     const CLIENTS: u16 = 128;
     const PREFERRED: u16 = 40_000;
 
-    let Some(bpf) = load_probe(u32::from(CLIENTS)) else {
+    let Some(bpf) = load_probe(u32::from(CLIENTS), u32::from(CLIENTS)) else {
         return;
     };
     let program = classifier(&bpf);
@@ -239,7 +242,7 @@ fn nodeport_allocator_preserves_a_free_port_and_handles_collisions() {
 /// Competing first packets converge on one backend and port, including on retransmit.
 #[test]
 fn nodeport_flow_concurrent_requests_keep_the_winner() {
-    let Some(bpf) = load_probe(8) else {
+    let Some(bpf) = load_probe(8, 8) else {
         return;
     };
     let program = classifier(&bpf);
@@ -281,7 +284,7 @@ fn nodeport_flow_concurrent_requests_keep_the_winner() {
 /// Reject a partial insert and keep an expired live assignment reserved through the reuse delay.
 #[test]
 fn nodeport_flow_reclaim_preserves_live_and_quarantined_ports() {
-    let Some(bpf) = load_probe(1) else {
+    let Some(bpf) = load_probe(1, 8) else {
         return;
     };
     let program = classifier(&bpf);
@@ -304,8 +307,8 @@ fn nodeport_flow_reclaim_preserves_live_and_quarantined_ports() {
         "an unpublished port cannot deliver replies"
     );
     assert!(
-        reclaim(program, second),
-        "no packet used the failed claim, so it can be freed now"
+        !reclaim(program, second),
+        "the failed client insert should release its unpublished reverse tuple immediately"
     );
     assert_eq!(
         reply(program, first),
@@ -322,6 +325,27 @@ fn nodeport_flow_reclaim_preserves_live_and_quarantined_ports() {
         "replies expire at the idle deadline"
     );
     assert!(!reclaim(program, first), "expiry starts the reuse delay");
+
+    let mut reopened = first;
+    reopened.port.source_port = second.port.source_port;
+    reopened.now_ns = 201;
+    reopened.idle_ns = 1;
+
+    assert_eq!(
+        claim(program, reopened),
+        reopened.port.source_port,
+        "the same client should be able to open a new flow while its old port is reserved"
+    );
+    assert_eq!(
+        reply(program, first),
+        None,
+        "a reply to the retired port must not use the client's new flow"
+    );
+    assert_eq!(
+        reply(program, reopened),
+        Some(reopened.client),
+        "only the new translated port should deliver replies"
+    );
 
     second.port = first.port;
     second.now_ns = 249;
@@ -340,6 +364,13 @@ fn nodeport_flow_reclaim_preserves_live_and_quarantined_ports() {
         reclaim(program, second),
         "the port can be freed at the deadline"
     );
+
+    reopened.now_ns = 252;
+    assert!(
+        reclaim(program, reopened),
+        "reclaim the second expired flow"
+    );
+    second.now_ns = 252;
     assert_eq!(
         claim(program, second),
         52001,
@@ -349,6 +380,40 @@ fn nodeport_flow_reclaim_preserves_live_and_quarantined_ports() {
         reply(program, second),
         Some(second.client),
         "the reply must use the new owner"
+    );
+}
+
+/// A full reverse map must reject new ports without disturbing the current owner.
+#[test]
+fn nodeport_full_reverse_map_preserves_live_owner() {
+    let Some(bpf) = load_probe(4, 1) else {
+        return;
+    };
+    let program = classifier(&bpf);
+    let first = request("192.0.2.1", "198.51.100.1", 1, 52001);
+    let mut second = request("192.0.2.2", "198.51.100.1", 1, 52002);
+    second.operation = PROBE_ALLOCATE;
+
+    assert_eq!(
+        claim(program, first),
+        52001,
+        "fill the one-entry reverse map"
+    );
+    assert_eq!(
+        claim(program, second),
+        0,
+        "a different port cannot fit in the map"
+    );
+
+    assert_eq!(
+        claim(program, first),
+        52001,
+        "keep the first client's original assignment"
+    );
+    assert_eq!(
+        reply(program, first),
+        Some(first.client),
+        "preserve the first client's reply path"
     );
 }
 
@@ -382,7 +447,7 @@ fn source_allowed(program: &SchedClassifier, socket: NodePortSocketKey, address:
 /// Prove a staged rule is invisible until it replaces the installed rule for its own socket.
 #[test]
 fn nodeport_source_policy_replaces_one_socket_rule() {
-    let Some(mut bpf) = load_probe(8) else {
+    let Some(mut bpf) = load_probe(8, 8) else {
         return;
     };
     let mut rules = HashOfMaps::<_, NodePortSocketKey, SourcePrefixMap>::try_from(

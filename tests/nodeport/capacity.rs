@@ -38,6 +38,13 @@ const BACKEND_PORT: u16 = 8080;
 const PUBLIC_PORTS: [u16; 2] = [18086, 18087];
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const SETUP_TIMEOUT: Duration = Duration::from_secs(60);
+const FULL_MAP_TIMEOUT: Duration = Duration::from_millis(300);
+
+#[derive(Clone, Copy)]
+enum CapacityCase {
+    Client65,
+    FullMaps,
+}
 
 struct EchoBackend {
     public_address: SocketAddr,
@@ -50,6 +57,7 @@ local_test!(nodeport_accepts_client_65_on_one_backend, {
         "forwarding::capacity::nodeport_accepts_client_65_on_one_backend",
         "nodeport-one-backend",
         &PUBLIC_PORTS[..1],
+        CapacityCase::Client65,
     )
     .await;
 });
@@ -60,13 +68,25 @@ local_test!(nodeport_reuses_ports_across_backends, {
         "forwarding::capacity::nodeport_reuses_ports_across_backends",
         "nodeport-two-backends",
         &PUBLIC_PORTS,
+        CapacityCase::Client65,
+    )
+    .await;
+});
+
+// A full client map must reject new flows while existing TCP and UDP traffic continues.
+local_test!(nodeport_full_flow_map_preserves_live_clients, {
+    run_capacity_case(
+        "forwarding::capacity::nodeport_full_flow_map_preserves_live_clients",
+        "nodeport-full-flow-map",
+        &PUBLIC_PORTS[..1],
+        CapacityCase::FullMaps,
     )
     .await;
 });
 
 /// Give each case its own publisher so retired ports from one case cannot affect
 /// the other. Use distinct public ports to direct traffic to the chosen backend.
-async fn run_capacity_case(test_name: &str, name: &str, public_ports: &[u16]) {
+async fn run_capacity_case(test_name: &str, name: &str, public_ports: &[u16], case: CapacityCase) {
     let Some(artifacts) = privileged_nodeport_artifact_dir() else {
         return;
     };
@@ -79,7 +99,12 @@ async fn run_capacity_case(test_name: &str, name: &str, public_ports: &[u16]) {
     let client = connect_external_client()
         .await
         .expect("attach the external client namespace");
-    let (_config, node) = start_ipv4_publisher(&artifacts, |_| {}).await;
+    let (_config, node) = start_ipv4_publisher(&artifacts, |config| {
+        if matches!(case, CapacityCase::FullMaps) {
+            config.flow_capacity = 2;
+        }
+    })
+    .await;
     let network = create_nodeport_network(
         &node,
         privileged_test_network(
@@ -128,8 +153,13 @@ async fn run_capacity_case(test_name: &str, name: &str, public_ports: &[u16]) {
         );
     }
 
-    assert_tcp_capacity(&node, &client, &backends).await;
-    assert_udp_capacity(&client, &backends).await;
+    match case {
+        CapacityCase::Client65 => {
+            assert_tcp_capacity(&node, &client, &backends).await;
+            assert_udp_capacity(&client, &backends).await;
+        }
+        CapacityCase::FullMaps => assert_full_flow_map(&node, &client, &backends[0]).await,
+    }
 
     servers.shutdown().await;
     remove_service_via_rpc(&node.clients.cluster.services, service_id).await;
@@ -317,6 +347,63 @@ async fn assert_tcp_capacity(node: &HeadlessNode, client: &Netns, backends: &[Ec
         )
         .await;
     }
+}
+
+/// Fill the shared client map with one TCP stream and one UDP peer. A new
+/// client in either protocol must fail without interrupting those exchanges.
+async fn assert_full_flow_map(node: &HeadlessNode, client: &Netns, backend: &EchoBackend) {
+    let first_tcp = bind_tcp_client(client).expect("bind the first TCP client");
+    let stream = timeout(IO_TIMEOUT, first_tcp.connect(backend.public_address))
+        .await
+        .expect("the first TCP connection should complete")
+        .expect("connect the first TCP client");
+    let mut stream = BufReader::new(stream);
+    let first_udp =
+        bind_udp_client(client, backend.public_address).expect("bind the first UDP peer");
+
+    check_tcp_reply(&mut stream, backend.ip, 1, "before the map fills").await;
+    check_udp_reply(&first_udp, backend.ip, 1, "before the map fills").await;
+
+    let next_tcp = bind_tcp_client(client).expect("bind another TCP client");
+    assert!(
+        timeout(FULL_MAP_TIMEOUT, next_tcp.connect(backend.public_address))
+            .await
+            .is_err(),
+        "the full client map should prevent a new TCP connection"
+    );
+
+    let next_udp = bind_udp_client(client, backend.public_address).expect("bind another UDP peer");
+    next_udp
+        .send(b"new UDP peer")
+        .await
+        .expect("send a UDP datagram");
+    let mut reply = [0; 128];
+    assert!(
+        timeout(FULL_MAP_TIMEOUT, next_udp.recv(&mut reply))
+            .await
+            .is_err(),
+        "the full client map should prevent a new UDP exchange"
+    );
+
+    let status = node.controllers.networks.nodeport_manager().status().await;
+    let flows = status
+        .flow_diagnostics
+        .expect("read NodePort flow diagnostics");
+    assert_eq!(
+        flows.ipv4_flow_pairs, 2,
+        "both original flows should remain active"
+    );
+    assert_eq!(
+        flows.flow_creates, 2,
+        "neither rejected client should create a flow"
+    );
+    assert!(
+        flows.flow_map_insert_failures >= 2,
+        "each new client should reach the admission limit"
+    );
+
+    check_tcp_reply(&mut stream, backend.ip, 1, "after the rejection").await;
+    check_udp_reply(&first_udp, backend.ip, 1, "after the rejection").await;
 }
 
 /// Bind the socket before connecting so its packets enter the publisher's external interface.

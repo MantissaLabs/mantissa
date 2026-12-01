@@ -4,8 +4,7 @@ use super::{
     NODEPORT_FLOW_CAPACITY, NODEPORT_HOST_CAPACITY, NODEPORT_VIP_CAPACITY, NodePortFlowDiagnostics,
     NodePortIdentitySource, NodePortMapCapacities, NodePortPacketCounters, NodePortRuntimeState,
     NodePortStatus, configured_node_ip_from_sources, configured_node_ip_source,
-    estimated_flow_evictions, nodeport_capacity_error, projected_active_networks_after_sync,
-    resolve_advertise_ip,
+    nodeport_capacity_error, projected_active_networks_after_sync, resolve_advertise_ip,
 };
 #[cfg(target_os = "linux")]
 use super::{NodePortProtocol, NodePortSelector};
@@ -178,8 +177,8 @@ fn nodeport_status_tracks_active_counts() {
             ipv4_flow_pairs: 2,
             ipv6_flow_pairs: 1,
             flow_creates: 5,
-            flow_clears: 1,
-            estimated_flow_evictions: 1,
+            flow_retires: 1,
+            flow_map_insert_failures: 1,
             reverse_misses: 2,
             invalid_conntrack_transitions: 1,
             return_path_bypass_packets: 3,
@@ -207,8 +206,8 @@ fn nodeport_status_tracks_active_counts() {
             ipv4_flow_pairs: 2,
             ipv6_flow_pairs: 1,
             flow_creates: 5,
-            flow_clears: 1,
-            estimated_flow_evictions: 1,
+            flow_retires: 1,
+            flow_map_insert_failures: 1,
             reverse_misses: 2,
             invalid_conntrack_transitions: 1,
             return_path_bypass_packets: 3,
@@ -234,12 +233,6 @@ fn projected_active_networks_adds_new_public_network() {
 #[test]
 fn projected_active_networks_removes_empty_public_network() {
     assert_eq!(projected_active_networks_after_sync(3, true, false), 2);
-}
-
-#[test]
-fn estimated_flow_evictions_tracks_lru_pressure() {
-    assert_eq!(estimated_flow_evictions(2, 0, 1, 0), 1);
-    assert_eq!(estimated_flow_evictions(5, 3, 1, 1), 0);
 }
 
 #[test]

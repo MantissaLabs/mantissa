@@ -9,11 +9,11 @@ mod forwarding;
 use anyhow::Context;
 use common::convergence::wait_until;
 use common::privileged_networking::{
-    PrivilegedBpfArtifacts, PrivilegedTestGuard, add_interface_address, command_stdout,
-    create_nodeport_network, create_privileged_node, default_ipv4_route_iface,
-    delete_interface_address, delete_privileged_network, iface_has_usable_ipv6,
-    privileged_artifact_dir, privileged_headless_config, privileged_test_network,
-    privileged_test_subnet, privileged_test_subnet_v6,
+    PrivilegedBpfArtifacts, PrivilegedTestGuard, add_interface_address, create_nodeport_network,
+    create_privileged_node, default_ipv4_route_iface, delete_interface_address,
+    delete_privileged_network, iface_has_usable_ipv6, privileged_artifact_dir,
+    privileged_headless_config, privileged_test_network, privileged_test_subnet,
+    privileged_test_subnet_v6,
 };
 use mantissa::config::NodePortSourceMode;
 use mantissa::network::nodeport::{
@@ -385,44 +385,6 @@ async fn capture_tcpdump_line(
         );
     }
     Ok(String::from_utf8_lossy(&output).trim().to_string())
-}
-
-/// Binds one localhost UDP client socket from a small fixed port range for deterministic tests.
-async fn bind_udp_client_socket(start_port: u16) -> anyhow::Result<UdpSocket> {
-    let end_port = start_port.saturating_add(32);
-    for port in start_port..end_port {
-        match UdpSocket::bind(("127.0.0.1", port)).await {
-            Ok(socket) => return Ok(socket),
-            Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => continue,
-            Err(err) => return Err(err.into()),
-        }
-    }
-
-    Err(anyhow::anyhow!(
-        "no free udp client port in range {start_port}..{end_port}"
-    ))
-}
-
-/// Return the bpftool dump for one pinned NodePort map so cleanup assertions can inspect it.
-fn dump_nodeport_map(name: &str) -> String {
-    let path = std::path::PathBuf::from("/sys/fs/bpf/mantissa/nodeport").join(name);
-    command_stdout(
-        "bpftool",
-        &["map", "dump", "pinned", &path.display().to_string()],
-    )
-}
-
-/// Count the number of entries currently present in one pinned NodePort map dump.
-fn count_nodeport_map_entries(name: &str) -> usize {
-    dump_nodeport_map(name).matches("key:").count()
-}
-
-/// Count the currently pinned IPv4 forward and reverse NodePort flow entries.
-fn nodeport_ipv4_flow_counts() -> (usize, usize) {
-    (
-        count_nodeport_map_entries("NODEPORT_FWD"),
-        count_nodeport_map_entries("NODEPORT_REV"),
-    )
 }
 
 /// Compute the IPv4 header checksum for one synthetic raw packet used in privileged fragment tests.
@@ -1962,7 +1924,7 @@ exec nc -u -lk -p {public_port} -e cat"
     delete_privileged_network(&node, network.id).await;
 });
 
-local_test!(nodeport_udp_service_removal_clears_stale_flow_maps, {
+local_test!(nodeport_udp_service_removal_withdraws_reply_path, {
     let Some(artifact_dir) = privileged_nodeport_artifact_dir() else {
         return;
     };
@@ -2033,12 +1995,14 @@ local_test!(nodeport_udp_service_removal_clears_stale_flow_maps, {
             Duration::from_secs(15),
             Duration::from_millis(100),
             || async {
-                let (forward, reverse) = nodeport_ipv4_flow_counts();
-                forward > 0 && reverse > 0
+                let status = node.controllers.networks.nodeport_manager().status().await;
+                status
+                    .flow_diagnostics
+                    .is_some_and(|flows| flows.ipv4_flow_pairs > 0)
             },
         )
         .await,
-        "udp cleanup test should leave cached NodePort flow entries after traffic"
+        "udp cleanup test should leave an active flow after traffic"
     );
 
     remove_service_via_rpc(&node.clients.cluster.services, service_id).await;
@@ -2055,30 +2019,19 @@ local_test!(nodeport_udp_service_removal_clears_stale_flow_maps, {
             },
         )
         .await,
-        "udp cleanup test should remove the published selector before checking pinned flow maps"
+        "service removal should withdraw the published selector and its reply path"
     );
 
-    let cleared = wait_until(
-        Duration::from_secs(30),
-        Duration::from_millis(100),
-        || async {
-            let (forward, reverse) = nodeport_ipv4_flow_counts();
-            forward == 0 && reverse == 0
-        },
-    )
-    .await;
-    if !cleared {
-        let forward_dump = dump_nodeport_map("NODEPORT_FWD");
-        let reverse_dump = dump_nodeport_map("NODEPORT_REV");
-        panic!(
-            "service removal should clear stale UDP NodePort flow maps; forward_dump={forward_dump:?}; reverse_dump={reverse_dump:?}"
-        );
-    }
+    assert!(
+        udp_echo(&addr, payload).await.is_err(),
+        "requests must stop reaching the backend after service removal"
+    );
+    std::net::UdpSocket::bind(&addr).expect("service removal should release the UDP socket");
 
     delete_privileged_network(&node, network_id).await;
 });
 
-local_test!(nodeport_udp_public_port_remap_clears_stale_flow_maps, {
+local_test!(nodeport_udp_public_port_remap_retires_flows, {
     let Some(artifact_dir) = privileged_nodeport_artifact_dir() else {
         return;
     };
@@ -2151,12 +2104,14 @@ local_test!(nodeport_udp_public_port_remap_clears_stale_flow_maps, {
             Duration::from_secs(15),
             Duration::from_millis(100),
             || async {
-                let (forward, reverse) = nodeport_ipv4_flow_counts();
-                forward > 0 && reverse > 0
+                let status = node.controllers.networks.nodeport_manager().status().await;
+                status
+                    .flow_diagnostics
+                    .is_some_and(|flows| flows.ipv4_flow_pairs > 0)
             },
         )
         .await,
-        "udp remap cleanup test should observe cached flow entries before the remap"
+        "udp remap cleanup test should observe an active flow before the remap"
     );
 
     let redeploy_id = deploy_privileged_nodeport_udp_service(
@@ -2196,22 +2151,13 @@ local_test!(nodeport_udp_public_port_remap_clears_stale_flow_maps, {
         "udp remap cleanup test should leave exactly one ready published port"
     );
 
-    let cleared = wait_until(
-        Duration::from_secs(30),
-        Duration::from_millis(100),
-        || async {
-            let (forward, reverse) = nodeport_ipv4_flow_counts();
-            forward == 0 && reverse == 0
-        },
-    )
-    .await;
-    if !cleared {
-        let forward_dump = dump_nodeport_map("NODEPORT_FWD");
-        let reverse_dump = dump_nodeport_map("NODEPORT_REV");
-        panic!(
-            "public port remap should clear stale UDP NodePort flow maps before new traffic arrives; forward_dump={forward_dump:?}; reverse_dump={reverse_dump:?}"
-        );
-    }
+    let status = node.controllers.networks.nodeport_manager().status().await;
+    assert!(
+        status
+            .flow_diagnostics
+            .is_some_and(|flows| flows.ipv4_flow_pairs == 0 && flows.flow_retires > 0),
+        "public port remap should retire the UDP flow before new traffic arrives. NodePort status {status:?}"
+    );
 
     assert!(
         wait_until(
@@ -2233,128 +2179,6 @@ local_test!(nodeport_udp_public_port_remap_clears_stale_flow_maps, {
         .await,
         "udp remap cleanup test should accept traffic on the new public port"
     );
-
-    remove_service_via_rpc(&node.clients.cluster.services, service_id).await;
-    delete_privileged_network(&node, network_id).await;
-});
-
-local_test!(nodeport_small_flow_capacity_reports_estimated_evictions, {
-    let Some(artifact_dir) = privileged_nodeport_artifact_dir() else {
-        return;
-    };
-
-    let _config = PrivilegedTestGuard::apply(|config| {
-        config.network.wireguard.enabled = false;
-        config.network.wireguard.manage_firewall = false;
-        config.network.bpf.attach = true;
-        artifact_dir.apply_to(config);
-        config.network.nodeport.enabled = true;
-        config.network.nodeport.iface = Some("lo".to_string());
-        config.network.nodeport.ip = Some("127.0.0.1".to_string());
-        config.network.nodeport.flow_capacity = 1;
-        config.network.advertise_addr = Some("127.0.0.1:6578".to_string());
-    });
-    let node = create_privileged_node().await;
-    let subnet = privileged_test_subnet();
-    let network = create_nodeport_network(
-        &node,
-        privileged_test_network(
-            "nodeport-small-flow-capacity",
-            "privileged nodeport flow pressure test network",
-            &subnet,
-            1450,
-            Vec::new(),
-        ),
-        mantissa::network::types::NetworkStatus::Ready,
-    )
-    .await;
-    let network_id = network.id;
-
-    let service_id = deploy_privileged_nodeport_udp_service(
-        &node.controllers.services,
-        "nodeport-small-flow-capacity",
-        network_id,
-        NODEPORT_UDP_PORT,
-        NODEPORT_UDP_PORT,
-    )
-    .await
-    .expect("submit privileged NodePort UDP flow pressure deployment");
-
-    assert!(
-        wait_for_service_status(
-            &node.controllers.services,
-            service_id,
-            ServiceStatus::Running,
-            Duration::from_secs(180),
-        )
-        .await,
-        "udp flow pressure test should reach running state before exercising the public dataplane"
-    );
-
-    let addr = format!("127.0.0.1:{NODEPORT_UDP_PORT}");
-    let payload = NODEPORT_UDP_RESPONSE.as_bytes();
-    let socket_a = bind_udp_client_socket(39_100)
-        .await
-        .expect("bind first udp pressure client");
-    let socket_b = bind_udp_client_socket(39_200)
-        .await
-        .expect("bind second udp pressure client");
-    assert_ne!(
-        socket_a
-            .local_addr()
-            .expect("read first udp pressure client address")
-            .port(),
-        socket_b
-            .local_addr()
-            .expect("read second udp pressure client address")
-            .port(),
-        "udp pressure test needs distinct client source ports to create distinct flows"
-    );
-    assert!(
-        wait_until(
-            Duration::from_secs(60),
-            Duration::from_millis(100),
-            || async {
-                matches!(
-                    udp_echo_with_socket(&socket_a, &addr, payload).await,
-                    Ok(response) if response == payload
-                )
-            },
-        )
-        .await,
-        "udp flow pressure test should establish the first NodePort flow"
-    );
-    let reported_eviction = wait_until(
-        Duration::from_secs(30),
-        Duration::from_millis(100),
-        || async {
-            if !matches!(
-                socket_b.send_to(payload, &addr).await,
-                Ok(len) if len == payload.len()
-            ) {
-                return false;
-            }
-            let status = node.controllers.networks.nodeport_manager().status().await;
-            matches!(
-                status.flow_diagnostics,
-                Some(diagnostics)
-                    if status.state == NodePortRuntimeState::Ready
-                        && status.flow_capacity == 1
-                        && diagnostics.flow_creates >= 2
-                        && diagnostics.ipv4_flow_pairs == 1
-                        && diagnostics.estimated_flow_evictions >= 1
-            )
-        },
-    )
-    .await;
-    if !reported_eviction {
-        let status = node.controllers.networks.nodeport_manager().status().await;
-        let forward_dump = dump_nodeport_map("NODEPORT_FWD");
-        let reverse_dump = dump_nodeport_map("NODEPORT_REV");
-        panic!(
-            "small flow capacity should surface an estimated eviction after two UDP flows; status={status:?}; forward_dump={forward_dump:?}; reverse_dump={reverse_dump:?}"
-        );
-    }
 
     remove_service_via_rpc(&node.clients.cluster.services, service_id).await;
     delete_privileged_network(&node, network_id).await;
@@ -2445,16 +2269,16 @@ local_test!(
                 matches!(
                     status.ingress_drop_reasons,
                     Some(reasons) if reasons.fragmented_ipv4_packets >= 1
-                ) && nodeport_ipv4_flow_counts() == (0, 0)
+                ) && status
+                    .flow_diagnostics
+                    .is_some_and(|flows| flows.flow_creates == 0)
             },
         )
         .await;
         if !fragment_reported {
             let status = node.controllers.networks.nodeport_manager().status().await;
-            let forward_dump = dump_nodeport_map("NODEPORT_FWD");
-            let reverse_dump = dump_nodeport_map("NODEPORT_REV");
             panic!(
-                "fragmented IPv4 first fragment should be dropped and reported without creating flow state; status={status:?}; forward_dump={forward_dump:?}; reverse_dump={reverse_dump:?}"
+                "Fragmented IPv4 first packet should be dropped without creating a flow. NodePort status {status:?}"
             );
         }
 

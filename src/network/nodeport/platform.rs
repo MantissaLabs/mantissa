@@ -2,9 +2,9 @@ use super::{
     NODEPORT_INGRESS_DROP_REASON_COUNT, NodePortFlowDiagnostics, NodePortIdentitySource,
     NodePortIngressDropReasons, NodePortMapCapacities, NodePortMapping, NodePortPacketCounters,
     NodePortProtocol, NodePortPublications, NodePortRuntimeState, NodePortSelector, NodePortStatus,
-    SourceEndpoint, configured_node_ip_from_sources, configured_node_ip_source,
-    estimated_flow_evictions, flow_events, flow_keys::ReplyPath, nodeport_capacity_error,
-    projected_active_networks_after_sync, resolve_advertise_ip,
+    SourceEndpoint, configured_node_ip_from_sources, configured_node_ip_source, flow_events,
+    flow_keys::ReplyPath, nodeport_capacity_error, projected_active_networks_after_sync,
+    resolve_advertise_ip,
 };
 use crate::config;
 use crate::ip_family::{IpFamily, infer_default_ip_family};
@@ -101,114 +101,22 @@ struct NodePortHost6 {
 unsafe impl Pod for NodePortHost6 {}
 unsafe impl Pod for NodePortPacketCounters {}
 
-/// Userspace mirror of the IPv4 flow key layout pinned by the NodePort tc programs.
-///
-/// The cleanup path iterates pinned flow maps directly, so these fields must stay byte-for-
-/// byte aligned with `mantissa_ebpf::lb::Flow4`.
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct Flow4 {
-    src: u32,
-    dst: u32,
-    src_port: u16,
-    dst_port: u16,
-    proto: u8,
-    pad: u8,
-    padding: [u8; 2],
-}
-unsafe impl Pod for Flow4 {}
-
-/// Userspace mirror of the IPv6 flow key layout pinned by the NodePort tc programs.
-///
-/// Keeping the key layout local lets the manager clear stale IPv6 flow state without reaching
-/// across crate boundaries for userspace-only map iteration code.
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct Flow6 {
-    src: [u8; 16],
-    dst: [u8; 16],
-    src_port: u16,
-    dst_port: u16,
-    proto: u8,
-    padding: [u8; 3],
-}
-unsafe impl Pod for Flow6 {}
-
-/// Userspace mirror of the shared conntrack metadata stored next to NodePort flow entries.
-///
-/// Cleanup logic only needs this to preserve the exact value layout while it looks up pinned
-/// NAT entries and filters them by their published selector.
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct ConntrackMetadata {
-    last_seen_ns: u64,
-    protocol: u8,
-    state: u8,
-    flags: u8,
-    _pad: [u8; 5],
-}
-unsafe impl Pod for ConntrackMetadata {}
-
-/// Userspace mirror of one cached IPv4 NodePort NAT entry.
-///
-/// The manager uses this to distinguish multiple public selectors that intentionally target
-/// the same VIP and service port without flushing each other's flow cache entries.
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct NodePortNat {
-    allocation: u64,
-    node_ip: u32,
-    node_port: u16,
-    host_local: u8,
-    _pad: u8,
-    client_ip: u32,
-    client_port: u16,
-    _pad2: u16,
-    conntrack: ConntrackMetadata,
-}
-unsafe impl Pod for NodePortNat {}
-
-/// Userspace mirror of one cached IPv6 NodePort NAT entry.
-///
-/// IPv6 cleanup follows the same exact selector matching rules as IPv4, so it keeps a local
-/// map-value mirror instead of branching on ad-hoc byte slices.
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct NodePortNat6 {
-    allocation: u64,
-    node_ip: [u8; 16],
-    node_port: u16,
-    host_local: u8,
-    _pad: u8,
-    client_ip: [u8; 16],
-    client_port: u16,
-    _pad2: u16,
-    conntrack: ConntrackMetadata,
-}
-unsafe impl Pod for NodePortNat6 {}
-
 /// Pinned map names for one NodePort address family.
 struct NodePortMapNames {
     vip_map: &'static str,
     host_map: &'static str,
-    forward_map: &'static str,
-    reverse_map: &'static str,
 }
 
 /// Pinned map names used by the IPv4 NodePort dataplane programs.
 const IPV4_MAPS: NodePortMapNames = NodePortMapNames {
     vip_map: "NODEPORT_VIPS",
     host_map: "NODEPORT_HOST",
-    forward_map: "NODEPORT_FWD",
-    reverse_map: "NODEPORT_REV",
 };
 
 /// Pinned map names used by the IPv6 NodePort dataplane programs.
 const IPV6_MAPS: NodePortMapNames = NodePortMapNames {
     vip_map: "NODEPORT_VIPS_V6",
     host_map: "NODEPORT_HOST_V6",
-    forward_map: "NODEPORT_FWD_V6",
-    reverse_map: "NODEPORT_REV_V6",
 };
 
 /// Combined IPv4 and TCP header size used when deriving a safe MSS clamp.
@@ -254,9 +162,8 @@ impl NodePortSelector {
 
 /// Fully resolved dataplane mapping programmed for one public selector on one refresh tick.
 ///
-/// Keeping the resolved VIP, target port, external node IP, and overlay attachment together
-/// lets the manager detect when one selector changed meaningfully enough that stale flow state
-/// must be purged before fresh traffic can reuse the old cache entry.
+/// Keep the resolved addresses, target port and interface together so the manager can
+/// tell when a selector needs a new publication ID. Old flows must keep their original ID.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct NodePortPublishedMapping {
     vip: IpAddr,
@@ -285,7 +192,7 @@ impl NodePortPublishedMapping {
 /// Return the previously programmed selector mappings that need flow cleanup on this sync.
 ///
 /// A selector becomes stale when it disappears entirely or when its resolved dataplane target
-/// changes in any way that would make the old cached translation incorrect for future packets.
+/// changes in a way that would make the old translation incorrect for future packets.
 pub(super) fn stale_nodeport_mappings(
     previous: &HashMap<NodePortSelector, NodePortPublishedMapping>,
     desired: &HashMap<NodePortSelector, NodePortPublishedMapping>,
@@ -324,11 +231,9 @@ unsafe impl Pod for ReplyPath {}
 
 const BACKEND_TABLE_INDEX: &str = "NODEPORT_BACKENDS";
 
-/// The raw tc programs keep IPv4 and IPv6 state in separate maps. This helper keeps that split
-/// close to the map operations so `sync_ports` can stay focused on sync ordering instead of
-/// interleaving publication logic for both families.
+/// Keep both families' selectors and source addresses together during publication updates.
+/// A selector can change families, so one update may change both sets of maps.
 struct NodePortPinnedMaps {
-    base: PathBuf,
     ipv4_vip_map: MapData,
     ipv6_vip_map: MapData,
     backend_tables: HashOfMaps<MapData, u64, BackendTable>,
@@ -354,7 +259,6 @@ impl NodePortPinnedMaps {
             ipv4_host_map: open_map(&base, IPV4_MAPS.host_map).context("open NODEPORT_HOST map")?,
             ipv6_host_map: open_map(&base, IPV6_MAPS.host_map)
                 .context("open NODEPORT_HOST_V6 map")?,
-            base,
         })
     }
 
@@ -363,17 +267,17 @@ impl NodePortPinnedMaps {
         map.fd().as_fd().as_raw_fd()
     }
 
-    /// Withdraw selectors before releasing their backend tables and cached flows.
+    /// Withdraw selectors so neither packet hook can use their old publication IDs.
     fn remove_stale_public_state(
         &mut self,
         stale_mappings: &[(NodePortSelector, NodePortPublishedMapping)],
-    ) -> Result<u64> {
+    ) -> Result<()> {
         for (selector, mapping) in stale_mappings {
             self.delete_public_selector_from_all_families(*selector)?;
             self.remove_backend_table(mapping.publication_id)?;
         }
 
-        clear_stale_nodeport_flows(&self.base, stale_mappings).context("clear stale nodeport flows")
+        Ok(())
     }
 
     /// Release a publication's reference after its selector is gone.
@@ -569,7 +473,6 @@ pub(super) struct PlatformNodePortManager {
     port_owner: HashMap<NodePortSelector, Uuid>,
     reply_interfaces: HashMap<Uuid, u32>,
     capacities: NodePortMapCapacities,
-    userspace_flow_clears: u64,
     runtime_state: NodePortRuntimeState,
     last_error: Option<String>,
 }
@@ -635,7 +538,6 @@ impl PlatformNodePortManager {
             port_owner: HashMap::new(),
             reply_interfaces: HashMap::new(),
             capacities,
-            userspace_flow_clears: 0,
             runtime_state: if desired_enabled {
                 NodePortRuntimeState::Pending
             } else {
@@ -746,8 +648,7 @@ impl PlatformNodePortManager {
             }
         }
 
-        let cleared_pairs = maps.remove_stale_public_state(&stale_mappings)?;
-        self.userspace_flow_clears = self.userspace_flow_clears.saturating_add(cleared_pairs);
+        maps.remove_stale_public_state(&stale_mappings)?;
 
         if let Some((attachment, _)) = &mut socket_update {
             let withdrawn = stale_mappings
@@ -816,7 +717,7 @@ impl PlatformNodePortManager {
         }
 
         // Requests can reach the backend as soon as the public selector is visible. By now
-        // the reply hook has the host address, source ports, and policy it needs to handle them.
+        // the reply hook has the private endpoint and policy it needs to handle them.
         if let Err(err) = maps.program_public_mappings(network_id, &desired_mappings) {
             for (selector, mapping) in &desired_mappings {
                 if let Some((attachment, _)) = &mut socket_update
@@ -1160,30 +1061,21 @@ impl PlatformNodePortManager {
         })
     }
 
-    /// Read the shared NodePort flow diagnostics and derive an eviction estimate from current
-    /// forward-map occupancy plus cumulative lifecycle counters.
-    ///
-    /// The bridge can flood unrelated frames to the private port. Keep those separate
-    /// from replies addressed to the private endpoint that have no matching flow.
+    /// Read cumulative events from both classifiers. Their difference gives the
+    /// active flow count without walking the connection maps on every info request.
     fn read_flow_diagnostics(&self) -> Result<NodePortFlowDiagnostics> {
-        let values = read_u64_percpu_array("NODEPORT_TC_FLOW_EVENTS", flow_events::COUNT as usize)?;
-        let ipv4_flow_pairs = count_pinned_map_entries::<Flow4>(IPV4_MAPS.forward_map)?;
-        let ipv6_flow_pairs = count_pinned_map_entries::<Flow6>(IPV6_MAPS.forward_map)?;
-        let flow_creates = values[flow_events::CREATE as usize];
-        let flow_clears =
-            values[flow_events::CLEAR as usize].saturating_add(self.userspace_flow_clears);
+        let values = read_u64_percpu_array(flow_events::MAP_NAME, flow_events::COUNT as usize)?;
+        let created_v4 = values[flow_events::CREATE_V4 as usize];
+        let created_v6 = values[flow_events::CREATE_V6 as usize];
+        let retired_v4 = values[flow_events::RETIRE_V4 as usize];
+        let retired_v6 = values[flow_events::RETIRE_V6 as usize];
 
         Ok(NodePortFlowDiagnostics {
-            ipv4_flow_pairs,
-            ipv6_flow_pairs,
-            flow_creates,
-            flow_clears,
-            estimated_flow_evictions: estimated_flow_evictions(
-                flow_creates,
-                flow_clears,
-                ipv4_flow_pairs,
-                ipv6_flow_pairs,
-            ),
+            ipv4_flow_pairs: created_v4.saturating_sub(retired_v4) as usize,
+            ipv6_flow_pairs: created_v6.saturating_sub(retired_v6) as usize,
+            flow_creates: created_v4.saturating_add(created_v6),
+            flow_retires: retired_v4.saturating_add(retired_v6),
+            flow_map_insert_failures: values[flow_events::FLOW_MAP_INSERT_FAILURE as usize],
             reverse_misses: values[flow_events::REVERSE_MISS as usize],
             invalid_conntrack_transitions: values[flow_events::INVALID_TRANSITION as usize],
             return_path_bypass_packets: values[flow_events::RETURN_BYPASS as usize],
@@ -1469,7 +1361,6 @@ impl PlatformNodePortManager {
 
         reset_nodeport_maps(&map_root, self.opened_flow_maps)
             .context("reset NodePort maps before binding sockets")?;
-        self.userspace_flow_clears = 0;
 
         let mut ingress = load_program("nodeport_tc_ingress", self.capacities)
             .context("load nodeport ingress")?;
@@ -2000,19 +1891,13 @@ fn configure_nodeport_loader_capacities(
     loader.map_max_entries(SOURCE_POLICY_MAP_NAME, vip_capacity);
     loader.map_max_entries(BACKEND_TABLE_INDEX, vip_capacity);
     loader.map_max_entries(REPLY_PATHS, host_capacity);
-    for map_name in [FLOW_CLIENTS_MAP, FLOW_PORTS_MAP] {
-        loader.map_max_entries(map_name, flow_capacity.saturating_mul(4).max(256));
-    }
+    loader.map_max_entries(FLOW_CLIENTS_MAP, flow_capacity);
+
+    // Closed flows release their client slots but keep reserving translated ports.
+    // Give those records their own space so they cannot make the active limit smaller.
+    loader.map_max_entries(FLOW_PORTS_MAP, flow_capacity.saturating_mul(4).max(256));
     for map_name in [IPV4_MAPS.host_map, IPV6_MAPS.host_map] {
         loader.map_max_entries(map_name, host_capacity);
-    }
-    for map_name in [
-        IPV4_MAPS.forward_map,
-        IPV4_MAPS.reverse_map,
-        IPV6_MAPS.forward_map,
-        IPV6_MAPS.reverse_map,
-    ] {
-        loader.map_max_entries(map_name, flow_capacity);
     }
 
     Ok(())
@@ -2037,6 +1922,7 @@ fn load_program(name: &str, capacities: NodePortMapCapacities) -> Result<Ebpf> {
         BACKEND_TABLE_INDEX,
         FLOW_CLIENTS_MAP,
         FLOW_PORTS_MAP,
+        flow_events::MAP_NAME,
     ] {
         loader.map_pin_path(name, map_pin_path.join(name));
     }
@@ -2232,240 +2118,6 @@ fn read_u64_percpu_array(name: &str, entries: usize) -> Result<Vec<u64>> {
     Ok(totals)
 }
 
-/// Count the number of live entries in one pinned BPF map by walking its keys through the
-/// kernel `get_next_key` interface.
-fn count_pinned_map_entries<K>(name: &str) -> Result<usize>
-where
-    K: Pod + Copy + Default,
-{
-    let base = map_pin_dir()?;
-    let map = open_map(&base, name).with_context(|| format!("open {name}"))?;
-    count_map_keys::<K>(map.fd().as_fd().as_raw_fd())
-}
-
-/// Clear every stale NodePort flow mapping identified during one selector sync.
-///
-/// The sync path removes stale selectors from the public VIP maps before calling this helper,
-/// which guarantees new packets cannot recreate the old translation while flow cleanup walks
-/// the pinned forward and reverse caches.
-fn clear_stale_nodeport_flows(
-    base: &Path,
-    stale: &[(NodePortSelector, NodePortPublishedMapping)],
-) -> Result<u64> {
-    let mut cleared_pairs = 0u64;
-    for (selector, mapping) in stale {
-        cleared_pairs =
-            cleared_pairs.saturating_add(clear_nodeport_flows(base, *selector, *mapping)?);
-    }
-    Ok(cleared_pairs)
-}
-
-/// Clear one stale selector's flow cache from the family that owns its VIP.
-///
-/// Selector cleanup is family-local because IPv4 and IPv6 NodePort use separate pinned map
-/// sets. Matching on the resolved mapping keeps the cleanup rules aligned with the current map
-/// layout instead of depending on stringly-typed pin names at call sites.
-fn clear_nodeport_flows(
-    base: &Path,
-    selector: NodePortSelector,
-    mapping: NodePortPublishedMapping,
-) -> Result<u64> {
-    match (mapping.vip, mapping.node_ip) {
-        (IpAddr::V4(_), IpAddr::V4(node_ip)) => {
-            clear_nodeport_flows_v4(base, selector, mapping.vip_port, node_ip)
-        }
-        (IpAddr::V6(_), IpAddr::V6(node_ip)) => {
-            clear_nodeport_flows_v6(base, selector, mapping.vip_port, node_ip)
-        }
-        (vip, node_ip) => Err(anyhow!(
-            "nodeport stale mapping used mixed IP families: vip={vip} node_ip={node_ip}"
-        )),
-    }
-}
-
-/// Clear stale IPv4 forward and reverse flow entries for one published selector.
-///
-/// Both directions must be purged together so no reply packet can keep using a public mapping
-/// that the control plane has already retired or repointed.
-fn clear_nodeport_flows_v4(
-    base: &Path,
-    selector: NodePortSelector,
-    vip_port: u16,
-    node_ip: std::net::Ipv4Addr,
-) -> Result<u64> {
-    let mut cleared_pairs = 0u64;
-    if let Ok(fwd_map) = open_map(base, IPV4_MAPS.forward_map) {
-        cleared_pairs = cleared_pairs.saturating_add(clear_nodeport_forward_flows_v4(
-            fwd_map.fd().as_fd().as_raw_fd(),
-            selector,
-            vip_port,
-            node_ip,
-        )?);
-    }
-    if let Ok(rev_map) = open_map(base, IPV4_MAPS.reverse_map) {
-        clear_nodeport_reverse_flows_v4(
-            rev_map.fd().as_fd().as_raw_fd(),
-            selector,
-            vip_port,
-            node_ip,
-        )?;
-    }
-    Ok(cleared_pairs)
-}
-
-/// Clear stale IPv6 forward and reverse flow entries for one published selector.
-///
-/// IPv6 cleanup follows the same selector-level contract as IPv4 so dual-stack services do not
-/// need different churn semantics during public mapping updates.
-fn clear_nodeport_flows_v6(
-    base: &Path,
-    selector: NodePortSelector,
-    vip_port: u16,
-    node_ip: std::net::Ipv6Addr,
-) -> Result<u64> {
-    let mut cleared_pairs = 0u64;
-    if let Ok(fwd_map) = open_map(base, IPV6_MAPS.forward_map) {
-        cleared_pairs = cleared_pairs.saturating_add(clear_nodeport_forward_flows_v6(
-            fwd_map.fd().as_fd().as_raw_fd(),
-            selector,
-            vip_port,
-            node_ip,
-        )?);
-    }
-    if let Ok(rev_map) = open_map(base, IPV6_MAPS.reverse_map) {
-        clear_nodeport_reverse_flows_v6(
-            rev_map.fd().as_fd().as_raw_fd(),
-            selector,
-            vip_port,
-            node_ip,
-        )?;
-    }
-    Ok(cleared_pairs)
-}
-
-/// Remove IPv4 forward flows that still point at one stale public selector.
-///
-/// The packet keys identify the backend. Check the cached public address and port so
-/// withdrawing this selector leaves other services on the same backend alone.
-fn clear_nodeport_forward_flows_v4(
-    fd: std::os::fd::RawFd,
-    selector: NodePortSelector,
-    vip_port: u16,
-    node_ip: std::net::Ipv4Addr,
-) -> Result<u64> {
-    let mut cleared_pairs = 0u64;
-    visit_map_keys::<Flow4, _>(fd, |next| {
-        let matches_selector = lookup_elem::<Flow4, NodePortNat>(fd, &next)?
-            .map(|entry| {
-                next.dst_port == vip_port.to_be()
-                    && next.proto == selector.protocol.number()
-                    && entry.node_ip == u32::from_ne_bytes(node_ip.octets())
-                    && entry.node_port == selector.port.to_be()
-            })
-            .unwrap_or(false);
-        if matches_selector {
-            cleared_pairs += 1;
-        }
-        Ok(matches_selector)
-    })?;
-    Ok(cleared_pairs)
-}
-
-/// Remove IPv4 reverse flows that still restore one stale public selector.
-///
-/// The cached public address and port distinguish selectors that share the same backend.
-fn clear_nodeport_reverse_flows_v4(
-    fd: std::os::fd::RawFd,
-    selector: NodePortSelector,
-    vip_port: u16,
-    node_ip: std::net::Ipv4Addr,
-) -> Result<()> {
-    visit_map_keys::<Flow4, _>(fd, |next| {
-        let matches_selector = lookup_elem::<Flow4, NodePortNat>(fd, &next)?
-            .map(|entry| {
-                next.src_port == vip_port.to_be()
-                    && next.proto == selector.protocol.number()
-                    && entry.node_ip == u32::from_ne_bytes(node_ip.octets())
-                    && entry.node_port == selector.port.to_be()
-            })
-            .unwrap_or(false);
-        Ok(matches_selector)
-    })
-}
-
-/// Remove IPv6 forward flows that still point at one stale public selector.
-///
-/// Matching the cached public selector in the NAT value keeps cleanup precise even when more
-/// than one external port targets the same IPv6 VIP and service port.
-fn clear_nodeport_forward_flows_v6(
-    fd: std::os::fd::RawFd,
-    selector: NodePortSelector,
-    vip_port: u16,
-    node_ip: std::net::Ipv6Addr,
-) -> Result<u64> {
-    let mut cleared_pairs = 0u64;
-    visit_map_keys::<Flow6, _>(fd, |next| {
-        let matches_selector = lookup_elem::<Flow6, NodePortNat6>(fd, &next)?
-            .map(|entry| {
-                next.dst_port == vip_port.to_be()
-                    && next.proto == selector.protocol.number()
-                    && entry.node_ip == node_ip.octets()
-                    && entry.node_port == selector.port.to_be()
-            })
-            .unwrap_or(false);
-        if matches_selector {
-            cleared_pairs += 1;
-        }
-        Ok(matches_selector)
-    })?;
-    Ok(cleared_pairs)
-}
-
-/// Remove IPv6 reverse flows that still restore one stale public selector.
-///
-/// The reverse direction uses the same selector match as the forward map so the two caches
-/// retire together and leave no half-stale return path behind.
-fn clear_nodeport_reverse_flows_v6(
-    fd: std::os::fd::RawFd,
-    selector: NodePortSelector,
-    vip_port: u16,
-    node_ip: std::net::Ipv6Addr,
-) -> Result<()> {
-    visit_map_keys::<Flow6, _>(fd, |next| {
-        let matches_selector = lookup_elem::<Flow6, NodePortNat6>(fd, &next)?
-            .map(|entry| {
-                next.src_port == vip_port.to_be()
-                    && next.proto == selector.protocol.number()
-                    && entry.node_ip == node_ip.octets()
-                    && entry.node_port == selector.port.to_be()
-            })
-            .unwrap_or(false);
-        Ok(matches_selector)
-    })
-}
-
-/// Iterate every key in one pinned BPF map so stale entries can be deleted in place.
-///
-/// Resetting the cursor after a delete mirrors the kernel's `get_next_key` contract and keeps
-/// cleanup correct even when adjacent entries are removed during the same scan.
-fn visit_map_keys<K, F>(fd: std::os::fd::RawFd, mut visitor: F) -> Result<()>
-where
-    K: Pod + Copy + Default,
-    F: FnMut(K) -> Result<bool>,
-{
-    let mut cursor = None;
-    while let Some(next) = next_map_key(fd, cursor.as_ref())? {
-        if visitor(next)? {
-            let _ = delete_elem(fd, &next);
-            cursor = None;
-        } else {
-            cursor = Some(next);
-        }
-    }
-
-    Ok(())
-}
-
 /// Advance a BPF map walk from the caller's cursor so reclamation can resume on the next refresh.
 fn next_map_key<K: Pod + Default>(fd: RawFd, cursor: Option<&K>) -> Result<Option<K>> {
     // `BPF_MAP_GET_NEXT_KEY` walks pinned maps without needing Aya map wrappers.
@@ -2505,19 +2157,6 @@ fn next_map_key<K: Pod + Default>(fd: RawFd, cursor: Option<&K>) -> Result<Optio
     Err(error).context("read the next NodePort map key")
 }
 
-/// Count the current number of keys in one pinned BPF map without mutating its contents.
-fn count_map_keys<K>(fd: std::os::fd::RawFd) -> Result<usize>
-where
-    K: Pod + Copy + Default,
-{
-    let mut count = 0usize;
-    visit_map_keys::<K, _>(fd, |_next| {
-        count = count.saturating_add(1);
-        Ok(false)
-    })?;
-    Ok(count)
-}
-
 /// Remove pinned nodeport maps so new layouts can be loaded atomically.
 fn reset_nodeport_maps(root: &Path, preserve_flow_maps: bool) -> Result<()> {
     let maps = [
@@ -2536,7 +2175,7 @@ fn reset_nodeport_maps(root: &Path, preserve_flow_maps: bool) -> Result<()> {
         "NODEPORT_TC_INGRESS_STATS",
         "NODEPORT_TC_INGRESS_DROP_REASONS",
         "NODEPORT_TC_EGRESS_STATS",
-        "NODEPORT_TC_FLOW_EVENTS",
+        flow_events::MAP_NAME,
         SOURCE_POLICY_MAP_NAME,
         SOCKET_MAP_NAME,
         BACKEND_TABLE_INDEX,
@@ -2546,8 +2185,13 @@ fn reset_nodeport_maps(root: &Path, preserve_flow_maps: bool) -> Result<()> {
 
     for name in maps {
         // A reattach in this process can still use the same private address. The
-        // ownership records must survive so a new flow cannot reuse a retired tuple.
-        if preserve_flow_maps && matches!(name, FLOW_CLIENTS_MAP | FLOW_PORTS_MAP) {
+        // ownership records and their counters must stay together during that reattach.
+        if preserve_flow_maps
+            && matches!(
+                name,
+                FLOW_CLIENTS_MAP | FLOW_PORTS_MAP | flow_events::MAP_NAME
+            )
+        {
             continue;
         }
 
@@ -2631,48 +2275,6 @@ fn delete_elem<K: Pod>(fd: i32, key: &K) -> Result<()> {
         return Err(err.into());
     }
     Ok(())
-}
-
-/// Look up one pinned BPF map entry by key, returning `None` when the entry is absent.
-///
-/// Selector cleanup uses direct lookups while iterating flow keys so it can distinguish
-/// multiple public selectors that intentionally reuse the same VIP target tuple.
-fn lookup_elem<K: Pod, V: Pod + Default>(fd: i32, key: &K) -> Result<Option<V>> {
-    // `BPF_MAP_LOOKUP_ELEM` reads reverse-flow metadata before deciding whether to delete a key.
-    const BPF_MAP_LOOKUP_ELEM: libc::c_uint = 1;
-
-    #[repr(C)]
-    struct BpfAttrLookup {
-        map_fd: u32,
-        _pad: u32,
-        key: u64,
-        value: u64,
-    }
-
-    let mut value = V::default();
-    let mut attr = BpfAttrLookup {
-        map_fd: fd as u32,
-        _pad: 0,
-        key: key as *const _ as u64,
-        value: &mut value as *mut _ as u64,
-    };
-
-    let ret = unsafe {
-        libc::syscall(
-            libc::SYS_bpf,
-            BPF_MAP_LOOKUP_ELEM,
-            &mut attr as *mut _,
-            mem::size_of::<BpfAttrLookup>(),
-        )
-    };
-    if ret < 0 {
-        let err = std::io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::ENOENT) {
-            return Ok(None);
-        }
-        return Err(err.into());
-    }
-    Ok(Some(value))
 }
 
 /// Open a pinned map by name using the same search order as the core BPF loader.

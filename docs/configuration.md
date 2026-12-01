@@ -341,8 +341,10 @@ publishes for services with `public_port`.
 - `network.nodeport.host_capacity`
   Sets the pinned NodePort endpoint-map size. The default is `256` networks.
 - `network.nodeport.flow_capacity`
-  Sets the pinned NodePort conntrack flow-map size. The default is `2048`
-  entries per forward or reverse map.
+  Limits active public flows on the node. IPv4, IPv6, TCP, and UDP share the
+  default of 2,048 entries. When the client map fills up, NodePort drops new
+  requests and keeps existing flows. Translated ports have a separate map
+  that also holds retired tuples until their reuse delay ends.
 - `network.nodeport.default_snat_prefix_bits`
   Sets how much of a new VXLAN subnet Mantissa reserves for private NodePort
   addresses. The default adds two bits to the overlay prefix, reserving the last

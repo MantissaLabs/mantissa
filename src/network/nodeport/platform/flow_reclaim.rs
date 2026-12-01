@@ -19,12 +19,15 @@ const BPF_F_LOCK: u64 = 4;
 #[derive(Clone, Copy)]
 struct PortRecord {
     lock: u32,
-    retired: u32,
+    state: u32,
     allocation: u64,
     deadline_ns: u64,
     client: ClientFlow,
     backend_mac: [u8; 6],
-    padding: [u8; 2],
+    public_port: u16,
+    transport_state: u8,
+    transport_flags: u8,
+    padding: [u8; 6],
 }
 
 unsafe impl Pod for PortRecord {}
@@ -79,8 +82,8 @@ impl FlowReclaimer {
         Ok(())
     }
 
-    /// Retire all allocations for withdrawn publications. Walk the ownership map so the
-    /// reuse delay also applies to flows already evicted from the connection tracking cache.
+    /// Retire the allocations for withdrawn publications. Clients can open new
+    /// flows while these translated ports wait out their reuse delay.
     pub(super) fn withdraw(&mut self, ingress: &Ebpf, publications: &HashSet<u64>) -> Result<()> {
         if publications.is_empty() {
             return Ok(());
@@ -91,7 +94,7 @@ impl FlowReclaimer {
             let Some(record) = self.record(&port)? else {
                 continue;
             };
-            if publications.contains(&record.client.publication_id) && record.retired == 0 {
+            if publications.contains(&record.client.publication_id) && record.state == 0 {
                 run_reclaimer(ingress, port, record.allocation)?;
             }
         }
@@ -141,7 +144,7 @@ fn run_reclaimer(ingress: &Ebpf, port: TranslatedPort, allocation: u64) -> Resul
 }
 
 /// Use the classifiers' monotonic time base so manager and kernel agree on expiry.
-fn monotonic_ns() -> Result<u64> {
+pub(super) fn monotonic_ns() -> Result<u64> {
     let mut now = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,

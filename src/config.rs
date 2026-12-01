@@ -1521,7 +1521,7 @@ pub fn nodeport_host_capacity() -> usize {
 
 /// # Description:
 ///
-/// Resolve the configured NodePort flow-map capacity used by the public ingress conntrack cache.
+/// Read the configured limit on active public flows across both address families.
 pub fn nodeport_flow_capacity() -> usize {
     global_config().network.nodeport.flow_capacity
 }

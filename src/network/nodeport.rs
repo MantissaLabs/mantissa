@@ -179,8 +179,8 @@ pub struct NodePortFlowDiagnostics {
     pub ipv4_flow_pairs: usize,
     pub ipv6_flow_pairs: usize,
     pub flow_creates: u64,
-    pub flow_clears: u64,
-    pub estimated_flow_evictions: u64,
+    pub flow_retires: u64,
+    pub flow_map_insert_failures: u64,
     pub reverse_misses: u64,
     pub invalid_conntrack_transitions: u64,
     pub return_path_bypass_packets: u64,
@@ -281,19 +281,6 @@ fn configured_node_ip_source(
 fn checked_map_capacity(name: &str, value: usize) -> Result<u32> {
     u32::try_from(value)
         .map_err(|_| anyhow::anyhow!("configured {name} exceeds the kernel map size limit"))
-}
-
-/// Estimate how many tracked NodePort flow pairs were evicted from the LRU maps by comparing the
-/// total successful flow creations against explicit clears and the current forward-map occupancy.
-#[cfg(any(test, target_os = "linux"))]
-fn estimated_flow_evictions(
-    flow_creates: u64,
-    flow_clears: u64,
-    ipv4_flow_pairs: usize,
-    ipv6_flow_pairs: usize,
-) -> u64 {
-    let active_pairs = (ipv4_flow_pairs as u64).saturating_add(ipv6_flow_pairs as u64);
-    flow_creates.saturating_sub(flow_clears.saturating_add(active_pairs))
 }
 
 /// Project the active-public-network count after one NodePort sync applies.

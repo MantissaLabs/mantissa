@@ -1,11 +1,15 @@
 use super::*;
-use aya::maps::{HashMap as BpfHashMap, HashOfMaps};
+use crate::network::nodeport::flow_keys::{ClientFlow, FlowProbe, PROBE_REQUEST, TranslatedPort};
+use crate::network::nodeport::flow_tests::claim;
+use crate::network::nodeport::nodeport_socket_key::NodePortSocketKey;
+use aya::maps::{HashMap as BpfHashMap, HashOfMaps, SockHash};
 use aya::programs::{TestRun, TestRunOptions};
 use etherparse::PacketBuilder;
 use source_policies::{SourcePrefixMap, build_source_rule};
 use std::net::Ipv4Addr;
 
-/// Check the private reply hook counts each packet denied by the current source rule.
+/// A live reply must obey the current source rule. Check that removing its rule
+/// counts one policy drop, while an unowned reply counts only as a miss.
 #[tokio::test]
 async fn nodeport_reply_counts_one_drop_after_source_rule_is_removed() {
     if std::env::var_os("MANTISSA_RUN_NETWORKING_TESTS").is_none() {
@@ -14,6 +18,7 @@ async fn nodeport_reply_counts_one_drop_after_source_rule_is_removed() {
 
     const PROGRAM: &str = "nodeport_tc_egress";
     const TC_ACT_SHOT: u32 = 2;
+    const PROBE: &str = "nodeport_flow_probe";
 
     // Use private pins so the classifier can run in the kernel without sharing live flow state.
     ensure_bpffs().expect("mount bpffs for the return classifier");
@@ -26,13 +31,20 @@ async fn nodeport_reply_counts_one_drop_after_source_rule_is_removed() {
         .expect("find the return classifier built with the test");
     let mut loader = EbpfLoader::new();
     loader.default_map_pin_directory(pins.path());
+    for name in [FLOW_CLIENTS_MAP, FLOW_PORTS_MAP] {
+        loader.map_pin_path(name, pins.path().join(name));
+    }
     let mut bpf = load_bpf_object(&mut loader, &object).expect("load the return classifier");
 
-    let public_ip = Ipv4Addr::new(192, 0, 2, 1);
+    let public_ip = Ipv4Addr::LOCALHOST;
     let client_ip = Ipv4Addr::new(192, 0, 2, 2);
     let backend_ip = Ipv4Addr::new(10, 42, 0, 10);
     let source_ip = Ipv4Addr::new(10, 42, 0, 192);
-    let public_port: u16 = 8443;
+    let reservation = std::net::UdpSocket::bind((public_ip, 0)).expect("hold a public UDP port");
+    let public_port = reservation
+        .local_addr()
+        .expect("read the reserved address")
+        .port();
     let target_port: u16 = 8080;
     let translated_port: u16 = 40_000;
     let udp = NodePortProtocol::Udp.number();
@@ -53,37 +65,37 @@ async fn nodeport_reply_counts_one_drop_after_source_rule_is_removed() {
         .insert(loopback, reply_path, 0)
         .expect("publish a test-run reply path");
 
-    let reverse_key = Flow4 {
-        src: u32::from_ne_bytes(backend_ip.octets()),
-        dst: u32::from_ne_bytes(source_ip.octets()),
-        src_port: target_port.to_be(),
-        dst_port: translated_port.to_be(),
-        proto: udp,
-        ..Flow4::default()
-    };
-    let reverse_entry = NodePortNat {
-        node_ip: u32::from_ne_bytes(public_ip.octets()),
-        node_port: public_port.to_be(),
-        client_ip: u32::from_ne_bytes(client_ip.octets()),
-        conntrack: ConntrackMetadata {
-            protocol: udp,
-            ..ConntrackMetadata::default()
-        },
-        ..NodePortNat::default()
-    };
-    let mut reverse_flows = BpfHashMap::<_, Flow4, NodePortNat>::try_from(
-        bpf.take_map(IPV4_MAPS.reverse_map)
-            .expect("find IPv4 reverse flows"),
+    let publication_id = 1;
+    let selector = NodePortSelector::new(public_port, NodePortProtocol::Udp);
+    let mut publications = BpfHashMap::<_, NodePortKey, NodePortEntry>::try_from(
+        bpf.take_map(IPV4_MAPS.vip_map)
+            .expect("find the public selector map"),
     )
-    .expect("open IPv4 reverse flows");
-    reverse_flows
-        .insert(reverse_key, reverse_entry, 0)
-        .expect("cache a translated UDP flow for the reply");
+    .expect("open the public selector map");
+    publications
+        .insert(
+            selector.map_key(),
+            NodePortEntry {
+                publication_id,
+                target_port: target_port.to_be(),
+                overlay_ifindex: loopback,
+                node_ip: u32::from_ne_bytes(public_ip.octets()),
+                ..NodePortEntry::default()
+            },
+            0,
+        )
+        .expect("program the public address and port");
 
-    let socket = public_sockets::socket_key(
-        NodePortSelector::new(public_port, NodePortProtocol::Udp),
-        public_ip.into(),
-    );
+    let socket = public_sockets::socket_key(selector, public_ip.into());
+    let mut sockets = SockHash::<_, NodePortSocketKey>::try_from(
+        bpf.take_map(SOCKET_MAP_NAME)
+            .expect("find the public socket map"),
+    )
+    .expect("open the public socket map");
+    sockets
+        .insert(socket, reservation.as_fd(), 0)
+        .expect("record the public reservation");
+
     let mut rules = HashOfMaps::<_, _, SourcePrefixMap>::try_from(
         bpf.take_map(SOURCE_POLICY_MAP_NAME)
             .expect("find the source rule map"),
@@ -94,7 +106,7 @@ async fn nodeport_reply_counts_one_drop_after_source_rule_is_removed() {
     rules.insert(socket, &rule, 0).expect("install the rule");
 
     let events = PerCpuArray::<_, u64>::try_from(
-        bpf.take_map("NODEPORT_TC_FLOW_EVENTS")
+        bpf.take_map(flow_events::MAP_NAME)
             .expect("find the flow counters"),
     )
     .expect("open the flow counters");
@@ -135,7 +147,7 @@ async fn nodeport_reply_counts_one_drop_after_source_rule_is_removed() {
     assert_eq!(
         classify_reply(),
         TC_ACT_SHOT,
-        "a conntrack entry without matching port ownership must drop the reply"
+        "a reply without a live flow must be dropped"
     );
     assert_eq!(
         policy_drops(),
@@ -143,12 +155,54 @@ async fn nodeport_reply_counts_one_drop_after_source_rule_is_removed() {
         "an ownership failure must leave the source policy counter at zero"
     );
 
+    // Seed a live assignment through the same map insertions as a real request.
+    let probe_object = BpfObjectResolver::new(None)
+        .resolve(PROBE)
+        .expect("find the flow probe");
+    let mut probe = load_bpf_object(&mut loader, &probe_object).expect("share the ownership maps");
+    let probe_program: &mut SchedClassifier = probe
+        .program_mut(PROBE)
+        .expect("find the claim program")
+        .try_into()
+        .expect("open the claim program");
+    probe_program.load().expect("verify the claim program");
+    let attempt = FlowProbe {
+        client: ClientFlow {
+            client_ip: source_policies::source_address(client_ip.into()),
+            publication_id,
+            client_port: 40_123_u16.to_be(),
+            origin: 0,
+            padding: [0; 5],
+        },
+        port: TranslatedPort {
+            backend_ip: source_policies::source_address(backend_ip.into()),
+            source_ip: source_policies::source_address(source_ip.into()),
+            overlay_ifindex: loopback,
+            source_port: translated_port.to_be(),
+            target_port: target_port.to_be(),
+            protocol: udp,
+            family: 4,
+            padding: [0; 2],
+        },
+        operation: PROBE_REQUEST,
+        now_ns: flow_reclaim::monotonic_ns().expect("read the kernel clock"),
+        idle_ns: 30_000_000_000,
+        reuse_delay_ns: 0,
+        public_port: public_port.to_be(),
+        padding: [0; 6],
+    };
+    assert_eq!(
+        claim(probe_program, attempt),
+        translated_port.to_be(),
+        "the backend reply must have a live owner before removing the source rule"
+    );
+
     rules.remove(&socket).expect("revoke the client's access");
 
     assert_eq!(
         classify_reply(),
         TC_ACT_SHOT,
-        "the cached flow must obey the current policy"
+        "the live flow must obey the current policy"
     );
     assert_eq!(policy_drops(), 1, "one denied reply must count once");
 }

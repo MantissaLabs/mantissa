@@ -41,15 +41,15 @@ pub struct ReclaimRequest {
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct FlowTarget {
-    pub port: TranslatedPort,
+    pub index: FlowIndex,
     pub backend_mac: [u8; 6],
-    pub padding: [u8; 2],
+    pub public_port: u16,
 }
 
 /// Points to one allocation of a reusable translated port.
 #[cfg(target_arch = "bpf")]
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FlowIndex {
     pub issued_at_ns: u64,
     pub port: TranslatedPort,
@@ -95,4 +95,6 @@ pub struct FlowProbe {
     pub now_ns: u64,
     pub idle_ns: u64,
     pub reuse_delay_ns: u64,
+    pub public_port: u16,
+    pub padding: [u8; 6],
 }
