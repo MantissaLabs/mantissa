@@ -16,7 +16,7 @@ unsafe impl Pod for NodePortSocketKey {}
 pub(super) const SOCKET_MAP_NAME: &str = "NODEPORT_SOCKS";
 const BPF_NOEXIST: u64 = 1;
 
-/// Holds the public binds and registers both public and translated source sockets with BPF.
+/// Holds the public binds so both packet hooks can verify that the publisher owns the socket.
 /// The socket map lets the packet hooks verify a bind even if a previous attachment survives.
 pub(super) struct PublicSockets {
     map: SockHash<MapData, NodePortSocketKey>,
@@ -85,24 +85,6 @@ impl PublicSockets {
                 .insert(key, socket.as_fd(), BPF_NOEXIST)
                 .context("register reservation with NodePort ingress")?;
         }
-        Ok(())
-    }
-
-    /// Register a source bind before its pool is published. Once the socket closes, the reply
-    /// hook can recognize that the host is free to reuse that address and port.
-    pub(super) fn register_source_port(
-        &mut self,
-        address: SocketAddr,
-        protocol: NodePortProtocol,
-        socket: &Socket,
-    ) -> Result<()> {
-        let key = socket_key(
-            NodePortSelector::new(address.port(), protocol),
-            address.ip(),
-        );
-        self.map
-            .insert(key, socket.as_fd(), BPF_NOEXIST)
-            .context("register the translated NodePort source socket")?;
         Ok(())
     }
 

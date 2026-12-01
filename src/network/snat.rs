@@ -14,6 +14,8 @@ use super::defaults::{CidrBlock, CidrOverlapIndex};
 use super::types::NetworkDriver;
 
 #[cfg(target_os = "linux")]
+pub(crate) mod activation;
+#[cfg(target_os = "linux")]
 pub(crate) mod endpoint;
 mod inventory;
 pub mod migration;
@@ -51,6 +53,12 @@ pub(crate) fn record_local_assignment(
 
     write.commit()?;
     Ok(())
+}
+
+/// Name the bridge-side port that carries traffic for the private source endpoint.
+pub fn bridge_interface(network: Uuid) -> String {
+    let hash = blake3::hash(network.as_bytes()).to_hex();
+    format!("mnsn-{}", &hash[..10])
 }
 
 /// Derive the forwarding MAC separately from the ordinary host-access identity.
@@ -175,18 +183,18 @@ fn assignment_block(cidr: &str, reservation: &[String]) -> Result<CidrBlock> {
     bail!("SNAT block {cidr} is outside the network reservation")
 }
 
-/// Skip addresses reserved by the overlay itself when selecting a source IP.
-fn first_usable_address(overlay: CidrBlock, block: CidrBlock) -> Option<std::net::IpAddr> {
+/// Skip the overlay's first address and its IPv4 broadcast address.
+fn usable_address_bounds(overlay: CidrBlock, block: CidrBlock) -> Option<(u128, u128)> {
     let (network_start, network_end) = overlay.bounds();
-    let last_usable = if overlay.address_bits() == 32 {
-        network_end.checked_sub(1)?
+    let (first, last) = block.bounds();
+    let first = first.max(network_start.checked_add(1)?);
+    let last = if overlay.address_bits() == 32 {
+        last.min(network_end.checked_sub(1)?)
     } else {
-        network_end
+        last.min(network_end)
     };
 
-    let (first, last) = block.bounds();
-    let address = first.max(network_start.checked_add(1)?);
-    (address <= last.min(last_usable)).then(|| block.address_at(address))
+    (first <= last).then_some((first, last))
 }
 
 /// Normalize one overlay's SNAT space before it becomes visible to address writers.

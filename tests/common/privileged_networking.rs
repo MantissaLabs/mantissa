@@ -381,6 +381,49 @@ pub fn privileged_test_subnet_v6() -> String {
     format!("fd42:{segment_a:04x}:{segment_b:04x}::/64")
 }
 
+/// Set aside a private block and install this test node's assignment before the overlay starts.
+pub async fn create_nodeport_network(
+    node: &HeadlessNode,
+    mut network: NetworkSpecValue,
+    expected_status: NetworkStatus,
+) -> NetworkSpecValue {
+    let (address, prefix) = network
+        .subnet_cidr
+        .split_once('/')
+        .expect("split the test overlay prefix");
+    let subnet = address
+        .parse::<IpAddr>()
+        .expect("parse the test overlay address");
+    let block = match subnet {
+        IpAddr::V4(ip) => {
+            assert_eq!(prefix, "24", "IPv4 NodePort fixtures use a /24 overlay");
+            let [a, b, c, _] = ip.octets();
+            format!("{}/28", Ipv4Addr::new(a, b, c, 240))
+        }
+        IpAddr::V6(ip) => {
+            assert_eq!(prefix, "64", "IPv6 NodePort fixtures use a /64 overlay");
+            let [a, b, c, d, _, _, _, _] = ip.segments();
+            format!("{}/124", Ipv6Addr::new(a, b, c, d, 0, 0, 0, 65_520))
+        }
+    };
+    network.snat_source_cidrs = vec![block.clone()];
+
+    let mut config = global_config();
+    config
+        .network
+        .nodeport
+        .snat_assignments
+        .push(mantissa::network::snat::SnatAssignment {
+            network_id: network.id,
+            node_id: node.id,
+            revision: 1,
+            cidrs: vec![block],
+        });
+    set_global_config_with_source(config, global_config_source());
+
+    create_privileged_network(node, network, expected_status).await
+}
+
 /// Persist one overlay network and wait until it reaches the expected local lifecycle state.
 pub async fn create_privileged_network(
     node: &HeadlessNode,

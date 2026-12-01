@@ -586,7 +586,7 @@ mod tests {
             nodeport: NodePortInfoView {
                 desired_enabled: true,
                 state: Some("pending".to_string()),
-                source_mode: Some("snat_host_access".to_string()),
+                source_mode: Some("snat_publisher".to_string()),
                 identity_source: None,
                 resolved_iface: None,
                 resolved_node_ip: None,

@@ -20,14 +20,14 @@ const NODEPORT_VIP_CAPACITY: usize = crate::config::DEFAULT_NODEPORT_VIP_CAPACIT
 /// Default max entry count for one pinned NodePort forward or reverse flow map.
 #[cfg(test)]
 const NODEPORT_FLOW_CAPACITY: usize = crate::config::DEFAULT_NODEPORT_FLOW_CAPACITY;
-/// Default max entry count for one pinned NodePort host-access attachment map.
+/// Default max entry count for one pinned NodePort private endpoint map.
 #[cfg(test)]
 const NODEPORT_HOST_CAPACITY: usize = crate::config::DEFAULT_NODEPORT_HOST_CAPACITY;
 /// Keep the userspace readers aligned with the ingress drop-reason map size in the tc ingress program.
 #[cfg(target_os = "linux")]
 const NODEPORT_INGRESS_DROP_REASON_COUNT: usize = 6;
 
-/// Capacity limits for the pinned NodePort maps that back publication, host-access SNAT, and
+/// Capacity limits for the pinned NodePort maps that back publication, private source addresses, and
 /// public conntrack state.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct NodePortMapCapacities {
@@ -52,7 +52,7 @@ impl NodePortMapCapacities {
         checked_map_capacity("network.nodeport.vip_capacity", self.vip)
     }
 
-    /// Convert the configured host-access map capacity into Aya's `u32` max-entry type.
+    /// Convert the configured endpoint map capacity into Aya's `u32` max-entry type.
     #[cfg(target_os = "linux")]
     fn host_u32(self) -> Result<u32> {
         checked_map_capacity("network.nodeport.host_capacity", self.host)
@@ -342,6 +342,13 @@ impl std::fmt::Display for NodePortProtocol {
     }
 }
 
+/// A private overlay endpoint prepared by the network controller before NodePort uses it.
+#[cfg(target_os = "linux")]
+pub(crate) struct SourceEndpoint {
+    pub mac: [u8; 6],
+    pub addresses: Vec<IpAddr>,
+}
+
 /// Maintain host-NIC nodeport programs and their associated dataplane maps.
 #[derive(Clone)]
 pub struct NodePortManager {
@@ -372,6 +379,19 @@ impl NodePortManager {
     ) -> Result<NodePortPublications> {
         let mut guard = self.inner.lock().await;
         guard.sync_ports(network_id, entries, services).await
+    }
+
+    /// Share the source addresses that the network controller prepared for this overlay.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn set_source_endpoint(
+        &self,
+        network: Uuid,
+        endpoint: Option<SourceEndpoint>,
+    ) {
+        self.inner
+            .lock()
+            .await
+            .set_source_endpoint(network, endpoint);
     }
 
     /// Return the current node-local nodeport runtime status for diagnostics.

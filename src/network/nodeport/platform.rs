@@ -2,9 +2,9 @@ use super::{
     NODEPORT_INGRESS_DROP_REASON_COUNT, NodePortFlowDiagnostics, NodePortIdentitySource,
     NodePortIngressDropReasons, NodePortMapCapacities, NodePortMapping, NodePortPacketCounters,
     NodePortProtocol, NodePortPublications, NodePortRuntimeState, NodePortSelector, NodePortStatus,
-    configured_node_ip_from_sources, configured_node_ip_source, estimated_flow_evictions,
-    flow_events, nodeport_capacity_error, projected_active_networks_after_sync,
-    resolve_advertise_ip,
+    SourceEndpoint, configured_node_ip_from_sources, configured_node_ip_source,
+    estimated_flow_evictions, flow_events, flow_keys::ReplyPath, nodeport_capacity_error,
+    projected_active_networks_after_sync, resolve_advertise_ip,
 };
 use crate::config;
 use crate::ip_family::{IpFamily, infer_default_ip_family};
@@ -37,14 +37,11 @@ use std::mem;
 use std::net::IpAddr;
 use std::os::fd::{AsFd, AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 mod public_sockets;
 use public_sockets::{PublicSockets, SOCKET_MAP_NAME};
-mod port_pools;
-use port_pools::{POOL_MAP_NAME, PortPools};
 mod flow_reclaim;
 use flow_reclaim::{FLOW_CLIENTS_MAP, FLOW_PORTS_MAP, FlowReclaimer};
 pub(super) mod source_policies;
@@ -302,10 +299,8 @@ pub(super) fn stale_nodeport_mappings(
         .collect()
 }
 
-/// Return the overlay host-access ifindices that are no longer referenced after one sync.
-///
-/// NodePort host maps are keyed by overlay ifindex, so removing stale indices prevents a dead
-/// host-access attachment from continuing to advertise a routable SNAT source.
+/// Find the private ports that no longer serve any public selector. Remove their request
+/// and reply entries so a port that comes back with the same index cannot inherit them.
 pub(super) fn stale_overlay_ifindices(
     previous: &HashMap<NodePortSelector, NodePortPublishedMapping>,
     desired: &HashMap<NodePortSelector, NodePortPublishedMapping>,
@@ -324,6 +319,9 @@ pub(super) fn stale_overlay_ifindices(
         .collect()
 }
 
+const REPLY_PATHS: &str = "NODEPORT_REPLY_PATHS";
+unsafe impl Pod for ReplyPath {}
+
 const BACKEND_TABLE_INDEX: &str = "NODEPORT_BACKENDS";
 
 /// The raw tc programs keep IPv4 and IPv6 state in separate maps. This helper keeps that split
@@ -336,6 +334,7 @@ struct NodePortPinnedMaps {
     backend_tables: HashOfMaps<MapData, u64, BackendTable>,
     ipv4_host_map: MapData,
     ipv6_host_map: MapData,
+    reply_paths: MapData,
 }
 
 impl NodePortPinnedMaps {
@@ -351,6 +350,7 @@ impl NodePortPinnedMaps {
             ipv6_vip_map: open_map(&base, IPV6_MAPS.vip_map)
                 .context("open NODEPORT_VIPS_V6 map")?,
             backend_tables,
+            reply_paths: open_map(&base, REPLY_PATHS).context("open NodePort reply paths")?,
             ipv4_host_map: open_map(&base, IPV4_MAPS.host_map).context("open NODEPORT_HOST map")?,
             ipv6_host_map: open_map(&base, IPV6_MAPS.host_map)
                 .context("open NODEPORT_HOST_V6 map")?,
@@ -395,74 +395,53 @@ impl NodePortPinnedMaps {
         delete_elem(Self::fd(&self.ipv6_vip_map), &key).context("withdraw IPv6 NodePort selector")
     }
 
-    /// Program the host-access map entries required by the current publication families.
+    /// Publish the private source and host-access reply path before making selectors visible.
     async fn sync_host_entries(
         &self,
         network_id: Uuid,
-        previous_mappings: &HashMap<NodePortSelector, NodePortPublishedMapping>,
-        desired_mappings: &HashMap<NodePortSelector, NodePortPublishedMapping>,
+        source: Option<&SourceEndpoint>,
+        previous: &HashMap<NodePortSelector, NodePortPublishedMapping>,
+        desired: &HashMap<NodePortSelector, NodePortPublishedMapping>,
     ) -> Result<()> {
-        if let Some(mapping) = desired_mappings.values().next() {
-            self.program_current_host_entries(
-                network_id,
-                mapping.overlay_ifindex,
-                desired_mappings,
-            )
-            .await?;
-        }
-
-        for stale_ifindex in stale_overlay_ifindices(previous_mappings, desired_mappings) {
-            self.delete_host_entry_from_all_families(stale_ifindex);
-        }
-
-        Ok(())
-    }
-
-    /// Program the host-access entry for each family requested by the current mappings.
-    async fn program_current_host_entries(
-        &self,
-        network_id: Uuid,
-        overlay_ifindex: u32,
-        mappings: &HashMap<NodePortSelector, NodePortPublishedMapping>,
-    ) -> Result<()> {
-        let host_mac = host_access_mac(network_id).await?;
-        let host_mtu = host_access_mtu(network_id).await?;
-        let mut programmed_ipv4_host = false;
-        let mut programmed_ipv6_host = false;
-
-        let families = mappings
-            .values()
-            .map(|mapping| NodePortIpFamily::from_ip(mapping.vip))
-            .collect::<HashSet<_>>();
-        for family in families {
-            let host_ip = host_access_ip(network_id, family).await?;
-            let tcp_mss = tcp_mss_for_family(host_mtu, family).with_context(|| {
-                format!("derive {family:?} NodePort TCP MSS from host-access MTU {host_mtu}")
-            })?;
-
-            match host_ip {
-                IpAddr::V4(host_ip) => {
-                    self.program_ipv4_host_entry(overlay_ifindex, host_mac, tcp_mss, host_ip)?;
-                    programmed_ipv4_host = true;
+        if let Some(mapping) = desired.values().next() {
+            let endpoint = source.context("missing private NodePort source endpoint")?;
+            let source_ip = endpoint
+                .addresses
+                .iter()
+                .copied()
+                .find(|address| address.is_ipv4() == mapping.vip.is_ipv4())
+                .context("no private source address for the publication family")?;
+            let family = NodePortIpFamily::from_ip(source_ip);
+            let host_mtu = host_access_mtu(network_id).await?;
+            let tcp_mss = tcp_mss_for_family(host_mtu, family)?;
+            let source_index = mapping.overlay_ifindex;
+            match source_ip {
+                IpAddr::V4(ip) => {
+                    self.program_ipv4_host_entry(source_index, endpoint.mac, tcp_mss, ip)?
                 }
-                IpAddr::V6(host_ip) => {
-                    self.program_ipv6_host_entry(overlay_ifindex, host_mac, tcp_mss, host_ip)?;
-                    programmed_ipv6_host = true;
+                IpAddr::V6(ip) => {
+                    self.program_ipv6_host_entry(source_index, endpoint.mac, tcp_mss, ip)?
                 }
             }
+
+            let reply = ReplyPath {
+                host_ifindex: ifindex(&host_access_host_iface_name(network_id))?,
+                host_mac: host_access_mac(network_id).await?,
+                private_mac: endpoint.mac,
+            };
+            update_elem(Self::fd(&self.reply_paths), &source_index, &reply)
+                .context("publish the host-access route for private endpoint replies")?;
         }
 
-        if !programmed_ipv4_host {
-            let _ = delete_elem(Self::fd(&self.ipv4_host_map), &overlay_ifindex);
-        }
-        if !programmed_ipv6_host {
-            let _ = delete_elem(Self::fd(&self.ipv6_host_map), &overlay_ifindex);
+        for stale_index in stale_overlay_ifindices(previous, desired) {
+            self.delete_host_entry_from_all_families(stale_index);
+            delete_elem(Self::fd(&self.reply_paths), &stale_index)?;
         }
 
         Ok(())
     }
 
-    /// Program one IPv4 host-access SNAT entry.
+    /// Program the private IPv4 source address used to open new flows.
     fn program_ipv4_host_entry(
         &self,
         overlay_ifindex: u32,
@@ -479,7 +458,7 @@ impl NodePortPinnedMaps {
             .context("program IPv4 nodeport host attachment")
     }
 
-    /// Program one IPv6 host-access SNAT entry.
+    /// Program the private IPv6 source address used to open new flows.
     fn program_ipv6_host_entry(
         &self,
         overlay_ifindex: u32,
@@ -496,7 +475,7 @@ impl NodePortPinnedMaps {
             .context("program IPv6 nodeport host attachment")
     }
 
-    /// Remove a host-access ifindex from both family maps when it is no longer referenced.
+    /// Remove a retired private port from the source maps for both IP families.
     fn delete_host_entry_from_all_families(&self, overlay_ifindex: u32) {
         let _ = delete_elem(Self::fd(&self.ipv4_host_map), &overlay_ifindex);
         let _ = delete_elem(Self::fd(&self.ipv6_host_map), &overlay_ifindex);
@@ -567,7 +546,6 @@ struct NodePortAttachment {
     reply: Ebpf,
     public_sockets: PublicSockets,
     source_policies: SourcePolicies,
-    port_pools: PortPools,
     flow_reclaimer: FlowReclaimer,
 }
 
@@ -585,11 +563,11 @@ pub(super) struct PlatformNodePortManager {
     attached_node_ip: Option<IpAddr>,
     attachment: Option<NodePortAttachment>,
     next_publication_id: u64,
-    restart_port_deadline: Option<Instant>,
+    source_endpoints: HashMap<Uuid, SourceEndpoint>,
+    opened_flow_maps: bool,
     ports_by_network: HashMap<Uuid, HashMap<NodePortSelector, NodePortPublishedMapping>>,
     port_owner: HashMap<NodePortSelector, Uuid>,
-    host_ingress_attached: HashSet<Uuid>,
-    host_ingress_ifindex: HashMap<Uuid, u32>,
+    reply_interfaces: HashMap<Uuid, u32>,
     capacities: NodePortMapCapacities,
     userspace_flow_clears: u64,
     runtime_state: NodePortRuntimeState,
@@ -597,6 +575,15 @@ pub(super) struct PlatformNodePortManager {
 }
 
 impl PlatformNodePortManager {
+    /// Keep the controller's current private endpoint for the next publication refresh.
+    pub(super) fn set_source_endpoint(&mut self, network: Uuid, endpoint: Option<SourceEndpoint>) {
+        if let Some(endpoint) = endpoint {
+            self.source_endpoints.insert(network, endpoint);
+        } else {
+            self.source_endpoints.remove(&network);
+        }
+    }
+
     /// Capture nodeport configuration from the global config for later attachment.
     pub(super) fn new() -> Self {
         let source_mode = config::nodeport_source_mode();
@@ -606,7 +593,7 @@ impl PlatformNodePortManager {
         let capacities = NodePortMapCapacities::from_config();
         let mut desired_enabled = config::nodeport_enabled();
         let initial_error = if desired_enabled
-            && source_mode != config::NodePortSourceMode::SnatHostAccess
+            && source_mode != config::NodePortSourceMode::SnatPublisher
         {
             debug!(
                 target: "network",
@@ -642,11 +629,11 @@ impl PlatformNodePortManager {
             attached_node_ip: None,
             attachment: None,
             next_publication_id: 1,
-            restart_port_deadline: None,
+            source_endpoints: HashMap::new(),
+            opened_flow_maps: false,
             ports_by_network: HashMap::new(),
             port_owner: HashMap::new(),
-            host_ingress_attached: HashSet::new(),
-            host_ingress_ifindex: HashMap::new(),
+            reply_interfaces: HashMap::new(),
             capacities,
             userspace_flow_clears: 0,
             runtime_state: if desired_enabled {
@@ -700,9 +687,8 @@ impl PlatformNodePortManager {
         let mut requested = self.collect_desired_ports(network_id, entries, &mut publications);
 
         if self.attachment.is_none() && !requested.is_empty() {
-            // Discovery may have queued this request before the service was removed. Check
-            // before attaching so the old request cannot turn an idle runtime into a failure
-            // while it waits for the released source ports to become reusable.
+            // Discovery may have queued this request before the service was removed.
+            // Confirm it still owns the public port before attaching the classifiers.
             requested.retain(|selector, entry| {
                 match check_selected_manifest(services, &entry.manifest) {
                     Ok(()) => true,
@@ -728,7 +714,7 @@ impl PlatformNodePortManager {
             HashMap::new()
         } else {
             self.prepare_publication(network_id).await?;
-            let overlay_index = overlay_ifindex(network_id)?;
+            let overlay_index = ifindex(&crate::network::snat::bridge_interface(network_id))?;
             self.resolve_publications(&requested, overlay_index, &mut publications)
                 .await
         };
@@ -737,7 +723,6 @@ impl PlatformNodePortManager {
         let mut socket_update = match self.attachment.as_mut() {
             Some(attachment) => {
                 attachment.flow_reclaimer.reap(&attachment.ingress)?;
-                attachment.port_pools.reap()?;
                 let update = attachment.public_sockets.stage(
                     network_id,
                     &mut desired_mappings,
@@ -772,21 +757,15 @@ impl PlatformNodePortManager {
             attachment
                 .flow_reclaimer
                 .withdraw(&attachment.ingress, &withdrawn)?;
-            for ifindex in stale_overlay_ifindices(&previous_mappings, &desired_mappings) {
-                attachment.port_pools.withdraw(ifindex);
-            }
-            attachment
-                .port_pools
-                .prepare(
-                    network_id,
-                    &desired_mappings,
-                    &mut attachment.public_sockets,
-                )
-                .await?;
         }
 
-        maps.sync_host_entries(network_id, &previous_mappings, &desired_mappings)
-            .await?;
+        maps.sync_host_entries(
+            network_id,
+            self.source_endpoints.get(&network_id),
+            &previous_mappings,
+            &desired_mappings,
+        )
+        .await?;
 
         if let Some((attachment, update)) = &mut socket_update {
             attachment.public_sockets.install(update)?;
@@ -878,8 +857,7 @@ impl PlatformNodePortManager {
         }
         if desired_mappings.is_empty() {
             self.ports_by_network.remove(&network_id);
-            self.host_ingress_attached.remove(&network_id);
-            self.host_ingress_ifindex.remove(&network_id);
+            self.reply_interfaces.remove(&network_id);
         } else {
             self.ports_by_network.insert(network_id, desired_mappings);
         }
@@ -937,8 +915,7 @@ impl PlatformNodePortManager {
         true
     }
 
-    /// Prepare the public and host-access packet hooks before offering a service socket.
-    /// During a port reuse delay, leave the runtime pending so discovery can try again.
+    /// Prepare the public and private packet hooks before offering a service socket.
     async fn prepare_publication(&mut self, network_id: Uuid) -> Result<()> {
         if !self.ensure_runtime_capable().await? {
             let message = self
@@ -948,23 +925,18 @@ impl PlatformNodePortManager {
             return Err(anyhow!("{message}"));
         }
 
-        match self.ensure_attached().await {
-            Ok(true) => {}
-            Ok(false) => {
-                let message = "waiting before reusing translated NodePort ports after detach";
-                self.set_runtime_status(NodePortRuntimeState::Pending, None, message);
-                return Err(anyhow!(message));
-            }
-            Err(err) => {
-                let message = format!("nodeport attach failed: {err:#}");
-                self.degrade_runtime(message.clone(), "nodeport runtime degraded");
-                return Err(anyhow!("{message}"));
-            }
+        if !self.source_endpoints.contains_key(&network_id) {
+            return Err(anyhow!(
+                "SNAT assignment or private source address unavailable for network {network_id}"
+            ));
         }
-
-        if let Err(err) = self.ensure_host_ingress(network_id).await {
-            let message =
-                format!("nodeport host-access attach failed for network {network_id}: {err:#}");
+        if let Err(err) = self.ensure_attached().await {
+            let message = format!("nodeport attach failed: {err:#}");
+            self.degrade_runtime(message.clone(), "nodeport runtime degraded");
+            return Err(anyhow!("{message}"));
+        }
+        if let Err(err) = self.ensure_reply_hook(network_id).await {
+            let message = format!("attach private NodePort reply hook for {network_id}: {err:#}");
             self.degrade_runtime(message.clone(), "nodeport runtime degraded");
             return Err(anyhow!("{message}"));
         }
@@ -1151,7 +1123,7 @@ impl PlatformNodePortManager {
             resolved_node_ip: self.node_ip,
             active_networks,
             active_ports: self.port_owner.len(),
-            active_host_networks: self.host_ingress_attached.len(),
+            active_host_networks: self.reply_interfaces.len(),
             vip_capacity: self.capacities.vip,
             host_capacity: self.capacities.host,
             flow_capacity: self.capacities.flow,
@@ -1191,9 +1163,8 @@ impl PlatformNodePortManager {
     /// Read the shared NodePort flow diagnostics and derive an eviction estimate from current
     /// forward-map occupancy plus cumulative lifecycle counters.
     ///
-    /// The return-path hook also sees ordinary traffic on the external and host-access
-    /// interfaces, so the diagnostics distinguish candidate reverse misses from packets that
-    /// simply bypassed NodePort accounting on those shared hooks.
+    /// The bridge can flood unrelated frames to the private port. Keep those separate
+    /// from replies addressed to the private endpoint that have no matching flow.
     fn read_flow_diagnostics(&self) -> Result<NodePortFlowDiagnostics> {
         let values = read_u64_percpu_array("NODEPORT_TC_FLOW_EVENTS", flow_events::COUNT as usize)?;
         let ipv4_flow_pairs = count_pinned_map_entries::<Flow4>(IPV4_MAPS.forward_map)?;
@@ -1467,9 +1438,8 @@ impl PlatformNodePortManager {
         Ok(true)
     }
 
-    /// Attach the packet hooks once ports used by the previous attachment can be reused.
-    /// Return `false` while waiting so discovery can retry without publishing a new socket.
-    async fn ensure_attached(&mut self) -> Result<bool> {
+    /// Attach public ingress and load the shared reply classifier for private endpoints.
+    async fn ensure_attached(&mut self) -> Result<()> {
         let Some(iface) = self.iface.clone() else {
             return Err(anyhow!("nodeport interface missing after preflight"));
         };
@@ -1480,23 +1450,13 @@ impl PlatformNodePortManager {
             && self.attached_iface.as_deref() == Some(iface.as_str())
             && self.attached_node_ip == Some(node_ip)
         {
-            return Ok(true);
+            return Ok(());
         }
 
         if self.attachment.is_some() {
             self.detach_attachment().await?;
         }
         let map_root = map_pin_dir()?;
-        if port_pools::previous_pools_exist(&map_root)? {
-            let deadline = self.restart_port_deadline.get_or_insert_with(|| {
-                Instant::now() + Duration::from_nanos(super::flow_keys::PORT_REUSE_NS)
-            });
-            if Instant::now() < *deadline {
-                return Ok(false);
-            }
-        }
-        self.restart_port_deadline = None;
-
         let ifindex = ifindex(&iface)?;
         ensure_clsact(&iface)?;
 
@@ -1507,14 +1467,14 @@ impl PlatformNodePortManager {
             detach_tc("lo", TcAttachType::Ingress, "nodeport_tc_ingress")?;
         }
 
-        reset_nodeport_maps(&map_root).context("reset NodePort maps before binding sockets")?;
+        reset_nodeport_maps(&map_root, self.opened_flow_maps)
+            .context("reset NodePort maps before binding sockets")?;
         self.userspace_flow_clears = 0;
 
         let mut ingress = load_program("nodeport_tc_ingress", self.capacities)
             .context("load nodeport ingress")?;
         let public_sockets = PublicSockets::open(&mut ingress)?;
         let source_policies = SourcePolicies::open(&mut ingress)?;
-        let port_pools = PortPools::open(&mut ingress)?;
         let flow_reclaimer = FlowReclaimer::open(&mut ingress)?;
         let reply = load_program("nodeport_tc_egress", self.capacities)
             .context("load nodeport reply classifier")?;
@@ -1552,12 +1512,12 @@ impl PlatformNodePortManager {
             reply,
             public_sockets,
             source_policies,
-            port_pools,
             flow_reclaimer,
         });
+        self.opened_flow_maps = true;
         self.attached_iface = Some(iface.clone());
         self.attached_node_ip = Some(node_ip);
-        Ok(true)
+        Ok(())
     }
 
     /// Detach one active attachment so nodeport can reattach to a new external identity.
@@ -1576,8 +1536,7 @@ impl PlatformNodePortManager {
         detach_tc(&iface, TcAttachType::Ingress, "nodeport_tc_ingress")?;
         let _ = detach_tc("lo", TcAttachType::Ingress, "nodeport_tc_ingress");
 
-        self.host_ingress_attached.clear();
-        self.host_ingress_ifindex.clear();
+        self.reply_interfaces.clear();
         self.attached_iface = None;
         self.attached_node_ip = None;
         Ok(())
@@ -1598,50 +1557,31 @@ impl PlatformNodePortManager {
         Ok(())
     }
 
-    /// Attach the reply classifier where backend packets enter the publisher. Both local
-    /// delivery and routed replies start here, before Linux reaches its forwarding chain.
-    async fn ensure_host_ingress(&mut self, network_id: Uuid) -> Result<()> {
+    /// Intercept replies at the bridge-side egress hook before they enter the private namespace.
+    async fn ensure_reply_hook(&mut self, network_id: Uuid) -> Result<()> {
         let Some(attachment) = self.attachment.as_mut() else {
             return Ok(());
         };
 
-        let iface = host_access_host_iface_name(network_id);
-        let ifindex = match ifindex(&iface) {
-            Ok(index) => index,
-            Err(err) => {
-                self.host_ingress_attached.remove(&network_id);
-                self.host_ingress_ifindex.remove(&network_id);
-                return Err(err).with_context(|| {
-                    format!("nodeport host-access interface {iface} is unavailable")
-                });
-            }
-        };
-
-        if self.host_ingress_attached.contains(&network_id)
-            && self.host_ingress_ifindex.get(&network_id) == Some(&ifindex)
-        {
+        let iface = crate::network::snat::bridge_interface(network_id);
+        let index = ifindex(&iface)?;
+        if self.reply_interfaces.get(&network_id) == Some(&index) {
             return Ok(());
         }
 
+        let host_access = host_access_host_iface_name(network_id);
+        configure_host_access_sysctls(&host_access)
+            .with_context(|| format!("configure NodePort host access on {host_access}"))?;
         ensure_clsact(&iface)?;
-        configure_host_access_sysctls(&iface)
-            .with_context(|| format!("configure nodeport host-access sysctls on {iface}"))?;
         attach_tc(
             &mut attachment.reply,
             &iface,
-            TcAttachType::Ingress,
+            TcAttachType::Egress,
             "nodeport_tc_egress",
         )
-        .context("attach nodeport host-access tc")?;
+        .context("attach NodePort private endpoint egress")?;
 
-        info!(
-            target: "network",
-            iface = %iface,
-            ifindex,
-            "nodeport host-access tc program attached"
-        );
-        self.host_ingress_attached.insert(network_id);
-        self.host_ingress_ifindex.insert(network_id, ifindex);
+        self.reply_interfaces.insert(network_id, index);
         Ok(())
     }
 }
@@ -1942,13 +1882,7 @@ fn ifindex(ifname: &str) -> Result<u32> {
     Ok(idx)
 }
 
-/// Look up the host-access ifindex to redirect nodeport traffic into the dataplane.
-fn overlay_ifindex(network_id: Uuid) -> Result<u32> {
-    let ifname = host_access_host_iface_name(network_id);
-    ifindex(&ifname).with_context(|| format!("lookup host access {ifname}"))
-}
-
-/// Resolve the host-access interface MAC so loopback redirects can set a valid source MAC.
+/// Read the host-access MAC so a local reply can enter the host as an addressed frame.
 async fn host_access_mac(network_id: Uuid) -> Result<[u8; 6]> {
     let ifname = host_access_host_iface_name(network_id);
     let (conn, handle, _) =
@@ -1988,66 +1922,8 @@ async fn host_access_mac(network_id: Uuid) -> Result<[u8; 6]> {
     Ok(mac)
 }
 
-/// Resolve the host-access interface address to use for NodePort SNAT in the matching family.
-async fn host_access_ip(network_id: Uuid, family: NodePortIpFamily) -> Result<IpAddr> {
-    let ifname = host_access_host_iface_name(network_id);
-    let (conn, handle, _) =
-        new_connection().context("open rtnetlink connection for nodeport ip lookup")?;
-    tokio::spawn(conn);
-
-    // Host-access lookups run during publication refreshes; drain the link response
-    // before using the first matching interface index for address lookup.
-    let mut links = handle.link().get().match_name(ifname.clone()).execute();
-    let mut link_index = None;
-    while let Some(link) = links
-        .try_next()
-        .await
-        .context("fetch nodeport host access link for ip")?
-    {
-        if link_index.is_none() {
-            link_index = Some(link.header.index);
-        }
-    }
-    let Some(link_index) = link_index else {
-        return Err(anyhow!("host access interface {ifname} not found"));
-    };
-
-    let mut addr_stream = handle
-        .address()
-        .get()
-        .set_link_index_filter(link_index)
-        .execute();
-    let mut selected = None;
-
-    while let Some(msg) = addr_stream
-        .try_next()
-        .await
-        .context("enumerate host access addresses")?
-    {
-        if selected.is_none()
-            && let Some(ip) = first_ip_from_address_attrs(&msg.attributes, Some(family))
-        {
-            selected = Some(ip);
-        }
-    }
-
-    if let Some(ip) = selected {
-        return Ok(ip);
-    }
-
-    let family_label = match family {
-        NodePortIpFamily::Ipv4 => "IPv4",
-        NodePortIpFamily::Ipv6 => "IPv6",
-    };
-    Err(anyhow!(
-        "host access interface {ifname} missing {family_label} address"
-    ))
-}
-
-/// Resolve the configured MTU on one host-access interface so NodePort can clamp TCP MSS.
-///
-/// The public dataplane rewrites traffic into the overlay through the host-access veth, so
-/// its MTU is the authoritative bound for the initial SYN MSS the backend should observe.
+/// Read the overlay MTU from host-access. The private endpoint uses the same MTU,
+/// so this also bounds the segments a translated connection can send over it.
 async fn host_access_mtu(network_id: Uuid) -> Result<u32> {
     let ifname = host_access_host_iface_name(network_id);
     let (conn, handle, _) =
@@ -2079,7 +1955,7 @@ async fn host_access_mtu(network_id: Uuid) -> Result<u32> {
     mtu.ok_or_else(|| anyhow!("host access interface {ifname} missing MTU"))
 }
 
-/// Convert one host-access MTU into the per-family TCP MSS ceiling programmed into BPF maps.
+/// Convert the overlay MTU into the per-family TCP MSS ceiling programmed into BPF maps.
 ///
 /// Userspace computes this once during reconciliation so the tc programs only need to read a
 /// scalar MSS value from their host map before clamping SYN options.
@@ -2119,18 +1995,11 @@ fn configure_nodeport_loader_capacities(
         loader.map_max_entries(map_name, vip_capacity);
     }
 
-    // During a selector change the old and new sockets can both be held until the maps agree.
-    let pool_capacity = host_capacity.saturating_mul(4);
-    let reserved_ports = pool_capacity.saturating_mul(super::flow_keys::PORTS_PER_POOL as u32);
-    loader.map_max_entries(
-        SOCKET_MAP_NAME,
-        vip_capacity
-            .saturating_mul(2)
-            .saturating_add(reserved_ports),
-    );
+    // A selector change can hold both the old and new public socket until the maps agree.
+    loader.map_max_entries(SOCKET_MAP_NAME, vip_capacity.saturating_mul(2));
     loader.map_max_entries(SOURCE_POLICY_MAP_NAME, vip_capacity);
     loader.map_max_entries(BACKEND_TABLE_INDEX, vip_capacity);
-    loader.map_max_entries(POOL_MAP_NAME, pool_capacity);
+    loader.map_max_entries(REPLY_PATHS, host_capacity);
     for map_name in [FLOW_CLIENTS_MAP, FLOW_PORTS_MAP] {
         loader.map_max_entries(map_name, flow_capacity.saturating_mul(4).max(256));
     }
@@ -2166,7 +2035,6 @@ fn load_program(name: &str, capacities: NodePortMapCapacities) -> Result<Ebpf> {
     for name in [
         SOCKET_MAP_NAME,
         BACKEND_TABLE_INDEX,
-        POOL_MAP_NAME,
         FLOW_CLIENTS_MAP,
         FLOW_PORTS_MAP,
     ] {
@@ -2651,7 +2519,7 @@ where
 }
 
 /// Remove pinned nodeport maps so new layouts can be loaded atomically.
-fn reset_nodeport_maps(root: &Path) -> Result<()> {
+fn reset_nodeport_maps(root: &Path, preserve_flow_maps: bool) -> Result<()> {
     let maps = [
         "NODEPORT_FWD",
         "NODEPORT_FWD_V6",
@@ -2661,6 +2529,8 @@ fn reset_nodeport_maps(root: &Path) -> Result<()> {
         "NODEPORT_VIPS_V6",
         "NODEPORT_RETURNS",
         "NODEPORT_RETURNS_V6",
+        "NODEPORT_PORT_POOLS",
+        REPLY_PATHS,
         "NODEPORT_HOST",
         "NODEPORT_HOST_V6",
         "NODEPORT_TC_INGRESS_STATS",
@@ -2670,12 +2540,17 @@ fn reset_nodeport_maps(root: &Path) -> Result<()> {
         SOURCE_POLICY_MAP_NAME,
         SOCKET_MAP_NAME,
         BACKEND_TABLE_INDEX,
-        POOL_MAP_NAME,
         FLOW_CLIENTS_MAP,
         FLOW_PORTS_MAP,
     ];
 
     for name in maps {
+        // A reattach in this process can still use the same private address. The
+        // ownership records must survive so a new flow cannot reuse a retired tuple.
+        if preserve_flow_maps && matches!(name, FLOW_CLIENTS_MAP | FLOW_PORTS_MAP) {
+            continue;
+        }
+
         let path = root.join(name);
         if path.exists() {
             fs::remove_file(&path)

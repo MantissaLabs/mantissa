@@ -46,8 +46,8 @@ pub static NODEPORT_VIPS: HashMap<NodePortKey, NodePortEntry> =
 pub static NODEPORT_VIPS_V6: HashMap<NodePortKey, NodePortEntry6> =
     HashMap::pinned(1024, SPARSE_MAP_FLAGS);
 
-// Linux removes either kind of reservation from this map when the socket closes. A surviving
-// TC classifier can use this to leave a port alone once the host is free to bind it again.
+// Linux removes a public reservation when the socket closes. A surviving TC classifier
+// then leaves that port available for an ordinary host listener.
 #[btf_map]
 static NODEPORT_SOCKS: SockHash<NodePortSocketKey, 1024> = SockHash::new();
 

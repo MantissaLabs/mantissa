@@ -21,12 +21,19 @@ pub struct ForwardingError;
 /// Route the restored IPv4 reply as a packet arriving from the overlay. Linux sees the
 /// public address and client tuple, which lets its routing rules select the correct path.
 #[inline(never)]
-pub fn redirect_ipv4(ctx: &TcContext) -> Result<(), ForwardingError> {
+pub fn redirect_ipv4(ctx: &TcContext, host_ifindex: u32) -> Result<(), ForwardingError> {
     let ip: Ipv4Header = ctx.load(ETH_HDR_LEN).map_err(|_| ForwardingError)?;
     let ports = ctx
         .load(ETH_HDR_LEN + ip.header_len())
         .map_err(|_| ForwardingError)?;
-    let mut route = route_input(ctx, AF_INET, ip.protocol, ports, u16::from_be(ip.tot_len));
+    let mut route = route_input(
+        ctx,
+        AF_INET,
+        ip.protocol,
+        ports,
+        u16::from_be(ip.tot_len),
+        host_ifindex,
+    );
     route.__bindgen_anon_2.tos = ip.tos;
     route.__bindgen_anon_3.ipv4_src = ip.src;
     route.__bindgen_anon_4.ipv4_dst = ip.dst;
@@ -38,13 +45,13 @@ pub fn redirect_ipv4(ctx: &TcContext) -> Result<(), ForwardingError> {
 /// Route the restored IPv6 reply using the public and client addresses. Keep the traffic
 /// class and flow label in the lookup so Linux can apply its IPv6 routing rules.
 #[inline(never)]
-pub fn redirect_ipv6(ctx: &TcContext) -> Result<(), ForwardingError> {
+pub fn redirect_ipv6(ctx: &TcContext, host_ifindex: u32) -> Result<(), ForwardingError> {
     let ip: Ipv6Header = ctx.load(ETH_HDR_LEN).map_err(|_| ForwardingError)?;
     let ports = ctx
         .load(ETH_HDR_LEN + size_of::<Ipv6Header>())
         .map_err(|_| ForwardingError)?;
     let length = u16::from_be(ip.payload_len).saturating_add(size_of::<Ipv6Header>() as u16);
-    let mut route = route_input(ctx, AF_INET6, ip.next_header, ports, length);
+    let mut route = route_input(ctx, AF_INET6, ip.next_header, ports, length, host_ifindex);
     route.__bindgen_anon_2.flowinfo = ip.version_tc_flow & 0x0fff_ffffu32.to_be();
     route.__bindgen_anon_3.ipv6_src = ipv6_route_address(ip.src);
     route.__bindgen_anon_4.ipv6_dst = ipv6_route_address(ip.dst);
@@ -62,13 +69,14 @@ fn route_input(
     protocol: u8,
     ports: [u16; 2],
     length: u16,
+    host_ifindex: u32,
 ) -> bpf_fib_lookup {
     let mut route: bpf_fib_lookup = unsafe { zeroed() };
     let skb = ctx.skb.skb;
     route.family = family;
     route.l4_protocol = protocol;
     [route.sport, route.dport] = ports;
-    route.ifindex = unsafe { (*skb).ifindex };
+    route.ifindex = host_ifindex;
     if unsafe { (*skb).gso_size } == 0 {
         route.__bindgen_anon_1.tot_len = length;
     }

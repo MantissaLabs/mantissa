@@ -10,10 +10,10 @@ use anyhow::Context;
 use common::convergence::wait_until;
 use common::privileged_networking::{
     PrivilegedBpfArtifacts, PrivilegedTestGuard, add_interface_address, command_stdout,
-    create_privileged_network, create_privileged_node, default_ipv4_route_iface,
-    delete_interface_address, delete_privileged_network, iface_has_usable_ipv6, interface_ipv4,
-    privileged_artifact_dir, privileged_headless_config, privileged_network_interfaces,
-    privileged_test_network, privileged_test_subnet, privileged_test_subnet_v6,
+    create_nodeport_network, create_privileged_node, default_ipv4_route_iface,
+    delete_interface_address, delete_privileged_network, iface_has_usable_ipv6,
+    privileged_artifact_dir, privileged_headless_config, privileged_test_network,
+    privileged_test_subnet, privileged_test_subnet_v6,
 };
 use mantissa::config::NodePortSourceMode;
 use mantissa::network::nodeport::{
@@ -37,7 +37,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::tempdir;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::process::Command as TokioCommand;
 use uuid::Uuid;
@@ -312,23 +312,53 @@ async fn udp_echo(addr: &str, payload: &[u8]) -> anyhow::Result<Vec<u8>> {
     udp_echo_with_socket(&socket, addr, payload).await
 }
 
-/// Capture one tcpdump line on the host-access interface so NodePort tests can assert the
-/// source-address contract seen by overlay backends.
+/// Read the address the controller has activated, as reported by network inspection.
+async fn active_source_address(node: &HeadlessNode, network: Uuid) -> anyhow::Result<IpAddr> {
+    let mut request = node.clients.cluster.networks.inspect_request();
+    request.get().set_id(network.as_bytes());
+    let response = request.send().promise.await?;
+    let network = response.get()?.get_network()?;
+    let addresses = network.get_active_snat_addresses()?;
+    anyhow::ensure!(
+        addresses.len() == 1,
+        "the fixture should activate one address"
+    );
+    Ok(addresses.get(0)?.to_str()?.parse()?)
+}
+
+/// Start capturing before sending the public request so tests can inspect the
+/// translated source address and the SYN options that reach the backend.
 async fn capture_tcpdump_line(
     iface: &str,
     filter: &str,
     trigger_addr: &str,
 ) -> anyhow::Result<String> {
     let mut child = TokioCommand::new("tcpdump")
-        .args(["-nn", "-l", "-U", "-i", iface, "-c", "1", filter])
+        .args(["-nn", "-vv", "-l", "-U", "-i", iface, "-c", "1", filter])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .kill_on_drop(true)
         .spawn()
         .with_context(|| format!("spawn tcpdump on {iface} with filter '{filter}'"))?;
     let mut stdout = child.stdout.take().context("take tcpdump stdout")?;
-    let mut stderr = child.stderr.take().context("take tcpdump stderr")?;
+    let mut stderr = BufReader::new(child.stderr.take().context("take tcpdump stderr")?);
 
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // tcpdump prints this after installing the capture filter. A connection
+    // started earlier could send its SYN before the capture is ready.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut line = String::new();
+        let mut errors = String::new();
+        while stderr.read_line(&mut line).await? != 0 {
+            if line.contains("listening on ") {
+                return Ok(());
+            }
+            errors.push_str(&line);
+            line.clear();
+        }
+        anyhow::bail!("tcpdump on {iface} exited before listening: {errors}");
+    })
+    .await
+    .context("wait for tcpdump to start listening")??;
     let _ = http_get(trigger_addr).await?;
 
     let status = match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
@@ -351,50 +381,6 @@ async fn capture_tcpdump_line(
     if !status.success() {
         anyhow::bail!(
             "tcpdump on {iface} failed: {}",
-            String::from_utf8_lossy(&errors).trim()
-        );
-    }
-    Ok(String::from_utf8_lossy(&output).trim().to_string())
-}
-
-/// Capture one verbose tcpdump line so tests can assert SYN TCP options such as MSS.
-async fn capture_verbose_tcpdump_line(
-    iface: &str,
-    filter: &str,
-    trigger_addr: &str,
-) -> anyhow::Result<String> {
-    let mut child = TokioCommand::new("tcpdump")
-        .args(["-nn", "-vv", "-l", "-U", "-i", iface, "-c", "1", filter])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .with_context(|| format!("spawn verbose tcpdump on {iface} with filter '{filter}'"))?;
-    let mut stdout = child.stdout.take().context("take verbose tcpdump stdout")?;
-    let mut stderr = child.stderr.take().context("take verbose tcpdump stderr")?;
-
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let _ = http_get(trigger_addr).await?;
-
-    let status = match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
-        Ok(status) => status.with_context(|| format!("wait for verbose tcpdump on {iface}"))?,
-        Err(_) => {
-            let _ = child.kill().await;
-            anyhow::bail!("verbose tcpdump on {iface} timed out while waiting for '{filter}'");
-        }
-    };
-    let mut output = Vec::new();
-    stdout
-        .read_to_end(&mut output)
-        .await
-        .context("read verbose tcpdump stdout")?;
-    let mut errors = Vec::new();
-    stderr
-        .read_to_end(&mut errors)
-        .await
-        .context("read verbose tcpdump stderr")?;
-    if !status.success() {
-        anyhow::bail!(
-            "verbose tcpdump on {iface} failed: {}",
             String::from_utf8_lossy(&errors).trim()
         );
     }
@@ -601,12 +587,12 @@ local_test!(nodeport_public_service_reaches_backend_and_cleans_up, {
         config.network.nodeport.enabled = true;
         config.network.nodeport.iface = Some("lo".to_string());
         config.network.nodeport.ip = Some("127.0.0.1".to_string());
-        config.network.nodeport.source_mode = NodePortSourceMode::SnatHostAccess;
+        config.network.nodeport.source_mode = NodePortSourceMode::SnatPublisher;
         config.network.advertise_addr = Some("127.0.0.1:6578".to_string());
     });
     let node = create_privileged_node().await;
     let subnet = privileged_test_subnet();
-    let network = create_privileged_network(
+    let network = create_nodeport_network(
         &node,
         privileged_test_network(
             "nodeport-test",
@@ -655,7 +641,7 @@ local_test!(nodeport_public_service_reaches_backend_and_cleans_up, {
         || async {
             let status = node.controllers.networks.nodeport_manager().status().await;
             status.state == NodePortRuntimeState::Ready
-                && status.source_mode == NodePortSourceMode::SnatHostAccess
+                && status.source_mode == NodePortSourceMode::SnatPublisher
                 && status.identity_source == Some(NodePortIdentitySource::NodePortIp)
                 && status.active_ports == 1
                 && status.active_host_networks == 1
@@ -727,29 +713,20 @@ local_test!(nodeport_public_service_reaches_backend_and_cleans_up, {
         );
     }
 
-    let [
-        _vxlan_ifname,
-        _bridge_ifname,
-        _host_peer_ifname,
-        host_ifname,
-    ] = privileged_network_interfaces(network_id);
-    let host_access_ip = interface_ipv4(&host_ifname)
+    let private_port = mantissa::network::snat::bridge_interface(network_id);
+    let source_ip = active_source_address(&node, network_id)
         .await
-        .unwrap_or_else(|| panic!("interface {host_ifname} should expose an IPv4 address"));
+        .expect("read the publisher's active private address");
     let capture = capture_tcpdump_line(
-        &host_ifname,
-        &format!("src host {host_access_ip} and tcp dst port {NODEPORT_HTTP_PORT}"),
+        &private_port,
+        &format!("src host {source_ip} and tcp dst port {NODEPORT_HTTP_PORT}"),
         &addr,
     )
     .await
-    .expect("capture NodePort forward packet on the host-access interface");
+    .expect("capture the forwarded request at the private source endpoint");
     assert!(
-        capture.contains(&format!("IP {host_access_ip}.")),
-        "NodePort traffic should enter the overlay with the host-access source identity: {capture}"
-    );
-    assert!(
-        !capture.contains("IP 127.0.0.1."),
-        "NodePort backends should not observe the original loopback client address in snat_host_access mode: {capture}"
+        capture.contains(&format!("{source_ip}.")),
+        "the backend should see a source address from the publisher's assigned block: {capture}"
     );
 
     assert!(
@@ -800,11 +777,11 @@ local_test!(nodeport_public_service_reaches_backend_and_cleans_up, {
     );
 
     // Submit the old deployment after withdrawal to model a delayed discovery refresh.
-    // It must leave the now-idle runtime alone even though the old pool is still recorded.
+    // The closed publication must stay withdrawn even while its translated tuples are reserved.
     let protocol = NodePortProtocol::Tcp;
     let stale_request = NodePortMapping {
         port: NODEPORT_HTTP_PORT,
-        vip: IpAddr::V4(host_access_ip),
+        vip: source_ip,
         vip_port: NODEPORT_HTTP_PORT,
         protocol,
         manifest: NodePortManifest {
@@ -863,7 +840,7 @@ local_test!(nodeport_restart_restores_public_service_publication, {
         config.network.nodeport.enabled = true;
         config.network.nodeport.iface = Some("lo".to_string());
         config.network.nodeport.ip = Some("127.0.0.1".to_string());
-        config.network.nodeport.source_mode = NodePortSourceMode::SnatHostAccess;
+        config.network.nodeport.source_mode = NodePortSourceMode::SnatPublisher;
         config.network.advertise_addr = Some("127.0.0.1:6578".to_string());
     });
 
@@ -887,7 +864,7 @@ local_test!(nodeport_restart_restores_public_service_publication, {
     .await
     .expect("start persisted NodePort node");
 
-    let network = create_privileged_network(
+    let network = create_nodeport_network(
         &node,
         privileged_test_network(
             "nodeport-restart",
@@ -937,7 +914,7 @@ local_test!(nodeport_restart_restores_public_service_publication, {
                 .flatten()
                 .is_some_and(|service| service.public_endpoint_detail().is_none());
             status.state == NodePortRuntimeState::Ready
-                && status.source_mode == NodePortSourceMode::SnatHostAccess
+                && status.source_mode == NodePortSourceMode::SnatPublisher
                 && status.identity_source == Some(NodePortIdentitySource::NodePortIp)
                 && status.active_ports == 1
                 && status.active_host_networks == 1
@@ -978,6 +955,9 @@ local_test!(nodeport_restart_restores_public_service_publication, {
         "published service should answer HTTP before the restart"
     );
 
+    let previous_source = active_source_address(&node, network_id)
+        .await
+        .expect("read the private source before restarting");
     node.shutdown()
         .await
         .expect("shut down first persisted NodePort node");
@@ -1047,7 +1027,7 @@ local_test!(nodeport_restart_restores_public_service_publication, {
                 .flatten()
                 .is_some_and(|service| service.public_endpoint_detail().is_none());
             status.state == NodePortRuntimeState::Ready
-                && status.source_mode == NodePortSourceMode::SnatHostAccess
+                && status.source_mode == NodePortSourceMode::SnatPublisher
                 && status.identity_source == Some(NodePortIdentitySource::NodePortIp)
                 && status.active_ports == 1
                 && status.active_host_networks == 1
@@ -1086,6 +1066,14 @@ local_test!(nodeport_restart_restores_public_service_publication, {
             service.public_endpoint_detail(),
         );
     }
+
+    let restored_source = active_source_address(&restarted, network_id)
+        .await
+        .expect("read the private source after restarting");
+    assert_ne!(
+        restored_source, previous_source,
+        "the restart must leave the previous address reserved for old replies"
+    );
 
     let detail_cleared_after_restart = wait_until(
         Duration::from_secs(60),
@@ -1168,7 +1156,7 @@ local_test!(nodeport_restart_restores_public_service_publication, {
         .expect("shut down restarted persisted NodePort node");
 });
 
-local_test!(nodeport_tcp_syn_mss_clamps_to_host_access_mtu, {
+local_test!(nodeport_tcp_syn_mss_clamps_to_private_endpoint_mtu, {
     let Some(artifact_dir) = privileged_nodeport_artifact_dir() else {
         return;
     };
@@ -1181,12 +1169,12 @@ local_test!(nodeport_tcp_syn_mss_clamps_to_host_access_mtu, {
         config.network.nodeport.enabled = true;
         config.network.nodeport.iface = Some("lo".to_string());
         config.network.nodeport.ip = Some("127.0.0.1".to_string());
-        config.network.nodeport.source_mode = NodePortSourceMode::SnatHostAccess;
+        config.network.nodeport.source_mode = NodePortSourceMode::SnatPublisher;
         config.network.advertise_addr = Some("127.0.0.1:6578".to_string());
     });
     let node = create_privileged_node().await;
     let subnet = privileged_test_subnet();
-    let network = create_privileged_network(
+    let network = create_nodeport_network(
         &node,
         privileged_test_network(
             "nodeport-mtu",
@@ -1228,7 +1216,7 @@ local_test!(nodeport_tcp_syn_mss_clamps_to_host_access_mtu, {
         || async {
             let status = node.controllers.networks.nodeport_manager().status().await;
             status.state == NodePortRuntimeState::Ready
-                && status.source_mode == NodePortSourceMode::SnatHostAccess
+                && status.source_mode == NodePortSourceMode::SnatPublisher
                 && status.identity_source == Some(NodePortIdentitySource::NodePortIp)
                 && status.active_ports == 1
                 && status.active_host_networks == 1
@@ -1284,27 +1272,22 @@ local_test!(nodeport_tcp_syn_mss_clamps_to_host_access_mtu, {
         );
     }
 
-    let [
-        _vxlan_ifname,
-        _bridge_ifname,
-        _host_peer_ifname,
-        host_ifname,
-    ] = privileged_network_interfaces(network_id);
-    let host_access_ip = interface_ipv4(&host_ifname)
+    let private_port = mantissa::network::snat::bridge_interface(network_id);
+    let source_ip = active_source_address(&node, network_id)
         .await
-        .unwrap_or_else(|| panic!("interface {host_ifname} should expose an IPv4 address"));
-    let capture = capture_verbose_tcpdump_line(
-        &host_ifname,
+        .expect("read the small-MTU publisher's private address");
+    let capture = capture_tcpdump_line(
+        &private_port,
         &format!(
-            "src host {host_access_ip} and tcp dst port {NODEPORT_HTTP_MTU_PORT} and tcp[tcpflags] & tcp-syn != 0"
+            "src host {source_ip} and tcp dst port {NODEPORT_HTTP_MTU_PORT} and tcp[tcpflags] & tcp-syn != 0"
         ),
         &addr,
     )
     .await
-    .expect("capture NodePort SYN on the host-access interface");
+    .expect("capture the forwarded SYN at the private source endpoint");
     assert!(
         capture.contains("mss 560"),
-        "NodePort ingress should clamp the forwarded TCP SYN MSS to the host-access MTU: {capture}"
+        "NodePort should clamp the forwarded TCP SYN MSS to fit the private endpoint MTU: {capture}"
     );
 
     remove_service_via_rpc(&node.clients.cluster.services, service_id).await;
@@ -1332,7 +1315,7 @@ local_test!(
         let mut loopback_ip_guard = LoopbackIpv6AddressGuard::assign(loopback_ip).await;
         let node = create_privileged_node().await;
         let subnet = privileged_test_subnet_v6();
-        let network = create_privileged_network(
+        let network = create_nodeport_network(
             &node,
             privileged_test_network(
                 "nodeport-test-v6",
@@ -1481,7 +1464,7 @@ local_test!(
         });
         let node = create_privileged_node().await;
         let subnet = privileged_test_subnet();
-        let network = create_privileged_network(
+        let network = create_nodeport_network(
             &node,
             privileged_test_network(
                 "nodeport-remap",
@@ -1626,7 +1609,7 @@ local_test!(nodeport_udp_public_service_reaches_backend_and_cleans_up, {
     });
     let node = create_privileged_node().await;
     let subnet = privileged_test_subnet();
-    let network = create_privileged_network(
+    let network = create_nodeport_network(
         &node,
         privileged_test_network(
             "nodeport-udp",
@@ -1827,7 +1810,7 @@ local_test!(nodeport_bind_conflict_affects_only_the_requested_socket, {
         config.network.nodeport.ip = Some(Ipv4Addr::LOCALHOST.to_string());
     });
     let node = create_privileged_node().await;
-    let network = create_privileged_network(
+    let network = create_nodeport_network(
         &node,
         privileged_test_network(
             "nodeport-socket-conflict",
@@ -1996,7 +1979,7 @@ local_test!(nodeport_udp_service_removal_clears_stale_flow_maps, {
     });
     let node = create_privileged_node().await;
     let subnet = privileged_test_subnet();
-    let network = create_privileged_network(
+    let network = create_nodeport_network(
         &node,
         privileged_test_network(
             "nodeport-udp-flow-clear",
@@ -2112,7 +2095,7 @@ local_test!(nodeport_udp_public_port_remap_clears_stale_flow_maps, {
     });
     let node = create_privileged_node().await;
     let subnet = privileged_test_subnet();
-    let network = create_privileged_network(
+    let network = create_nodeport_network(
         &node,
         privileged_test_network(
             "nodeport-udp-remap-flow-clear",
@@ -2273,7 +2256,7 @@ local_test!(nodeport_small_flow_capacity_reports_estimated_evictions, {
     });
     let node = create_privileged_node().await;
     let subnet = privileged_test_subnet();
-    let network = create_privileged_network(
+    let network = create_nodeport_network(
         &node,
         privileged_test_network(
             "nodeport-small-flow-capacity",
@@ -2392,12 +2375,12 @@ local_test!(
             config.network.nodeport.enabled = true;
             config.network.nodeport.iface = Some("lo".to_string());
             config.network.nodeport.ip = Some("127.0.0.1".to_string());
-            config.network.nodeport.source_mode = NodePortSourceMode::SnatHostAccess;
+            config.network.nodeport.source_mode = NodePortSourceMode::SnatPublisher;
             config.network.advertise_addr = Some("127.0.0.1:6578".to_string());
         });
         let node = create_privileged_node().await;
         let subnet = privileged_test_subnet();
-        let network = create_privileged_network(
+        let network = create_nodeport_network(
             &node,
             privileged_test_network(
                 "nodeport-fragment-drop",
@@ -2520,7 +2503,7 @@ local_test!(nodeport_conflicting_public_port_keeps_existing_owner, {
     });
     let node = create_privileged_node().await;
     let subnet = privileged_test_subnet();
-    let network = create_privileged_network(
+    let network = create_nodeport_network(
         &node,
         privileged_test_network(
             "nodeport-conflict",
@@ -2677,7 +2660,7 @@ local_test!(
         });
         let node = create_privileged_node().await;
         let subnet = privileged_test_subnet();
-        let network = create_privileged_network(
+        let network = create_nodeport_network(
             &node,
             privileged_test_network(
                 "nodeport-degraded",
@@ -2799,7 +2782,7 @@ local_test!(nodeport_runtime_autodetects_identity_by_default, {
     });
     let node = create_privileged_node().await;
     let subnet = privileged_test_subnet();
-    let network = create_privileged_network(
+    let network = create_nodeport_network(
         &node,
         privileged_test_network(
             "nodeport-identity-autodetect",
@@ -2905,12 +2888,12 @@ local_test!(
             config.network.nodeport.enabled = true;
             config.network.nodeport.iface = Some("lo".to_string());
             config.network.nodeport.ip = Some("127.0.0.1".to_string());
-            config.network.nodeport.source_mode = NodePortSourceMode::SnatHostAccess;
+            config.network.nodeport.source_mode = NodePortSourceMode::SnatPublisher;
             config.network.advertise_addr = Some("127.0.0.1:6578".to_string());
         });
         let node = create_privileged_node().await;
         let subnet = privileged_test_subnet();
-        let network = create_privileged_network(
+        let network = create_nodeport_network(
             &node,
             privileged_test_network(
                 "nodeport-return-bypass",
@@ -2963,7 +2946,7 @@ local_test!(
             "reverse-miss bypass test should reach running state with one public backend and one internal frontend"
         );
 
-        let bypass_reported = wait_until(
+        let private_hook_isolates_host_traffic = wait_until(
             Duration::from_secs(60),
             Duration::from_millis(100),
             || async {
@@ -2979,7 +2962,7 @@ local_test!(
             },
         )
         .await;
-        if !bypass_reported {
+        if !private_hook_isolates_host_traffic {
             let status = node.controllers.networks.nodeport_manager().status().await;
             panic!(
                 "internal DNS and host-access traffic should bypass reverse-miss accounting instead of inflating reverse_misses; status={status:?}"
@@ -3019,7 +3002,7 @@ local_test!(
         });
         let node = create_privileged_node().await;
         let subnet = privileged_test_subnet_v6();
-        let network = create_privileged_network(
+        let network = create_nodeport_network(
             &node,
             privileged_test_network(
                 "nodeport-degraded-v6",

@@ -328,9 +328,9 @@ publishes for services with `public_port`.
   multihomed, NATed, or policy-routed hosts, set it explicitly.
 - `network.nodeport.source_mode`
   Controls what source address published backends observe. The current
-  production contract is `snat_host_access`, which rewrites external traffic to
-  the per-network host-access address before it enters the overlay. The
-  reserved `preserve_client` mode is not implemented yet and fails validation.
+  supported mode is `snat_publisher`. Backends see a private overlay address
+  from the publisher's `network.nodeport.snat_assignments`. Replace any
+  explicit `snat_host_access` value in the file or environment when upgrading.
 - `network.bpf.overlay_flow_capacity`
   Sets the pinned overlay VIP flow-map size used by the bridge tc dataplane.
   The default is `1024` entries per forward or reverse map. Increase it on
@@ -339,8 +339,7 @@ publishes for services with `public_port`.
   Sets the pinned NodePort publication-map size. The default is `1024`
   selectors.
 - `network.nodeport.host_capacity`
-  Sets the pinned NodePort host-access attachment-map size. The default is
-  `256` networks.
+  Sets the pinned NodePort endpoint-map size. The default is `256` networks.
 - `network.nodeport.flow_capacity`
   Sets the pinned NodePort conntrack flow-map size. The default is `2048`
   entries per forward or reverse map.
@@ -369,7 +368,7 @@ Keep one SNAT inventory with deployment provisioning. Run
 `provision assign` with the network ID, node ID, and a CIDR inside the network
 reservation. Retry a request with the same request ID. Render the node's full
 assignment and install it as one configuration update. The network controller
-installs the addresses on its next reconciliation.
+chooses an unused address on its next reconciliation when the publisher needs one.
 
 Use the same inventory when adding a reservation to an existing overlay or
 extending it. Run `mantissa networks provision migrate` with `--inventory`,
@@ -401,7 +400,7 @@ Recommended production pattern:
             enabled: true,
             iface: "eth0",
             ip: "203.0.113.10",
-            source_mode: snat_host_access,
+            source_mode: snat_publisher,
         ),
     ),
 )
@@ -445,25 +444,19 @@ NodePort source mode, identity source, and dataplane limits are reported in
   host-access or overlay MTU before forwarding traffic into the dataplane.
   UDP and other non-TCP traffic still rely on correct MTU / PMTU behavior and
   should avoid fragmentation.
-- `network.nodeport.source_mode` is part of the production contract.
-  `snat_host_access` is the only supported value in this release.
-- In `snat_host_access` mode, backends see the per-network host-access address
-  and a translated source port. Mantissa holds 64 source sockets for each
-  active network, address family, and transport. Connections to the same
-  target port share those reservations, including connections through
-  different VIPs. Each held socket uses one file descriptor. A new flow
-  chooses where to start from the client's address and port. It can search
-  the entire pool for a free port and reports a NAT insert failure if it
-  cannot establish ownership.
-- An idle assignment expires after five minutes for TCP or 30 seconds
-  for UDP. A port stays reserved for another 30 seconds after expiry
-  or close so a delayed reply cannot reach a new client. Restarting an
-  attachment with previously held ports also waits 30 seconds before
-  creating new pools.
+- NodePort assigns a port from 1,024 through 65,535 on a private overlay
+  address. It tries the client's source port first when it falls in that range.
+  On collision, eBPF makes a bounded search from a randomly chosen port.
+- An idle assignment expires after two hours and four minutes for TCP or five
+  minutes for UDP. After expiry or close, the tuple remains reserved for four
+  minutes for TCP or two minutes for UDP. A restarted publisher selects a
+  fresh address from its assignment. Addresses used before restart remain
+  reserved. When no unused address remains, provision a fresh block to restore
+  publication.
 - `public_port + protocol` is cluster-global unique while a service still
   reserves that endpoint.
 - Mantissa checks external requests at public ingress and checks replies at
-  host-access ingress. It uses the kernel route to send an admitted reply to
+  the private endpoint. It uses the kernel route to send an admitted reply to
   its next hop. These packets are redirected before Linux `INPUT` or `FORWARD`
   can see them. Use the service manifest to restrict clients by address and
   apply additional network-level restrictions upstream.

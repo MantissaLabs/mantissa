@@ -813,7 +813,7 @@ impl Default for NodePortConfig {
 #[serde(rename_all = "snake_case")]
 pub enum NodePortSourceMode {
     #[default]
-    SnatHostAccess,
+    SnatPublisher,
     PreserveClient,
 }
 
@@ -823,7 +823,7 @@ impl NodePortSourceMode {
     /// Render one stable label for config diagnostics, CLI output, and operator-facing docs.
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::SnatHostAccess => "snat_host_access",
+            Self::SnatPublisher => "snat_publisher",
             Self::PreserveClient => "preserve_client",
         }
     }
@@ -1386,7 +1386,7 @@ pub fn load_config_with_source(path: Option<&Path>) -> Result<(Config, ConfigSou
         Config::default()
     };
 
-    source.env_overrides = config.apply_env_overrides();
+    source.env_overrides = config.apply_env_overrides()?;
     config.validate()?;
     Ok((config, source))
 }
@@ -1707,7 +1707,7 @@ fn validate_map_capacity(name: &str, value: usize) -> Result<()> {
 /// Parse one NodePort source-mode label from environment overrides or operator-facing diagnostics.
 fn parse_nodeport_source_mode(raw: &str) -> Option<NodePortSourceMode> {
     match raw.trim() {
-        "snat_host_access" => Some(NodePortSourceMode::SnatHostAccess),
+        "snat_publisher" => Some(NodePortSourceMode::SnatPublisher),
         "preserve_client" => Some(NodePortSourceMode::PreserveClient),
         _ => None,
     }
@@ -2014,7 +2014,13 @@ fn ensure_config_loaded() {
     }
 
     let mut config = Config::default();
-    let env_overrides = config.apply_env_overrides();
+    let env_overrides = match config.apply_env_overrides() {
+        Ok(applied) => applied,
+        Err(error) => {
+            warn!(target: "config", "failed to apply environment overrides: {error}");
+            false
+        }
+    };
     if let Err(err) = config.validate() {
         warn!(
             target: "config",
@@ -2064,8 +2070,8 @@ fn find_default_config_path() -> Option<PathBuf> {
 impl Config {
     /// # Description:
     ///
-    /// Apply environment variable overrides for legacy compatibility.
-    fn apply_env_overrides(&mut self) -> bool {
+    /// Apply environment overrides before validating the node's configuration.
+    fn apply_env_overrides(&mut self) -> Result<bool> {
         let mut applied = false;
         if std::env::var_os("MANTISSA_WIREGUARD_DISABLE").is_some() {
             self.network.wireguard.enabled = false;
@@ -2126,8 +2132,14 @@ impl Config {
         }
 
         if let Ok(raw) = std::env::var("MANTISSA_NODEPORT_SOURCE_MODE") {
+            if raw.trim() == "snat_host_access" {
+                anyhow::bail!(
+                    "MANTISSA_NODEPORT_SOURCE_MODE no longer accepts 'snat_host_access'. Use 'snat_publisher'"
+                );
+            }
+
             applied = true;
-            match parse_nodeport_source_mode(raw.trim()) {
+            match parse_nodeport_source_mode(&raw) {
                 Some(mode) => self.network.nodeport.source_mode = mode,
                 None => warn!("ignoring invalid MANTISSA_NODEPORT_SOURCE_MODE '{raw}'"),
             }
@@ -2295,7 +2307,7 @@ impl Config {
             &mut self.replication.service_shard_parallelism,
         );
 
-        applied
+        Ok(applied)
     }
 
     /// # Description:
@@ -2352,7 +2364,7 @@ impl Config {
 
         if self.network.nodeport.source_mode == NodePortSourceMode::PreserveClient {
             anyhow::bail!(
-                "network.nodeport.source_mode 'preserve_client' is not supported yet; use 'snat_host_access'"
+                "network.nodeport.source_mode 'preserve_client' is not supported yet. Use 'snat_publisher'"
             );
         }
 
@@ -3392,6 +3404,24 @@ mod tests {
         assert!(config.validate().is_err());
     }
 
+    /// Configurations that relied on the held-port pool must choose the publisher mode.
+    #[test]
+    fn rejects_removed_nodeport_source_mode() {
+        let contents = "(network: (nodeport: (source_mode: snat_host_access)))";
+        let file_error = ron::from_str::<Config>(contents).unwrap_err();
+        assert!(
+            file_error.to_string().contains("snat_publisher"),
+            "the configuration error should name the replacement: {file_error}"
+        );
+
+        let _env = EnvOverrideSet::set(&[("MANTISSA_NODEPORT_SOURCE_MODE", "snat_host_access")]);
+        let env_error = Config::default().apply_env_overrides().unwrap_err();
+        assert!(
+            env_error.to_string().contains("snat_publisher"),
+            "the environment error should name the replacement: {env_error}"
+        );
+    }
+
     #[test]
     fn rejects_zero_bpf_map_capacity() {
         let mut config = Config::default();
@@ -3559,7 +3589,7 @@ mod tests {
             ("MANTISSA_BPF_NO_ATTACH", "1"),
             ("MANTISSA_BPF_OVERLAY_FLOW_CAPACITY", "4096"),
             ("MANTISSA_NODEPORT_IFACE", "eth0"),
-            ("MANTISSA_NODEPORT_SOURCE_MODE", "snat_host_access"),
+            ("MANTISSA_NODEPORT_SOURCE_MODE", "snat_publisher"),
             ("MANTISSA_NODEPORT_VIP_CAPACITY", "2048"),
             ("MANTISSA_NODEPORT_HOST_CAPACITY", "512"),
             ("MANTISSA_NODEPORT_FLOW_CAPACITY", "8192"),
@@ -3595,7 +3625,9 @@ mod tests {
         ]);
 
         let mut config = Config::default();
-        let applied = config.apply_env_overrides();
+        let applied = config
+            .apply_env_overrides()
+            .expect("apply supported overrides");
         assert!(applied);
         assert!(!config.network.wireguard.enabled);
         assert_eq!(config.network.wireguard.port, Some(51820));
@@ -3605,7 +3637,7 @@ mod tests {
         assert_eq!(config.network.nodeport.iface.as_deref(), Some("eth0"));
         assert_eq!(
             config.network.nodeport.source_mode,
-            NodePortSourceMode::SnatHostAccess
+            NodePortSourceMode::SnatPublisher
         );
         assert_eq!(config.network.nodeport.vip_capacity, 2048);
         assert_eq!(config.network.nodeport.host_capacity, 512);

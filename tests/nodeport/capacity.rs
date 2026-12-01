@@ -5,7 +5,7 @@ use super::{
 use crate::common;
 use crate::common::convergence::wait_until;
 use crate::common::privileged_networking::{
-    create_privileged_network, delete_privileged_network, privileged_test_network,
+    create_nodeport_network, delete_privileged_network, privileged_test_network,
     privileged_test_subnet, run_isolated_privileged_test,
 };
 use crate::{
@@ -33,7 +33,7 @@ use tokio::time::timeout;
 use uuid::Uuid;
 
 const TEST_CHILD: &str = "MANTISSA_NODEPORT_CAPACITY_TEST_CHILD";
-const HELD_PORTS_PER_BACKEND: usize = 64;
+const INITIAL_CLIENTS_PER_BACKEND: usize = 64;
 const BACKEND_PORT: u16 = 8080;
 const PUBLIC_PORTS: [u16; 2] = [18086, 18087];
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
@@ -44,17 +44,17 @@ struct EchoBackend {
     ip: Ipv4Addr,
 }
 
-// Establish the limit for a service backed by one workload.
-local_test!(nodeport_baseline_limits_one_backend, {
+// Client 65 must connect to the same backend while the first 64 keep working.
+local_test!(nodeport_accepts_client_65_on_one_backend, {
     run_capacity_case(
-        "forwarding::capacity::nodeport_baseline_limits_one_backend",
+        "forwarding::capacity::nodeport_accepts_client_65_on_one_backend",
         "nodeport-one-backend",
         &PUBLIC_PORTS[..1],
     )
     .await;
 });
 
-// Different backend addresses can each use every held port, even on the same target port.
+// Both backend addresses can accept client 65 on the same target port.
 local_test!(nodeport_reuses_ports_across_backends, {
     run_capacity_case(
         "forwarding::capacity::nodeport_reuses_ports_across_backends",
@@ -80,7 +80,7 @@ async fn run_capacity_case(test_name: &str, name: &str, public_ports: &[u16]) {
         .await
         .expect("attach the external client namespace");
     let (_config, node) = start_ipv4_publisher(&artifacts, |_| {}).await;
-    let network = create_privileged_network(
+    let network = create_nodeport_network(
         &node,
         privileged_test_network(
             name,
@@ -129,7 +129,7 @@ async fn run_capacity_case(test_name: &str, name: &str, public_ports: &[u16]) {
     }
 
     assert_tcp_capacity(&node, &client, &backends).await;
-    assert_udp_capacity(&node, &client, &backends).await;
+    assert_udp_capacity(&client, &backends).await;
 
     servers.shutdown().await;
     remove_service_via_rpc(&node.clients.cluster.services, service_id).await;
@@ -283,12 +283,11 @@ async fn serve_udp(socket: UdpSocket, ip: Ipv4Addr) -> io::Result<()> {
     }
 }
 
-/// Fill each backend's ports with live TCP streams and keep exchanging data while
-/// the next client waits for a port.
+/// Keep 64 live streams on each backend, then open a 65th and check them all again.
 async fn assert_tcp_capacity(node: &HeadlessNode, client: &Netns, backends: &[EchoBackend]) {
-    let capacity = HELD_PORTS_PER_BACKEND * backends.len();
+    let initial_clients = INITIAL_CLIENTS_PER_BACKEND * backends.len();
     let mut streams = Vec::new();
-    for index in 0..capacity {
+    for index in 0..initial_clients + backends.len() {
         let backend = &backends[index % backends.len()];
         let socket = bind_tcp_client(client).expect("bind a TCP client in the external namespace");
         let connection = timeout(IO_TIMEOUT, socket.connect(backend.public_address)).await;
@@ -308,23 +307,6 @@ async fn assert_tcp_capacity(node: &HeadlessNode, client: &Netns, backends: &[Ec
         check_tcp_reply(&mut stream, backend.ip, index + 1, "before").await;
         streams.push(stream);
     }
-
-    let failures_before = allocation_failures(node).await;
-    let backend = backends
-        .last()
-        .expect("the case publishes at least one backend");
-    let extra = bind_tcp_client(client).expect("bind a TCP client after filling the held ports");
-    assert!(
-        timeout(IO_TIMEOUT, extra.connect(backend.public_address))
-            .await
-            .is_err(),
-        "the next TCP client should time out with {capacity} live streams across {} backend(s)",
-        backends.len()
-    );
-    assert!(
-        allocation_failures(node).await > failures_before,
-        "NodePort should count the TCP timeout as a failed translated port allocation"
-    );
 
     for (index, stream) in streams.iter_mut().enumerate() {
         check_tcp_reply(
@@ -370,39 +352,17 @@ async fn check_tcp_reply(
     );
 }
 
-/// Fill each backend's ports with UDP peers. Verify their replies after a new peer
-/// finds all the ports in use.
-async fn assert_udp_capacity(node: &HeadlessNode, client: &Netns, backends: &[EchoBackend]) {
-    let capacity = HELD_PORTS_PER_BACKEND * backends.len();
+/// Keep UDP peers active while opening client 65 on each backend. Verify every reply.
+async fn assert_udp_capacity(client: &Netns, backends: &[EchoBackend]) {
+    let initial_clients = INITIAL_CLIENTS_PER_BACKEND * backends.len();
     let mut sockets = Vec::new();
-    for index in 0..capacity {
+    for index in 0..initial_clients + backends.len() {
         let backend = &backends[index % backends.len()];
         let socket = bind_udp_client(client, backend.public_address)
             .expect("bind a UDP peer in the external namespace");
         check_udp_reply(&socket, backend.ip, index + 1, "before").await;
         sockets.push(socket);
     }
-
-    let failures_before = allocation_failures(node).await;
-    let backend = backends
-        .last()
-        .expect("the case publishes at least one backend");
-    let extra = bind_udp_client(client, backend.public_address)
-        .expect("bind a UDP peer after filling the held ports");
-    extra
-        .send(b"UDP peer without an available port")
-        .await
-        .expect("send the excess datagram");
-    let mut reply = [0; 256];
-    assert!(
-        timeout(IO_TIMEOUT, extra.recv(&mut reply)).await.is_err(),
-        "the next UDP peer should time out with {capacity} active peers across {} backend(s)",
-        backends.len()
-    );
-    assert!(
-        allocation_failures(node).await > failures_before,
-        "NodePort should count the UDP timeout as a failed translated port allocation"
-    );
 
     for (index, socket) in sockets.iter().enumerate() {
         check_udp_reply(
@@ -443,16 +403,4 @@ async fn check_udp_reply(socket: &UdpSocket, backend_ip: Ipv4Addr, peer: usize, 
         format!("{backend_ip} {request}").as_bytes(),
         "UDP peer {peer} should get its own {phase} payload from {backend_ip}"
     );
-}
-
-/// Read the ingress counter to distinguish a full translation pool from a broken reply path.
-async fn allocation_failures(node: &HeadlessNode) -> u64 {
-    node.controllers
-        .networks
-        .nodeport_manager()
-        .status()
-        .await
-        .ingress_drop_reasons
-        .expect("read the NodePort ingress drop reasons")
-        .nat_insert_failures
 }

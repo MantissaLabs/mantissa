@@ -8,7 +8,7 @@ use redb::{ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::{SnatAssignment, assignment_block, first_usable_address};
+use super::{SnatAssignment, assignment_block, usable_address_bounds};
 use crate::network::defaults::CidrBlock;
 
 const ASSIGNMENTS: TableDefinition<(&[u8], &[u8]), &str> = TableDefinition::new("snat-assignments");
@@ -88,7 +88,7 @@ impl SnatInventory {
     ) -> Result<SnatAssignment> {
         let block = assignment_block(cidr, reservation)?;
         let overlay = CidrBlock::parse(subnet).map_err(anyhow::Error::msg)?;
-        if !overlay.contains(block) || first_usable_address(overlay, block).is_none() {
+        if !overlay.contains(block) || usable_address_bounds(overlay, block).is_none() {
             bail!("SNAT block {cidr} has no usable source address in overlay {subnet}");
         }
 

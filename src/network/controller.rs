@@ -94,7 +94,7 @@ struct NetworkControllerInner {
     discovery: ServiceDiscovery,
     snat_addresses: AsyncMutex<HashMap<Uuid, Vec<IpAddr>>>,
     #[cfg(target_os = "linux")]
-    snat_assignments: tokio::sync::OnceCell<mantissa_store::database::Database>,
+    selected_snat_addresses: AsyncMutex<HashMap<Uuid, IpAddr>>,
     active_networks: AsyncMutex<HashSet<Uuid>>,
     local_demand: AsyncMutex<HashSet<Uuid>>,
     realization_locks: AsyncMutex<HashMap<Uuid, Arc<AsyncMutex<()>>>>,
@@ -323,7 +323,7 @@ impl NetworkController {
                 discovery,
                 snat_addresses: AsyncMutex::new(HashMap::new()),
                 #[cfg(target_os = "linux")]
-                snat_assignments: tokio::sync::OnceCell::new(),
+                selected_snat_addresses: AsyncMutex::new(HashMap::new()),
                 active_networks: AsyncMutex::new(HashSet::new()),
                 local_demand: AsyncMutex::new(HashSet::new()),
                 realization_locks: AsyncMutex::new(HashMap::new()),
@@ -2343,7 +2343,8 @@ impl NetworkController {
                 // An endpoint can survive a daemon restart. Withdraw it if this
                 // process could not verify any assignment before using it.
                 if self.active_snat_addresses(spec.id).await.is_empty() {
-                    self.remove_snat_endpoint(spec.id).await?;
+                    // Keep the durable selection for another attempt if setup itself failed.
+                    crate::network::snat::endpoint::remove(spec.id)?;
                 }
             }
             self.reconcile_remote_forwarding(&plan).await?;
@@ -2351,6 +2352,8 @@ impl NetworkController {
             self.clear_forwarding_caches(plan.network_id).await;
         }
         self.require_wireguard_ready(&spec).await?;
+        #[cfg(target_os = "linux")]
+        self.publish_snat_endpoint(spec.id).await;
         self.mark_peer_ready(plan.network_id).await?;
         self.mark_spec_ready_after_reconcile(spec).await?;
 
@@ -2385,40 +2388,83 @@ impl NetworkController {
         };
 
         assignment.validate_for(self.inner.node_id, &spec.snat_source_cidrs)?;
-        let accepted = self
-            .inner
-            .snat_assignments
-            .get_or_try_init(|| async {
-                let directory = mantissa_net::paths::resolve_state_dir_path()?;
-                mantissa_store::database::Database::create(directory.join("snat-assignments.redb"))
-                    .context("open persisted SNAT assignments")
-            })
-            .await?;
-        crate::network::snat::record_local_assignment(accepted, assignment)?;
-
         let prefix = plan
             .subnet_prefix
             .context("SNAT endpoint requires an overlay prefix")?;
-        let addresses = crate::network::snat::endpoint::prepare(
-            spec,
-            assignment,
+        let address = {
+            let mut selected = self.inner.selected_snat_addresses.lock().await;
+
+            // Hold the assignment store only while updating it. A replacement
+            // controller must be able to open it even if old controller handles survive.
+            let directory = mantissa_net::paths::resolve_state_dir_path()?;
+            let accepted =
+                mantissa_store::database::Database::create(directory.join("snat-assignments.redb"))
+                    .context("open persisted SNAT assignments")?;
+            crate::network::snat::record_local_assignment(&accepted, assignment)?;
+
+            if let Some(&address) = selected.get(&spec.id) {
+                address
+            } else {
+                let address = crate::network::snat::activation::select(
+                    &accepted,
+                    assignment,
+                    &spec.subnet_cidr,
+                )?;
+                selected.insert(spec.id, address);
+                address
+            }
+        };
+
+        let mac = crate::network::snat::endpoint_mac(spec.id, self.inner.node_id);
+        crate::network::snat::endpoint::prepare(
+            spec.id,
+            mac,
+            address,
             &plan.bridge_name,
             plan.mtu,
             prefix,
         )
         .await?;
+
         self.inner
             .snat_addresses
             .lock()
             .await
-            .insert(spec.id, addresses);
+            .insert(spec.id, vec![address]);
         Ok(())
+    }
+
+    /// Expose the prepared endpoint to NodePort once overlay forwarding is ready.
+    #[cfg(target_os = "linux")]
+    async fn publish_snat_endpoint(&self, network_id: Uuid) {
+        let addresses = self.active_snat_addresses(network_id).await;
+        let endpoint = (!addresses.is_empty()).then(|| crate::network::nodeport::SourceEndpoint {
+            mac: crate::network::snat::endpoint_mac(network_id, self.inner.node_id),
+            addresses,
+        });
+        self.nodeport_manager()
+            .set_source_endpoint(network_id, endpoint)
+            .await;
     }
 
     /// Remove the private endpoint when this node stops realizing the overlay.
     async fn remove_snat_endpoint(&self, network_id: Uuid) -> Result<()> {
         #[cfg(target_os = "linux")]
-        crate::network::snat::endpoint::remove(network_id)?;
+        {
+            let nodeport = self.nodeport_manager();
+            nodeport.set_source_endpoint(network_id, None).await;
+            if !self.active_snat_addresses(network_id).await.is_empty() {
+                nodeport
+                    .sync_ports(network_id, &[], &self.inner.service_registry)
+                    .await?;
+            }
+            crate::network::snat::endpoint::remove(network_id)?;
+            self.inner
+                .selected_snat_addresses
+                .lock()
+                .await
+                .remove(&network_id);
+        }
         self.inner.snat_addresses.lock().await.remove(&network_id);
         Ok(())
     }

@@ -11,7 +11,7 @@ use crate::common;
 use anyhow::Context;
 use common::convergence::wait_until;
 use common::privileged_networking::{
-    PrivilegedBpfArtifacts, PrivilegedTestGuard, add_interface_address, create_privileged_network,
+    PrivilegedBpfArtifacts, PrivilegedTestGuard, add_interface_address, create_nodeport_network,
     create_privileged_node, delete_interface_address, delete_privileged_network,
     privileged_network_interfaces, privileged_test_network, privileged_test_subnet,
     privileged_test_subnet_v6, run_isolated_privileged_test,
@@ -129,7 +129,7 @@ async fn start_ipv4_publisher(
         config.network.nodeport.enabled = true;
         config.network.nodeport.iface = Some(UPLINK.to_string());
         config.network.nodeport.ip = Some(PUBLIC_IP.to_string());
-        config.network.nodeport.source_mode = NodePortSourceMode::SnatHostAccess;
+        config.network.nodeport.source_mode = NodePortSourceMode::SnatPublisher;
         configure_nodeport(&mut config.network.nodeport);
         config.network.advertise_addr = Some("127.0.0.1:6578".to_string());
     });
@@ -449,7 +449,7 @@ local_test!(nodeport_external_reply_survives_forwarding_drop, {
     let addr_text = addr.to_string();
 
     let (_config, node) = start_ipv4_publisher(&artifacts, |_| {}).await;
-    let network = create_privileged_network(
+    let network = create_nodeport_network(
         &node,
         privileged_test_network(
             "nodeport-forwarding",
@@ -791,7 +791,7 @@ local_test!(nodeport_external_ipv6_reply_survives_forwarding_drop, {
         config.network.advertise_addr = Some("127.0.0.1:6578".to_string());
     });
     let node = create_privileged_node().await;
-    let network = create_privileged_network(
+    let network = create_nodeport_network(
         &node,
         privileged_test_network(
             "nodeport-forwarding-v6",
@@ -900,7 +900,7 @@ local_test!(nodeport_external_udp_reply_survives_forwarding_drop, {
         .await
         .expect("connect the UDP client namespace");
     let (_config, node) = start_ipv4_publisher(&artifacts, |_| {}).await;
-    let network = create_privileged_network(
+    let network = create_nodeport_network(
         &node,
         privileged_test_network(
             "nodeport-forwarding-udp",
@@ -1012,7 +1012,7 @@ local_test!(nodeport_applies_source_rule_at_socket_capacity, {
     })
     .await;
     let service_name = "nodeport-source-rule-at-capacity";
-    let network = create_privileged_network(
+    let network = create_nodeport_network(
         &node,
         privileged_test_network(
             service_name,

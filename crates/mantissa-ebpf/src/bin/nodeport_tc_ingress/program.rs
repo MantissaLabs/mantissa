@@ -3,8 +3,8 @@ use core::{ffi::c_void, mem};
 use aya_ebpf::{
     bindings::bpf_adj_room_mode::BPF_ADJ_ROOM_MAC,
     bindings::{
-        BPF_F_ADJ_ROOM_ENCAP_L2_ETH, BPF_F_ADJ_ROOM_NO_CSUM_RESET, BPF_F_NO_PREALLOC,
-        BPF_F_PSEUDO_HDR, TC_ACT_SHOT, TC_ACT_UNSPEC,
+        BPF_F_ADJ_ROOM_ENCAP_L2_ETH, BPF_F_ADJ_ROOM_NO_CSUM_RESET, BPF_F_INGRESS,
+        BPF_F_NO_PREALLOC, BPF_F_PSEUDO_HDR, TC_ACT_SHOT, TC_ACT_UNSPEC,
     },
     btf_maps::HashOfMaps,
     helpers::{bpf_csum_diff, bpf_ktime_get_ns, bpf_loop},
@@ -18,7 +18,7 @@ use mantissa_ebpf::{
     net::{self, EthernetHeader, Ipv4Header, Ipv6Header, TcpHeader, UdpHeader},
     nodeport_flow_events as flow_events,
     nodeport_flow_keys::{ClientFlow, FlowTarget, ReclaimRequest, TranslatedPort},
-    nodeport_flows::{allocate, lookup_assignment, reclaim_port, retire_flow},
+    nodeport_flows::{allocate, lookup_assignment, reclaim_port, retire_flow, reuse_delay},
     nodeport_publication::{
         owns_ipv4_socket, owns_ipv6_socket, NodePortEntry, NodePortEntry6, NodePortKey,
         NODEPORT_VIPS, NODEPORT_VIPS_V6,
@@ -239,6 +239,7 @@ fn handle_ipv4_packet(
         target: FlowTarget {
             port: TranslatedPort {
                 overlay_ifindex: entry.overlay_ifindex,
+                source_ip: ipv4_source_bytes(host.host_ip.to_ne_bytes()),
                 target_port: entry.target_port,
                 protocol: proto,
                 family: 4,
@@ -258,12 +259,12 @@ fn handle_ipv4_packet(
         return Ok(IngressOutcome::Ignored);
     }
 
-    let Some(close_after_forward) = record_v4_flow(entry, host, &request)? else {
+    let Some(close_after_forward) = record_v4_flow(entry, &request)? else {
         return Ok(IngressOutcome::Ignored);
     };
     forward_v4(ctx, ip_offset, host, &request)?;
     if close_after_forward {
-        close_v4_flow(host, &request);
+        close_v4_flow(&request);
     }
 
     Ok(IngressOutcome::Redirected)
@@ -364,7 +365,6 @@ struct ForwardV4 {
 #[inline(never)]
 fn record_v4_flow(
     entry: &NodePortEntry,
-    host: &NodePortHost,
     request: &ForwardV4,
 ) -> Result<Option<bool>, IngressDropReason> {
     let translated = &request.target.port;
@@ -372,7 +372,7 @@ fn record_v4_flow(
     let now_ns = flow_now_ns();
     let proto = translated.protocol;
     let initial_state = ConntrackMetadata::begin_flow(proto, request.tcp_flags, now_ns);
-    let client_flow = forward_key_v4(host, request);
+    let client_flow = forward_key_v4(request);
     let reverse_flow = reverse_key_from_forward_flow(&client_flow);
 
     let mut created_new_flow = false;
@@ -425,10 +425,10 @@ fn record_v4_flow(
 
 /// Key the IPv4 cache by the addresses and ports the backend sees after translation.
 #[inline(always)]
-fn forward_key_v4(host: &NodePortHost, request: &ForwardV4) -> Flow4 {
+fn forward_key_v4(request: &ForwardV4) -> Flow4 {
     let port = &request.target.port;
     Flow4 {
-        src: host.host_ip,
+        src: ipv4_flow_address(&port.source_ip),
         dst: ipv4_flow_address(&port.backend_ip),
         src_port: port.source_port,
         dst_port: port.target_port,
@@ -438,8 +438,8 @@ fn forward_key_v4(host: &NodePortHost, request: &ForwardV4) -> Flow4 {
     }
 }
 
-/// Send the recorded IPv4 request through the overlay with the host-access address and
-/// assigned source port, so the backend replies to this publisher.
+/// Inject the IPv4 request at the bridge-facing port of the private endpoint. Its
+/// source MAC and address give the backend a return path to this publisher.
 #[inline(never)]
 fn forward_v4(
     ctx: &mut TcContext,
@@ -461,14 +461,15 @@ fn forward_v4(
             .map_err(|_| IngressDropReason::RewriteFailure)?;
     }
 
-    if request.original_src != host.host_ip {
+    let source_ip = ipv4_flow_address(&translated.source_ip);
+    if request.original_src != source_ip {
         rewrite_source_v4(
             ctx,
             ip_offset,
             l4_offset,
             proto,
             request.original_src,
-            host.host_ip,
+            source_ip,
         )
         .map_err(|_| IngressDropReason::RewriteFailure)?;
     }
@@ -487,7 +488,7 @@ fn forward_v4(
     write_overlay_header(ctx, ip_offset, &overlay_header)
         .map_err(|_| IngressDropReason::RewriteFailure)?;
 
-    ctx.clone_redirect(translated.overlay_ifindex, 0)
+    ctx.clone_redirect(translated.overlay_ifindex, u64::from(BPF_F_INGRESS))
         .map_err(|_| IngressDropReason::RewriteFailure)?;
     Ok(())
 }
@@ -495,10 +496,10 @@ fn forward_v4(
 /// Remove the IPv4 cache entries after forwarding the closing packet. The ownership record
 /// keeps the port assigned during the reuse delay, when late replies can still arrive.
 #[inline(never)]
-fn close_v4_flow(host: &NodePortHost, request: &ForwardV4) {
+fn close_v4_flow(request: &ForwardV4) {
     retire_flow(&request.target.port, request.allocation, flow_now_ns());
 
-    let client_flow = forward_key_v4(host, request);
+    let client_flow = forward_key_v4(request);
     let reverse_flow = reverse_key_from_forward_flow(&client_flow);
     remove_flow_pair(&client_flow, &reverse_flow);
 }
@@ -568,6 +569,7 @@ fn handle_ipv6_packet(
         target: FlowTarget {
             port: TranslatedPort {
                 overlay_ifindex: entry.overlay_ifindex,
+                source_ip: host.host_ip,
                 target_port: entry.target_port,
                 protocol: proto,
                 family: 6,
@@ -586,12 +588,12 @@ fn handle_ipv6_packet(
         return Ok(IngressOutcome::Ignored);
     }
 
-    let Some(close_after_forward) = record_v6_flow(entry, host, &request)? else {
+    let Some(close_after_forward) = record_v6_flow(entry, &request)? else {
         return Ok(IngressOutcome::Ignored);
     };
     forward_v6(ctx, ip_offset, host, &request)?;
     if close_after_forward {
-        close_v6_flow(host, &request);
+        close_v6_flow(&request);
     }
 
     Ok(IngressOutcome::Redirected)
@@ -683,7 +685,6 @@ struct ForwardV6 {
 #[inline(never)]
 fn record_v6_flow(
     entry: &NodePortEntry6,
-    host: &NodePortHost6,
     request: &ForwardV6,
 ) -> Result<Option<bool>, IngressDropReason> {
     let translated = &request.target.port;
@@ -691,7 +692,7 @@ fn record_v6_flow(
     let now_ns = flow_now_ns();
     let proto = translated.protocol;
     let initial_state = ConntrackMetadata::begin_flow(proto, request.tcp_flags, now_ns);
-    let client_flow = forward_key_v6(host, request);
+    let client_flow = forward_key_v6(request);
     let reverse_flow = reverse_key_from_forward_flow_v6(&client_flow);
 
     let mut created_new_flow = false;
@@ -744,10 +745,10 @@ fn record_v6_flow(
 
 /// Key the IPv6 cache by the addresses and ports the backend sees after translation.
 #[inline(always)]
-fn forward_key_v6(host: &NodePortHost6, request: &ForwardV6) -> Flow6 {
+fn forward_key_v6(request: &ForwardV6) -> Flow6 {
     let port = &request.target.port;
     Flow6 {
-        src: host.host_ip,
+        src: port.source_ip,
         dst: port.backend_ip,
         src_port: port.source_port,
         dst_port: port.target_port,
@@ -756,8 +757,7 @@ fn forward_key_v6(host: &NodePortHost6, request: &ForwardV6) -> Flow6 {
     }
 }
 
-/// Send the recorded IPv6 request through the overlay. Its host-access source address and
-/// assigned port direct the backend's reply to this publisher.
+/// Send the IPv6 request with the private source address that owns this translated port.
 #[inline(never)]
 fn forward_v6(
     ctx: &mut TcContext,
@@ -779,9 +779,15 @@ fn forward_v6(
             .map_err(|_| IngressDropReason::RewriteFailure)?;
     }
 
-    if request.original_src != host.host_ip {
-        rewrite_source_v6(ctx, ip_offset, proto, &request.original_src, &host.host_ip)
-            .map_err(|_| IngressDropReason::RewriteFailure)?;
+    if request.original_src != translated.source_ip {
+        rewrite_source_v6(
+            ctx,
+            ip_offset,
+            proto,
+            &request.original_src,
+            &translated.source_ip,
+        )
+        .map_err(|_| IngressDropReason::RewriteFailure)?;
     }
     rewrite_source_port(
         ctx,
@@ -798,7 +804,7 @@ fn forward_v6(
     write_overlay_header(ctx, ip_offset, &overlay_header)
         .map_err(|_| IngressDropReason::RewriteFailure)?;
 
-    ctx.clone_redirect(translated.overlay_ifindex, 0)
+    ctx.clone_redirect(translated.overlay_ifindex, u64::from(BPF_F_INGRESS))
         .map_err(|_| IngressDropReason::RewriteFailure)?;
     Ok(())
 }
@@ -806,10 +812,10 @@ fn forward_v6(
 /// Start the reuse delay after forwarding the IPv6 closing packet. Removing the cache entries
 /// now stops translation while the port remains reserved for late replies.
 #[inline(never)]
-fn close_v6_flow(host: &NodePortHost6, request: &ForwardV6) {
+fn close_v6_flow(request: &ForwardV6) {
     retire_flow(&request.target.port, request.allocation, flow_now_ns());
 
-    let client_flow = forward_key_v6(host, request);
+    let client_flow = forward_key_v6(request);
     let reverse_flow = reverse_key_from_forward_flow_v6(&client_flow);
     remove_flow_pair_v6(&client_flow, &reverse_flow);
 }
@@ -1164,7 +1170,7 @@ fn rewrite_destination_v4(
     Ok(())
 }
 
-/// Rewrite one IPv4 packet source to the overlay host-access address so replies are routable.
+/// Rewrite one IPv4 packet source to the private address so replies return to this publisher.
 #[inline(always)]
 fn rewrite_source_v4(
     ctx: &mut TcContext,
@@ -1233,7 +1239,7 @@ fn rewrite_destination_v6(
     Ok(())
 }
 
-/// Rewrite one IPv6 packet source to the overlay host-access address so replies are routable.
+/// Rewrite one IPv6 packet source to the private address so replies return to this publisher.
 #[inline(never)]
 fn rewrite_source_v6(
     ctx: &mut TcContext,
@@ -1295,7 +1301,7 @@ pub fn nodeport_flow_reclaim(ctx: TcContext) -> i32 {
     i32::from(reclaim_port(
         &request.port,
         now_ns,
-        mantissa_ebpf::nodeport_flow_keys::PORT_REUSE_NS,
+        reuse_delay(request.port.protocol),
     ))
 }
 

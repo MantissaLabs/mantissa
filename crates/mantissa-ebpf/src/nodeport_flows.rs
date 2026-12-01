@@ -9,13 +9,12 @@ use core::{ffi::c_void, ptr::addr_of_mut};
 use aya_ebpf::{
     bindings::{bpf_spin_lock, BPF_F_NO_PREALLOC, BPF_NOEXIST},
     btf_maps::HashMap,
-    helpers::{bpf_loop, bpf_spin_lock as lock, bpf_spin_unlock as unlock},
+    helpers::{bpf_get_prandom_u32, bpf_loop, bpf_spin_lock as lock, bpf_spin_unlock as unlock},
     macros::btf_map,
 };
 
 use crate::nodeport_flow_keys::{
-    ClientFlow, FlowIndex, FlowTarget, PortPool, PortPoolKey, TranslatedPort, PORTS_PER_POOL,
-    PORT_REUSE_NS, TCP_IDLE_NS, UDP_IDLE_NS,
+    ClientFlow, FlowIndex, FlowTarget, TranslatedPort, FIRST_SOURCE_PORT, TCP_IDLE_NS, UDP_IDLE_NS,
 };
 
 /// Holds exclusive ownership of a translated port until the reuse delay ends.
@@ -42,8 +41,10 @@ static FLOW_CLIENTS: HashMap<ClientFlow, FlowIndex, CAPACITY, SPARSE_MAP_FLAGS> 
 static FLOW_PORTS: HashMap<TranslatedPort, Translation, CAPACITY, SPARSE_MAP_FLAGS> =
     HashMap::new();
 
-#[btf_map]
-static NODEPORT_PORT_POOLS: HashMap<PortPoolKey, PortPool, 2048, SPARSE_MAP_FLAGS> = HashMap::new();
+const SOURCE_PORT_COUNT: u32 = u16::MAX as u32 + 1 - FIRST_SOURCE_PORT as u32;
+const PORT_ATTEMPTS: u32 = 32;
+// The stride spreads nearby retries and shares no factors with the port range.
+const PORT_SEARCH_STRIDE: u32 = 1009;
 
 /// Identifies the client and the specific allocation validated for one backend reply.
 pub struct FlowOwner {
@@ -55,8 +56,7 @@ pub struct FlowOwner {
 struct PortSearch<'a> {
     client: &'a ClientFlow,
     target: &'a mut FlowTarget,
-    pool: &'a PortPool,
-    start: usize,
+    start: u32,
     now_ns: u64,
     idle_ns: u64,
     allocation: u64,
@@ -70,8 +70,8 @@ pub fn lookup_assignment(client: &ClientFlow, target: &mut FlowTarget, now_ns: u
     find_winner(client, target, now_ns, idle_ns)
 }
 
-/// Find a free port for the selected backend. Ports are held on the host-access address,
-/// but each backend can use the full set because replies carry the backend's address.
+/// Try the client's original port before drawing from the publisher's private address.
+/// The reverse map owns each translated tuple until its reuse deadline has passed.
 #[inline(never)]
 pub fn allocate(client: &ClientFlow, target: &mut FlowTarget, now_ns: u64) -> u64 {
     let port = &target.port;
@@ -80,35 +80,33 @@ pub fn allocate(client: &ClientFlow, target: &mut FlowTarget, now_ns: u64) -> u6
         return use_assignment(client, index, target, now_ns, idle_ns);
     }
 
-    let key = PortPoolKey {
-        overlay_ifindex: port.overlay_ifindex,
-        protocol: port.protocol,
-        family: port.family,
-        padding: [0; 2],
-    };
-    let Some(pool) = (unsafe { NODEPORT_PORT_POOLS.get(key) }) else {
-        return 0;
-    };
+    let preferred = u16::from_be(client.client_port);
+    if preferred >= FIRST_SOURCE_PORT {
+        target.port.source_port = client.client_port;
+        match claim_candidate(client, target, now_ns, idle_ns) {
+            PortClaim::Claimed => return now_ns,
+            PortClaim::PortInUse => {}
+            PortClaim::ClientIndexUnavailable => {
+                return find_winner(client, target, now_ns, idle_ns)
+            }
+        }
+    }
 
-    // Convert from wire order so nearby client ports do not all start at the same slot.
-    let client_port = usize::from(u16::from_be(client.client_port));
-    let start = (client_port ^ usize::from(client.client_ip[15])) % PORTS_PER_POOL;
     let mut search = PortSearch {
         client,
         target,
-        pool,
-        start,
+        start: unsafe { bpf_get_prandom_u32() } % SOURCE_PORT_COUNT,
         now_ns,
         idle_ns,
         allocation: 0,
     };
 
-    // The kernel verifies the callback on its own. Checking all 64 attempts inside
-    // the ingress classifier would exceed the verifier's instruction limit.
+    // A busy destination must not keep the classifier searching indefinitely.
+    // The limit is per request, and each search can start anywhere in the port range.
     unsafe {
         bpf_loop(
-            PORTS_PER_POOL as u32,
-            try_pool_port as *mut c_void,
+            PORT_ATTEMPTS,
+            try_source_port as *mut c_void,
             (&raw mut search).cast(),
             0,
         );
@@ -122,11 +120,11 @@ pub fn allocate(client: &ClientFlow, target: &mut FlowTarget, now_ns: u64) -> u6
 }
 
 /// Try one port and stop as soon as the client has a complete assignment.
-unsafe extern "C" fn try_pool_port(offset: u32, context: *mut c_void) -> i64 {
+unsafe extern "C" fn try_source_port(offset: u32, context: *mut c_void) -> i64 {
     // The kernel calls this function while the search state is on the caller's stack.
     let search = unsafe { &mut *context.cast::<PortSearch<'_>>() };
-    let slot = (search.start + offset as usize) % PORTS_PER_POOL;
-    search.target.port.source_port = search.pool.ports[slot];
+    let slot = (search.start + offset * PORT_SEARCH_STRIDE) % SOURCE_PORT_COUNT;
+    search.target.port.source_port = (FIRST_SOURCE_PORT + slot as u16).to_be();
 
     match claim_candidate(search.client, search.target, search.now_ns, search.idle_ns) {
         PortClaim::Claimed => {
@@ -139,22 +137,6 @@ unsafe extern "C" fn try_pool_port(offset: u32, context: *mut c_void) -> i64 {
     }
 }
 
-/// Recognize replies addressed to the overlay's host-access pool. If the socket is still
-/// held but the flow is gone, the reply hook can discard the packet without affecting host sockets.
-#[inline(never)]
-pub fn pool_contains(port: &TranslatedPort, address: &[u8; 16]) -> bool {
-    let key = PortPoolKey {
-        overlay_ifindex: port.overlay_ifindex,
-        protocol: port.protocol,
-        family: port.family,
-        padding: [0; 2],
-    };
-    let Some(pool) = (unsafe { NODEPORT_PORT_POOLS.get(key) }) else {
-        return false;
-    };
-    pool.address == *address && pool.ports.contains(&port.source_port)
-}
-
 /// Give idle TCP connections more time to resume before reclamation than UDP exchanges.
 #[inline(always)]
 pub const fn idle_timeout(protocol: u8) -> u64 {
@@ -162,6 +144,16 @@ pub const fn idle_timeout(protocol: u8) -> u64 {
         TCP_IDLE_NS
     } else {
         UDP_IDLE_NS
+    }
+}
+
+/// Keep the translated tuple unavailable while delayed packets may still arrive.
+#[inline(always)]
+pub const fn reuse_delay(protocol: u8) -> u64 {
+    if protocol == 6 {
+        240_000_000_000
+    } else {
+        120_000_000_000
     }
 }
 
@@ -323,7 +315,7 @@ pub fn retire_flow(port: &TranslatedPort, issued_at_ns: u64, now_ns: u64) {
         lock(record_lock);
         if (*record).retired == 0 {
             (*record).retired = 1;
-            (*record).deadline_ns = now_ns.saturating_add(PORT_REUSE_NS);
+            (*record).deadline_ns = now_ns.saturating_add(reuse_delay(port.protocol));
         }
         unlock(record_lock);
     }

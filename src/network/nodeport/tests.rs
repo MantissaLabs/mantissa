@@ -157,7 +157,7 @@ fn nodeport_status_tracks_active_counts() {
     let status = NodePortStatus {
         desired_enabled: true,
         state: NodePortRuntimeState::Pending,
-        source_mode: crate::config::NodePortSourceMode::SnatHostAccess,
+        source_mode: crate::config::NodePortSourceMode::SnatPublisher,
         identity_source: Some(NodePortIdentitySource::NodePortIp),
         resolved_iface: Some("eth0".to_string()),
         resolved_node_ip: Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 4))),
@@ -194,7 +194,7 @@ fn nodeport_status_tracks_active_counts() {
     assert_eq!(status.active_host_networks, 2);
     assert_eq!(
         status.source_mode,
-        crate::config::NodePortSourceMode::SnatHostAccess
+        crate::config::NodePortSourceMode::SnatPublisher
     );
     assert_eq!(
         status.identity_source,

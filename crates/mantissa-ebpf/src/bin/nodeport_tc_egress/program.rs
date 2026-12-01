@@ -1,18 +1,20 @@
 use core::mem;
 
 use aya_ebpf::{
-    bindings::{BPF_F_PSEUDO_HDR, TC_ACT_OK, TC_ACT_REDIRECT, TC_ACT_SHOT},
-    helpers::{bpf_csum_diff, bpf_ktime_get_ns},
+    bindings::{
+        BPF_F_INGRESS, BPF_F_NO_PREALLOC, BPF_F_PSEUDO_HDR, TC_ACT_OK, TC_ACT_REDIRECT, TC_ACT_SHOT,
+    },
+    helpers::{bpf_csum_diff, bpf_ktime_get_ns, bpf_redirect},
     macros::{classifier, map},
-    maps::{LruHashMap, PerCpuArray},
+    maps::{HashMap, LruHashMap, PerCpuArray},
     programs::TcContext,
 };
 use mantissa_ebpf::{
     lb::{ConntrackVerdict, Flow4, Flow6, NodePortNat, NodePortNat6},
     net::{self, EthernetHeader, Ipv4Header, Ipv6Header, TcpHeader, UdpHeader},
     nodeport_flow_events as flow_events,
-    nodeport_flow_keys::TranslatedPort,
-    nodeport_flows::{idle_timeout, pool_contains, reply_owner, retire_flow},
+    nodeport_flow_keys::{ReplyPath, TranslatedPort},
+    nodeport_flows::{idle_timeout, reply_owner, retire_flow},
     nodeport_publication::{
         owns_ipv4_socket, owns_ipv6_socket, NodePortKey, NODEPORT_VIPS, NODEPORT_VIPS_V6,
     },
@@ -52,19 +54,31 @@ enum ReplyDelivery {
     ExternalV6,
 }
 
-/// Restore replies at host-access ingress. A local client receives its reply through the
-/// host stack. An external reply follows the route selected for the restored addresses.
+#[map]
+static NODEPORT_REPLY_PATHS: HashMap<u32, ReplyPath> = HashMap::pinned(256, BPF_F_NO_PREALLOC);
+
+/// Restore replies on their way to the private namespace. The host-access
+/// interface supplies the routing context for returning them to the client.
 #[classifier]
 pub fn nodeport_tc_egress(mut ctx: TcContext) -> i32 {
     let len = ctx.len() as usize;
+    let index = unsafe { (*ctx.skb.skb).ifindex };
+    let Some(path) = (unsafe { NODEPORT_REPLY_PATHS.get(index) }) else {
+        return TC_ACT_OK;
+    };
 
-    // Finish flow processing before looking up the route so the two steps can reuse BPF
-    // stack space. The route helper reads the addresses and ports after translation.
-    let action = match handle_packet(&mut ctx) {
-        Ok(ReplyDelivery::Unchanged) => return TC_ACT_OK,
-        Ok(ReplyDelivery::Local) => Ok(TC_ACT_OK),
-        Ok(ReplyDelivery::ExternalV4) => redirect_ipv4(&ctx).map(|()| TC_ACT_REDIRECT),
-        Ok(ReplyDelivery::ExternalV6) => redirect_ipv6(&ctx).map(|()| TC_ACT_REDIRECT),
+    let action = match handle_packet(&mut ctx, &path.private_mac) {
+        Ok(ReplyDelivery::Unchanged) => {
+            record_flow_event(flow_events::RETURN_BYPASS);
+            return TC_ACT_OK;
+        }
+        Ok(ReplyDelivery::Local) => deliver_locally(&mut ctx, path),
+        Ok(ReplyDelivery::ExternalV4) => {
+            redirect_ipv4(&ctx, path.host_ifindex).map(|()| TC_ACT_REDIRECT)
+        }
+        Ok(ReplyDelivery::ExternalV6) => {
+            redirect_ipv6(&ctx, path.host_ifindex).map(|()| TC_ACT_REDIRECT)
+        }
         Err(()) => Err(ForwardingError),
     };
 
@@ -80,12 +94,30 @@ pub fn nodeport_tc_egress(mut ctx: TcContext) -> i32 {
     }
 }
 
+/// Reinject a local reply as a frame addressed to the publishing host. The packet
+/// currently carries the private endpoint's MAC and must be accepted at host ingress.
+#[inline(never)]
+fn deliver_locally(ctx: &mut TcContext, path: &ReplyPath) -> Result<i32, ForwardingError> {
+    const PACKET_HOST: u32 = 0;
+    ctx.store(0, &path.host_mac, 0)
+        .map_err(|_| ForwardingError)?;
+    ctx.change_type(PACKET_HOST).map_err(|_| ForwardingError)?;
+    Ok(unsafe { bpf_redirect(path.host_ifindex, u64::from(BPF_F_INGRESS)) } as i32)
+}
+
 /// Select the family-specific reply path. Packets for other protocols continue to the host.
-fn handle_packet(ctx: &mut TcContext) -> Result<ReplyDelivery, ()> {
+fn handle_packet(ctx: &mut TcContext, private_mac: &[u8; 6]) -> Result<ReplyDelivery, ()> {
     let data = ctx.data();
     let data_end = ctx.data_end();
 
     let eth_hdr: EthernetHeader = ctx.load(0).map_err(|_| ())?;
+
+    // The bridge can flood a frame to this port while learning its destination.
+    // Only frames addressed to the private endpoint can be NodePort replies.
+    if eth_hdr.dst != *private_mac {
+        return Ok(ReplyDelivery::Unchanged);
+    }
+
     match eth_hdr.protocol() {
         ETH_P_IPV4 => handle_ipv4_packet(ctx, data, data_end),
         ETH_P_IPV6 => handle_ipv6_packet(ctx, data, data_end),
@@ -138,6 +170,7 @@ fn handle_ipv4_packet(
 
     let translated = TranslatedPort {
         backend_ip: ipv4_source_bytes(reverse_key.src.to_ne_bytes()),
+        source_ip: ipv4_source_bytes(reverse_key.dst.to_ne_bytes()),
         overlay_ifindex: unsafe { (*ctx.skb.skb).ifindex },
         source_port: dst_port,
         target_port: src_port,
@@ -146,26 +179,11 @@ fn handle_ipv4_packet(
         padding: [0; 2],
     };
     let Some(mut entry) = (unsafe { NODEPORT_REV.get(reverse_key).copied() }) else {
-        if pool_contains(
-            &translated,
-            &ipv4_source_bytes(reverse_key.dst.to_ne_bytes()),
-        ) && owns_ipv4_socket(reverse_key.dst, dst_port, proto)
-        {
-            record_flow_event(flow_events::REVERSE_MISS);
-            return Err(());
-        }
-
-        record_flow_event(flow_events::RETURN_BYPASS);
-        return Ok(ReplyDelivery::Unchanged);
+        record_flow_event(flow_events::REVERSE_MISS);
+        return Err(());
     };
     if has_more_fragments {
         return Err(());
-    }
-
-    // The cache can outlive the publisher. Once its bind closes, a host socket can reuse
-    // the port, so leave packets for that address and port to the host stack.
-    if !owns_ipv4_socket(ip_hdr.dst, dst_port, proto) {
-        return Ok(ReplyDelivery::Unchanged);
     }
 
     // A manifest update can revoke replies for flows that already have a translation entry.
@@ -219,8 +237,7 @@ fn handle_ipv4_packet(
     }
 }
 
-/// Restore an IPv6 reply only while the reservation, current source rule, and allocation all
-/// permit delivery. This also leaves ports that the host has reclaimed under normal routing.
+/// Restore an IPv6 reply only while the public reservation and flow still permit it.
 #[inline(never)]
 fn handle_ipv6_packet(
     ctx: &mut TcContext,
@@ -253,6 +270,7 @@ fn handle_ipv6_packet(
 
     let translated = TranslatedPort {
         backend_ip: reverse_key.src,
+        source_ip: reverse_key.dst,
         overlay_ifindex: unsafe { (*ctx.skb.skb).ifindex },
         source_port: dst_port,
         target_port: src_port,
@@ -261,20 +279,9 @@ fn handle_ipv6_packet(
         padding: [0; 2],
     };
     let Some(mut entry) = (unsafe { NODEPORT_REV_V6.get(reverse_key).copied() }) else {
-        if pool_contains(&translated, &reverse_key.dst)
-            && owns_ipv6_socket(&reverse_key.dst, dst_port, proto)
-        {
-            record_flow_event(flow_events::REVERSE_MISS);
-            return Err(());
-        }
-
-        record_flow_event(flow_events::RETURN_BYPASS);
-        return Ok(ReplyDelivery::Unchanged);
+        record_flow_event(flow_events::REVERSE_MISS);
+        return Err(());
     };
-    if !owns_ipv6_socket(&ip_hdr.dst, dst_port, proto) {
-        return Ok(ReplyDelivery::Unchanged);
-    }
-
     if entry.host_local == 0
         && !ipv6_source_is_allowed(&entry.node_ip, &entry.client_ip, entry.node_port, proto)
     {

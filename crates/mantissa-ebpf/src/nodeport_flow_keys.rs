@@ -10,12 +10,13 @@ pub struct ClientFlow {
     pub padding: [u8; 5],
 }
 
-/// Identifies a translated port on an overlay's host-access address. Include the backend
-/// IP so that different backends can reply to the same port without sharing an allocation.
+/// Identifies the addresses and ports a reply carries on the overlay. Different backends
+/// can use the same translated port because their replies carry different source addresses.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TranslatedPort {
     pub backend_ip: [u8; 16],
+    pub source_ip: [u8; 16],
     pub overlay_ifindex: u32,
     pub source_port: u16,
     pub target_port: u16,
@@ -55,30 +56,23 @@ pub struct FlowIndex {
     pub padding: [u8; 4],
 }
 
-pub const PORTS_PER_POOL: usize = 64;
+#[cfg(any(test, target_arch = "bpf"))]
+pub const FIRST_SOURCE_PORT: u16 = 1024;
 #[cfg(target_arch = "bpf")]
-pub const TCP_IDLE_NS: u64 = 300_000_000_000;
+pub const TCP_IDLE_NS: u64 = 7_440_000_000_000;
 #[cfg(target_arch = "bpf")]
-pub const UDP_IDLE_NS: u64 = 30_000_000_000;
-pub const PORT_REUSE_NS: u64 = 30_000_000_000;
+pub const UDP_IDLE_NS: u64 = 300_000_000_000;
 
-/// Selects the held ports for one overlay, address family, and transport protocol.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub struct PortPoolKey {
-    pub overlay_ifindex: u32,
-    pub protocol: u8,
-    pub family: u8,
-    pub padding: [u8; 2],
-}
-
-/// Advertises ports after every bind has succeeded. Storing them in packet byte order lets
-/// the hooks compare or write them directly when translating packets.
+/// The host-access interface that supplies the routing context for a private endpoint reply.
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct PortPool {
-    pub address: [u8; 16],
-    pub ports: [u16; PORTS_PER_POOL],
+pub struct ReplyPath {
+    /// Local replies enter here. For external replies, use it for the forwarding lookup.
+    pub host_ifindex: u32,
+    /// Ethernet destination for replies delivered to a publisher-local client.
+    pub host_mac: [u8; 6],
+    /// The bridge can also flood unrelated frames to this port. Filter them by this MAC.
+    pub private_mac: [u8; 6],
 }
 
 #[cfg(any(test, target_arch = "bpf"))]
