@@ -193,7 +193,7 @@ async fn nodeport_reply_counts_one_drop_after_source_rule_is_removed() {
     };
     assert_eq!(
         claim(probe_program, attempt),
-        translated_port.to_be(),
+        translated_port,
         "the backend reply must have a live owner before removing the source rule"
     );
 

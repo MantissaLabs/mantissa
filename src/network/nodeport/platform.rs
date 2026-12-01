@@ -3,8 +3,8 @@ use super::{
     NodePortIngressDropReasons, NodePortMapCapacities, NodePortMapping, NodePortPacketCounters,
     NodePortProtocol, NodePortPublications, NodePortRuntimeState, NodePortSelector, NodePortStatus,
     SourceEndpoint, configured_node_ip_from_sources, configured_node_ip_source, flow_events,
-    flow_keys::ReplyPath, nodeport_capacity_error, projected_active_networks_after_sync,
-    resolve_advertise_ip,
+    flow_keys::{PORT_PAGES_MAP, ReplyPath},
+    nodeport_capacity_error, projected_active_networks_after_sync, resolve_advertise_ip,
 };
 use crate::config;
 use crate::ip_family::{IpFamily, infer_default_ip_family};
@@ -1076,6 +1076,8 @@ impl PlatformNodePortManager {
             flow_creates: created_v4.saturating_add(created_v6),
             flow_retires: retired_v4.saturating_add(retired_v6),
             flow_map_insert_failures: values[flow_events::FLOW_MAP_INSERT_FAILURE as usize],
+            port_range_full: values[flow_events::PORT_RANGE_FULL as usize],
+            port_search_contention: values[flow_events::PORT_SEARCH_CONTENTION as usize],
             reverse_misses: values[flow_events::REVERSE_MISS as usize],
             invalid_conntrack_transitions: values[flow_events::INVALID_TRANSITION as usize],
             return_path_bypass_packets: values[flow_events::RETURN_BYPASS as usize],
@@ -1895,7 +1897,9 @@ fn configure_nodeport_loader_capacities(
 
     // Closed flows release their client slots but keep reserving translated ports.
     // Give those records their own space so they cannot make the active limit smaller.
-    loader.map_max_entries(FLOW_PORTS_MAP, flow_capacity.saturating_mul(4).max(256));
+    let reverse_capacity = flow_capacity.saturating_mul(4).max(256);
+    loader.map_max_entries(FLOW_PORTS_MAP, reverse_capacity);
+    loader.map_max_entries(PORT_PAGES_MAP, reverse_capacity);
     for map_name in [IPV4_MAPS.host_map, IPV6_MAPS.host_map] {
         loader.map_max_entries(map_name, host_capacity);
     }
@@ -1922,6 +1926,7 @@ fn load_program(name: &str, capacities: NodePortMapCapacities) -> Result<Ebpf> {
         BACKEND_TABLE_INDEX,
         FLOW_CLIENTS_MAP,
         FLOW_PORTS_MAP,
+        PORT_PAGES_MAP,
         flow_events::MAP_NAME,
     ] {
         loader.map_pin_path(name, map_pin_path.join(name));
@@ -2181,6 +2186,7 @@ fn reset_nodeport_maps(root: &Path, preserve_flow_maps: bool) -> Result<()> {
         BACKEND_TABLE_INDEX,
         FLOW_CLIENTS_MAP,
         FLOW_PORTS_MAP,
+        PORT_PAGES_MAP,
     ];
 
     for name in maps {
@@ -2189,7 +2195,7 @@ fn reset_nodeport_maps(root: &Path, preserve_flow_maps: bool) -> Result<()> {
         if preserve_flow_maps
             && matches!(
                 name,
-                FLOW_CLIENTS_MAP | FLOW_PORTS_MAP | flow_events::MAP_NAME
+                FLOW_CLIENTS_MAP | FLOW_PORTS_MAP | PORT_PAGES_MAP | flow_events::MAP_NAME
             )
         {
             continue;

@@ -11,6 +11,8 @@ pub mod nodeport_flow_keys;
 #[cfg(target_arch = "bpf")]
 pub mod nodeport_flows;
 #[cfg(target_arch = "bpf")]
+mod nodeport_ports;
+#[cfg(target_arch = "bpf")]
 pub mod nodeport_publication;
 #[cfg(target_arch = "bpf")]
 pub mod nodeport_routing;

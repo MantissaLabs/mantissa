@@ -58,6 +58,8 @@ pub struct FlowIndex {
 
 #[cfg(any(test, target_arch = "bpf"))]
 pub const FIRST_SOURCE_PORT: u16 = 1024;
+#[cfg(not(target_arch = "bpf"))]
+pub const PORT_PAGES_MAP: &str = "NODEPORT_PORT_PAGES";
 #[cfg(target_arch = "bpf")]
 pub const TCP_IDLE_NS: u64 = 7_440_000_000_000;
 #[cfg(target_arch = "bpf")]

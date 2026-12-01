@@ -12,8 +12,10 @@ pub const SOURCE_POLICY_DROP: u32 = 5;
 pub const CREATE_V6: u32 = 6;
 pub const RETIRE_V6: u32 = 7;
 pub const FLOW_MAP_INSERT_FAILURE: u32 = 8;
+pub const PORT_RANGE_FULL: u32 = 9;
+pub const PORT_SEARCH_CONTENTION: u32 = 10;
 
-pub const COUNT: u32 = FLOW_MAP_INSERT_FAILURE + 1;
+pub const COUNT: u32 = PORT_SEARCH_CONTENTION + 1;
 
 #[cfg(target_arch = "bpf")]
 #[aya_ebpf::macros::map]

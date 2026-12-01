@@ -321,7 +321,7 @@ Compiled BPF objects live under `target/bpf/*.bpf.o` (built automatically on Lin
 | `bridge_xdp` | XDP on `mnt-br-*` | L2 sanity checks for bridged traffic. | `BRIDGE_XDP_STATS` |
 | `bridge_tc_ingress` | TC ingress on `mnhp-*` (fallback: `mnt-br-*`) | VIP ARP/NDP responder + DNAT (VIP→backend) + TCP SYN MSS clamping + flow-cache seeding for TCP/UDP. | `BRIDGE_TC_INGRESS_STATS`, `LB_VIPS`, `LB_BACKEND_SETS`, `LB_FWD`, `LB_REV`, `LB_RUNTIME_V4`, plus the `*_V6` map family for IPv6 overlays |
 | `bridge_tc_egress` | TC egress on `mnhp-*` (fallback: `mnt-br-*`) | SNAT return path (backend→VIP) using cached reverse mapping. | `BRIDGE_TC_EGRESS_STATS`, `LB_REV`, `LB_REV_V6` |
-| `nodeport_tc_ingress` | TC ingress on `network.nodeport.iface` and `lo` | Checks the public socket and source rule, picks a backend, then translates and sends the request to that backend. | `NODEPORT_TC_INGRESS_STATS`, `NODEPORT_TC_FLOW_EVENTS`, `NODEPORT_SOURCE_RULES`, `NODEPORT_BACKENDS`, `NODEPORT_VIPS`, `FLOW_CLIENTS`, `FLOW_PORTS`, `NODEPORT_HOST`, plus the `*_V6` map family for IPv6 publication |
+| `nodeport_tc_ingress` | TC ingress on `network.nodeport.iface` and `lo` | Checks the public socket and source rule, picks a backend, then translates and sends the request to that backend. | `NODEPORT_TC_INGRESS_STATS`, `NODEPORT_TC_FLOW_EVENTS`, `NODEPORT_SOURCE_RULES`, `NODEPORT_BACKENDS`, `NODEPORT_VIPS`, `FLOW_CLIENTS`, `FLOW_PORTS`, `NODEPORT_PORT_PAGES`, `NODEPORT_HOST`, plus the `*_V6` map family for IPv6 publication |
 | `nodeport_tc_egress` | TC egress on `mnsn-*` | Matches replies from the backend, checks the current rule for external clients, and restores the public socket and client addresses. | `NODEPORT_TC_EGRESS_STATS`, `NODEPORT_TC_FLOW_EVENTS`, `NODEPORT_SOURCE_RULES`, `FLOW_CLIENTS`, `FLOW_PORTS`, `NODEPORT_REPLY_PATHS` |
 
 The “attach to `mnhp-*`” choice is what makes host-originated `curl http://<vip>:<port>` go through the eBPF load balancer reliably: it is the bridge port where host traffic enters/exits the overlay bridge.
@@ -459,8 +459,11 @@ invalid conntrack transitions, failed flow-map inserts, and fragmented IPv4
 ingress drops.
 `source_policy_drops` counts requests and replies denied by the installed
 source rules on this node since the flow maps were created.
-`flow_map_insert_failures` counts new attempts that could not add an ownership
-record. The maps preserve established flows when they run out of space.
+`flow_map_insert_failures` counts attempts that could not add a flow
+record or port page. The maps preserve established flows when they run
+out of space. `port_range_full` counts searches that found every page full.
+`port_search_contention` counts searches that could not finish while port
+records were changing.
 Those NodePort limits come from `network.nodeport.vip_capacity`,
 `network.nodeport.host_capacity`, and `network.nodeport.flow_capacity`.
 
@@ -489,8 +492,11 @@ This is the path you exercise with `curl http://<node_ip>:<public_port>`.
    replies enter the host through the host-access interface. External replies
    use that interface as the input for the route lookup.
 
-The full candidate range is 1,024 through 65,535. Different backend IPs can
-use the same translated port because their replies carry different addresses.
+NodePort can use ports 1,024 through 65,535. It tries the client's port first.
+If that port is in use, it skips full pages and finds a free bit in the first
+page with space. Different backends can reuse a port because their replies
+carry different addresses or ports. Retired flows keep their ports reserved
+until the reuse delay ends.
 
 For host-local IPv4 loopback curls, Mantissa also configures the host-access
 interface with `accept_local=1`, `route_localnet=1`, and `rp_filter=0` so the
@@ -567,6 +573,7 @@ Prerequisites: Linux host, kernel with XDP+TC and BPF enabled, and `bpf-linker` 
   - `sudo bpftool map dump pinned /sys/fs/bpf/mantissa/nodeport/NODEPORT_BACKENDS`
   - `sudo bpftool map dump pinned /sys/fs/bpf/mantissa/nodeport/FLOW_CLIENTS`
   - `sudo bpftool map dump pinned /sys/fs/bpf/mantissa/nodeport/FLOW_PORTS`
+  - `sudo bpftool map dump pinned /sys/fs/bpf/mantissa/nodeport/NODEPORT_PORT_PAGES`
   - `sudo bpftool map dump pinned /sys/fs/bpf/mantissa/nodeport/NODEPORT_HOST`
   - `sudo bpftool map dump pinned /sys/fs/bpf/mantissa/nodeport/NODEPORT_HOST_V6`
   - `sudo bpftool map dump pinned /sys/fs/bpf/mantissa/nodeport/NODEPORT_TC_FLOW_EVENTS`

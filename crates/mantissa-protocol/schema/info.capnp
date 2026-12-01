@@ -256,7 +256,7 @@ struct NodePortFlowDiagnostics {
   # Flows that stopped forwarding while their translated tuple remained reserved.
 
   flowMapInsertFailures @4 :UInt64;
-  # New flow attempts that could not insert a record in one of the ownership maps.
+  # New flow attempts that could not insert a flow record or port page.
 
   reverseMisses @5 :UInt64;
   # Candidate NodePort return packets that reached the return path without a live flow for the translated tuple.
@@ -269,6 +269,17 @@ struct NodePortFlowDiagnostics {
 
   sourcePolicyDrops @8 :UInt64;
   # Requests and replies dropped by the NodePort source rules since the current attach.
+
+  capacity @9 :NodePortCapacityDiagnostics;
+  # Events from the publisher's translated port allocator.
+}
+
+struct NodePortCapacityDiagnostics {
+  portRangeFull @0 :UInt64;
+  # Searches that checked every page for this source address and backend and found all full.
+
+  portSearchContention @1 :UInt64;
+  # Searches that could not reserve a port while pages or claims were changing.
 }
 
 struct LoadBalancerInfo {

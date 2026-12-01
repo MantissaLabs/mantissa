@@ -448,7 +448,8 @@ NodePort source mode, identity source, and dataplane limits are reported in
   should avoid fragmentation.
 - NodePort assigns a port from 1,024 through 65,535 on a private overlay
   address. It tries the client's source port first when it falls in that range.
-  On collision, eBPF makes a bounded search from a randomly chosen port.
+  If that port is in use, eBPF starts at a randomly chosen page and skips full
+  pages until it finds a free port for that backend.
 - An idle assignment expires after two hours and four minutes for TCP or five
   minutes for UDP. After expiry or close, the tuple remains reserved for four
   minutes for TCP or two minutes for UDP. A restarted publisher selects a

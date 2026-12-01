@@ -272,6 +272,10 @@ impl node::Server for Node {
                         flow_diagnostics
                             .set_return_path_bypass_packets(diagnostics.return_path_bypass_packets);
                         flow_diagnostics.set_source_policy_drops(diagnostics.source_policy_drops);
+
+                        let mut capacity = flow_diagnostics.init_capacity();
+                        capacity.set_port_range_full(diagnostics.port_range_full);
+                        capacity.set_port_search_contention(diagnostics.port_search_contention);
                     }
                 } else {
                     nodeport.set_state("unavailable");

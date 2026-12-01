@@ -103,6 +103,8 @@ pub struct NodePortFlowDiagnosticsView {
     pub flow_creates: u64,
     pub flow_retires: u64,
     pub flow_map_insert_failures: u64,
+    pub port_range_full: u64,
+    pub port_search_contention: u64,
     pub reverse_misses: u64,
     pub invalid_conntrack_transitions: u64,
     pub return_path_bypass_packets: u64,
@@ -281,6 +283,8 @@ fn decode_nodeport(
     let ingress_drop_reasons = nodeport.get_ingress_drop_reasons()?;
     let flow_diagnostics = nodeport.get_flow_diagnostics()?;
 
+    let capacity = flow_diagnostics.get_capacity()?;
+
     Ok(NodePortInfoView {
         desired_enabled: nodeport.get_desired_enabled(),
         state: optional_text(nodeport.get_state()?),
@@ -323,6 +327,8 @@ fn decode_nodeport(
             flow_creates: flow_diagnostics.get_flow_creates(),
             flow_retires: flow_diagnostics.get_flow_retires(),
             flow_map_insert_failures: flow_diagnostics.get_flow_map_insert_failures(),
+            port_range_full: capacity.get_port_range_full(),
+            port_search_contention: capacity.get_port_search_contention(),
             reverse_misses: flow_diagnostics.get_reverse_misses(),
             invalid_conntrack_transitions: flow_diagnostics.get_invalid_conntrack_transitions(),
             return_path_bypass_packets: flow_diagnostics.get_return_path_bypass_packets(),

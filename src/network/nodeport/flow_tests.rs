@@ -1,7 +1,7 @@
 use super::nodeport_socket_key::NodePortSocketKey;
 use super::nodeport_source_keys::SourcePolicyProbe;
 use super::platform::source_policies::{SourcePrefixMap, build_source_rule, source_address};
-use aya::maps::HashOfMaps;
+use aya::maps::{HashOfMaps, PerCpuArray};
 use aya::programs::{SchedClassifier, TestRun, TestRunOptions};
 use aya::{Ebpf, EbpfLoader};
 use std::collections::HashSet;
@@ -10,20 +10,21 @@ use std::sync::Barrier;
 
 use crate::network::embedded_bpf::{BpfObject, BpfObjectResolver};
 
+use super::flow_events;
 use super::flow_keys::{
-    ClientFlow, FIRST_SOURCE_PORT, FlowProbe, PROBE_ALLOCATE, PROBE_RECLAIM, PROBE_REPLY,
-    PROBE_REQUEST, TranslatedPort,
+    ClientFlow, FIRST_SOURCE_PORT, FlowProbe, PORT_PAGES_MAP, PROBE_ALLOCATE, PROBE_RECLAIM,
+    PROBE_REPLY, PROBE_REQUEST, TranslatedPort,
 };
 
 const PROBE: &str = "nodeport_flow_probe";
 const ETHERNET_HEADER_LEN: usize = 14;
 const EXPERIMENTAL_ETHERTYPE: u16 = 0x88b5;
 const FRAME_LEN: usize = ETHERNET_HEADER_LEN + size_of::<FlowProbe>();
-const EXTERNAL: u8 = 1;
-const LOOPBACK: u8 = 2;
+const EXTERNAL: u8 = 0;
+const LOOPBACK: u8 = 1;
 
 /// Load isolated maps so the kernel tests cannot change live NodePort state.
-fn load_probe(client_capacity: u32, port_capacity: u32) -> Option<Ebpf> {
+fn load_probe(client_capacity: u32, port_capacity: u32, page_capacity: u32) -> Option<Ebpf> {
     if std::env::var_os("MANTISSA_RUN_NETWORKING_TESTS").is_none() {
         eprintln!("set MANTISSA_RUN_NETWORKING_TESTS=1 to exercise NodePort flow maps");
         return None;
@@ -41,6 +42,7 @@ fn load_probe(client_capacity: u32, port_capacity: u32) -> Option<Ebpf> {
     let mut bpf = EbpfLoader::new()
         .map_max_entries("FLOW_CLIENTS", client_capacity)
         .map_max_entries("FLOW_PORTS", port_capacity)
+        .map_max_entries(PORT_PAGES_MAP, page_capacity)
         .load(bytes)
         .expect("create private NodePort flow maps");
     let program: &mut SchedClassifier = bpf.program_mut(PROBE).unwrap().try_into().unwrap();
@@ -66,9 +68,9 @@ fn request(client: &str, backend: &str, publication_id: u64, source_port: u16) -
     };
     FlowProbe {
         client: ClientFlow {
-            client_ip: address_bytes(client),
+            client_ip: source_address(client),
             publication_id,
-            client_port: 40000,
+            client_port: 40_000_u16.to_be(),
             origin: EXTERNAL,
             padding: [0; 5],
         },
@@ -76,8 +78,8 @@ fn request(client: &str, backend: &str, publication_id: u64, source_port: u16) -
             backend_ip: source_address(backend),
             source_ip: source_address(source.parse().expect("parse the publisher source address")),
             overlay_ifindex: 42,
-            source_port,
-            target_port: 8080,
+            source_port: source_port.to_be(),
+            target_port: 8_080_u16.to_be(),
             protocol: super::NODEPORT_PROTO_UDP,
             family: if client.is_ipv4() { 4 } else { 6 },
             padding: [0; 2],
@@ -88,14 +90,6 @@ fn request(client: &str, backend: &str, publication_id: u64, source_port: u16) -
         reuse_delay_ns: 50,
         public_port: 8443_u16.to_be(),
         padding: [0; 6],
-    }
-}
-
-/// Store each address in a fixed-width key while the port key carries its family.
-fn address_bytes(address: IpAddr) -> [u8; 16] {
-    match address {
-        IpAddr::V4(address) => address.to_ipv6_mapped().octets(),
-        IpAddr::V6(address) => address.octets(),
     }
 }
 
@@ -130,7 +124,7 @@ pub(super) fn claim(program: &SchedClassifier, probe: FlowProbe) -> u16 {
     }
 
     let port = &frame[ETHERNET_HEADER_LEN..ETHERNET_HEADER_LEN + size_of::<u16>()];
-    u16::from_ne_bytes(port.try_into().unwrap())
+    u16::from_be_bytes(port.try_into().unwrap())
 }
 
 /// Return the original client only when the classifier restored a reply.
@@ -160,7 +154,7 @@ fn reclaim(program: &SchedClassifier, mut probe: FlowProbe) -> bool {
 /// Allow reuse between backend addresses while keeping one owner per tuple on the wire.
 #[test]
 fn nodeport_translated_ports_can_be_reused_across_backends() {
-    let Some(bpf) = load_probe(8, 8) else {
+    let Some(bpf) = load_probe(8, 8, 8) else {
         return;
     };
     let program = classifier(&bpf);
@@ -175,8 +169,8 @@ fn nodeport_translated_ports_can_be_reused_across_backends() {
         ),
     ] {
         let first = request(first_client, first_backend, 1, 52001);
-        let same_backend = request(second_client, first_backend, 2, first.port.source_port);
-        let other_backend = request(second_client, second_backend, 2, first.port.source_port);
+        let same_backend = request(second_client, first_backend, 2, 52_001);
+        let other_backend = request(second_client, second_backend, 2, 52_001);
         let mut local = first;
         local.client.origin = LOOPBACK;
 
@@ -209,7 +203,7 @@ fn nodeport_allocator_preserves_a_free_port_and_handles_collisions() {
     const CLIENTS: u16 = 128;
     const PREFERRED: u16 = 40_000;
 
-    let Some(bpf) = load_probe(u32::from(CLIENTS), u32::from(CLIENTS)) else {
+    let Some(bpf) = load_probe(u32::from(CLIENTS), u32::from(CLIENTS), u32::from(CLIENTS)) else {
         return;
     };
     let program = classifier(&bpf);
@@ -217,13 +211,13 @@ fn nodeport_allocator_preserves_a_free_port_and_handles_collisions() {
     probe.operation = PROBE_ALLOCATE;
     probe.client.client_port = PREFERRED.to_be();
 
-    let first = u16::from_be(claim(program, probe));
+    let first = claim(program, probe);
     assert_eq!(first, PREFERRED, "the first client has no port collision");
 
     let mut assigned = HashSet::from([first]);
     for client in 2..=CLIENTS {
-        probe.client.client_ip = address_bytes(Ipv4Addr::new(192, 0, 2, client as u8).into());
-        let port = u16::from_be(claim(program, probe));
+        probe.client.client_ip = source_address(Ipv4Addr::new(192, 0, 2, client as u8).into());
+        let port = claim(program, probe);
         assert!(
             port >= FIRST_SOURCE_PORT,
             "client {client} should get a usable port"
@@ -242,7 +236,7 @@ fn nodeport_allocator_preserves_a_free_port_and_handles_collisions() {
 /// Competing first packets converge on one backend and port, including on retransmit.
 #[test]
 fn nodeport_flow_concurrent_requests_keep_the_winner() {
-    let Some(bpf) = load_probe(8, 8) else {
+    let Some(bpf) = load_probe(8, 8, 8) else {
         return;
     };
     let program = classifier(&bpf);
@@ -272,7 +266,7 @@ fn nodeport_flow_concurrent_requests_keep_the_winner() {
         "a retransmit must keep the assignment"
     );
     for candidate in [first, second] {
-        let expected = (candidate.port.source_port == first_port).then_some(first.client);
+        let expected = (candidate.port.source_port == first_port.to_be()).then_some(first.client);
         assert_eq!(
             reply(program, candidate),
             expected,
@@ -284,7 +278,7 @@ fn nodeport_flow_concurrent_requests_keep_the_winner() {
 /// Reject a partial insert and keep an expired live assignment reserved through the reuse delay.
 #[test]
 fn nodeport_flow_reclaim_preserves_live_and_quarantined_ports() {
-    let Some(bpf) = load_probe(1, 8) else {
+    let Some(bpf) = load_probe(1, 8, 8) else {
         return;
     };
     let program = classifier(&bpf);
@@ -333,7 +327,7 @@ fn nodeport_flow_reclaim_preserves_live_and_quarantined_ports() {
 
     assert_eq!(
         claim(program, reopened),
-        reopened.port.source_port,
+        u16::from_be(reopened.port.source_port),
         "the same client should be able to open a new flow while its old port is reserved"
     );
     assert_eq!(
@@ -386,7 +380,7 @@ fn nodeport_flow_reclaim_preserves_live_and_quarantined_ports() {
 /// A full reverse map must reject new ports without disturbing the current owner.
 #[test]
 fn nodeport_full_reverse_map_preserves_live_owner() {
-    let Some(bpf) = load_probe(4, 1) else {
+    let Some(bpf) = load_probe(4, 1, 4) else {
         return;
     };
     let program = classifier(&bpf);
@@ -414,6 +408,126 @@ fn nodeport_full_reverse_map_preserves_live_owner() {
         reply(program, first),
         Some(first.client),
         "preserve the first client's reply path"
+    );
+}
+
+/// Hold every port except one for a single backend, then use the normal allocator
+/// to find the last port and report exhaustion on the following request.
+#[test]
+fn nodeport_allocates_the_last_free_source_port() {
+    const PORT_COUNT: u32 = u16::MAX as u32 + 1 - FIRST_SOURCE_PORT as u32;
+    const FREE_PORT: u16 = u16::MAX - 17;
+
+    let Some(bpf) = load_probe(PORT_COUNT + 1, PORT_COUNT + 1, 63) else {
+        return;
+    };
+    let program = classifier(&bpf);
+    let mut existing = request("192.0.2.1", "198.51.100.1", 1, FIRST_SOURCE_PORT);
+
+    // Every existing flow uses a different original and translated port. Both
+    // ownership maps have room for one more request after the range fills up.
+    for number in (FIRST_SOURCE_PORT..=u16::MAX).filter(|number| *number != FREE_PORT) {
+        existing.client.client_port = number.to_be();
+        existing.port.source_port = number.to_be();
+        assert_eq!(
+            claim(program, existing),
+            number,
+            "hold translated port {number}"
+        );
+    }
+
+    let mut last = request("192.0.2.2", "198.51.100.1", 1, 0);
+    last.operation = PROBE_ALLOCATE;
+    assert_eq!(
+        claim(program, last),
+        FREE_PORT,
+        "an occupied preferred port must lead to the last free port in the range"
+    );
+
+    let mut next = last;
+    next.client.client_ip = source_address(Ipv4Addr::new(192, 0, 2, 3).into());
+    assert_eq!(
+        claim(program, next),
+        0,
+        "every usable port should now be reserved"
+    );
+
+    let events = PerCpuArray::<_, u64>::try_from(
+        bpf.map(flow_events::MAP_NAME)
+            .expect("find the flow counters"),
+    )
+    .expect("open the flow counters");
+    let full: u64 = events
+        .get(&flow_events::PORT_RANGE_FULL, 0)
+        .unwrap()
+        .iter()
+        .sum();
+    let map_failures: u64 = events
+        .get(&flow_events::FLOW_MAP_INSERT_FAILURE, 0)
+        .unwrap()
+        .iter()
+        .sum();
+    assert_eq!(full, 1, "the only rejection should be a full port range");
+    assert_eq!(map_failures, 0, "both ownership maps still have room");
+
+    last.port.source_port = FREE_PORT.to_be();
+    assert_eq!(
+        reply(program, last),
+        Some(last.client),
+        "the last port should deliver replies"
+    );
+    assert_eq!(
+        reply(program, existing),
+        Some(existing.client),
+        "filling the range must preserve earlier flows"
+    );
+
+    let reusable_port = FIRST_SOURCE_PORT + 70;
+    let mut expired = existing;
+    expired.port.source_port = reusable_port.to_be();
+    expired.now_ns += expired.idle_ns + expired.reuse_delay_ns;
+    assert!(
+        reclaim(program, expired),
+        "reclaim one port from a full page"
+    );
+
+    next.now_ns = expired.now_ns;
+    assert_eq!(
+        claim(program, next),
+        reusable_port,
+        "reclaiming a port should make the page searchable again"
+    );
+}
+
+/// The last port to leave a page must release the page for a different destination.
+#[test]
+fn nodeport_releases_an_empty_port_page() {
+    let Some(bpf) = load_probe(2, 2, 1) else {
+        return;
+    };
+    let program = classifier(&bpf);
+    let mut first = request("192.0.2.1", "198.51.100.1", 1, 52_001);
+    let mut second = request("192.0.2.2", "198.51.100.2", 1, 0);
+    second.operation = PROBE_ALLOCATE;
+    second.client.client_port = first.port.source_port;
+
+    assert_eq!(claim(program, first), 52_001, "fill the one-entry page map");
+    assert_eq!(
+        claim(program, second),
+        0,
+        "a second destination needs its own page"
+    );
+
+    first.now_ns += first.idle_ns + first.reuse_delay_ns;
+    assert!(
+        reclaim(program, first),
+        "release the page after the last port expires"
+    );
+    second.now_ns = first.now_ns;
+    assert_eq!(
+        claim(program, second),
+        52_001,
+        "the second destination should be able to allocate a page"
     );
 }
 
@@ -447,7 +561,7 @@ fn source_allowed(program: &SchedClassifier, socket: NodePortSocketKey, address:
 /// Prove a staged rule is invisible until it replaces the installed rule for its own socket.
 #[test]
 fn nodeport_source_policy_replaces_one_socket_rule() {
-    let Some(mut bpf) = load_probe(8, 8) else {
+    let Some(mut bpf) = load_probe(8, 8, 8) else {
         return;
     };
     let mut rules = HashOfMaps::<_, NodePortSocketKey, SourcePrefixMap>::try_from(
