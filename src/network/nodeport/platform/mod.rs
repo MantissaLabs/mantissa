@@ -1,3 +1,5 @@
+//! Manage the Linux sockets, classifiers and maps used to publish NodePort traffic.
+
 use super::{
     NODEPORT_INGRESS_DROP_REASON_COUNT, NodePortFlowDiagnostics, NodePortIdentitySource,
     NodePortIngressDropReasons, NodePortMapping, NodePortPacketCounters, NodePortProtocol,
@@ -52,7 +54,7 @@ use flow_reclaim::{FLOW_CLIENTS_MAP, FLOW_PORTS_MAP, FlowReclaimer, IDLE_PAUSE, 
 mod port_pressure;
 use port_pressure::PortPressure;
 pub(super) mod source_policies;
-use super::nodeport_source_keys::{SOURCE_PREFIXES_MAP, SOURCE_RULES_MAP};
+use super::source_keys::{SOURCE_PREFIXES_MAP, SOURCE_RULES_MAP};
 use source_policies::{SourcePolicies, check_selected_manifest};
 
 #[cfg(test)]

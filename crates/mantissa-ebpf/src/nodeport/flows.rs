@@ -11,14 +11,14 @@ use aya_ebpf::{
     macros::btf_map,
 };
 
-use super::nodeport_flow_events as events;
-use super::nodeport_flow_keys::{
+use super::flow_events as events;
+use super::flow_keys::{
     ClientFlow, FlowIndex, FlowRecord, FlowTarget, TranslatedPort, FLOW_LIVE, FLOW_RETIRED,
     TCP_IDLE_NS, UDP_IDLE_NS,
 };
 use mantissa_ebpf::lb::{ConntrackMetadata, ConntrackVerdict};
 
-use super::nodeport_ports::{release_port, reserve_exact, reserve_port};
+use super::ports::{release_port, reserve_exact, reserve_port};
 
 const RETIRING: u32 = 1;
 const RECLAIMING: u32 = 3;

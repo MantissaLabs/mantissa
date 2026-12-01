@@ -1,6 +1,6 @@
 use super::public_sockets::socket_key;
-use crate::network::nodeport::nodeport_socket_key::NodePortSocketKey;
-use crate::network::nodeport::nodeport_source_keys::{
+use crate::network::nodeport::socket_key::NodePortSocketKey;
+use crate::network::nodeport::source_keys::{
     SOURCE_PREFIXES_MAP, SOURCE_RULE_BITS, SOURCE_RULES_MAP, SourcePrefix, ipv4_source_bytes,
     source_prefix,
 };

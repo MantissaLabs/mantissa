@@ -1,7 +1,7 @@
 use super::*;
 use crate::network::nodeport::flow_keys::{ClientFlow, FlowProbe, PROBE_REQUEST, TranslatedPort};
 use crate::network::nodeport::flow_tests::claim;
-use crate::network::nodeport::nodeport_socket_key::NodePortSocketKey;
+use crate::network::nodeport::socket_key::NodePortSocketKey;
 use aya::maps::{HashMap as BpfHashMap, SockHash};
 use aya::programs::{TestRun, TestRunOptions};
 use etherparse::PacketBuilder;

@@ -1,3 +1,5 @@
+//! Publish service ports and report which sockets are ready.
+
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -429,19 +431,19 @@ impl PlatformNodePortManager {
 }
 
 #[cfg(target_os = "linux")]
-#[path = "../../crates/mantissa-ebpf/src/nodeport_flow_events.rs"]
+#[path = "../../../crates/mantissa-ebpf/src/nodeport/flow_events.rs"]
 mod flow_events;
 #[cfg(target_os = "linux")]
-#[path = "../../crates/mantissa-ebpf/src/nodeport_flow_keys.rs"]
+#[path = "../../../crates/mantissa-ebpf/src/nodeport/flow_keys.rs"]
 mod flow_keys;
 #[cfg(target_os = "linux")]
-#[path = "../../crates/mantissa-ebpf/src/nodeport_socket_key.rs"]
-mod nodeport_socket_key;
-#[cfg(target_os = "linux")]
-#[path = "../../crates/mantissa-ebpf/src/nodeport_source_keys.rs"]
-mod nodeport_source_keys;
-#[cfg(target_os = "linux")]
 mod platform;
+#[cfg(target_os = "linux")]
+#[path = "../../../crates/mantissa-ebpf/src/nodeport/socket_key.rs"]
+mod socket_key;
+#[cfg(target_os = "linux")]
+#[path = "../../../crates/mantissa-ebpf/src/nodeport/source_keys.rs"]
+mod source_keys;
 
 #[cfg(target_os = "linux")]
 use self::platform::PlatformNodePortManager;

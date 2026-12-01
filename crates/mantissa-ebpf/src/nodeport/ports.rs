@@ -10,12 +10,12 @@ use aya_ebpf::{
     macros::btf_map,
 };
 
-use super::nodeport_flow_events as events;
-use super::nodeport_flow_keys::{
+use super::flow_events as events;
+use super::flow_keys::{
     PortDestination, PortPage, PortPageKey, TranslatedPort, FIRST_SOURCE_PORT, PAGE_COUNT,
     PORTS_PER_PAGE, REMOVING_PAGE, WORDS_PER_PAGE,
 };
-use super::nodeport_sources::{source_table, SourceTable};
+use super::sources::{source_table, SourceTable};
 
 const KEY_EXISTS: i32 = -17;
 const PAGE_PRESSURE: u16 = PORTS_PER_PAGE * 3 / 4;

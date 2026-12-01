@@ -1,15 +1,15 @@
 use core::mem;
 
 use crate::nodeport::{
-    nodeport_flow_events as flow_events,
-    nodeport_flow_keys::{ReplyPath, TranslatedPort},
-    nodeport_flows::{advance_flow, reply_owner},
-    nodeport_publication::{
+    flow_events,
+    flow_keys::{ReplyPath, TranslatedPort},
+    flows::{advance_flow, reply_owner},
+    publication::{
         owns_ipv4_socket, owns_ipv6_socket, NodePortKey, NODEPORT_VIPS, NODEPORT_VIPS_V6,
     },
-    nodeport_routing::{redirect_ipv4, redirect_ipv6, ForwardingError},
-    nodeport_source_keys::ipv4_source_bytes,
-    nodeport_source_policy::{ipv4_source_is_allowed, ipv6_source_is_allowed},
+    routing::{redirect_ipv4, redirect_ipv6, ForwardingError},
+    source_keys::ipv4_source_bytes,
+    source_policy::{ipv4_source_is_allowed, ipv6_source_is_allowed},
 };
 use aya_ebpf::{
     bindings::{

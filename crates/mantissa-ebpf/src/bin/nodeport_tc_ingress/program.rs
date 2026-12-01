@@ -1,21 +1,17 @@
 use core::{ffi::c_void, mem};
 
 use crate::nodeport::{
-    nodeport_flow_events as flow_events,
-    nodeport_flow_keys::{
-        ClientFlow, FlowIndex, FlowTarget, ReclaimRequest, SourceHeader, TranslatedPort,
-    },
-    nodeport_flows::{
-        advance_flow, allocate, lookup_assignment, reclaim_port, retire_flow, reuse_delay,
-    },
-    nodeport_publication::{
+    flow_events,
+    flow_keys::{ClientFlow, FlowIndex, FlowTarget, ReclaimRequest, SourceHeader, TranslatedPort},
+    flows::{advance_flow, allocate, lookup_assignment, reclaim_port, retire_flow, reuse_delay},
+    publication::{
         owns_ipv4_socket, owns_ipv6_socket, NodePortEntry, NodePortEntry6, NodePortKey,
         NODEPORT_VIPS, NODEPORT_VIPS_V6,
     },
-    nodeport_routing::{decrement_ipv4_ttl, decrement_ipv6_hop_limit},
-    nodeport_source_keys::ipv4_source_bytes,
-    nodeport_source_policy::{ipv4_source_is_allowed, ipv6_source_is_allowed},
-    nodeport_sources::source_header,
+    routing::{decrement_ipv4_ttl, decrement_ipv6_hop_limit},
+    source_keys::ipv4_source_bytes,
+    source_policy::{ipv4_source_is_allowed, ipv6_source_is_allowed},
+    sources::source_header,
 };
 use aya_ebpf::{
     bindings::bpf_adj_room_mode::BPF_ADJ_ROOM_MAC,

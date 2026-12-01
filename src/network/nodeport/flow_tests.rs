@@ -1,6 +1,6 @@
-use super::nodeport_socket_key::NodePortSocketKey;
-use super::nodeport_source_keys::SourcePolicyProbe;
 use super::platform::source_policies::{SourcePolicies, source_address};
+use super::socket_key::NodePortSocketKey;
+use super::source_keys::SourcePolicyProbe;
 use aya::maps::{Array, HashMap as BpfHashMap, HashOfMaps, MapData, PerCpuArray};
 use aya::programs::{SchedClassifier, TestRun, TestRunOptions};
 use aya::{Ebpf, EbpfLoader};

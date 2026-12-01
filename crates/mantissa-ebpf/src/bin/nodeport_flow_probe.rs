@@ -3,19 +3,19 @@
 #[cfg(target_arch = "bpf")]
 use aya_ebpf::{macros::classifier, programs::TcContext};
 #[cfg(target_arch = "bpf")]
-#[path = "../nodeport.rs"]
+#[path = "../nodeport/mod.rs"]
 #[allow(dead_code)]
 mod nodeport;
 #[cfg(target_arch = "bpf")]
 use mantissa_ebpf::net::ETH_HDR_LEN;
 #[cfg(target_arch = "bpf")]
 use nodeport::{
-    nodeport_flow_keys::{
+    flow_keys::{
         FlowIndex, FlowProbe, FlowTarget, PROBE_ALLOCATE, PROBE_RECLAIM, PROBE_REPLY, PROBE_REQUEST,
     },
-    nodeport_flows::{allocate, claim_flow, reclaim_port, reply_owner},
-    nodeport_source_keys::SourcePolicyProbe,
-    nodeport_source_policy::source_is_allowed,
+    flows::{allocate, claim_flow, reclaim_port, reply_owner},
+    source_keys::SourcePolicyProbe,
+    source_policy::source_is_allowed,
 };
 
 /// Exercise the flow maps in the kernel without attaching to a network interface.

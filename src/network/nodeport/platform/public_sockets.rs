@@ -1,5 +1,5 @@
 use super::{NodePortProtocol, NodePortPublications, NodePortPublishedMapping, NodePortSelector};
-use crate::network::nodeport::nodeport_socket_key::NodePortSocketKey;
+use crate::network::nodeport::socket_key::NodePortSocketKey;
 use anyhow::{Context, Result, anyhow};
 use aya::Ebpf;
 use aya::Pod;

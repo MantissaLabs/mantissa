@@ -7,7 +7,7 @@ use aya_ebpf::{
     macros::btf_map,
 };
 
-use super::nodeport_flow_keys::{SourceHeader, SourceSlot, SOURCE_TABLE_FLAGS};
+use super::flow_keys::{SourceHeader, SourceSlot, SOURCE_TABLE_FLAGS};
 
 pub(super) type SourceTable = Array<SourceSlot, 1, { SOURCE_TABLE_FLAGS as usize }>;
 

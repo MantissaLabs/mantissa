@@ -5,8 +5,8 @@ use aya_ebpf::{
 };
 
 use super::{
-    nodeport_socket_key::NodePortSocketKey,
-    nodeport_source_keys::{ipv4_source_bytes, source_prefix, SourcePrefix, SOURCE_RULE_BITS},
+    socket_key::NodePortSocketKey,
+    source_keys::{ipv4_source_bytes, source_prefix, SourcePrefix, SOURCE_RULE_BITS},
 };
 
 #[btf_map]

@@ -7,15 +7,15 @@ mod common;
 mod forwarding;
 
 #[allow(dead_code)]
-#[path = "../crates/mantissa-ebpf/src/nodeport_flow_keys.rs"]
+#[path = "../crates/mantissa-ebpf/src/nodeport/flow_keys.rs"]
 mod flow_keys;
 
 #[allow(dead_code)]
-#[path = "../crates/mantissa-ebpf/src/nodeport_socket_key.rs"]
-mod nodeport_socket_key;
+#[path = "../crates/mantissa-ebpf/src/nodeport/socket_key.rs"]
+mod socket_key;
 #[allow(dead_code)]
-#[path = "../crates/mantissa-ebpf/src/nodeport_source_keys.rs"]
-mod nodeport_source_keys;
+#[path = "../crates/mantissa-ebpf/src/nodeport/source_keys.rs"]
+mod source_keys;
 
 use anyhow::Context;
 use aya::Pod;

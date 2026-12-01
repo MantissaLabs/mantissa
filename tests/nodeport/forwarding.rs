@@ -8,9 +8,7 @@ use super::{
     udp_echo_with_socket, wait_for_service_status,
 };
 use crate::common;
-use crate::nodeport_source_keys::{
-    SOURCE_PREFIXES_MAP, SOURCE_RULE_BITS, SourcePrefix, source_prefix,
-};
+use crate::source_keys::{SOURCE_PREFIXES_MAP, SOURCE_RULE_BITS, SourcePrefix, source_prefix};
 use anyhow::{Context, bail};
 use aya::maps::{LpmTrie, Map, MapData, MapError, lpm_trie::Key};
 use common::convergence::wait_until;

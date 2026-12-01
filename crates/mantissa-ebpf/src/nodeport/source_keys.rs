@@ -1,5 +1,5 @@
 #[cfg(any(test, target_arch = "bpf"))]
-use super::nodeport_socket_key::NodePortSocketKey;
+use super::socket_key::NodePortSocketKey;
 
 #[cfg(not(target_arch = "bpf"))]
 pub const SOURCE_RULES_MAP: &str = "NODEPORT_SOURCE_RULES";
