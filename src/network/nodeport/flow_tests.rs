@@ -1,12 +1,12 @@
 use super::nodeport_socket_key::NodePortSocketKey;
 use super::nodeport_source_keys::SourcePolicyProbe;
-use super::platform::source_policies::{SourcePrefixMap, build_source_rule, source_address};
+use super::platform::source_policies::{SourcePolicies, source_address};
 use aya::maps::{Array, HashMap as BpfHashMap, HashOfMaps, MapData, PerCpuArray};
 use aya::programs::{SchedClassifier, TestRun, TestRunOptions};
 use aya::{Ebpf, EbpfLoader};
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::Barrier;
+use std::sync::{Arc, Barrier};
 
 use crate::network::embedded_bpf::{BpfObject, BpfObjectResolver};
 
@@ -738,11 +738,7 @@ fn nodeport_source_policy_replaces_one_socket_rule() {
     let Some(mut bpf) = load_probe(8, 8, 8) else {
         return;
     };
-    let mut rules = HashOfMaps::<_, NodePortSocketKey, SourcePrefixMap>::try_from(
-        bpf.take_map("NODEPORT_SOURCE_RULES")
-            .expect("find the source rule map"),
-    )
-    .expect("open the source rule map");
+    let mut policies = SourcePolicies::open(&mut bpf).expect("open the source policy maps");
     let program: &mut SchedClassifier = bpf
         .program_mut("nodeport_source_policy_probe")
         .expect("find the source policy classifier")
@@ -767,16 +763,21 @@ fn nodeport_source_policy_replaces_one_socket_rule() {
         "an absent rule must deny access"
     );
 
-    let ranges = ["192.0.2.128/25", "2001:db8:20::/48"];
-    let (original, applied_ipv4) =
-        build_source_rule(public_v4.into(), &ranges).expect("build the IPv4 rule");
-    let (ipv6, applied_ipv6) =
-        build_source_rule(public_v6.into(), &ranges).expect("build the IPv6 rule");
-    rules
-        .insert(ipv4_udp, &original, 0)
+    let ranges = Arc::from(["192.0.2.128/25".to_owned(), "2001:db8:20::/48".to_owned()]);
+    let original = policies
+        .stage(ipv4_udp, Arc::clone(&ranges))
+        .expect("stage the IPv4 rule")
+        .expect("the rule contains an IPv4 prefix");
+    let ipv6 = policies
+        .stage(ipv6_udp, ranges)
+        .expect("stage the IPv6 rule")
+        .expect("the rule contains an IPv6 prefix");
+
+    let applied_ipv4 = policies
+        .publish(ipv4_udp, original)
         .expect("publish the IPv4 UDP rule");
-    rules
-        .insert(ipv6_udp, &ipv6, 0)
+    let applied_ipv6 = policies
+        .publish(ipv6_udp, ipv6)
         .expect("publish the IPv6 UDP rule");
 
     assert_eq!(&*applied_ipv4, ["192.0.2.128/25"]);
@@ -798,8 +799,10 @@ fn nodeport_source_policy_replaces_one_socket_rule() {
         "the IPv6 socket has its own rule"
     );
 
-    let (replacement, _) = build_source_rule(public_v4.into(), &["198.51.100.10/32"])
-        .expect("build the replacement IPv4 rule");
+    let replacement = policies
+        .stage(ipv4_udp, Arc::from(["198.51.100.10/32".to_owned()]))
+        .expect("stage the replacement IPv4 rule")
+        .expect("the replacement contains an IPv4 prefix");
     assert!(
         source_allowed(program, ipv4_udp, first_client),
         "the old rule stays active while staging"
@@ -809,8 +812,8 @@ fn nodeport_source_policy_replaces_one_socket_rule() {
         "staging must not admit a client"
     );
 
-    rules
-        .insert(ipv4_udp, &replacement, 0)
+    policies
+        .publish(ipv4_udp, replacement)
         .expect("switch the IPv4 UDP rule");
     assert!(
         !source_allowed(program, ipv4_udp, first_client),
@@ -825,8 +828,8 @@ fn nodeport_source_policy_replaces_one_socket_rule() {
         "the IPv6 rule still applies"
     );
 
-    rules
-        .remove(&ipv4_udp)
+    policies
+        .clear(ipv4_udp)
         .expect("withdraw the IPv4 rule when the manifest clears its ranges");
     assert!(
         !source_allowed(program, ipv4_udp, second_client),

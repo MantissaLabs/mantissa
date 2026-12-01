@@ -168,6 +168,7 @@ fn nodeport_status_tracks_active_counts() {
         flow_capacity: NODEPORT_FLOW_CAPACITY,
         map_memory_bytes: 0,
         flow_slot_bytes: 0,
+        source_prefix_capacity: 0,
         ingress_stats: Some(NodePortPacketCounters {
             packets: 10,
             bytes: 2048,

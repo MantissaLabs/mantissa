@@ -14,8 +14,12 @@ const MIB: u64 = 1024 * KIB;
 pub(crate) const PUBLIC_FLOW_SLOT_BYTES: u64 = 4 * KIB;
 const PUBLIC_FIXED_BYTES: u64 = 16 * MIB;
 
-// A selector can hold two sockets and two source rules during replacement.
-const PUBLIC_SELECTOR_BYTES: u64 = 32 * KIB;
+// Include both public sockets and their index entries during a replacement.
+const PUBLIC_SELECTOR_BYTES: u64 = 16 * KIB;
+
+// A populated trie on Linux 6.12 charged 144 bytes per prefix, including
+// internal nodes. Leave room for allocator overhead and nodes awaiting release.
+const SOURCE_PREFIX_BYTES: u64 = 256;
 const PUBLIC_ENDPOINT_BYTES: u64 = 8 * KIB;
 
 // The IPv6 cache pair charged about 314 bytes per slot. IPv4 uses smaller
@@ -43,6 +47,7 @@ pub(crate) struct PublicMapCapacity {
     pub(crate) flows: u32,
     pub(crate) selectors: u32,
     pub(crate) endpoints: u32,
+    pub(crate) source_prefixes: u32,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -125,15 +130,24 @@ impl PublicMapCapacity {
             (publication_bytes / 4 / PUBLIC_ENDPOINT_BYTES).min(u64::from(overlays)),
             MAX_HASH_ENTRIES,
         )?;
+        let selector_and_policy_bytes = publication_bytes * 3 / 4;
+        let policy_bytes = selector_and_policy_bytes / 2;
         let selectors = entries(
             "network.nodeport.vip_capacity",
             config.nodeport.vip_capacity,
-            publication_bytes * 3 / 4 / PUBLIC_SELECTOR_BYTES,
+            (selector_and_policy_bytes - policy_bytes) / PUBLIC_SELECTOR_BYTES,
             MAX_HASH_ENTRIES / 2,
+        )?;
+        let source_prefixes = entries(
+            "NodePort source prefix capacity",
+            None,
+            policy_bytes / SOURCE_PREFIX_BYTES,
+            MAX_HASH_ENTRIES,
         )?;
 
         let publication_reserve = u64::from(selectors) * PUBLIC_SELECTOR_BYTES
-            + u64::from(endpoints) * PUBLIC_ENDPOINT_BYTES;
+            + u64::from(endpoints) * PUBLIC_ENDPOINT_BYTES
+            + u64::from(source_prefixes) * SOURCE_PREFIX_BYTES;
         let flow_bytes = available
             .checked_sub(publication_reserve)
             .context("NodePort socket and endpoint limits exceed the map memory budget")?;
@@ -153,6 +167,7 @@ impl PublicMapCapacity {
             flows,
             selectors,
             endpoints,
+            source_prefixes,
         })
     }
 }
@@ -231,6 +246,8 @@ mod tests {
 
         assert!(small.public.flows < reference.public.flows);
         assert!(reference.public.flows >= 100_000);
+        assert!(small.public.source_prefixes >= 2 * 96);
+        assert!(small.public.source_prefixes < reference.public.source_prefixes);
         assert_eq!(small.reserved_bytes(), 32 * MIB);
         assert_eq!(reference.reserved_bytes(), 1024 * MIB);
         assert!(small.overlay.networks < reference.overlay.networks);

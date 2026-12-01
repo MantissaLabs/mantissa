@@ -7,11 +7,13 @@ use crate::{
 use axum::{
     Router,
     body::Body,
+    extract::DefaultBodyLimit,
     http::Request,
     middleware::{self, Next},
     response::Response,
 };
 use axum_server::{Handle, tls_rustls::RustlsConfig};
+use mantissa_protocol::services::MAX_SERVICE_DEPLOY_BYTES;
 use pem::PemObject;
 use rustls::{
     DigitallySignedStruct, DistinguishedName, Error as TlsError, RootCertStore, ServerConfig,
@@ -34,7 +36,10 @@ use std::{
     time::{Duration, Instant},
 };
 use utoipa::openapi::OpenApi;
-use utoipa_axum::{router::OpenApiRouter, routes as openapi_routes};
+use utoipa_axum::{
+    router::{OpenApiRouter, UtoipaMethodRouterExt},
+    routes as openapi_routes,
+};
 
 /// Builds the Axum router for the REST facade.
 pub fn router(state: AppState) -> Router {
@@ -86,10 +91,10 @@ fn documented_router() -> OpenApiRouter<AppState> {
         .routes(openapi_routes!(routes::jobs::list, routes::jobs::submit))
         .routes(openapi_routes!(routes::jobs::get, routes::jobs::delete))
         .routes(openapi_routes!(routes::jobs::cancel))
-        .routes(openapi_routes!(
-            routes::services::list,
-            routes::services::deploy
-        ))
+        .routes(
+            openapi_routes!(routes::services::list, routes::services::deploy)
+                .layer(DefaultBodyLimit::max(MAX_SERVICE_DEPLOY_BYTES)),
+        )
         .routes(openapi_routes!(
             routes::services::get,
             routes::services::delete

@@ -211,10 +211,13 @@ struct NodePortInfo {
   # Why the current NodePort publication identity was selected.
 
   mapMemoryBytes @18 :UInt64;
-  # Startup memory budget for public flow maps, sockets and private endpoint maps.
+  # Startup memory budget for public flows, sockets, source rules and private endpoint maps.
 
   flowSlotBytes @19 :UInt64;
   # Bytes budgeted for one active flow slot and its share of retained ports.
+
+  sourcePrefixCapacity @20 :UInt32;
+  # Number of source prefixes the publisher can hold across installed and staged rules.
 }
 
 struct PacketCounters {

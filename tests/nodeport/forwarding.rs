@@ -8,7 +8,11 @@ use super::{
     udp_echo_with_socket, wait_for_service_status,
 };
 use crate::common;
-use anyhow::Context;
+use crate::nodeport_source_keys::{
+    SOURCE_PREFIXES_MAP, SOURCE_RULE_BITS, SourcePrefix, source_prefix,
+};
+use anyhow::{Context, bail};
+use aya::maps::{LpmTrie, Map, MapData, MapError, lpm_trie::Key};
 use common::convergence::wait_until;
 use common::privileged_networking::{
     PrivilegedBpfArtifacts, PrivilegedTestGuard, add_interface_address, create_nodeport_network,
@@ -1032,8 +1036,14 @@ local_test!(nodeport_applies_source_rule_at_socket_capacity, {
         NODEPORT_HTTP_PORT,
         NODEPORT_HTTP_REMAP_PORT,
     );
-    let retained_range = format!("{SECOND_ALLOWED_IP}/32");
-    template.public_source_cidrs = vec![format!("{CLIENT_IP}/32"), retained_range.clone()];
+    let retained_range = format!("{SECOND_ALLOWED_IP}/30");
+    let mut ranges: Vec<_> = (0..96)
+        .map(|host| format!("198.51.100.{}/32", host * 2))
+        .collect();
+    ranges.push(format!("{CLIENT_IP}/32"));
+    ranges.push(retained_range.clone());
+    template.public_source_cidrs = ranges;
+
     let services = &node.controllers.services;
     let service_id = services
         .submit_deployment(
@@ -1070,6 +1080,18 @@ local_test!(nodeport_applies_source_rule_at_socket_capacity, {
         "the original TCP socket should become ready"
     );
 
+    let ready = ingress_endpoints(&node, service_id, true)
+        .await
+        .expect("read the installed source ranges");
+    let [tcp] = ready.as_slice() else {
+        panic!("one TCP socket should publish the large rule: {ready:?}");
+    };
+    let applied = tcp
+        .applied_source_cidrs
+        .as_ref()
+        .expect("read the confirmed grant");
+    assert_eq!(applied.len(), 98, "keep all nonadjacent source ranges");
+
     let address = SocketAddr::from((PUBLIC_IP, NODEPORT_HTTP_REMAP_PORT));
     let reply = get_from_external_client(&client, CLIENT_IP.into(), address)
         .expect("the client should reach the backend before its range is removed");
@@ -1082,7 +1104,12 @@ local_test!(nodeport_applies_source_rule_at_socket_capacity, {
     template.public_protocol = Some(ServicePortProtocol::TcpUdp);
     let new_manifest_id = Uuid::new_v4();
     services
-        .submit_deployment(new_manifest_id, service_name, service_name, vec![template])
+        .submit_deployment(
+            new_manifest_id,
+            service_name,
+            service_name,
+            vec![template.clone()],
+        )
         .await
         .expect("remove the first client range and request a second public socket");
 
@@ -1166,6 +1193,89 @@ local_test!(nodeport_applies_source_rule_at_socket_capacity, {
         "unexpected reply: {reply}"
     );
 
+    // The TCP socket can serve the new rule before the rollout finishes.
+    // Wait for the service to accept another deployment before testing it.
+    assert!(
+        wait_for_service_status(
+            services,
+            service_id,
+            ServiceStatus::Running,
+            Duration::from_secs(60),
+        )
+        .await,
+        "the second deployment should finish before testing the prefix budget"
+    );
+
+    fill_source_prefix_map().expect("use up the shared source policy budget");
+
+    // The failed update releases one old prefix. Keep the replacement at two
+    // prefixes so a retry still cannot fit after the old grant is revoked.
+    template.public_protocol = Some(ServicePortProtocol::Tcp);
+    template.public_source_cidrs = vec!["192.0.2.5/32".to_owned(), "192.0.2.7/32".to_owned()];
+    services
+        .submit_deployment(Uuid::new_v4(), service_name, service_name, vec![template])
+        .await
+        .expect("request a rule that excludes the previously admitted client");
+
+    let policy_rejected = wait_until(
+        Duration::from_secs(30),
+        Duration::from_millis(100),
+        || async {
+            ingress_endpoints(&node, service_id, false)
+                .await
+                .expect("read the source budget failure")
+                .iter()
+                .any(|endpoint| {
+                    endpoint.protocol == "tcp"
+                        && !endpoint.ready
+                        && endpoint.applied_source_cidrs.is_none()
+                        && endpoint.detail.as_deref().is_some_and(|detail| {
+                            detail.contains("NodePort source policy budget is full")
+                        })
+                })
+        },
+    )
+    .await;
+    assert!(
+        policy_rejected,
+        "the publisher should report that the replacement cannot fit: {:?}",
+        ingress_endpoints(&node, service_id, false).await
+    );
+
+    let denied = get_from_external_client(&client, SECOND_ALLOWED_IP.into(), address)
+        .expect_err("a failed update must revoke the old grant");
+    assert_eq!(
+        denied.downcast_ref::<io::Error>().map(io::Error::kind),
+        Some(io::ErrorKind::TimedOut),
+        "the previously admitted client should time out: {denied:#}"
+    );
+
     remove_service_via_rpc(&node.clients.cluster.services, service_id).await;
     delete_privileged_network(&node, network.id).await;
 });
+
+/// Fill the publisher's trie under a generation that no public socket selects.
+fn fill_source_prefix_map() -> anyhow::Result<()> {
+    const FIXTURE_GENERATION: u32 = u32::MAX;
+    let path = format!("/sys/fs/bpf/mantissa/nodeport/{SOURCE_PREFIXES_MAP}");
+    let map = MapData::from_pin(&path)?;
+    let capacity = map.info()?.max_entries();
+    let mut prefixes = LpmTrie::<_, SourcePrefix, u8>::try_from(Map::LpmTrie(map))?;
+
+    for index in 0..capacity {
+        let address = Ipv6Addr::from(u128::from(index));
+        let bytes = source_prefix(FIXTURE_GENERATION, 6, &address.octets());
+        let key = Key::new(SOURCE_RULE_BITS + 128, bytes);
+        match prefixes.insert(&key, 1, 0) {
+            Ok(()) => {}
+            Err(MapError::SyscallError(error))
+                if error.io_error.raw_os_error() == Some(libc::ENOSPC) =>
+            {
+                return Ok(());
+            }
+            Err(error) => return Err(error).context("fill the source prefix trie"),
+        }
+    }
+
+    bail!("expected the installed rule to occupy space in the trie")
+}

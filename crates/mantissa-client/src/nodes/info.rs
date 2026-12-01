@@ -141,6 +141,7 @@ pub struct NodePortInfoView {
     pub flow_capacity: u64,
     pub map_memory_bytes: u64,
     pub flow_slot_bytes: u64,
+    pub source_prefix_capacity: u32,
     pub ingress: PacketCountersView,
     pub ingress_drop_reasons: NodePortIngressDropReasonsView,
     pub egress: PacketCountersView,
@@ -308,6 +309,7 @@ fn decode_nodeport(
         flow_capacity: u64::from(nodeport.get_flow_capacity()),
         map_memory_bytes: nodeport.get_map_memory_bytes(),
         flow_slot_bytes: nodeport.get_flow_slot_bytes(),
+        source_prefix_capacity: nodeport.get_source_prefix_capacity(),
         ingress: PacketCountersView {
             packets: ingress.get_packets(),
             bytes: ingress.get_bytes(),

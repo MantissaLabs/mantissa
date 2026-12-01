@@ -237,9 +237,15 @@ public_source_cidrs: ["192.0.2.0/24", "2001:db8:20::/48"],
 ```
 
 Use your actual client ranges when deploying the manifest. Each socket uses the
-ranges that match its address family, with up to 64 entries per task. Updates
-replace the installed ranges while Mantissa is running. Host forwarding rules
-still apply wherever the packet path passes through the Linux forwarding hook.
+ranges that match its address family. Manifest files and service deployment
+requests can use up to 2 MiB. Mantissa combines duplicate, overlapping and
+adjacent ranges before installing a rule.
+
+On each publisher, installed rules and replacements share a prefix budget based
+on the node's memory. Mantissa installs all prefixes for a replacement before
+switching the socket to it. If the replacement fails, the socket stops allowing
+external traffic and its endpoint reports the error. Host forwarding rules apply
+wherever the packet path passes through the Linux forwarding hook.
 
 Upgrade deployment clients and daemons before relying on the manifest ranges.
 Older clients can omit the ranges when submitting a deployment, and older
@@ -485,7 +491,9 @@ retirement.
 
 The NodePort section shows the map memory budget and the bytes set aside per
 flow slot, including space for retired tuples. The startup budget determines
-the default selector, network, and flow capacities.
+the default selector, network, and flow capacities. It also sets
+`source_prefix_capacity`, the total number of prefixes the publisher can hold
+across installed and staged rules.
 
 The `Network` / `Load Balancer` section shows the overlay budget, the portion
 available for backend arrays, and the limits on overlays, VIPs, and cached

@@ -133,6 +133,21 @@ pub mod services {
     pub use super::services_capnp::services;
     pub use super::services_capnp::*;
     pub type ServicesClient = super::services_capnp::services::Client;
+
+    /// Bound a service submission by the bytes it uses before decoding and normalization.
+    pub const MAX_SERVICE_DEPLOY_BYTES: usize = 2 * 1024 * 1024;
+
+    /// Count the encoded words before the daemon allocates a decoded deployment.
+    pub fn check_service_deploy_size(spec: service_deploy_spec::Reader<'_>) -> capnp::Result<()> {
+        let bytes = spec.total_size()?.word_count.saturating_mul(8);
+        if bytes > MAX_SERVICE_DEPLOY_BYTES as u64 {
+            return Err(capnp::Error::failed(format!(
+                "service deployment exceeds {MAX_SERVICE_DEPLOY_BYTES} bytes"
+            )));
+        }
+
+        Ok(())
+    }
 }
 
 pub mod network {

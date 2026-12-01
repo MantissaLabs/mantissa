@@ -1,9 +1,11 @@
 use anyhow::{Context, Result, anyhow, ensure};
 use mantissa_net::source_cidrs::normalize_source_cidrs;
+use mantissa_protocol::services::MAX_SERVICE_DEPLOY_BYTES;
 use mantissa_sandbox_policy::RuntimeSandboxPolicy;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::fs;
+use std::fs::File;
+use std::io::Read;
 use std::path::Path;
 use uuid::Uuid;
 
@@ -1241,11 +1243,23 @@ fn validate_template_placement(template: &TaskTemplateSpec) -> Result<()> {
     )
 }
 
+/// Read a manifest within the deployment size limit before decoding its templates.
 pub fn load_manifest_from_path(path: &Path) -> Result<ServiceManifest> {
-    let raw = fs::read_to_string(path)
+    let file =
+        File::open(path).with_context(|| format!("failed to open manifest {}", path.display()))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_SERVICE_DEPLOY_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
         .with_context(|| format!("failed to read manifest {}", path.display()))?;
+    ensure!(
+        bytes.len() <= MAX_SERVICE_DEPLOY_BYTES,
+        "manifest {} exceeds {MAX_SERVICE_DEPLOY_BYTES} bytes",
+        path.display()
+    );
 
-    let manifest: ServiceManifest = ron::from_str(&raw)
+    let raw = std::str::from_utf8(&bytes)
+        .with_context(|| format!("manifest {} is not UTF-8", path.display()))?;
+    let manifest: ServiceManifest = ron::from_str(raw)
         .with_context(|| format!("failed to parse manifest {} as RON", path.display()))?;
 
     manifest.validate()?;
@@ -1306,6 +1320,25 @@ mod tests {
             memory_mb: 128,
             gpu_count: 0,
         }
+    }
+
+    /// The file limit applies before the CLI tries to decode the manifest.
+    #[test]
+    fn manifest_load_rejects_an_oversized_file_before_parsing() {
+        let path = std::env::temp_dir().join(format!("mantissa-manifest-{}.ron", Uuid::new_v4()));
+        let file = File::create(&path).expect("create an oversized manifest fixture");
+        file.set_len(MAX_SERVICE_DEPLOY_BYTES as u64 + 1)
+            .expect("size the fixture");
+        drop(file);
+
+        let result = load_manifest_from_path(&path);
+        std::fs::remove_file(path).expect("remove the fixture");
+        let error = result.expect_err("the oversized file must be rejected");
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("exceeds {MAX_SERVICE_DEPLOY_BYTES} bytes"))
+        );
     }
 
     /// Checks that service manifests parse and validate replicated volumes.

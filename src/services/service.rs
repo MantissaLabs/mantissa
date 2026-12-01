@@ -31,10 +31,11 @@ use crate::workload::capnp_codec::{
 use crate::workload::model::WorkloadSpec;
 use crate::workload::types::{ExecutionSpec, WorkloadAdmissionPolicy};
 use capnp::{Error, struct_list};
-use mantissa_net::source_cidrs::{MAX_SOURCE_CIDRS, SourceCidrError, normalize_source_cidrs};
+use mantissa_net::source_cidrs::normalize_source_cidrs;
 use mantissa_protocol::services::{
-    autoscale_metric, autoscale_policy, autoscale_signal, replica_assignment_segment,
-    service_event, service_spec, service_task, service_task_progress, services, task_template,
+    autoscale_metric, autoscale_policy, autoscale_signal, check_service_deploy_size,
+    replica_assignment_segment, service_event, service_spec, service_task, service_task_progress,
+    services, task_template,
 };
 use mantissa_store::codec::StoreValueCodec;
 use std::collections::HashSet;
@@ -66,6 +67,7 @@ impl services::Server for ServicesRPC {
 
         let request = params.get()?;
         let spec = request.get_spec()?;
+        check_service_deploy_size(spec)?;
 
         let manifest_id = read_optional_uuid(spec.get_manifest_id()?).unwrap_or_else(Uuid::new_v4);
         let manifest_name = spec.get_manifest_name()?.to_str()?.to_string();
@@ -1432,15 +1434,7 @@ fn read_public_source_cidrs(
         )));
     }
 
-    let count = prefixes.len() as usize;
-    if count > MAX_SOURCE_CIDRS {
-        return Err(Error::failed(format!(
-            "{field}: {}",
-            SourceCidrError::TooMany { count }
-        )));
-    }
-
-    let mut values = Vec::with_capacity(count);
+    let mut values = Vec::with_capacity(prefixes.len() as usize);
     for prefix in prefixes.iter() {
         values.push(prefix?.to_str()?);
     }
@@ -1870,7 +1864,10 @@ mod tests {
         WorkloadAdmissionMode, WorkloadAdmissionPolicy, WorkloadPortBinding, WorkloadPortProtocol,
     };
     use capnp::message::Builder;
-    use mantissa_protocol::services::{service_spec, task_template};
+    use mantissa_protocol::services::{
+        MAX_SERVICE_DEPLOY_BYTES, check_service_deploy_size, service_deploy_spec, service_spec,
+        task_template,
+    };
     use mantissa_store::codec::StoreValueCodec;
     use std::sync::Arc;
     use tempfile::tempdir;
@@ -2060,6 +2057,26 @@ mod tests {
             assert!(error.contains("public_source_cidrs"), "{error}");
             assert!(error.contains(expected), "{error}");
         }
+    }
+
+    /// The deploy RPC limits the raw spec before reading its templates.
+    #[test]
+    fn service_deploy_size_is_checked_before_decoding() {
+        let mut message = Builder::new_default();
+        let mut spec = message.init_root::<service_deploy_spec::Builder>();
+        spec.set_service_name("normal deployment");
+        check_service_deploy_size(spec.reborrow().into_reader()).expect("accept a small spec");
+
+        let oversized = "x".repeat(MAX_SERVICE_DEPLOY_BYTES);
+        spec.set_service_name(oversized.as_str());
+        let error =
+            check_service_deploy_size(spec.into_reader()).expect_err("reject an oversized spec");
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("exceeds {MAX_SERVICE_DEPLOY_BYTES} bytes")),
+            "{error}"
+        );
     }
 
     /// Full service spec wire round-trips must preserve rollout metadata and canonical ids.

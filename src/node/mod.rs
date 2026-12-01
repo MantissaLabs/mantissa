@@ -233,6 +233,7 @@ impl node::Server for Node {
                     nodeport.set_flow_capacity(usize_to_u32(status.flow_capacity));
                     nodeport.set_map_memory_bytes(status.map_memory_bytes);
                     nodeport.set_flow_slot_bytes(status.flow_slot_bytes);
+                    nodeport.set_source_prefix_capacity(status.source_prefix_capacity);
                     nodeport.set_last_error(status.last_error.as_deref().unwrap_or(""));
                     nodeport.set_stats_error(status.stats_error.as_deref().unwrap_or(""));
 

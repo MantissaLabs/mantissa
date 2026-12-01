@@ -52,7 +52,8 @@ use flow_reclaim::{FLOW_CLIENTS_MAP, FLOW_PORTS_MAP, FlowReclaimer, IDLE_PAUSE, 
 mod port_pressure;
 use port_pressure::PortPressure;
 pub(super) mod source_policies;
-use source_policies::{SOURCE_POLICY_MAP_NAME, SourcePolicies, check_selected_manifest};
+use super::nodeport_source_keys::{SOURCE_PREFIXES_MAP, SOURCE_RULES_MAP};
+use source_policies::{SourcePolicies, check_selected_manifest};
 
 #[cfg(test)]
 mod source_policy_tests;
@@ -695,6 +696,8 @@ impl PlatformNodePortManager {
 
         // Stop admitting packets under the old publication before retiring its flow ownership.
         let stale_mappings = stale_nodeport_mappings(&previous_mappings, &desired_mappings);
+        maps.remove_stale_public_state(&stale_mappings, reclaimer)?;
+
         if let Some((attachment, _)) = &mut socket_update {
             for (selector, mapping) in &stale_mappings {
                 attachment
@@ -702,8 +705,6 @@ impl PlatformNodePortManager {
                     .remove(*selector, mapping.node_ip)?;
             }
         }
-
-        maps.remove_stale_public_state(&stale_mappings, reclaimer)?;
 
         maps.sync_source_endpoints(
             network_id,
@@ -749,7 +750,16 @@ impl PlatformNodePortManager {
                 ) {
                     Ok(publication) => Ok(publication),
                     Err(error) => {
-                        sources.remove(selector, mapping.node_ip)?;
+                        // A failed replacement must close external access. If the
+                        // rule cannot be unlinked, withdraw the socket's selector.
+                        if let Err(revoke_error) = sources.remove(selector, mapping.node_ip) {
+                            maps.delete_public_selector_from_all_families(selector)
+                                .context("withdraw NodePort selector after source rule failure")?;
+                            reclaimer.withdraw(mapping.publication_id);
+                            return Err(revoke_error)
+                                .context("revoke NodePort source rule after replacement failure");
+                        }
+
                         let address = std::net::SocketAddr::new(mapping.node_ip, selector.port);
                         Err(format!(
                             "apply NodePort {} source rule for {address}: {error:#}",
@@ -1072,6 +1082,7 @@ impl PlatformNodePortManager {
             host_capacity: self.capacities.endpoints as usize,
             flow_capacity: self.capacities.flows as usize,
             map_memory_bytes: self.capacities.memory_bytes,
+            source_prefix_capacity: self.capacities.source_prefixes,
             flow_slot_bytes: if self.capacities.flows == 0 {
                 0
             } else {
@@ -1951,7 +1962,8 @@ fn configure_nodeport_loader_capacities(
 
     // A selector change can hold both the old and new public socket until the maps agree.
     loader.map_max_entries(SOCKET_MAP_NAME, vip_capacity.saturating_mul(2));
-    loader.map_max_entries(SOURCE_POLICY_MAP_NAME, vip_capacity);
+    loader.map_max_entries(SOURCE_RULES_MAP, vip_capacity);
+    loader.map_max_entries(SOURCE_PREFIXES_MAP, capacities.source_prefixes);
     loader.map_max_entries(BACKEND_TABLE_INDEX, vip_capacity);
     loader.map_max_entries(REPLY_PATHS, host_capacity);
     loader.map_max_entries(FLOW_CLIENTS_MAP, flow_capacity);
@@ -1975,11 +1987,9 @@ fn load_program(name: &str, capacities: PublicMapCapacity) -> Result<Ebpf> {
     let loopback_ifindex;
     let mut loader = EbpfLoader::new();
     loader.default_map_pin_directory(&map_pin_path);
-    loader.map_pin_path(
-        SOURCE_POLICY_MAP_NAME,
-        map_pin_path.join(SOURCE_POLICY_MAP_NAME),
-    );
     for name in [
+        SOURCE_RULES_MAP,
+        SOURCE_PREFIXES_MAP,
         SOCKET_MAP_NAME,
         BACKEND_TABLE_INDEX,
         FLOW_CLIENTS_MAP,
@@ -2240,7 +2250,8 @@ fn reset_nodeport_maps(root: &Path, preserve_flow_maps: bool) -> Result<()> {
         "NODEPORT_TC_INGRESS_DROP_REASONS",
         "NODEPORT_TC_EGRESS_STATS",
         flow_events::MAP_NAME,
-        SOURCE_POLICY_MAP_NAME,
+        SOURCE_RULES_MAP,
+        SOURCE_PREFIXES_MAP,
         SOCKET_MAP_NAME,
         BACKEND_TABLE_INDEX,
         FLOW_CLIENTS_MAP,

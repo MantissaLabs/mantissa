@@ -32,4 +32,10 @@ impl NodePortSocketKey {
             family: 6,
         }
     }
+
+    /// Include the socket's IP family in its source prefix lookup.
+    #[inline(always)]
+    pub(super) const fn family(&self) -> u8 {
+        self.family
+    }
 }

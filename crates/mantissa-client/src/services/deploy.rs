@@ -243,6 +243,7 @@ pub async fn deploy_manifest(
                 &resolved_volumes,
             )?;
         }
+        mantissa_protocol::services::check_service_deploy_size(spec.into_reader())?;
     }
 
     let response = deploy.send().promise.await.map_err(map_deploy_rpc_error)?;

@@ -1,6 +1,7 @@
 use axum::http::{Method, StatusCode};
 use mantissa::services::types::{ServiceSpecValue, ServiceStatus};
 use mantissa::workload::model::{WorkloadOwner, WorkloadPhase, WorkloadServiceMetadata};
+use mantissa_protocol::services::MAX_SERVICE_DEPLOY_BYTES;
 use mantissa_store::uuid_key::UuidKey;
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -712,7 +713,13 @@ local_test!(rest_services_reject_invalid_manifest, {
 // Verify the normalized public grant is visible through deploy, inspect, and status.
 local_test!(rest_services_round_trip_public_source_cidrs, {
     let harness = RestTestHarness::new().await;
-    let expected_cidrs = json!(["192.0.2.0/24", "2001:db8:20::/48"]);
+    let extra_ranges: Vec<_> = (0..96)
+        .map(|host| format!("198.51.100.{}/32", host * 2))
+        .collect();
+    let mut expected = vec!["192.0.2.0/24".to_owned()];
+    expected.extend(extra_ranges.iter().cloned());
+    expected.push("2001:db8:20::/48".to_owned());
+    let expected_cidrs = json!(expected);
 
     for (protocol, port) in [("tcp", 8443), ("udp", 8444), ("tcp_udp", 8445)] {
         let name = format!("public-grant-{protocol}");
@@ -721,12 +728,16 @@ local_test!(rest_services_round_trip_public_source_cidrs, {
         template["networks"] = json!(["public-grant-net"]);
         template["public_port"] = json!(port);
         template["public_protocol"] = json!(protocol);
-        template["public_source_cidrs"] = json!([
+        let mut requested = [
             "2001:0DB8:0020::/48",
             "192.0.2.128/25",
             "192.0.2.0/25",
             "192.0.2.0/26",
-        ]);
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        requested.extend(extra_ranges.iter().cloned());
+        template["public_source_cidrs"] = json!(requested);
 
         let (status, outcome) = harness
             .json_request(Method::POST, "/v1/services", true, Some(manifest.clone()))
@@ -755,6 +766,24 @@ local_test!(rest_services_round_trip_public_source_cidrs, {
         if protocol != "tcp" {
             continue;
         }
+
+        let mut oversized = manifest.clone();
+        let excess_bytes = "x".repeat(MAX_SERVICE_DEPLOY_BYTES);
+        oversized["manifest"]["tasks"][0]["public_source_cidrs"] = json!([excess_bytes]);
+        let (status, error) = harness
+            .json_request(Method::POST, "/v1/services", true, Some(oversized))
+            .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "oversized deployment: {error}"
+        );
+        assert!(
+            error["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("length limit")),
+            "the body limit should reject the request before parsing the CIDR: {error}"
+        );
 
         manifest["manifest"]["tasks"][0]["public_source_cidrs"] = json!(["192.0.2.140/25"]);
         let (status, error) = harness

@@ -1,13 +1,8 @@
 use ipnet::IpNet;
 use thiserror::Error;
 
-/// Maximum number of prefixes one grant can submit before normalization.
-pub const MAX_SOURCE_CIDRS: usize = 64;
-
 #[derive(Debug, Error)]
 pub enum SourceCidrError {
-    #[error("expected at most {} prefixes, got {count}", MAX_SOURCE_CIDRS)]
-    TooMany { count: usize },
     #[error(
         "prefix at index {index} must be a numeric IP address and prefix length, got {value:?}"
     )]
@@ -30,12 +25,6 @@ pub fn normalize_source_cidrs(values: &[impl AsRef<str>]) -> Result<Vec<String>,
 
 /// Parse and normalize the manifest ranges before building a socket's prefix map.
 pub fn parse_source_cidrs(values: &[impl AsRef<str>]) -> Result<Vec<IpNet>, SourceCidrError> {
-    if values.len() > MAX_SOURCE_CIDRS {
-        return Err(SourceCidrError::TooMany {
-            count: values.len(),
-        });
-    }
-
     let mut prefixes = Vec::with_capacity(values.len());
     for (index, value) in values.iter().enumerate() {
         let value = value.as_ref();
@@ -62,15 +51,16 @@ pub fn parse_source_cidrs(values: &[impl AsRef<str>]) -> Result<Vec<IpNet>, Sour
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_SOURCE_CIDRS, SourceCidrError, normalize_source_cidrs};
+    use super::normalize_source_cidrs;
 
-    /// Enforce the input bound even when all the prefixes could collapse into a single entry.
+    /// A large rule can retain every nonadjacent range after normalization.
     #[test]
-    fn source_cidr_limit_applies_before_aggregation() {
-        let prefixes = ["0.0.0.0/0"; MAX_SOURCE_CIDRS + 1];
+    fn source_cidrs_accept_more_than_64_distinct_prefixes() {
+        let prefixes: Vec<_> = (0..96)
+            .map(|host| format!("192.0.2.{}/32", host * 2))
+            .collect();
 
-        let error =
-            normalize_source_cidrs(&prefixes).expect_err("reject an oversized source grant");
-        assert!(matches!(error, SourceCidrError::TooMany { count } if count == prefixes.len()));
+        let normalized = normalize_source_cidrs(&prefixes).expect("normalize a large source rule");
+        assert_eq!(normalized, prefixes, "keep all nonadjacent host ranges");
     }
 }

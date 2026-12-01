@@ -2,11 +2,11 @@ use super::*;
 use crate::network::nodeport::flow_keys::{ClientFlow, FlowProbe, PROBE_REQUEST, TranslatedPort};
 use crate::network::nodeport::flow_tests::claim;
 use crate::network::nodeport::nodeport_socket_key::NodePortSocketKey;
-use aya::maps::{HashMap as BpfHashMap, HashOfMaps, SockHash};
+use aya::maps::{HashMap as BpfHashMap, SockHash};
 use aya::programs::{TestRun, TestRunOptions};
 use etherparse::PacketBuilder;
-use source_policies::{SourcePrefixMap, build_source_rule};
 use std::net::Ipv4Addr;
+use std::sync::Arc;
 
 /// A live reply must obey the current source rule. Check that removing its rule
 /// counts one policy drop, while an unowned reply counts only as a miss.
@@ -96,14 +96,12 @@ async fn nodeport_reply_counts_one_drop_after_source_rule_is_removed() {
         .insert(socket, reservation.as_fd(), 0)
         .expect("record the public reservation");
 
-    let mut rules = HashOfMaps::<_, _, SourcePrefixMap>::try_from(
-        bpf.take_map(SOURCE_POLICY_MAP_NAME)
-            .expect("find the source rule map"),
-    )
-    .expect("open the source rule map");
-    let (rule, _) = build_source_rule(public_ip.into(), &[format!("{client_ip}/32")])
-        .expect("build a rule that admits the reply");
-    rules.insert(socket, &rule, 0).expect("install the rule");
+    let mut policies = SourcePolicies::open(&mut bpf).expect("open the source rules");
+    let rule = policies
+        .stage(socket, Arc::from([format!("{client_ip}/32")]))
+        .expect("stage a rule that admits the reply")
+        .expect("the rule contains an IPv4 prefix");
+    policies.publish(socket, rule).expect("install the rule");
 
     let events = PerCpuArray::<_, u64>::try_from(
         bpf.take_map(flow_events::MAP_NAME)
@@ -197,7 +195,7 @@ async fn nodeport_reply_counts_one_drop_after_source_rule_is_removed() {
         "the backend reply must have a live owner before removing the source rule"
     );
 
-    rules.remove(&socket).expect("revoke the client's access");
+    policies.clear(socket).expect("revoke the client's access");
 
     assert_eq!(
         classify_reply(),

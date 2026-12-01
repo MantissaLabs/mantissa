@@ -274,6 +274,12 @@ fn render_info(info: &NodeInfoView) -> String {
         "flow_slot_bytes",
         info.nodeport.flow_slot_bytes,
     );
+    push_field(
+        &mut rendered,
+        "    ",
+        "source_prefix_capacity",
+        info.nodeport.source_prefix_capacity,
+    );
     push_packet_counters(&mut rendered, "    ", "ingress", &info.nodeport.ingress);
     let ingress_drop_reason_fields =
         nodeport_drop_reason_fields(&info.nodeport.ingress_drop_reasons);
@@ -641,6 +647,7 @@ mod tests {
                 flow_capacity: 2048,
                 map_memory_bytes: 32 * 1024 * 1024,
                 flow_slot_bytes: 4096,
+                source_prefix_capacity: 128,
                 ingress: PacketCountersView {
                     packets: 0,
                     bytes: 1024,
@@ -756,6 +763,7 @@ mod tests {
         assert!(rendered.contains("    flow_diagnostics:\n      flow_pairs: 3\n"));
         assert!(rendered.contains("      port_range_full: 2\n"));
         assert!(rendered.contains("      port_search_contention: 3\n"));
+        assert!(rendered.contains("    source_prefix_capacity: 128\n"));
         assert!(rendered.contains("      retired_flows: 1\n"));
         assert!(rendered.contains("      port_search_budget_exhausted: 4\n"));
         assert!(rendered.contains("      return_path_bypass_packets: 9\n"));
