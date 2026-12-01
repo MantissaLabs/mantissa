@@ -102,8 +102,37 @@ pub union SourceSlot {
     pub address: [u8; 16],
 }
 
+/// The reverse map owns this allocation until the translated port can be reused.
+/// Packet processing and cleanup take the same lock before changing its state.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FlowRecord {
+    #[cfg(target_arch = "bpf")]
+    pub lock: aya_ebpf::bindings::bpf_spin_lock,
+    #[cfg(not(target_arch = "bpf"))]
+    pub lock: u32,
+    pub state: u32,
+
+    /// Identify this allocation even after a later flow reuses its port.
+    pub issued_at_ns: u64,
+
+    /// The idle deadline while the flow is live, or the reuse deadline after retirement.
+    pub deadline_ns: u64,
+
+    pub client: ClientFlow,
+    pub backend_mac: [u8; 6],
+    pub public_port: u16,
+    pub transport_state: u8,
+    pub transport_flags: u8,
+    pub padding: [u8; 6],
+}
+
+pub const FLOW_LIVE: u32 = 0;
+pub const FLOW_RETIRED: u32 = 2;
+
 /// Carries a manager request to the BPF reclaimer. An allocation of zero checks expiry.
-/// A timestamp asks the kernel to retire that specific allocation after withdrawal.
+/// A timestamp asks the kernel to retire that specific allocation after withdrawal
+/// or backend removal.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct ReclaimRequest {

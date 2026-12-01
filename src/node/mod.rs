@@ -268,6 +268,7 @@ impl node::Server for Node {
                             .set_ipv6_flow_pairs(usize_to_u32(diagnostics.ipv6_flow_pairs));
                         flow_diagnostics.set_flow_creates(diagnostics.flow_creates);
                         flow_diagnostics.set_flow_retires(diagnostics.flow_retires);
+                        flow_diagnostics.set_retired_flows(diagnostics.retired_flows);
                         flow_diagnostics
                             .set_flow_map_insert_failures(diagnostics.flow_map_insert_failures);
                         flow_diagnostics.set_reverse_misses(diagnostics.reverse_misses);
@@ -281,6 +282,9 @@ impl node::Server for Node {
                         let mut capacity = flow_diagnostics.init_capacity();
                         capacity.set_port_range_full(diagnostics.port_range_full);
                         capacity.set_port_search_contention(diagnostics.port_search_contention);
+                        capacity.set_port_search_budget_exhausted(
+                            diagnostics.port_search_budget_exhausted,
+                        );
                     }
                 } else {
                     nodeport.set_state("unavailable");

@@ -1,108 +1,174 @@
-use super::next_map_key;
-use crate::network::nodeport::flow_keys::{ClientFlow, ReclaimRequest, TranslatedPort};
+use super::{next_map_key, source_policies::source_address};
+use crate::network::lb::BackendTable;
+use crate::network::lb::backend_table_layout::{FIRST_BACKEND_SLOT, HEADER_SLOT};
+use crate::network::nodeport::flow_keys::{
+    FLOW_LIVE, FLOW_RETIRED, FlowRecord, ReclaimRequest, TranslatedPort,
+};
 use anyhow::{Context, Result};
 use aya::maps::{HashMap as BpfHashMap, IterableMap, MapData, MapError};
 use aya::programs::{SchedClassifier, TestRun, TestRunOptions};
 use aya::{Ebpf, Pod};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr};
 use std::os::fd::{AsFd, AsRawFd};
+use std::path::Path;
+use std::time::{Duration, Instant};
 
 pub(super) const FLOW_CLIENTS_MAP: &str = "FLOW_CLIENTS";
 pub(super) const FLOW_PORTS_MAP: &str = "FLOW_PORTS";
-const PROGRAM: &str = "nodeport_flow_reclaim";
-const BATCH_SIZE: usize = 256;
+pub(super) const RECLAIM_PROGRAM: &str = "nodeport_flow_reclaim";
+const BATCH_SIZE: usize = 1024;
+const BATCH_TIME: Duration = Duration::from_millis(1);
+pub(super) const IDLE_PAUSE: Duration = Duration::from_millis(250);
+const SCAN_PAUSE: Duration = Duration::from_millis(10);
+const BUSY_PAUSE: Duration = Duration::from_millis(2);
 const BPF_F_LOCK: u64 = 4;
 
-/// Matches the layout of the BPF ownership record. The manager reads the deadline for idle
-/// cleanup and the client's publication ID when withdrawing a service.
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct PortRecord {
-    lock: u32,
-    state: u32,
-    allocation: u64,
-    deadline_ns: u64,
-    client: ClientFlow,
-    backend_mac: [u8; 6],
-    public_port: u16,
-    transport_state: u8,
-    transport_flags: u8,
-    padding: [u8; 6],
-}
-
-unsafe impl Pod for PortRecord {}
+unsafe impl Pod for FlowRecord {}
 unsafe impl Pod for TranslatedPort {}
 
-/// Schedules cleanup of translated ports. The manager finds candidates and the BPF reclaimer
-/// checks their current state under the same lock used by the packet hooks.
+/// Keep the endpoints in the published backend array by their wire address
+/// and MAC. The fingerprint lets unchanged discovery updates reuse the set.
+struct PublishedBackends {
+    fingerprint: [u8; 16],
+    endpoints: HashSet<([u8; 16], [u8; 6])>,
+}
+
+/// Walk flow ownership in short passes. The worker keeps these handles when the
+/// packet hooks detach so retired ports can become available while idle.
 pub(super) struct FlowReclaimer {
-    ports: BpfHashMap<MapData, TranslatedPort, PortRecord>,
+    program: SchedClassifier,
+    ports: BpfHashMap<MapData, TranslatedPort, FlowRecord>,
+    publications: HashMap<u64, PublishedBackends>,
     cursor: Option<TranslatedPort>,
 }
 
 impl FlowReclaimer {
-    /// Load the ownership map and reclaimer for this attachment. The manager invokes the
-    /// reclaimer directly through BPF test-run whenever a port may be eligible for reuse.
-    pub(super) fn open(ingress: &mut Ebpf) -> Result<Self> {
+    /// Open a separate handle to the reclaimer so dropping the ingress object
+    /// releases the packet hooks without stopping flow cleanup.
+    pub(super) fn open(ingress: &mut Ebpf, root: &Path) -> Result<Self> {
         let map = ingress
             .take_map(FLOW_PORTS_MAP)
             .context("find NodePort port ownership")?;
         let program: &mut SchedClassifier = ingress
-            .program_mut(PROGRAM)
+            .program_mut(RECLAIM_PROGRAM)
             .context("find the NodePort reclaimer")?
             .try_into()?;
         program.load().context("load the NodePort port reclaimer")?;
+
+        let path = root.join(RECLAIM_PROGRAM);
+        program
+            .pin(&path)
+            .context("pin the NodePort port reclaimer")?;
+        let opened = SchedClassifier::from_pin(&path);
+        program
+            .unpin()
+            .context("unpin the NodePort port reclaimer")?;
+
         Ok(Self {
+            program: opened.context("open the NodePort port reclaimer")?,
             ports: map.try_into().context("open NodePort port ownership")?,
+            publications: HashMap::new(),
             cursor: None,
         })
     }
 
-    /// Check a bounded number of ports during each refresh to keep discovery responsive.
-    /// Save the cursor so later refreshes can reach entries beyond the first batch.
-    pub(super) fn reap(&mut self, ingress: &Ebpf) -> Result<()> {
-        let now = monotonic_ns()?;
-        let fd = self.ports.map().fd().as_fd().as_raw_fd();
-        for _ in 0..BATCH_SIZE {
-            let Some(next) = next_map_key(fd, self.cursor.as_ref())? else {
-                self.cursor = None;
-                break;
-            };
-
-            let Some(record) = self.record(&next)? else {
-                continue;
-            };
-            if record.deadline_ns <= now && run_reclaimer(ingress, next, 0)? {
-                // The kernel restarts a map walk if its cursor is gone. Keep the last live
-                // key so deleting this entry does not restart the scan.
-                continue;
-            }
-            self.cursor = Some(next);
-        }
-        Ok(())
-    }
-
-    /// Retire the allocations for withdrawn publications. Clients can open new
-    /// flows while these translated ports wait out their reuse delay.
-    pub(super) fn withdraw(&mut self, ingress: &Ebpf, publications: &HashSet<u64>) -> Result<()> {
-        if publications.is_empty() {
+    /// Save the backends the kernel can select for this publication. A normal
+    /// refresh keeps existing flows whose endpoint is still in the new table.
+    pub(super) fn publish(
+        &mut self,
+        publication: u64,
+        table: &BackendTable,
+        ipv4: bool,
+    ) -> Result<()> {
+        let header = unsafe { table.get(&HEADER_SLOT, 0)?.header };
+        if self
+            .publications
+            .get(&publication)
+            .is_some_and(|previous| previous.fingerprint == header.fingerprint)
+        {
             return Ok(());
         }
 
-        for port in self.ports.keys() {
-            let port = port.context("walk NodePort port ownership during withdrawal")?;
-            let Some(record) = self.record(&port)? else {
-                continue;
+        let mut endpoints = HashSet::with_capacity(header.count as usize);
+        for index in FIRST_BACKEND_SLOT..=header.count {
+            let backend = unsafe { table.get(&index, 0)?.backend };
+            let address = if ipv4 {
+                let [.., a, b, c, d] = backend.address;
+                source_address(IpAddr::V4(Ipv4Addr::new(a, b, c, d)))
+            } else {
+                backend.address
             };
-            if publications.contains(&record.client.publication_id) && record.state == 0 {
-                run_reclaimer(ingress, port, record.allocation)?;
-            }
+            endpoints.insert((address, backend.mac));
         }
+
+        self.publications.insert(
+            publication,
+            PublishedBackends {
+                fingerprint: header.fingerprint,
+                endpoints,
+            },
+        );
         Ok(())
     }
 
+    /// Mark the publication gone after its selectors have been deleted. The
+    /// worker will retire its flows on the next pass through their map entries.
+    pub(super) fn withdraw(&mut self, publication: u64) {
+        self.publications.remove(&publication);
+    }
+
+    /// Check only a bounded number of entries before yielding to the controller.
+    /// Shorten the pause when entries need cleanup so expired ports return faster.
+    pub(super) fn reap(&mut self) -> Result<Duration> {
+        let now = monotonic_ns()?;
+        let started = Instant::now();
+        let fd = self.ports.map().fd().as_fd().as_raw_fd();
+        let mut worked = false;
+
+        for _ in 0..BATCH_SIZE {
+            if started.elapsed() >= BATCH_TIME {
+                break;
+            }
+
+            let Some(next) = next_map_key(fd, self.cursor.as_ref())? else {
+                self.cursor = None;
+                return Ok(if worked { BUSY_PAUSE } else { IDLE_PAUSE });
+            };
+            let Some(record) = self.record(&next)? else {
+                continue;
+            };
+
+            let withdrawn = record.state == FLOW_LIVE
+                && !self
+                    .publications
+                    .get(&record.client.publication_id)
+                    .is_some_and(|backends| {
+                        backends
+                            .endpoints
+                            .contains(&(next.backend_ip, record.backend_mac))
+                    });
+            let expired =
+                matches!(record.state, FLOW_LIVE | FLOW_RETIRED) && record.deadline_ns <= now;
+
+            if withdrawn || expired {
+                worked = true;
+                let allocation = if withdrawn { record.issued_at_ns } else { 0 };
+                if run_reclaimer(&self.program, next, allocation)? {
+                    // Linux restarts the walk if the cursor is gone. Keep the
+                    // previous key when the reclaimer deletes this one.
+                    continue;
+                }
+            }
+
+            self.cursor = Some(next);
+        }
+
+        Ok(if worked { BUSY_PAUSE } else { SCAN_PAUSE })
+    }
+
     /// Read a consistent ownership record while packet hooks may be renewing its deadline.
-    fn record(&self, port: &TranslatedPort) -> Result<Option<PortRecord>> {
+    fn record(&self, port: &TranslatedPort) -> Result<Option<FlowRecord>> {
         match self.ports.get(port, BPF_F_LOCK) {
             Ok(record) => Ok(Some(record)),
             Err(MapError::KeyNotFound) => Ok(None),
@@ -113,12 +179,8 @@ impl FlowReclaimer {
 
 /// Submit a port to the reclaimer using a synthetic test-run packet. The kernel checks
 /// the deadline again because packets can change it after the manager's map read.
-fn run_reclaimer(ingress: &Ebpf, port: TranslatedPort, allocation: u64) -> Result<bool> {
+fn run_reclaimer(program: &SchedClassifier, port: TranslatedPort, allocation: u64) -> Result<bool> {
     const ETH_HEADER_LEN: usize = 14;
-    let program: &SchedClassifier = ingress
-        .program(PROGRAM)
-        .context("find the NodePort reclaimer")?
-        .try_into()?;
     let request = ReclaimRequest {
         allocation,
         port,

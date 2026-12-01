@@ -41,13 +41,14 @@ use std::mem;
 use std::net::IpAddr;
 use std::os::fd::{AsFd, AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 mod public_sockets;
 use public_sockets::{PublicSockets, SOCKET_MAP_NAME};
 mod flow_reclaim;
-use flow_reclaim::{FLOW_CLIENTS_MAP, FLOW_PORTS_MAP, FlowReclaimer};
+use flow_reclaim::{FLOW_CLIENTS_MAP, FLOW_PORTS_MAP, FlowReclaimer, IDLE_PAUSE, RECLAIM_PROGRAM};
 mod port_pressure;
 use port_pressure::PortPressure;
 pub(super) mod source_policies;
@@ -248,9 +249,11 @@ impl NodePortPinnedMaps {
     fn remove_stale_public_state(
         &mut self,
         stale_mappings: &[(NodePortSelector, NodePortPublishedMapping)],
+        reclaimer: &mut FlowReclaimer,
     ) -> Result<()> {
         for (selector, mapping) in stale_mappings {
             self.delete_public_selector_from_all_families(*selector)?;
+            reclaimer.withdraw(mapping.publication_id);
             self.remove_backend_table(mapping.publication_id)?;
         }
 
@@ -393,12 +396,14 @@ impl NodePortPinnedMaps {
         &mut self,
         network_id: Uuid,
         desired_mappings: &HashMap<NodePortSelector, NodePortPublishedMapping>,
+        reclaimer: &mut FlowReclaimer,
     ) -> Result<()> {
         for (selector, mapping) in desired_mappings {
             let table = service_backend_table(network_id, mapping.vip)?;
             self.backend_tables
                 .insert(mapping.publication_id, &table, 0)
                 .context("publish NodePort backend table")?;
+            reclaimer.publish(mapping.publication_id, &table, mapping.vip.is_ipv4())?;
             self.program_public_mapping(*selector, *mapping)?;
         }
 
@@ -449,11 +454,11 @@ impl NodePortPinnedMaps {
 }
 
 struct NodePortAttachment {
-    ingress: Ebpf,
+    // Aya keeps the public ingress links attached while this object is alive.
+    _ingress: Ebpf,
     reply: Ebpf,
     public_sockets: PublicSockets,
     source_policies: SourcePolicies,
-    flow_reclaimer: FlowReclaimer,
     port_pressure: PortPressure,
 }
 
@@ -472,7 +477,7 @@ pub(super) struct PlatformNodePortManager {
     attachment: Option<NodePortAttachment>,
     next_publication_id: u64,
     source_endpoints: HashMap<Uuid, SourceEndpoint>,
-    opened_flow_maps: bool,
+    flow_reclaimer: Option<FlowReclaimer>,
     ports_by_network: HashMap<Uuid, HashMap<NodePortSelector, NodePortPublishedMapping>>,
     port_owner: HashMap<NodePortSelector, Uuid>,
     reply_interfaces: HashMap<Uuid, u32>,
@@ -488,6 +493,15 @@ impl PlatformNodePortManager {
             self.source_endpoints.insert(network, endpoint);
         } else {
             self.source_endpoints.remove(&network);
+        }
+    }
+
+    /// Reclaim a batch independently of discovery and tell the worker when to
+    /// return. The reclaimer retains its place between batches.
+    pub(super) fn reap_flows(&mut self) -> Result<Duration> {
+        match &mut self.flow_reclaimer {
+            Some(reclaimer) => reclaimer.reap(),
+            None => Ok(IDLE_PAUSE),
         }
     }
 
@@ -571,7 +585,7 @@ impl PlatformNodePortManager {
             attachment: None,
             next_publication_id: 1,
             source_endpoints: HashMap::new(),
-            opened_flow_maps: false,
+            flow_reclaimer: None,
             ports_by_network: HashMap::new(),
             port_owner: HashMap::new(),
             reply_interfaces: HashMap::new(),
@@ -660,9 +674,12 @@ impl PlatformNodePortManager {
         };
         let mut maps = NodePortPinnedMaps::open()?;
         self.assign_publication_ids(&previous_mappings, &mut desired_mappings)?;
+        let reclaimer = self
+            .flow_reclaimer
+            .as_mut()
+            .context("missing NodePort flow reclaimer")?;
         let mut socket_update = match self.attachment.as_mut() {
             Some(attachment) => {
-                attachment.flow_reclaimer.reap(&attachment.ingress)?;
                 let update = attachment.public_sockets.stage(
                     network_id,
                     &mut desired_mappings,
@@ -686,17 +703,7 @@ impl PlatformNodePortManager {
             }
         }
 
-        maps.remove_stale_public_state(&stale_mappings)?;
-
-        if let Some((attachment, _)) = &mut socket_update {
-            let withdrawn = stale_mappings
-                .iter()
-                .map(|(_, mapping)| mapping.publication_id)
-                .collect();
-            attachment
-                .flow_reclaimer
-                .withdraw(&attachment.ingress, &withdrawn)?;
-        }
+        maps.remove_stale_public_state(&stale_mappings, reclaimer)?;
 
         maps.sync_source_endpoints(
             network_id,
@@ -756,7 +763,7 @@ impl PlatformNodePortManager {
 
         // Requests can reach the backend as soon as the public selector is visible. By now
         // the reply hook has the private endpoint and policy it needs to handle them.
-        if let Err(err) = maps.program_public_mappings(network_id, &desired_mappings) {
+        if let Err(err) = maps.program_public_mappings(network_id, &desired_mappings, reclaimer) {
             for (selector, mapping) in &desired_mappings {
                 if let Some((attachment, _)) = &mut socket_update
                     && let Err(error) = attachment
@@ -770,6 +777,8 @@ impl PlatformNodePortManager {
                     maps.delete_public_selector_from_all_families(*selector)
                 {
                     warn!(target: "network", "failed to withdraw NodePort selector: {withdraw_error:#}");
+                } else {
+                    reclaimer.withdraw(mapping.publication_id);
                 }
                 if let Err(withdraw_error) = maps.remove_backend_table(mapping.publication_id) {
                     warn!(target: "network", "failed to withdraw NodePort backend table: {withdraw_error:#}");
@@ -1007,6 +1016,13 @@ impl PlatformNodePortManager {
     /// Return the current runtime snapshot for diagnostics and future status plumbing.
     pub(super) fn status(&self) -> NodePortStatus {
         let mut status = self.status_snapshot();
+        if self.flow_reclaimer.is_some() {
+            match self.read_flow_diagnostics() {
+                Ok(diagnostics) => status.flow_diagnostics = Some(diagnostics),
+                Err(error) => status.stats_error = Some(error.to_string()),
+            }
+        }
+
         if self.attachment.is_none() {
             return status;
         }
@@ -1029,15 +1045,6 @@ impl PlatformNodePortManager {
             Err(err) => {
                 status.stats_error = Some(err.to_string());
                 return status;
-            }
-        }
-
-        match self.read_flow_diagnostics() {
-            Ok(diagnostics) => {
-                status.flow_diagnostics = Some(diagnostics);
-            }
-            Err(err) => {
-                status.stats_error = Some(err.to_string());
             }
         }
 
@@ -1111,15 +1118,19 @@ impl PlatformNodePortManager {
         let created_v6 = values[flow_events::CREATE_V6 as usize];
         let retired_v4 = values[flow_events::RETIRE_V4 as usize];
         let retired_v6 = values[flow_events::RETIRE_V6 as usize];
+        let flow_retires = retired_v4.saturating_add(retired_v6);
+        let reclaimed = values[flow_events::PORT_RECLAIMED as usize];
 
         Ok(NodePortFlowDiagnostics {
             ipv4_flow_pairs: created_v4.saturating_sub(retired_v4) as usize,
             ipv6_flow_pairs: created_v6.saturating_sub(retired_v6) as usize,
             flow_creates: created_v4.saturating_add(created_v6),
-            flow_retires: retired_v4.saturating_add(retired_v6),
+            flow_retires,
+            retired_flows: flow_retires.saturating_sub(reclaimed),
             flow_map_insert_failures: values[flow_events::FLOW_MAP_INSERT_FAILURE as usize],
             port_range_full: values[flow_events::PORT_RANGE_FULL as usize],
             port_search_contention: values[flow_events::PORT_SEARCH_CONTENTION as usize],
+            port_search_budget_exhausted: values[flow_events::PORT_SEARCH_BUDGET as usize],
             reverse_misses: values[flow_events::REVERSE_MISS as usize],
             invalid_conntrack_transitions: values[flow_events::INVALID_TRANSITION as usize],
             return_path_bypass_packets: values[flow_events::RETURN_BYPASS as usize],
@@ -1403,14 +1414,18 @@ impl PlatformNodePortManager {
             detach_tc("lo", TcAttachType::Ingress, "nodeport_tc_ingress")?;
         }
 
-        reset_nodeport_maps(&map_root, self.opened_flow_maps)
+        reset_nodeport_maps(&map_root, self.flow_reclaimer.is_some())
             .context("reset NodePort maps before binding sockets")?;
 
         let mut ingress = load_program("nodeport_tc_ingress", self.capacities)
             .context("load nodeport ingress")?;
         let public_sockets = PublicSockets::open(&mut ingress)?;
         let source_policies = SourcePolicies::open(&mut ingress)?;
-        let flow_reclaimer = FlowReclaimer::open(&mut ingress)?;
+        let reclaimer = if self.flow_reclaimer.is_none() {
+            Some(FlowReclaimer::open(&mut ingress, &map_root)?)
+        } else {
+            None
+        };
         let port_pressure = PortPressure::open(&mut ingress)?;
         let reply = load_program("nodeport_tc_egress", self.capacities)
             .context("load nodeport reply classifier")?;
@@ -1444,14 +1459,16 @@ impl PlatformNodePortManager {
         );
 
         self.attachment = Some(NodePortAttachment {
-            ingress,
+            _ingress: ingress,
             reply,
             public_sockets,
             source_policies,
-            flow_reclaimer,
             port_pressure,
         });
-        self.opened_flow_maps = true;
+        if let Some(reclaimer) = reclaimer {
+            self.flow_reclaimer = Some(reclaimer);
+        }
+
         self.attached_iface = Some(iface.clone());
         self.attached_node_ip = Some(node_ip);
         Ok(())
@@ -2231,6 +2248,7 @@ fn reset_nodeport_maps(root: &Path, preserve_flow_maps: bool) -> Result<()> {
         PORT_PAGES_MAP,
         PORT_PRESSURE_MAP,
         SOURCE_TABLES_MAP,
+        RECLAIM_PROGRAM,
     ];
 
     for name in maps {

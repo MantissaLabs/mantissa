@@ -15,9 +15,16 @@ use super::nodeport_flow_keys::{
     PortDestination, PortPage, PortPageKey, TranslatedPort, FIRST_SOURCE_PORT, PAGE_COUNT,
     PORTS_PER_PAGE, REMOVING_PAGE, WORDS_PER_PAGE,
 };
+use super::nodeport_sources::{source_table, SourceTable};
 
 const KEY_EXISTS: i32 = -17;
 const PAGE_PRESSURE: u16 = PORTS_PER_PAGE * 3 / 4;
+
+// Eight source addresses fit in a full pass. Larger pools share the same limit.
+const MAX_PAGE_VISITS: u32 = 512;
+
+// A value outside the page's slot range lets the allocator take any free bit.
+const ANY_PAGE_SLOT: u16 = PORTS_PER_PAGE;
 
 static EMPTY_PAGE: PortPage = PortPage {
     lock: bpf_spin_lock { val: 0 },
@@ -34,13 +41,6 @@ static NODEPORT_PORT_PAGES: HashMap<PortPageKey, PortPage, 8192, { BPF_F_NO_PREA
 static NODEPORT_PRESSURE: HashMap<PortDestination, u8, 1024, { BPF_F_NO_PREALLOC as usize }> =
     HashMap::new();
 
-/// An unavailable range can be retried on another address. Map pressure applies to the node.
-pub(crate) enum PortReservation {
-    Reserved(u16),
-    Unavailable,
-    MapFailure,
-}
-
 /// Tell the search whether to move on, record contention, or stop on a map failure.
 enum PageVisit {
     Reserved(u16),
@@ -49,41 +49,59 @@ enum PageVisit {
     MapUnavailable,
 }
 
-/// Keep the remaining search work bounded to one visit per page.
+/// Carry the next page and address through the bounded kernel loop.
 struct PortSearch<'a> {
-    port: &'a TranslatedPort,
-    start_page: u32,
+    table: &'a SourceTable,
+    key: PortPageKey,
+    count: u32,
+    start_slot: u32,
+    slot: u32,
     chosen_port: u16,
-    removing: bool,
+    contended: bool,
     map_unavailable: bool,
 }
 
-/// Try the client's port first, then inspect each page at most once. Once a
-/// page has space, its summary leads directly to an available bit.
+/// Try the client's port on the first address. If that port is busy, check
+/// one page per address in turn. This lets the search reach other addresses
+/// even when the first one has no free ports.
 #[inline(never)]
-pub(crate) fn reserve_port(port: &TranslatedPort, preferred: u16) -> PortReservation {
+pub(super) fn reserve_port(port: &mut TranslatedPort, preferred: u16) -> Option<u16> {
+    let table = source_table(port.overlay_ifindex)?;
+    let count = unsafe { table.get(0)?.header.count };
+    if count == 0 {
+        return None;
+    }
+
+    let start_slot = (unsafe { bpf_get_prandom_u32() } % count) + 1;
+    port.source_ip = unsafe { table.get(start_slot)?.address };
+
     if preferred >= FIRST_SOURCE_PORT {
         match reserve_preferred(port, preferred) {
-            PageVisit::Reserved(number) => return PortReservation::Reserved(number),
+            PageVisit::Reserved(number) => return Some(number),
             PageVisit::Full | PageVisit::Removing => {}
             PageVisit::MapUnavailable => {
                 events::record(events::FLOW_MAP_INSERT_FAILURE);
-                return PortReservation::MapFailure;
+                return None;
             }
         }
     }
 
+    let start_page = unsafe { bpf_get_prandom_u32() } % PAGE_COUNT;
+    let total_pages = count.saturating_mul(PAGE_COUNT);
     let mut search = PortSearch {
-        port,
-        start_page: unsafe { bpf_get_prandom_u32() } % PAGE_COUNT,
+        table,
+        key: page_key(port, start_page),
+        count,
+        start_slot,
+        slot: start_slot,
         chosen_port: 0,
-        removing: false,
+        contended: false,
         map_unavailable: false,
     };
 
     unsafe {
         bpf_loop(
-            PAGE_COUNT,
+            total_pages.min(MAX_PAGE_VISITS),
             visit_page as *mut c_void,
             (&raw mut search).cast(),
             0,
@@ -91,21 +109,21 @@ pub(crate) fn reserve_port(port: &TranslatedPort, preferred: u16) -> PortReserva
     }
 
     if search.chosen_port != 0 {
-        return PortReservation::Reserved(search.chosen_port);
+        port.source_ip = search.key.source_ip;
+        return Some(search.chosen_port);
     }
 
-    if search.map_unavailable {
-        events::record(events::FLOW_MAP_INSERT_FAILURE);
-        return PortReservation::MapFailure;
-    }
-
-    let event = if search.removing {
+    let event = if search.map_unavailable {
+        events::FLOW_MAP_INSERT_FAILURE
+    } else if total_pages > MAX_PAGE_VISITS {
+        events::PORT_SEARCH_BUDGET
+    } else if search.contended {
         events::PORT_SEARCH_CONTENTION
     } else {
         events::PORT_RANGE_FULL
     };
     events::record(event);
-    PortReservation::Unavailable
+    None
 }
 
 /// Reserve the exact port supplied by the kernel test fixture.
@@ -124,36 +142,47 @@ pub(crate) fn reserve_exact(port: &TranslatedPort) -> bool {
 fn reserve_preferred(port: &TranslatedPort, number: u16) -> PageVisit {
     let offset = number - FIRST_SOURCE_PORT;
     let key = page_key(port, u32::from(offset / PORTS_PER_PAGE));
-    reserve_in_page(&key, Some(offset % PORTS_PER_PAGE))
+    reserve_in_page(&key, offset % PORTS_PER_PAGE)
 }
 
-/// Look for space in the next page, starting at a random page for each request.
-unsafe extern "C" fn visit_page(offset: u32, context: *mut c_void) -> i64 {
+/// Check the same page on each address before moving on to the next page.
+unsafe extern "C" fn visit_page(_: u32, context: *mut c_void) -> i64 {
     let search = &mut *context.cast::<PortSearch<'_>>();
-    let page = (search.start_page + offset) % PAGE_COUNT;
-    let key = page_key(search.port, page);
+    let Some(address) = search.table.get(search.slot) else {
+        search.contended = true;
+        return 1;
+    };
+    search.key.source_ip = address.address;
 
-    match reserve_in_page(&key, None) {
+    match reserve_in_page(&search.key, ANY_PAGE_SLOT) {
         PageVisit::Reserved(number) => {
             search.chosen_port = number;
-            1
+            return 1;
         }
-        PageVisit::Full => 0,
-        PageVisit::Removing => {
-            search.removing = true;
-            0
-        }
+        PageVisit::Full => {}
+        PageVisit::Removing => search.contended = true,
         PageVisit::MapUnavailable => {
             search.map_unavailable = true;
-            1
+            return 1;
         }
     }
+
+    search.slot = if search.slot == search.count {
+        1
+    } else {
+        search.slot.wrapping_add(1)
+    };
+    if search.slot == search.start_slot {
+        search.key.page = search.key.page.wrapping_add(1) % PAGE_COUNT;
+    }
+
+    0
 }
 
 /// Look up the page or create it on first use. A different CPU may remove an
 /// empty page between lookup and lock acquisition, so check the removal marker.
 #[inline(never)]
-fn reserve_in_page(key: &PortPageKey, slot: Option<u16>) -> PageVisit {
+fn reserve_in_page(key: &PortPageKey, slot: u16) -> PageVisit {
     let page = if let Some(page) = NODEPORT_PORT_PAGES.get_ptr_mut(key) {
         page
     } else {
@@ -193,12 +222,12 @@ fn reserve_in_page(key: &PortPageKey, slot: Option<u16>) -> PageVisit {
 /// Set one bit while holding the page lock. A full-word bit is set only when
 /// every port in that word has an owner.
 #[inline(always)]
-unsafe fn reserve_bit(page: *mut PortPage, slot: Option<u16>) -> PageVisit {
+unsafe fn reserve_bit(page: *mut PortPage, slot: u16) -> PageVisit {
     if (*page).occupied_count == REMOVING_PAGE {
         return PageVisit::Removing;
     }
 
-    let (word, bit) = if let Some(slot) = slot {
+    let (word, bit) = if slot < PORTS_PER_PAGE {
         (
             (usize::from(slot) / u64::BITS as usize) & (WORDS_PER_PAGE - 1),
             u32::from(slot) % u64::BITS,

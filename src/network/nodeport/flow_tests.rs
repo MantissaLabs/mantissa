@@ -1,7 +1,7 @@
 use super::nodeport_socket_key::NodePortSocketKey;
 use super::nodeport_source_keys::SourcePolicyProbe;
 use super::platform::source_policies::{SourcePrefixMap, build_source_rule, source_address};
-use aya::maps::{HashOfMaps, PerCpuArray};
+use aya::maps::{Array, HashMap as BpfHashMap, HashOfMaps, MapData, PerCpuArray};
 use aya::programs::{SchedClassifier, TestRun, TestRunOptions};
 use aya::{Ebpf, EbpfLoader};
 use std::collections::HashSet;
@@ -12,8 +12,10 @@ use crate::network::embedded_bpf::{BpfObject, BpfObjectResolver};
 
 use super::flow_events;
 use super::flow_keys::{
-    ClientFlow, FIRST_SOURCE_PORT, FlowProbe, PORT_PAGES_MAP, PROBE_ALLOCATE, PROBE_RECLAIM,
-    PROBE_REPLY, PROBE_REQUEST, TranslatedPort,
+    ClientFlow, FIRST_SOURCE_PORT, FlowProbe, PAGE_COUNT, PORT_COUNT, PORT_PAGES_MAP,
+    PORTS_PER_PAGE, PROBE_ALLOCATE, PROBE_RECLAIM, PROBE_REPLY, PROBE_REQUEST, PortDestination,
+    PortPage, PortPageKey, REMOVING_PAGE, SOURCE_TABLE_FLAGS, SOURCE_TABLES_MAP, SourceHeader,
+    SourceSlot, TranslatedPort, WORDS_PER_PAGE,
 };
 
 const PROBE: &str = "nodeport_flow_probe";
@@ -22,6 +24,9 @@ const EXPERIMENTAL_ETHERTYPE: u16 = 0x88b5;
 const FRAME_LEN: usize = ETHERNET_HEADER_LEN + size_of::<FlowProbe>();
 const EXTERNAL: u8 = 0;
 const LOOPBACK: u8 = 1;
+const OVERLAY_IFINDEX: u32 = 42;
+const SOURCE_IP: Ipv4Addr = Ipv4Addr::new(10, 42, 0, 192);
+const BPF_F_LOCK: u64 = 4;
 
 /// Load isolated maps so the kernel tests cannot change live NodePort state.
 fn load_probe(client_capacity: u32, port_capacity: u32, page_capacity: u32) -> Option<Ebpf> {
@@ -47,7 +52,57 @@ fn load_probe(client_capacity: u32, port_capacity: u32, page_capacity: u32) -> O
         .expect("create private NodePort flow maps");
     let program: &mut SchedClassifier = bpf.program_mut(PROBE).unwrap().try_into().unwrap();
     program.load().expect("verify the NodePort flow classifier");
+    install_sources(&mut bpf, &[SOURCE_IP]);
     Some(bpf)
+}
+
+/// Give the probe a real source table so it follows the same allocation path
+/// as incoming traffic. Tests can replace the default single address.
+fn install_sources(bpf: &mut Ebpf, addresses: &[Ipv4Addr]) {
+    type SourceTable = Array<MapData, SourceSlot>;
+
+    let map = bpf
+        .map_mut(SOURCE_TABLES_MAP)
+        .expect("find the source table index");
+    let mut sources =
+        HashOfMaps::<_, u32, SourceTable>::try_from(map).expect("open the source table index");
+    let count = u32::try_from(addresses.len()).expect("count the fixture addresses");
+    let mut table = SourceTable::create(count + 1, SOURCE_TABLE_FLAGS)
+        .expect("create a source table for the probe");
+
+    let header = SourceHeader {
+        mac: [0; 6],
+        tcp_mss: 1400,
+        count,
+        padding: [0; 4],
+    };
+    table
+        .set(0, SourceSlot { header }, 0)
+        .expect("write the probe source table header");
+    for (slot, &ip) in (1..=count).zip(addresses) {
+        let address = source_address(ip.into());
+        table
+            .set(slot, SourceSlot { address }, 0)
+            .expect("write the probe source address");
+    }
+
+    sources
+        .insert(OVERLAY_IFINDEX, &table, 0)
+        .expect("publish the source table for the probe");
+}
+
+/// Read one counter across all CPUs after the test packets have returned.
+fn flow_event(bpf: &Ebpf, event: u32) -> u64 {
+    let events = PerCpuArray::<_, u64>::try_from(
+        bpf.map(flow_events::MAP_NAME)
+            .expect("find the flow counters"),
+    )
+    .expect("open the flow counters");
+    events
+        .get(&event, 0)
+        .expect("read the flow event")
+        .iter()
+        .sum()
 }
 
 /// Get the loaded classifier while its maps remain owned by the fixture.
@@ -62,9 +117,11 @@ fn request(client: &str, backend: &str, publication_id: u64, source_port: u16) -
     assert_eq!(client.is_ipv4(), backend.is_ipv4());
 
     let source = if client.is_ipv4() {
-        "10.42.0.192"
+        IpAddr::V4(SOURCE_IP)
     } else {
         "fd42::192"
+            .parse()
+            .expect("parse the IPv6 publisher address")
     };
     FlowProbe {
         client: ClientFlow {
@@ -76,8 +133,8 @@ fn request(client: &str, backend: &str, publication_id: u64, source_port: u16) -
         },
         port: TranslatedPort {
             backend_ip: source_address(backend),
-            source_ip: source_address(source.parse().expect("parse the publisher source address")),
-            overlay_ifindex: 42,
+            source_ip: source_address(source),
+            overlay_ifindex: OVERLAY_IFINDEX,
             source_port: source_port.to_be(),
             target_port: 8_080_u16.to_be(),
             protocol: super::NODEPORT_PROTO_UDP,
@@ -118,13 +175,24 @@ fn run(program: &SchedClassifier, probe: FlowProbe) -> (u32, [u8; FRAME_LEN]) {
 
 /// Read the port assigned to the request. Zero means the classifier rejected the request.
 pub(super) fn claim(program: &SchedClassifier, probe: FlowProbe) -> u16 {
+    assignment(program, probe).map_or(0, |port| u16::from_be(port.source_port))
+}
+
+/// Read the chosen source address and port for a successful opening packet.
+fn assignment(program: &SchedClassifier, probe: FlowProbe) -> Option<TranslatedPort> {
     let (matched, frame) = run(program, probe);
     if matched == 0 {
-        return 0;
+        return None;
     }
 
-    let port = &frame[ETHERNET_HEADER_LEN..ETHERNET_HEADER_LEN + size_of::<u16>()];
-    u16::from_be_bytes(port.try_into().unwrap())
+    // The translated tuple begins at the unaligned Ethernet payload offset.
+    Some(unsafe {
+        frame
+            .as_ptr()
+            .add(ETHERNET_HEADER_LEN)
+            .cast::<TranslatedPort>()
+            .read_unaligned()
+    })
 }
 
 /// Return the original client only when the classifier restored a reply.
@@ -400,6 +468,17 @@ fn nodeport_full_reverse_map_preserves_live_owner() {
     );
 
     assert_eq!(
+        flow_event(&bpf, flow_events::FLOW_MAP_INSERT_FAILURE),
+        1,
+        "an ownership map ran out of entries"
+    );
+    assert_eq!(
+        flow_event(&bpf, flow_events::PORT_RANGE_FULL),
+        0,
+        "a full ownership map should not be reported as a full port range"
+    );
+
+    assert_eq!(
         claim(program, first),
         52001,
         "keep the first client's original assignment"
@@ -415,10 +494,9 @@ fn nodeport_full_reverse_map_preserves_live_owner() {
 /// to find the last port and report exhaustion on the following request.
 #[test]
 fn nodeport_allocates_the_last_free_source_port() {
-    const PORT_COUNT: u32 = u16::MAX as u32 + 1 - FIRST_SOURCE_PORT as u32;
     const FREE_PORT: u16 = u16::MAX - 17;
 
-    let Some(bpf) = load_probe(PORT_COUNT + 1, PORT_COUNT + 1, 63) else {
+    let Some(bpf) = load_probe(PORT_COUNT + 1, PORT_COUNT + 1, PAGE_COUNT) else {
         return;
     };
     let program = classifier(&bpf);
@@ -452,23 +530,16 @@ fn nodeport_allocates_the_last_free_source_port() {
         "every usable port should now be reserved"
     );
 
-    let events = PerCpuArray::<_, u64>::try_from(
-        bpf.map(flow_events::MAP_NAME)
-            .expect("find the flow counters"),
-    )
-    .expect("open the flow counters");
-    let full: u64 = events
-        .get(&flow_events::PORT_RANGE_FULL, 0)
-        .unwrap()
-        .iter()
-        .sum();
-    let map_failures: u64 = events
-        .get(&flow_events::FLOW_MAP_INSERT_FAILURE, 0)
-        .unwrap()
-        .iter()
-        .sum();
-    assert_eq!(full, 1, "the only rejection should be a full port range");
-    assert_eq!(map_failures, 0, "both ownership maps still have room");
+    assert_eq!(
+        flow_event(&bpf, flow_events::PORT_RANGE_FULL),
+        1,
+        "the only rejection should be a full port range"
+    );
+    assert_eq!(
+        flow_event(&bpf, flow_events::FLOW_MAP_INSERT_FAILURE),
+        0,
+        "both ownership maps still have room"
+    );
 
     last.port.source_port = FREE_PORT.to_be();
     assert_eq!(
@@ -497,6 +568,109 @@ fn nodeport_allocates_the_last_free_source_port() {
         reusable_port,
         "reclaiming a port should make the page searchable again"
     );
+}
+
+/// Cover the full pool within the page limit, and count separately when it
+/// takes more probes to check a larger pool or when a page is being removed.
+#[test]
+fn nodeport_allocator_searches_across_the_source_pool() {
+    const ADDRESSES: u32 = 9;
+    const FREE_PAGE: u32 = PAGE_COUNT - 1;
+    const FREE_PORT: u16 = FIRST_SOURCE_PORT + FREE_PAGE as u16 * PORTS_PER_PAGE;
+
+    let Some(mut bpf) = load_probe(2, 2, ADDRESSES * PAGE_COUNT) else {
+        return;
+    };
+    let addresses: Vec<_> = (192..192 + ADDRESSES as u8)
+        .map(|last| Ipv4Addr::new(10, 42, 0, last))
+        .collect();
+    let small_pool = &addresses[..4];
+    install_sources(&mut bpf, small_pool);
+
+    let mut probe = request("192.0.2.1", "198.51.100.1", 1, 0);
+    probe.operation = PROBE_ALLOCATE;
+    let full = PortPage {
+        lock: 0,
+        occupied_count: PORTS_PER_PAGE,
+        full_words: u16::MAX,
+        occupied: [u64::MAX; WORDS_PER_PAGE],
+    };
+    let free_key = PortPageKey {
+        destination: PortDestination::from(&probe.port),
+        source_ip: source_address(small_pool[3].into()),
+        page: FREE_PAGE,
+    };
+    {
+        let map = bpf.map_mut(PORT_PAGES_MAP).expect("find the port pages");
+        let mut pages = BpfHashMap::try_from(map).expect("open the port pages");
+        for &address in &addresses {
+            for page in 0..PAGE_COUNT {
+                let key = PortPageKey {
+                    source_ip: source_address(address.into()),
+                    page,
+                    ..free_key
+                };
+                pages
+                    .insert(key, full, BPF_F_LOCK)
+                    .expect("fill a port page");
+            }
+        }
+
+        let mut last_free = full;
+        last_free.occupied_count -= 1;
+        last_free.full_words &= !1;
+        last_free.occupied[0] &= !1;
+        pages
+            .insert(free_key, last_free, BPF_F_LOCK)
+            .expect("free one port on the fourth source address");
+    }
+
+    let port = assignment(classifier(&bpf), probe)
+        .expect("find the only free port anywhere in the four-address pool");
+    assert_eq!(port.source_ip, free_key.source_ip, "use the fourth address");
+    assert_eq!(
+        u16::from_be(port.source_port),
+        FREE_PORT,
+        "use its free port"
+    );
+
+    probe.client.client_ip = source_address(Ipv4Addr::new(192, 0, 2, 2).into());
+    assert_eq!(
+        claim(classifier(&bpf), probe),
+        0,
+        "all four addresses are full"
+    );
+    assert_eq!(flow_event(&bpf, flow_events::PORT_RANGE_FULL), 1);
+
+    {
+        let map = bpf.map_mut(PORT_PAGES_MAP).expect("find the port pages");
+        let mut pages = BpfHashMap::try_from(map).expect("open the port pages");
+        let removing_key = PortPageKey {
+            page: FREE_PAGE - 1,
+            ..free_key
+        };
+        let removing = PortPage {
+            occupied_count: REMOVING_PAGE,
+            ..full
+        };
+        pages
+            .insert(removing_key, removing, BPF_F_LOCK)
+            .expect("mark one page for concurrent removal");
+    }
+
+    assert_eq!(claim(classifier(&bpf), probe), 0);
+    assert_eq!(flow_event(&bpf, flow_events::PORT_SEARCH_CONTENTION), 1);
+    assert_eq!(flow_event(&bpf, flow_events::PORT_RANGE_FULL), 1);
+
+    install_sources(&mut bpf, &addresses);
+    assert_eq!(claim(classifier(&bpf), probe), 0);
+    assert_eq!(flow_event(&bpf, flow_events::PORT_SEARCH_BUDGET), 1);
+    assert_eq!(
+        flow_event(&bpf, flow_events::PORT_RANGE_FULL),
+        1,
+        "unchecked pages must not be reported as full"
+    );
+    assert_eq!(flow_event(&bpf, flow_events::FLOW_MAP_INSERT_FAILURE), 0);
 }
 
 /// The last port to leave a page must release the page for a different destination.

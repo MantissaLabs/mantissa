@@ -15,7 +15,11 @@ pub const FLOW_MAP_INSERT_FAILURE: u32 = 8;
 pub const PORT_RANGE_FULL: u32 = 9;
 pub const PORT_SEARCH_CONTENTION: u32 = 10;
 
-pub const COUNT: u32 = PORT_SEARCH_CONTENTION + 1;
+pub const PORT_RECLAIMED: u32 = 11;
+
+pub const PORT_SEARCH_BUDGET: u32 = 12;
+
+pub const COUNT: u32 = PORT_SEARCH_BUDGET + 1;
 
 #[cfg(target_arch = "bpf")]
 #[aya_ebpf::macros::map]

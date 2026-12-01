@@ -6,7 +6,13 @@ mod common;
 #[path = "nodeport/forwarding.rs"]
 mod forwarding;
 
+#[allow(dead_code)]
+#[path = "../crates/mantissa-ebpf/src/nodeport_flow_keys.rs"]
+mod flow_keys;
+
 use anyhow::Context;
+use aya::Pod;
+use aya::maps::{HashMap as BpfHashMap, Map, MapData, MapError};
 use common::convergence::wait_until;
 use common::privileged_networking::{
     PrivilegedBpfArtifacts, PrivilegedTestGuard, add_interface_address, create_nodeport_network,
@@ -15,6 +21,7 @@ use common::privileged_networking::{
     privileged_headless_config, privileged_test_network, privileged_test_subnet,
     privileged_test_subnet_v6,
 };
+use flow_keys::{FLOW_RETIRED, FlowRecord, TranslatedPort};
 use mantissa::config::NodePortSourceMode;
 use mantissa::network::nodeport::{
     NodePortIdentitySource, NodePortManifest, NodePortMapping, NodePortProtocol,
@@ -53,6 +60,11 @@ const NODEPORT_CONFLICT_RESPONSE: &str = "hello from nodeport owner";
 const NODEPORT_DEGRADED_RESPONSE: &str = "hello from degraded nodeport service";
 const NODEPORT_UDP_RESPONSE: &str = "hello from nodeport privileged udp test";
 const NODEPORT_PROBE_TIMEOUT: Duration = Duration::from_millis(300);
+const BPF_F_LOCK: u64 = 4;
+const BPF_EXIST: u64 = 2;
+
+unsafe impl Pod for FlowRecord {}
+unsafe impl Pod for TranslatedPort {}
 
 /// Resolve optional NodePort dataplane artifact overrides for the privileged validation lane.
 fn privileged_nodeport_artifact_dir() -> Option<PrivilegedBpfArtifacts> {
@@ -1993,32 +2005,30 @@ local_test!(nodeport_udp_service_removal_withdraws_reply_path, {
 
     let addr = format!("127.0.0.1:{NODEPORT_UDP_PORT}");
     let payload = NODEPORT_UDP_RESPONSE.as_bytes();
+    let socket = UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("bind a UDP socket for the flow being withdrawn");
     assert!(
         wait_until(
             Duration::from_secs(60),
             Duration::from_millis(100),
             || async {
-                matches!(udp_echo(&addr, payload).await, Ok(response) if response == payload)
+                matches!(udp_echo_with_socket(&socket, &addr, payload).await, Ok(response) if response == payload)
             },
         )
         .await,
         "udp cleanup test should establish at least one public flow before service removal"
     );
 
-    assert!(
-        wait_until(
-            Duration::from_secs(15),
-            Duration::from_millis(100),
-            || async {
-                let status = node.controllers.networks.nodeport_manager().status().await;
-                status
-                    .flow_diagnostics
-                    .is_some_and(|flows| flows.ipv4_flow_pairs > 0)
-            },
-        )
-        .await,
-        "udp cleanup test should leave an active flow after traffic"
-    );
+    let map = MapData::from_pin("/sys/fs/bpf/mantissa/nodeport/FLOW_PORTS")
+        .expect("open the live UDP flow map before its hook detaches");
+    let mut flows = BpfHashMap::<_, TranslatedPort, FlowRecord>::try_from(Map::HashMap(map))
+        .expect("read the NodePort reverse map");
+    let port = flows
+        .keys()
+        .next()
+        .expect("the echoed request should leave a flow")
+        .expect("read the translated tuple");
 
     remove_service_via_rpc(&node.clients.cluster.services, service_id).await;
 
@@ -2031,10 +2041,41 @@ local_test!(nodeport_udp_service_removal_withdraws_reply_path, {
                 status.active_ports == 0
                     && status.active_host_networks == 0
                     && status.state == NodePortRuntimeState::Pending
+                    && status
+                        .flow_diagnostics
+                        .is_some_and(|flows| flows.retired_flows == 1)
             },
         )
         .await,
-        "service removal should withdraw the published selector and its reply path"
+        "service removal should detach the socket and the worker should retire its flow"
+    );
+
+    let mut record = flows.get(&port, BPF_F_LOCK).expect("read the retired flow");
+    assert_eq!(
+        record.state, FLOW_RETIRED,
+        "the worker should keep the tuple until its reuse deadline"
+    );
+
+    // Finish the reuse wait in the fixture so the worker can reclaim the port.
+    // The test leaves the publisher idle with no sockets to refresh.
+    record.deadline_ns = 0;
+    flows
+        .insert(port, record, BPF_F_LOCK | BPF_EXIST)
+        .expect("make the translated tuple eligible for reuse");
+    assert!(
+        wait_until(
+            Duration::from_secs(5),
+            Duration::from_millis(10),
+            || async {
+                let status = node.controllers.networks.nodeport_manager().status().await;
+                status
+                    .flow_diagnostics
+                    .is_some_and(|flows| flows.retired_flows == 0)
+                    && matches!(flows.get(&port, BPF_F_LOCK), Err(MapError::KeyNotFound))
+            }
+        )
+        .await,
+        "the worker should release the tuple with no public socket attached"
     );
 
     assert!(
@@ -2159,19 +2200,15 @@ local_test!(nodeport_udp_public_port_remap_retires_flows, {
             Duration::from_millis(100),
             || async {
                 let status = node.controllers.networks.nodeport_manager().status().await;
-                status.state == NodePortRuntimeState::Ready && status.active_ports == 1
+                status.state == NodePortRuntimeState::Ready
+                    && status.active_ports == 1
+                    && status
+                        .flow_diagnostics
+                        .is_some_and(|flows| flows.ipv4_flow_pairs == 0 && flows.retired_flows > 0)
             },
         )
         .await,
-        "udp remap cleanup test should leave exactly one ready published port"
-    );
-
-    let status = node.controllers.networks.nodeport_manager().status().await;
-    assert!(
-        status
-            .flow_diagnostics
-            .is_some_and(|flows| flows.ipv4_flow_pairs == 0 && flows.flow_retires > 0),
-        "public port remap should retire the UDP flow before new traffic arrives. NodePort status {status:?}"
+        "the new port should be ready and the worker should retire flows from the old port"
     );
 
     assert!(

@@ -377,7 +377,7 @@ impl NetworkController {
     /// abort the network controller cleanly before starting a replacement node
     /// with the same persisted state.
     pub fn spawn(&self) -> Vec<tokio::task::JoinHandle<()>> {
-        let mut tasks = Vec::with_capacity(3);
+        let mut tasks = Vec::with_capacity(4);
         tasks.push(self.spawn_forwarding_listener());
         let controller = self.clone();
         tasks.push(tokio::task::spawn_local(async move {
@@ -388,6 +388,10 @@ impl NetworkController {
             let controller = self.clone();
             tasks.push(tokio::task::spawn_local(async move {
                 controller.run_snat_growth().await;
+            }));
+            let controller = self.clone();
+            tasks.push(tokio::task::spawn_local(async move {
+                controller.run_nodeport_cleanup().await;
             }));
         }
         tasks
@@ -2473,6 +2477,23 @@ impl NetworkController {
                 .context("open persisted SNAT assignments")?;
         crate::network::snat::record_local_assignment(&accepted, assignment)?;
         Ok(accepted)
+    }
+
+    /// Reclaim expired ports without waiting for a discovery refresh. The
+    /// pause between batches lets discovery take the manager lock when needed.
+    #[cfg(target_os = "linux")]
+    async fn run_nodeport_cleanup(&self) {
+        let nodeport = self.nodeport_manager();
+        loop {
+            let delay = match nodeport.reap_flows().await {
+                Ok(delay) => delay,
+                Err(error) => {
+                    warn!(target: "network", "could not reclaim NodePort ports: {error:#}");
+                    Duration::from_secs(1)
+                }
+            };
+            sleep(delay).await;
+        }
     }
 
     /// Check for growth independently of discovery and forwarding refreshes.

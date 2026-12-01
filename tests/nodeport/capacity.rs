@@ -8,8 +8,12 @@ use crate::common::privileged_networking::{
     create_nodeport_network, delete_privileged_network, privileged_test_network,
     privileged_test_subnet, run_isolated_privileged_test,
 };
+use crate::flow_keys::{
+    PAGE_COUNT, PORT_PAGES_MAP, PORTS_PER_PAGE, PortDestination, PortPage, PortPageKey,
+    WORDS_PER_PAGE,
+};
 use crate::{
-    active_source_address, active_source_addresses, privileged_nodeport_artifact_dir,
+    BPF_F_LOCK, active_source_address, active_source_addresses, privileged_nodeport_artifact_dir,
     privileged_nodeport_overlay_task_template, remove_service_via_rpc,
 };
 use anyhow::Context;
@@ -35,18 +39,9 @@ use tokio::task::JoinSet;
 use tokio::time::timeout;
 use uuid::Uuid;
 
-#[allow(dead_code)]
-#[path = "../../crates/mantissa-ebpf/src/nodeport_flow_keys.rs"]
-mod flow_keys;
-
-use flow_keys::{
-    PAGE_COUNT, PORT_PAGES_MAP, PORTS_PER_PAGE, PortDestination, PortPage, PortPageKey,
-};
-
 unsafe impl Pod for PortPageKey {}
 unsafe impl Pod for PortPage {}
 
-const BPF_F_LOCK: u64 = 4;
 const TEST_CHILD: &str = "MANTISSA_NODEPORT_CAPACITY_TEST_CHILD";
 const INITIAL_CLIENTS_PER_BACKEND: usize = 64;
 const BACKEND_PORT: u16 = 8080;
@@ -573,7 +568,7 @@ impl PortPagesFixture {
             lock: 0,
             occupied_count: PORTS_PER_PAGE,
             full_words: u16::MAX,
-            occupied: [u64::MAX; flow_keys::WORDS_PER_PAGE],
+            occupied: [u64::MAX; WORDS_PER_PAGE],
         };
         for page in range {
             let key = PortPageKey {

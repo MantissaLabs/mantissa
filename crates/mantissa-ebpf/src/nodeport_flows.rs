@@ -13,32 +13,14 @@ use aya_ebpf::{
 
 use super::nodeport_flow_events as events;
 use super::nodeport_flow_keys::{
-    ClientFlow, FlowIndex, FlowTarget, TranslatedPort, TCP_IDLE_NS, UDP_IDLE_NS,
+    ClientFlow, FlowIndex, FlowRecord, FlowTarget, TranslatedPort, FLOW_LIVE, FLOW_RETIRED,
+    TCP_IDLE_NS, UDP_IDLE_NS,
 };
 use mantissa_ebpf::lb::{ConntrackMetadata, ConntrackVerdict};
 
-use super::nodeport_ports::{release_port, reserve_exact, reserve_port, PortReservation};
-use super::nodeport_sources::reserve_from_endpoint;
+use super::nodeport_ports::{release_port, reserve_exact, reserve_port};
 
-/// Holds exclusive ownership of a translated port until the reuse delay ends.
-/// The lock serializes packet state changes with expiry and publication withdrawal.
-#[repr(C)]
-struct Translation {
-    lock: bpf_spin_lock,
-    state: u32,
-    issued_at_ns: u64,
-    deadline_ns: u64,
-    client: ClientFlow,
-    backend_mac: [u8; 6],
-    public_port: u16,
-    transport_state: u8,
-    transport_flags: u8,
-    padding: [u8; 6],
-}
-
-const LIVE: u32 = 0;
 const RETIRING: u32 = 1;
-const RETIRED: u32 = 2;
 const RECLAIMING: u32 = 3;
 
 const CAPACITY: usize = 8192;
@@ -49,8 +31,7 @@ const SPARSE_MAP_FLAGS: usize = BPF_F_NO_PREALLOC as usize;
 static FLOW_CLIENTS: HashMap<ClientFlow, FlowIndex, CAPACITY, SPARSE_MAP_FLAGS> = HashMap::new();
 
 #[btf_map]
-static FLOW_PORTS: HashMap<TranslatedPort, Translation, CAPACITY, SPARSE_MAP_FLAGS> =
-    HashMap::new();
+static FLOW_PORTS: HashMap<TranslatedPort, FlowRecord, CAPACITY, SPARSE_MAP_FLAGS> = HashMap::new();
 
 // BPF_NOEXIST returns EEXIST when another packet owns the key.
 const KEY_EXISTS: i32 = -17;
@@ -72,26 +53,13 @@ pub fn lookup_assignment(client: &ClientFlow, target: &mut FlowTarget, now_ns: u
 /// Try the client's original port before drawing from the publisher's private address.
 /// The reverse map owns each translated tuple until its reuse deadline has passed.
 #[inline(never)]
-pub fn allocate<const INSTALLED_ADDRESSES: bool>(
-    client: &ClientFlow,
-    target: &mut FlowTarget,
-    now_ns: u64,
-    tcp_flags: u8,
-) -> u64 {
+pub fn allocate(client: &ClientFlow, target: &mut FlowTarget, now_ns: u64, tcp_flags: u8) -> u64 {
     if let Some(index) = unsafe { FLOW_CLIENTS.get(client) } {
         return use_assignment(client, index, target, now_ns);
     }
 
     let preferred = u16::from_be(client.client_port);
-    let reservation = if INSTALLED_ADDRESSES {
-        reserve_from_endpoint(&mut target.index.port, preferred)
-    } else {
-        match reserve_port(&target.index.port, preferred) {
-            PortReservation::Reserved(number) => Some(number),
-            PortReservation::Unavailable | PortReservation::MapFailure => None,
-        }
-    };
-    if let Some(number) = reservation {
+    if let Some(number) = reserve_port(&mut target.index.port, preferred) {
         target.index.port.source_port = number.to_be();
         let idle_ns = idle_timeout(target.index.port.protocol);
         if claim_candidate(client, target, now_ns, idle_ns, tcp_flags) {
@@ -153,9 +121,9 @@ fn claim_candidate(
         return false;
     };
 
-    let translation = Translation {
+    let translation = FlowRecord {
         lock: bpf_spin_lock { val: 0 },
-        state: LIVE,
+        state: FLOW_LIVE,
         issued_at_ns: now_ns,
         deadline_ns: now_ns.saturating_add(idle_ns),
         client: *client,
@@ -251,7 +219,7 @@ pub fn reply_owner(port: &TranslatedPort, now_ns: u64) -> Option<FlowOwner> {
 
 /// Check if the client index still owns this exact reverse tuple.
 #[inline(always)]
-unsafe fn index_names_record(record: *mut Translation, port: &TranslatedPort) -> bool {
+unsafe fn index_names_record(record: *mut FlowRecord, port: &TranslatedPort) -> bool {
     FLOW_CLIENTS
         .get(&(*record).client)
         .is_some_and(|index| index.port == *port && index.issued_at_ns == (*record).issued_at_ns)
@@ -259,10 +227,10 @@ unsafe fn index_names_record(record: *mut Translation, port: &TranslatedPort) ->
 
 /// Read the deadline under the same lock used to advance or retire the flow.
 #[inline(always)]
-unsafe fn is_live(record: *mut Translation, now_ns: u64) -> bool {
+unsafe fn is_live(record: *mut FlowRecord, now_ns: u64) -> bool {
     let record_lock = addr_of_mut!((*record).lock);
     lock(record_lock);
-    let live = (*record).state == LIVE && now_ns < (*record).deadline_ns;
+    let live = (*record).state == FLOW_LIVE && now_ns < (*record).deadline_ns;
     unlock(record_lock);
     live
 }
@@ -289,7 +257,7 @@ pub fn advance_flow(
     let verdict = unsafe {
         let record_lock = addr_of_mut!((*record).lock);
         lock(record_lock);
-        if (*record).state != LIVE || now_ns >= (*record).deadline_ns {
+        if (*record).state != FLOW_LIVE || now_ns >= (*record).deadline_ns {
             unlock(record_lock);
             return false;
         }
@@ -339,7 +307,8 @@ pub fn advance_flow(
     }
 }
 
-/// Stop delivering traffic for this allocation when its publication is withdrawn.
+/// Stop forwarding when the publication or selected backend disappears. Check
+/// the allocation timestamp so a delayed cleanup request cannot retire its replacement.
 #[inline(never)]
 pub fn retire_flow(port: &TranslatedPort, issued_at_ns: u64, now_ns: u64) {
     let Some(record) = FLOW_PORTS.get_ptr_mut(port) else {
@@ -353,7 +322,7 @@ pub fn retire_flow(port: &TranslatedPort, issued_at_ns: u64, now_ns: u64) {
     let retiring = unsafe {
         let record_lock = addr_of_mut!((*record).lock);
         lock(record_lock);
-        let retiring = (*record).state == LIVE;
+        let retiring = (*record).state == FLOW_LIVE;
         if retiring {
             (*record).state = RETIRING;
             (*record).deadline_ns = deadline;
@@ -369,13 +338,13 @@ pub fn retire_flow(port: &TranslatedPort, issued_at_ns: u64, now_ns: u64) {
 /// Release the client index once so a new connection can use the same original
 /// tuple. The reverse tuple stays reserved until reclamation after the reuse delay.
 #[inline(always)]
-unsafe fn finish_retirement(record: *mut Translation, port: &TranslatedPort) {
+unsafe fn finish_retirement(record: *mut FlowRecord, port: &TranslatedPort) {
     // RETIRING gives this call sole responsibility for deleting the index.
-    // Reclamation waits for RETIRED, so it cannot delete it a second time.
+    // Reclamation waits for FLOW_RETIRED, so it cannot delete it a second time.
     let _ = FLOW_CLIENTS.remove(&(*record).client);
     let record_lock = addr_of_mut!((*record).lock);
     lock(record_lock);
-    (*record).state = RETIRED;
+    (*record).state = FLOW_RETIRED;
     unlock(record_lock);
 
     if port.family == 4 {
@@ -397,7 +366,7 @@ pub fn reclaim_port(port: &TranslatedPort, now_ns: u64, reuse_delay_ns: u64) -> 
     let retiring = unsafe {
         let record_lock = addr_of_mut!((*record).lock);
         lock(record_lock);
-        let expired = published && (*record).state == LIVE && now_ns >= (*record).deadline_ns;
+        let expired = published && (*record).state == FLOW_LIVE && now_ns >= (*record).deadline_ns;
         if expired {
             (*record).deadline_ns = (*record).deadline_ns.saturating_add(reuse_delay_ns);
             (*record).state = RETIRING;
@@ -412,14 +381,19 @@ pub fn reclaim_port(port: &TranslatedPort, now_ns: u64, reuse_delay_ns: u64) -> 
     let reusable = unsafe {
         let record_lock = addr_of_mut!((*record).lock);
         lock(record_lock);
-        let reusable = (*record).state == RETIRED && now_ns >= (*record).deadline_ns;
+        let reusable = (*record).state == FLOW_RETIRED && now_ns >= (*record).deadline_ns;
         if reusable {
             (*record).state = RECLAIMING;
         }
         unlock(record_lock);
         reusable
     };
-    reusable && remove_port(port)
+    if !reusable || !remove_port(port) {
+        return false;
+    }
+
+    events::record(events::PORT_RECLAIMED);
+    true
 }
 
 /// Return the bitmap slot only after deleting the record that owns it.

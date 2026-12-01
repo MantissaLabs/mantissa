@@ -19,7 +19,7 @@ use nodeport::{
 };
 
 /// Exercise the flow maps in the kernel without attaching to a network interface.
-/// The test provides the clock and receives the selected port or original client.
+/// The test provides the clock and receives the translated tuple or original client.
 #[cfg(target_arch = "bpf")]
 #[classifier]
 pub fn nodeport_flow_probe(ctx: TcContext) -> i32 {
@@ -60,7 +60,7 @@ fn probe_request(ctx: &TcContext, allocate_port: bool) -> i32 {
     };
 
     let allocation = if allocate_port {
-        allocate::<false>(&client, &mut target, now_ns, 0)
+        allocate(&client, &mut target, now_ns, 0)
     } else {
         let Ok(idle_ns) = ctx.load(ETH_HDR_LEN + core::mem::offset_of!(FlowProbe, idle_ns)) else {
             return 0;
@@ -71,10 +71,7 @@ fn probe_request(ctx: &TcContext, allocate_port: bool) -> i32 {
         return 0;
     }
 
-    i32::from(
-        ctx.store(ETH_HDR_LEN, &target.index.port.source_port, 0)
-            .is_ok(),
-    )
+    i32::from(ctx.store(ETH_HDR_LEN, &target.index.port, 0).is_ok())
 }
 
 /// Return the client recorded for a live translated tuple at the fixture's clock.

@@ -460,12 +460,29 @@ invalid conntrack transitions, failed flow-map inserts, and fragmented IPv4
 ingress drops.
 `source_policy_drops` counts requests and replies denied by the installed
 source rules on this node since the flow maps were created.
-`flow_map_insert_failures` counts attempts that could not add a flow
-record or port page. The maps preserve established flows when they run
-out of space. `port_range_full` counts searches that found every page full on
-one source address. A search can still succeed on another installed address.
-`port_search_contention` counts searches that could not finish while port
-records were changing.
+`flow_map_insert_failures` counts opening packets that could not add a flow
+record or port page. The maps preserve established flows when they run out
+of space.
+
+After trying the client port, NodePort searches up to 512 pages. It checks one
+page on each installed source address before advancing to the next page. It
+can check every page when there are up to eight addresses. For larger pools,
+each opening packet starts at a randomly selected address and page.
+
+- `port_range_full` counts searches that checked every page for the backend
+  and found them all full.
+- `port_search_contention` counts searches that found no free port while a
+  page was being removed.
+- `port_search_budget_exhausted` counts searches that stopped at the page
+  limit with some pages still unchecked.
+
+A worker checks flow ownership in short batches, even when there are no
+public sockets left. It retires idle flows and flows whose publication or
+backend disappeared. `retired_flows` shows how many stopped forwarding and
+still hold their translated tuple. The worker releases those ports after four
+minutes for TCP or two minutes for UDP, measured from the flow's expiry or
+retirement.
+
 The NodePort section shows the map memory budget and the bytes set aside per
 flow slot, including space for retired tuples. The startup budget determines
 the default selector, network, and flow capacities.

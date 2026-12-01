@@ -278,14 +278,20 @@ struct NodePortFlowDiagnostics {
 
   capacity @9 :NodePortCapacityDiagnostics;
   # Events from the publisher's translated port allocator.
+
+  retiredFlows @10 :UInt64;
+  # Flows that stopped forwarding but still hold their translated tuple.
 }
 
 struct NodePortCapacityDiagnostics {
   portRangeFull @0 :UInt64;
-  # Searches that checked every page for this source address and backend and found all full.
+  # Searches that found every port page full across the installed addresses for one backend.
 
   portSearchContention @1 :UInt64;
-  # Searches that could not reserve a port while pages or claims were changing.
+  # Searches that could not reserve a port while pages were being removed.
+
+  portSearchBudgetExhausted @2 :UInt64;
+  # Searches that stopped at the page limit with some pages still unchecked.
 }
 
 struct LoadBalancerInfo {

@@ -273,7 +273,7 @@ fn resolve_v4_target(
         return Err(IngressDropReason::NatInsertFailure);
     }
 
-    if allocate::<true>(&client, &mut request.target, now_ns, request.tcp_flags) == 0 {
+    if allocate(&client, &mut request.target, now_ns, request.tcp_flags) == 0 {
         return Err(IngressDropReason::NatInsertFailure);
     }
 
@@ -511,7 +511,7 @@ fn resolve_v6_target(
         return Err(IngressDropReason::NatInsertFailure);
     }
 
-    if allocate::<true>(&client, &mut request.target, now_ns, request.tcp_flags) == 0 {
+    if allocate(&client, &mut request.target, now_ns, request.tcp_flags) == 0 {
         return Err(IngressDropReason::NatInsertFailure);
     }
 

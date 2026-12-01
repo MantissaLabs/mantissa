@@ -143,9 +143,11 @@ pub struct NodePortFlowDiagnostics {
     pub ipv6_flow_pairs: usize,
     pub flow_creates: u64,
     pub flow_retires: u64,
+    pub retired_flows: u64,
     pub flow_map_insert_failures: u64,
     pub port_range_full: u64,
     pub port_search_contention: u64,
+    pub port_search_budget_exhausted: u64,
     pub reverse_misses: u64,
     pub invalid_conntrack_transitions: u64,
     pub return_path_bypass_packets: u64,
@@ -336,6 +338,12 @@ impl NodePortManager {
             .lock()
             .await
             .set_source_endpoint(network, endpoint);
+    }
+
+    /// Let the worker check one batch while publication state is stable.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn reap_flows(&self) -> Result<std::time::Duration> {
+        self.inner.lock().await.reap_flows()
     }
 
     /// Find overlays with at least one backend running low on translated ports.

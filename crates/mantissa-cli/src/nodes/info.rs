@@ -539,12 +539,17 @@ fn nodeport_flow_diagnostics_fields(diagnostics: &NodePortFlowDiagnosticsView) -
         ("ipv6_flow_pairs", diagnostics.ipv6_flow_pairs),
         ("flow_creates", diagnostics.flow_creates),
         ("flow_retires", diagnostics.flow_retires),
+        ("retired_flows", diagnostics.retired_flows),
         (
             "flow_map_insert_failures",
             diagnostics.flow_map_insert_failures,
         ),
         ("port_range_full", diagnostics.port_range_full),
         ("port_search_contention", diagnostics.port_search_contention),
+        (
+            "port_search_budget_exhausted",
+            diagnostics.port_search_budget_exhausted,
+        ),
         ("reverse_misses", diagnostics.reverse_misses),
         (
             "invalid_conntrack_transitions",
@@ -657,8 +662,10 @@ mod tests {
                     flow_creates: 4,
                     flow_retires: 5,
                     flow_map_insert_failures: 6,
+                    retired_flows: 1,
                     port_range_full: 2,
                     port_search_contention: 3,
+                    port_search_budget_exhausted: 4,
                     reverse_misses: 7,
                     invalid_conntrack_transitions: 8,
                     return_path_bypass_packets: 9,
@@ -749,6 +756,8 @@ mod tests {
         assert!(rendered.contains("    flow_diagnostics:\n      flow_pairs: 3\n"));
         assert!(rendered.contains("      port_range_full: 2\n"));
         assert!(rendered.contains("      port_search_contention: 3\n"));
+        assert!(rendered.contains("      retired_flows: 1\n"));
+        assert!(rendered.contains("      port_search_budget_exhausted: 4\n"));
         assert!(rendered.contains("      return_path_bypass_packets: 9\n"));
         assert!(rendered.contains("      source_policy_drops: 10\n"));
         assert!(!rendered.contains("flow_diagnostics: flow_pairs="));
