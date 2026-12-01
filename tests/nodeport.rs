@@ -312,18 +312,31 @@ async fn udp_echo(addr: &str, payload: &[u8]) -> anyhow::Result<Vec<u8>> {
     udp_echo_with_socket(&socket, addr, payload).await
 }
 
-/// Read the address the controller has activated, as reported by network inspection.
-async fn active_source_address(node: &HeadlessNode, network: Uuid) -> anyhow::Result<IpAddr> {
+/// Read the publisher's installed source addresses through network inspection.
+async fn active_source_addresses(
+    node: &HeadlessNode,
+    network: Uuid,
+) -> anyhow::Result<Vec<IpAddr>> {
     let mut request = node.clients.cluster.networks.inspect_request();
     request.get().set_id(network.as_bytes());
     let response = request.send().promise.await?;
     let network = response.get()?.get_network()?;
     let addresses = network.get_active_snat_addresses()?;
+
+    addresses
+        .iter()
+        .map(|address| Ok(address?.to_str()?.parse()?))
+        .collect()
+}
+
+/// Read the first address before any fixture creates enough traffic to require another.
+async fn active_source_address(node: &HeadlessNode, network: Uuid) -> anyhow::Result<IpAddr> {
+    let addresses = active_source_addresses(node, network).await?;
     anyhow::ensure!(
         addresses.len() == 1,
         "the fixture should activate one address"
     );
-    Ok(addresses.get(0)?.to_str()?.parse()?)
+    Ok(addresses[0])
 }
 
 /// Start capturing before sending the public request so tests can inspect the

@@ -11,36 +11,13 @@ use aya_ebpf::{
 };
 
 use crate::nodeport_flow_events as events;
-use crate::nodeport_flow_keys::{TranslatedPort, FIRST_SOURCE_PORT};
+use crate::nodeport_flow_keys::{
+    PortDestination, PortPage, PortPageKey, TranslatedPort, FIRST_SOURCE_PORT, PAGE_COUNT,
+    PORTS_PER_PAGE, REMOVING_PAGE, WORDS_PER_PAGE,
+};
 
-const PORTS_PER_PAGE: u16 = 1024;
-const PAGE_COUNT: u32 = (u16::MAX as u32 + 1 - FIRST_SOURCE_PORT as u32) / PORTS_PER_PAGE as u32;
-const WORDS_PER_PAGE: usize = PORTS_PER_PAGE as usize / u64::BITS as usize;
-const REMOVING_PAGE: u16 = u16::MAX;
 const KEY_EXISTS: i32 = -17;
-
-/// Ports are shared only when replies identify different destinations or
-/// translated addresses. Each page covers a consecutive part of that range.
-#[repr(C)]
-struct PortPageKey {
-    backend_ip: [u8; 16],
-    source_ip: [u8; 16],
-    overlay_ifindex: u32,
-    target_port: u16,
-    protocol: u8,
-    family: u8,
-    page: u32,
-}
-
-/// One bit per held port. The summary skips entire words when looking for space.
-/// The lock protects both the bitmap and the decision to remove an empty page.
-#[repr(C)]
-struct PortPage {
-    lock: bpf_spin_lock,
-    occupied_count: u16,
-    full_words: u16,
-    occupied: [u64; WORDS_PER_PAGE],
-}
+const PAGE_PRESSURE: u16 = PORTS_PER_PAGE * 3 / 4;
 
 static EMPTY_PAGE: PortPage = PortPage {
     lock: bpf_spin_lock { val: 0 },
@@ -52,6 +29,17 @@ static EMPTY_PAGE: PortPage = PortPage {
 #[btf_map]
 static NODEPORT_PORT_PAGES: HashMap<PortPageKey, PortPage, 8192, { BPF_F_NO_PREALLOC as usize }> =
     HashMap::new();
+
+#[btf_map]
+static NODEPORT_PRESSURE: HashMap<PortDestination, u8, 1024, { BPF_F_NO_PREALLOC as usize }> =
+    HashMap::new();
+
+/// An unavailable range can be retried on another address. Map pressure applies to the node.
+pub(crate) enum PortReservation {
+    Reserved(u16),
+    Unavailable,
+    MapFailure,
+}
 
 /// Tell the search whether to move on, record contention, or stop on a map failure.
 enum PageVisit {
@@ -73,14 +61,14 @@ struct PortSearch<'a> {
 /// Try the client's port first, then inspect each page at most once. Once a
 /// page has space, its summary leads directly to an available bit.
 #[inline(never)]
-pub(crate) fn reserve_port(port: &TranslatedPort, preferred: u16) -> Option<u16> {
+pub(crate) fn reserve_port(port: &TranslatedPort, preferred: u16) -> PortReservation {
     if preferred >= FIRST_SOURCE_PORT {
         match reserve_preferred(port, preferred) {
-            PageVisit::Reserved(number) => return Some(number),
+            PageVisit::Reserved(number) => return PortReservation::Reserved(number),
             PageVisit::Full | PageVisit::Removing => {}
             PageVisit::MapUnavailable => {
                 events::record(events::FLOW_MAP_INSERT_FAILURE);
-                return None;
+                return PortReservation::MapFailure;
             }
         }
     }
@@ -103,18 +91,21 @@ pub(crate) fn reserve_port(port: &TranslatedPort, preferred: u16) -> Option<u16>
     }
 
     if search.chosen_port != 0 {
-        return Some(search.chosen_port);
+        return PortReservation::Reserved(search.chosen_port);
     }
 
-    let event = if search.map_unavailable {
-        events::FLOW_MAP_INSERT_FAILURE
-    } else if search.removing {
+    if search.map_unavailable {
+        events::record(events::FLOW_MAP_INSERT_FAILURE);
+        return PortReservation::MapFailure;
+    }
+
+    let event = if search.removing {
         events::PORT_SEARCH_CONTENTION
     } else {
         events::PORT_RANGE_FULL
     };
     events::record(event);
-    None
+    PortReservation::Unavailable
 }
 
 /// Reserve the exact port supplied by the kernel test fixture.
@@ -176,13 +167,20 @@ fn reserve_in_page(key: &PortPageKey, slot: Option<u16>) -> PageVisit {
         page
     };
 
-    let result = unsafe {
+    let (result, occupied) = unsafe {
         let page_lock = addr_of_mut!((*page).lock);
         lock(page_lock);
         let result = reserve_bit(page, slot);
+        let occupied = (*page).occupied_count;
         unlock(page_lock);
-        result
+        (result, occupied)
     };
+
+    // A busy page is a hint. Userspace measures the whole destination before
+    // choosing another address, so an uneven spread of ports cannot force growth.
+    if (PAGE_PRESSURE..=PORTS_PER_PAGE).contains(&occupied) {
+        signal_pressure(&key.destination);
+    }
 
     match result {
         PageVisit::Reserved(slot) => {
@@ -211,7 +209,10 @@ unsafe fn reserve_bit(page: *mut PortPage, slot: Option<u16>) -> PageVisit {
             return PageVisit::Full;
         }
 
-        let word = first_available_word(available_words);
+        // Keep the mask in the BPF instructions so the verifier can see that
+        // the trailing-zero calculation picks one of the 16 words.
+        let first = core::hint::black_box(available_words.trailing_zeros());
+        let word = first as usize & (WORDS_PER_PAGE - 1);
         let available_bits = !(*page).occupied[word];
         (word, available_bits.trailing_zeros() & (u64::BITS - 1))
     };
@@ -230,26 +231,6 @@ unsafe fn reserve_bit(page: *mut PortPage, slot: Option<u16>) -> PageVisit {
     }
 
     PageVisit::Reserved((word as u16) * u64::BITS as u16 + bit as u16)
-}
-
-/// Find the first set bit in the word summary. Halve the search at each step
-/// so the verifier can also see that the resulting array index is below 16.
-#[inline(always)]
-fn first_available_word(mut available: u16) -> usize {
-    let mut word = 0;
-    if available & 0xff == 0 {
-        available >>= 8;
-        word += 8;
-    }
-    if available & 0xf == 0 {
-        available >>= 4;
-        word += 4;
-    }
-    if available & 3 == 0 {
-        available >>= 2;
-        word += 2;
-    }
-    word + usize::from(available & 1 == 0)
 }
 
 /// Return a port only after removing its reverse record. An empty page is
@@ -290,16 +271,20 @@ pub(crate) fn release_port(port: &TranslatedPort) {
     }
 }
 
+/// Leave one pending measurement per destination until the controller polls it.
+#[inline(always)]
+fn signal_pressure(destination: &PortDestination) {
+    if unsafe { NODEPORT_PRESSURE.get(destination) }.is_none() {
+        let _ = NODEPORT_PRESSURE.insert(destination, 1, BPF_NOEXIST as u64);
+    }
+}
+
 /// Group a port by all the fields a reply can use to distinguish its flow.
 #[inline(always)]
 fn page_key(port: &TranslatedPort, page: u32) -> PortPageKey {
     PortPageKey {
-        backend_ip: port.backend_ip,
+        destination: PortDestination::from(port),
         source_ip: port.source_ip,
-        overlay_ifindex: port.overlay_ifindex,
-        target_port: port.target_port,
-        protocol: port.protocol,
-        family: port.family,
         page,
     }
 }

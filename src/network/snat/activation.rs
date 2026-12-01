@@ -13,14 +13,14 @@ use crate::network::defaults::CidrBlock;
 const ACTIVATIONS: TableDefinition<(&[u8], &[u8]), &str> =
     TableDefinition::new("snat-address-activations");
 
-/// Choose a fresh address when the publisher has no active endpoint. The persisted
-/// history excludes addresses used by old processes because backend connections can
-/// survive a restart of the publisher.
+/// Choose a fresh address when the publisher starts or needs more ports. The
+/// persisted history excludes addresses used by old processes because backend
+/// connections can survive a restart of the publisher.
 pub(crate) fn select(
     database: &Database,
     assignment: &SnatAssignment,
     subnet: &str,
-) -> Result<IpAddr> {
+) -> Result<Option<IpAddr>> {
     let blocks = assignment
         .cidrs
         .iter()
@@ -43,15 +43,17 @@ pub(crate) fn select(
             None => BTreeSet::new(),
         };
 
-        address = first_unused_address(overlay, &blocks, &used)
-            .context("no unused source address is available in the assigned blocks")?;
+        let Some(unused) = first_unused_address(overlay, &blocks, &used) else {
+            return Ok(None);
+        };
+        address = unused;
         used.insert(address);
         let recorded = ron::to_string(&used)?;
         table.insert(key, recorded.as_str())?;
     }
     write.commit()?;
 
-    Ok(address)
+    Ok(Some(address))
 }
 
 /// Find the first unused address in the assigned blocks. Keep unused blocks

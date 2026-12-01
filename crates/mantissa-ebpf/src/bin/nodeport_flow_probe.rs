@@ -55,7 +55,7 @@ fn probe_request(ctx: &TcContext, allocate_port: bool) -> i32 {
     };
 
     let allocation = if allocate_port {
-        allocate(&client, &mut target, now_ns, 0)
+        allocate::<false>(&client, &mut target, now_ns, 0)
     } else {
         let Ok(idle_ns) = ctx.load(ETH_HDR_LEN + core::mem::offset_of!(FlowProbe, idle_ns)) else {
             return 0;

@@ -15,7 +15,7 @@ const TABLE: &str = "mantissa_snat";
 pub(crate) async fn prepare(
     network_id: Uuid,
     mac: [u8; 6],
-    address: IpAddr,
+    addresses: &[IpAddr],
     bridge: &str,
     mtu: u32,
     prefix: u8,
@@ -51,25 +51,60 @@ pub(crate) async fn prepare(
         // Provisioning establishes exclusive ownership of IPv6 addresses. Skip
         // duplicate address detection so it cannot delay readiness. An IPv4-only
         // link with an MTU below 1280 may have no per-link IPv6 settings.
-        if address.is_ipv6() {
+        if addresses.first().is_some_and(IpAddr::is_ipv6) {
             std::fs::write("/proc/sys/net/ipv6/conf/snat0/accept_dad", "0")?;
         }
         Ok(())
     })??;
-    let installed = private
-        .get_addresses_by_name(PEER)
-        .await?
-        .iter()
-        .any(|entry| entry.primary_address() == Some(&address));
-    if !installed {
-        private
-            .add_address_by_name(PEER, address, prefix)
-            .await
-            .context("assign a private SNAT address")?;
-    }
-
+    install_addresses(&private, addresses, prefix).await?;
     private.set_link_up(PEER).await?;
     root.set_link_up(port.as_str()).await?;
+    Ok(())
+}
+
+/// Add addresses to the existing endpoint without rebuilding its link or filter.
+pub(crate) async fn add_addresses(
+    network_id: Uuid,
+    addresses: &[IpAddr],
+    prefix: u8,
+) -> Result<()> {
+    let namespace = Netns::open(&namespace_name(network_id))?;
+    let private = Connection::<Route>::new_in(&namespace)?;
+    install_addresses(&private, addresses, prefix).await
+}
+
+/// Keep installed addresses intact and confirm the new ones before eBPF can
+/// send traffic from them. A retry can reuse an address that Linux already added.
+async fn install_addresses(
+    private: &Connection<Route>,
+    addresses: &[IpAddr],
+    prefix: u8,
+) -> Result<()> {
+    let mut installed = private.get_addresses_by_name(PEER).await?;
+    let mut changed = false;
+    for &address in addresses {
+        if installed
+            .iter()
+            .all(|entry| entry.primary_address() != Some(&address))
+        {
+            private
+                .add_address_by_name(PEER, address, prefix)
+                .await
+                .context("assign a private SNAT address")?;
+            changed = true;
+        }
+    }
+
+    if changed {
+        installed = private.get_addresses_by_name(PEER).await?;
+        anyhow::ensure!(
+            addresses.iter().all(|address| installed
+                .iter()
+                .any(|entry| entry.primary_address() == Some(address))),
+            "private SNAT addresses are missing after installation"
+        );
+    }
+
     Ok(())
 }
 

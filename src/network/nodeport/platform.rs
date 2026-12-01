@@ -3,7 +3,10 @@ use super::{
     NodePortIngressDropReasons, NodePortMapCapacities, NodePortMapping, NodePortPacketCounters,
     NodePortProtocol, NodePortPublications, NodePortRuntimeState, NodePortSelector, NodePortStatus,
     SourceEndpoint, configured_node_ip_from_sources, configured_node_ip_source, flow_events,
-    flow_keys::{PORT_PAGES_MAP, ReplyPath},
+    flow_keys::{
+        PORT_PAGES_MAP, PORT_PRESSURE_MAP, ReplyPath, SOURCE_TABLE_FLAGS, SOURCE_TABLES_MAP,
+        SourceHeader, SourceSlot,
+    },
     nodeport_capacity_error, projected_active_networks_after_sync, resolve_advertise_ip,
 };
 use crate::config;
@@ -15,7 +18,7 @@ use crate::network::wireguard::MANTISSA_WIREGUARD_IFNAME;
 use crate::services::ServiceRegistry;
 use anyhow::{Context, Result, anyhow};
 use aya::Pod;
-use aya::maps::{HashOfMaps, Map, MapData, MapError, PerCpuArray};
+use aya::maps::{Array, HashOfMaps, Map, MapData, MapError, PerCpuArray};
 use aya::programs::ProgramError;
 use aya::programs::tc::{
     NlOptions, SchedClassifier, TcAttachOptions, TcAttachType, TcError, qdisc_add_clsact,
@@ -44,6 +47,8 @@ mod public_sockets;
 use public_sockets::{PublicSockets, SOCKET_MAP_NAME};
 mod flow_reclaim;
 use flow_reclaim::{FLOW_CLIENTS_MAP, FLOW_PORTS_MAP, FlowReclaimer};
+mod port_pressure;
+use port_pressure::PortPressure;
 pub(super) mod source_policies;
 use source_policies::{SOURCE_POLICY_MAP_NAME, SourcePolicies, check_selected_manifest};
 
@@ -82,42 +87,13 @@ struct NodePortEntry6 {
 }
 unsafe impl Pod for NodePortEntry6 {}
 
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct NodePortHost {
-    mac: [u8; 6],
-    tcp_mss: u16,
-    host_ip: u32,
-}
-unsafe impl Pod for NodePortHost {}
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct NodePortHost6 {
-    mac: [u8; 6],
-    tcp_mss: u16,
-    host_ip: [u8; 16],
-}
-unsafe impl Pod for NodePortHost6 {}
 unsafe impl Pod for NodePortPacketCounters {}
+unsafe impl Pod for SourceSlot {}
 
-/// Pinned map names for one NodePort address family.
-struct NodePortMapNames {
-    vip_map: &'static str,
-    host_map: &'static str,
-}
+const IPV4_VIP_MAP: &str = "NODEPORT_VIPS";
+const IPV6_VIP_MAP: &str = "NODEPORT_VIPS_V6";
 
-/// Pinned map names used by the IPv4 NodePort dataplane programs.
-const IPV4_MAPS: NodePortMapNames = NodePortMapNames {
-    vip_map: "NODEPORT_VIPS",
-    host_map: "NODEPORT_HOST",
-};
-
-/// Pinned map names used by the IPv6 NodePort dataplane programs.
-const IPV6_MAPS: NodePortMapNames = NodePortMapNames {
-    vip_map: "NODEPORT_VIPS_V6",
-    host_map: "NODEPORT_HOST_V6",
-};
+type SourceTable = Array<MapData, SourceSlot>;
 
 /// Combined IPv4 and TCP header size used when deriving a safe MSS clamp.
 const IPV4_TCP_HEADER_BYTES: u32 = 40;
@@ -237,8 +213,7 @@ struct NodePortPinnedMaps {
     ipv4_vip_map: MapData,
     ipv6_vip_map: MapData,
     backend_tables: HashOfMaps<MapData, u64, BackendTable>,
-    ipv4_host_map: MapData,
-    ipv6_host_map: MapData,
+    source_tables: HashOfMaps<MapData, u32, SourceTable>,
     reply_paths: MapData,
 }
 
@@ -251,14 +226,15 @@ impl NodePortPinnedMaps {
         let backend_tables = HashOfMaps::try_from(Map::HashOfMaps(backend_tables))?;
 
         Ok(Self {
-            ipv4_vip_map: open_map(&base, IPV4_MAPS.vip_map).context("open NODEPORT_VIPS map")?,
-            ipv6_vip_map: open_map(&base, IPV6_MAPS.vip_map)
-                .context("open NODEPORT_VIPS_V6 map")?,
+            ipv4_vip_map: open_map(&base, IPV4_VIP_MAP).context("open NODEPORT_VIPS map")?,
+            ipv6_vip_map: open_map(&base, IPV6_VIP_MAP).context("open NODEPORT_VIPS_V6 map")?,
             backend_tables,
             reply_paths: open_map(&base, REPLY_PATHS).context("open NodePort reply paths")?,
-            ipv4_host_map: open_map(&base, IPV4_MAPS.host_map).context("open NODEPORT_HOST map")?,
-            ipv6_host_map: open_map(&base, IPV6_MAPS.host_map)
-                .context("open NODEPORT_HOST_V6 map")?,
+            source_tables: HashOfMaps::try_from(Map::HashOfMaps(open_map(
+                &base,
+                SOURCE_TABLES_MAP,
+            )?))
+            .context("open NodePort source address tables")?,
         })
     }
 
@@ -299,9 +275,9 @@ impl NodePortPinnedMaps {
         delete_elem(Self::fd(&self.ipv6_vip_map), &key).context("withdraw IPv6 NodePort selector")
     }
 
-    /// Publish the private source and host-access reply path before making selectors visible.
-    async fn sync_host_entries(
-        &self,
+    /// Publish the installed addresses and reply path before making selectors visible.
+    async fn sync_source_endpoints(
+        &mut self,
         network_id: Uuid,
         source: Option<&SourceEndpoint>,
         previous: &HashMap<NodePortSelector, NodePortPublishedMapping>,
@@ -309,80 +285,106 @@ impl NodePortPinnedMaps {
     ) -> Result<()> {
         if let Some(mapping) = desired.values().next() {
             let endpoint = source.context("missing private NodePort source endpoint")?;
-            let source_ip = endpoint
+            let first = endpoint
                 .addresses
-                .iter()
-                .copied()
-                .find(|address| address.is_ipv4() == mapping.vip.is_ipv4())
-                .context("no private source address for the publication family")?;
-            let family = NodePortIpFamily::from_ip(source_ip);
-            let host_mtu = host_access_mtu(network_id).await?;
-            let tcp_mss = tcp_mss_for_family(host_mtu, family)?;
-            let source_index = mapping.overlay_ifindex;
-            match source_ip {
-                IpAddr::V4(ip) => {
-                    self.program_ipv4_host_entry(source_index, endpoint.mac, tcp_mss, ip)?
-                }
-                IpAddr::V6(ip) => {
-                    self.program_ipv6_host_entry(source_index, endpoint.mac, tcp_mss, ip)?
-                }
+                .first()
+                .context("missing installed source address")?;
+            if desired
+                .values()
+                .any(|entry| entry.vip.is_ipv4() != first.is_ipv4())
+            {
+                return Err(anyhow!(
+                    "no private source address for the publication family"
+                ));
             }
+
+            self.program_source_table(network_id, mapping.overlay_ifindex, endpoint)
+                .await?;
 
             let reply = ReplyPath {
                 host_ifindex: ifindex(&host_access_host_iface_name(network_id))?,
                 host_mac: host_access_mac(network_id).await?,
                 private_mac: endpoint.mac,
             };
-            update_elem(Self::fd(&self.reply_paths), &source_index, &reply)
-                .context("publish the host-access route for private endpoint replies")?;
+            update_elem(
+                Self::fd(&self.reply_paths),
+                &mapping.overlay_ifindex,
+                &reply,
+            )
+            .context("publish the host-access route for private endpoint replies")?;
         }
 
         for stale_index in stale_overlay_ifindices(previous, desired) {
-            self.delete_host_entry_from_all_families(stale_index);
+            match self.source_tables.remove(&stale_index) {
+                Ok(()) | Err(MapError::KeyNotFound) => {}
+                Err(MapError::SyscallError(err))
+                    if err.io_error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(error).context("withdraw the NodePort source address table");
+                }
+            }
             delete_elem(Self::fd(&self.reply_paths), &stale_index)?;
         }
 
         Ok(())
     }
 
-    /// Program the private IPv4 source address used to open new flows.
-    fn program_ipv4_host_entry(
-        &self,
-        overlay_ifindex: u32,
-        host_mac: [u8; 6],
-        tcp_mss: u16,
-        host_ip: std::net::Ipv4Addr,
+    /// Build a complete address table and then replace the map reference. A first
+    /// packet sees either the prior list or the new list with every slot installed.
+    async fn program_source_table(
+        &mut self,
+        network_id: Uuid,
+        index: u32,
+        endpoint: &SourceEndpoint,
     ) -> Result<()> {
-        let value = NodePortHost {
-            mac: host_mac,
-            tcp_mss,
-            host_ip: u32::from_ne_bytes(host_ip.octets()),
+        let first = *endpoint
+            .addresses
+            .first()
+            .context("missing installed source address")?;
+        let mtu = host_access_mtu(network_id).await?;
+        let count =
+            u32::try_from(endpoint.addresses.len()).context("too many NodePort addresses")?;
+        let header = SourceHeader {
+            mac: endpoint.mac,
+            tcp_mss: tcp_mss_for_family(mtu, NodePortIpFamily::from_ip(first))?,
+            count,
+            padding: [0; 4],
         };
-        update_elem(Self::fd(&self.ipv4_host_map), &overlay_ifindex, &value)
-            .context("program IPv4 nodeport host attachment")
-    }
+        let addresses = endpoint
+            .addresses
+            .iter()
+            .copied()
+            .map(source_policies::source_address);
+        if let Ok(table) = self.source_tables.get(&index, 0)
+            && table
+                .get(&0, 0)
+                .is_ok_and(|slot| unsafe { slot.header == header })
+            && (1..=count).zip(addresses.clone()).all(|(index, address)| {
+                table
+                    .get(&index, 0)
+                    .is_ok_and(|slot| unsafe { slot.address == address })
+            })
+        {
+            return Ok(());
+        }
 
-    /// Program the private IPv6 source address used to open new flows.
-    fn program_ipv6_host_entry(
-        &self,
-        overlay_ifindex: u32,
-        host_mac: [u8; 6],
-        tcp_mss: u16,
-        host_ip: std::net::Ipv6Addr,
-    ) -> Result<()> {
-        let value = NodePortHost6 {
-            mac: host_mac,
-            tcp_mss,
-            host_ip: host_ip.octets(),
-        };
-        update_elem(Self::fd(&self.ipv6_host_map), &overlay_ifindex, &value)
-            .context("program IPv6 nodeport host attachment")
-    }
+        let slots = count
+            .checked_add(1)
+            .context("too many NodePort address slots")?;
+        let mut table = SourceTable::create(slots, SOURCE_TABLE_FLAGS)
+            .context("create the NodePort source address table")?;
+        table
+            .set(0, SourceSlot { header }, 0)
+            .context("write NodePort source metadata")?;
+        for (index, address) in (1..=count).zip(addresses) {
+            table
+                .set(index, SourceSlot { address }, 0)
+                .context("write a NodePort source address")?;
+        }
 
-    /// Remove a retired private port from the source maps for both IP families.
-    fn delete_host_entry_from_all_families(&self, overlay_ifindex: u32) {
-        let _ = delete_elem(Self::fd(&self.ipv4_host_map), &overlay_ifindex);
-        let _ = delete_elem(Self::fd(&self.ipv6_host_map), &overlay_ifindex);
+        self.source_tables
+            .insert(index, &table, 0)
+            .context("publish the NodePort source addresses")
     }
 
     /// Give each selector a reference to the discovery table before it can admit a request.
@@ -451,6 +453,7 @@ struct NodePortAttachment {
     public_sockets: PublicSockets,
     source_policies: SourcePolicies,
     flow_reclaimer: FlowReclaimer,
+    port_pressure: PortPressure,
 }
 
 /// Linux implementation that loads nodeport tc programs and keeps their maps synchronized.
@@ -485,6 +488,41 @@ impl PlatformNodePortManager {
         } else {
             self.source_endpoints.remove(&network);
         }
+    }
+
+    /// Measure the busy destinations on currently published overlays.
+    pub(super) fn source_growth_requests(&mut self) -> Result<HashSet<Uuid>> {
+        let Some(attachment) = &mut self.attachment else {
+            return Ok(HashSet::new());
+        };
+
+        attachment
+            .port_pressure
+            .growth_requests(&self.reply_interfaces, &self.source_endpoints)
+    }
+
+    /// Replace the installed address list without changing selector IDs or
+    /// touching existing flows. If ingress was detached during installation,
+    /// its next publication will install the updated table.
+    pub(super) async fn publish_source_growth(
+        &mut self,
+        network: Uuid,
+        endpoint: SourceEndpoint,
+        started: std::time::Instant,
+    ) -> Result<()> {
+        if let Some(attachment) = &mut self.attachment
+            && let Some(&index) = self.reply_interfaces.get(&network)
+        {
+            NodePortPinnedMaps::open()?
+                .program_source_table(network, index, &endpoint)
+                .await?;
+            attachment
+                .port_pressure
+                .record_activation(started.elapsed());
+        }
+
+        self.set_source_endpoint(network, Some(endpoint));
+        Ok(())
     }
 
     /// Capture nodeport configuration from the global config for later attachment.
@@ -660,7 +698,7 @@ impl PlatformNodePortManager {
                 .withdraw(&attachment.ingress, &withdrawn)?;
         }
 
-        maps.sync_host_entries(
+        maps.sync_source_endpoints(
             network_id,
             self.source_endpoints.get(&network_id),
             &previous_mappings,
@@ -1369,6 +1407,7 @@ impl PlatformNodePortManager {
         let public_sockets = PublicSockets::open(&mut ingress)?;
         let source_policies = SourcePolicies::open(&mut ingress)?;
         let flow_reclaimer = FlowReclaimer::open(&mut ingress)?;
+        let port_pressure = PortPressure::open(&mut ingress)?;
         let reply = load_program("nodeport_tc_egress", self.capacities)
             .context("load nodeport reply classifier")?;
 
@@ -1406,6 +1445,7 @@ impl PlatformNodePortManager {
             public_sockets,
             source_policies,
             flow_reclaimer,
+            port_pressure,
         });
         self.opened_flow_maps = true;
         self.attached_iface = Some(iface.clone());
@@ -1884,7 +1924,7 @@ fn configure_nodeport_loader_capacities(
     let host_capacity = capacities.host_u32()?;
     let flow_capacity = capacities.flow_u32()?;
 
-    for map_name in [IPV4_MAPS.vip_map, IPV6_MAPS.vip_map] {
+    for map_name in [IPV4_VIP_MAP, IPV6_VIP_MAP] {
         loader.map_max_entries(map_name, vip_capacity);
     }
 
@@ -1900,9 +1940,8 @@ fn configure_nodeport_loader_capacities(
     let reverse_capacity = flow_capacity.saturating_mul(4).max(256);
     loader.map_max_entries(FLOW_PORTS_MAP, reverse_capacity);
     loader.map_max_entries(PORT_PAGES_MAP, reverse_capacity);
-    for map_name in [IPV4_MAPS.host_map, IPV6_MAPS.host_map] {
-        loader.map_max_entries(map_name, host_capacity);
-    }
+    loader.map_max_entries(SOURCE_TABLES_MAP, host_capacity);
+    loader.map_max_entries(PORT_PRESSURE_MAP, reverse_capacity);
 
     Ok(())
 }
@@ -1927,6 +1966,8 @@ fn load_program(name: &str, capacities: NodePortMapCapacities) -> Result<Ebpf> {
         FLOW_CLIENTS_MAP,
         FLOW_PORTS_MAP,
         PORT_PAGES_MAP,
+        PORT_PRESSURE_MAP,
+        SOURCE_TABLES_MAP,
         flow_events::MAP_NAME,
     ] {
         loader.map_pin_path(name, map_pin_path.join(name));
@@ -2187,6 +2228,8 @@ fn reset_nodeport_maps(root: &Path, preserve_flow_maps: bool) -> Result<()> {
         FLOW_CLIENTS_MAP,
         FLOW_PORTS_MAP,
         PORT_PAGES_MAP,
+        PORT_PRESSURE_MAP,
+        SOURCE_TABLES_MAP,
     ];
 
     for name in maps {

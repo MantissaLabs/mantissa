@@ -22,6 +22,8 @@ pub mod nodeport_socket_key;
 pub mod nodeport_source_keys;
 #[cfg(target_arch = "bpf")]
 pub mod nodeport_source_policy;
+#[cfg(target_arch = "bpf")]
+pub mod nodeport_sources;
 
 pub mod stats {
     use aya_ebpf::maps::PerCpuArray;

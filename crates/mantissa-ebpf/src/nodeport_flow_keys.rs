@@ -25,6 +25,83 @@ pub struct TranslatedPort {
     pub padding: [u8; 2],
 }
 
+/// Identify one backend whose destination port and protocol share the source ranges.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct PortDestination {
+    pub backend_ip: [u8; 16],
+    pub overlay_ifindex: u32,
+    pub target_port: u16,
+    pub protocol: u8,
+    pub family: u8,
+}
+
+impl From<&TranslatedPort> for PortDestination {
+    /// Use the same backend identity for allocation and pressure sampling.
+    #[inline(always)]
+    fn from(port: &TranslatedPort) -> Self {
+        Self {
+            backend_ip: port.backend_ip,
+            overlay_ifindex: port.overlay_ifindex,
+            target_port: port.target_port,
+            protocol: port.protocol,
+            family: port.family,
+        }
+    }
+}
+
+/// Locate one bitmap page so userspace can read occupancy without walking the flow map.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PortPageKey {
+    pub destination: PortDestination,
+    pub source_ip: [u8; 16],
+    pub page: u32,
+}
+
+pub const PORTS_PER_PAGE: u16 = 1024;
+pub const PORT_COUNT: u32 = u16::MAX as u32 + 1 - FIRST_SOURCE_PORT as u32;
+pub const PAGE_COUNT: u32 = PORT_COUNT / PORTS_PER_PAGE as u32;
+pub const WORDS_PER_PAGE: usize = PORTS_PER_PAGE as usize / u64::BITS as usize;
+pub const REMOVING_PAGE: u16 = u16::MAX;
+
+/// The count includes live flow claims and retired ports still waiting for reuse.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PortPage {
+    #[cfg(target_arch = "bpf")]
+    pub lock: aya_ebpf::bindings::bpf_spin_lock,
+    #[cfg(not(target_arch = "bpf"))]
+    pub lock: u32,
+    pub occupied_count: u16,
+    pub full_words: u16,
+    pub occupied: [u64; WORDS_PER_PAGE],
+}
+
+#[cfg(not(target_arch = "bpf"))]
+pub const PORT_PRESSURE_MAP: &str = "NODEPORT_PRESSURE";
+#[cfg(not(target_arch = "bpf"))]
+pub const SOURCE_TABLES_MAP: &str = "NODEPORT_SOURCES";
+pub const SOURCE_TABLE_FLAGS: u32 = 1 << 12;
+
+/// Metadata read from slot zero. Each later slot contains one installed address.
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct SourceHeader {
+    pub mac: [u8; 6],
+    pub tcp_mss: u16,
+    pub count: u32,
+    pub padding: [u8; 4],
+}
+
+/// Use fixed-size slots so an installed address list can be replaced atomically.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union SourceSlot {
+    pub header: SourceHeader,
+    pub address: [u8; 16],
+}
+
 /// Carries a manager request to the BPF reclaimer. An allocation of zero checks expiry.
 /// A timestamp asks the kernel to retire that specific allocation after withdrawal.
 #[repr(C)]
@@ -56,7 +133,6 @@ pub struct FlowIndex {
     pub padding: [u8; 4],
 }
 
-#[cfg(any(test, target_arch = "bpf"))]
 pub const FIRST_SOURCE_PORT: u16 = 1024;
 #[cfg(not(target_arch = "bpf"))]
 pub const PORT_PAGES_MAP: &str = "NODEPORT_PORT_PAGES";

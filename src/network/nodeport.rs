@@ -331,6 +331,11 @@ impl std::fmt::Display for NodePortProtocol {
     }
 }
 
+/// Poll recently busy destinations before they run out of translated ports.
+#[cfg(target_os = "linux")]
+pub(crate) const SNAT_PRESSURE_INTERVAL: std::time::Duration =
+    std::time::Duration::from_millis(250);
+
 /// A private overlay endpoint prepared by the network controller before NodePort uses it.
 #[cfg(target_os = "linux")]
 pub(crate) struct SourceEndpoint {
@@ -381,6 +386,27 @@ impl NodePortManager {
             .lock()
             .await
             .set_source_endpoint(network, endpoint);
+    }
+
+    /// Find overlays with at least one backend running low on translated ports.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn source_growth_requests(&self) -> Result<std::collections::HashSet<Uuid>> {
+        self.inner.lock().await.source_growth_requests()
+    }
+
+    /// Publish addresses after Linux can receive replies for them.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn publish_source_growth(
+        &self,
+        network: Uuid,
+        endpoint: SourceEndpoint,
+        started: std::time::Instant,
+    ) -> Result<()> {
+        self.inner
+            .lock()
+            .await
+            .publish_source_growth(network, endpoint, started)
+            .await
     }
 
     /// Return the current node-local nodeport runtime status for diagnostics.

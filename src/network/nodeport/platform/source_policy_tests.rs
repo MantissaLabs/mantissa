@@ -68,7 +68,7 @@ async fn nodeport_reply_counts_one_drop_after_source_rule_is_removed() {
     let publication_id = 1;
     let selector = NodePortSelector::new(public_port, NodePortProtocol::Udp);
     let mut publications = BpfHashMap::<_, NodePortKey, NodePortEntry>::try_from(
-        bpf.take_map(IPV4_MAPS.vip_map)
+        bpf.take_map(IPV4_VIP_MAP)
             .expect("find the public selector map"),
     )
     .expect("open the public selector map");

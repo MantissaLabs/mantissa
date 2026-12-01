@@ -17,7 +17,8 @@ use crate::nodeport_flow_keys::{
     ClientFlow, FlowIndex, FlowTarget, TranslatedPort, TCP_IDLE_NS, UDP_IDLE_NS,
 };
 
-use crate::nodeport_ports::{release_port, reserve_exact, reserve_port};
+use crate::nodeport_ports::{release_port, reserve_exact, reserve_port, PortReservation};
+use crate::nodeport_sources::reserve_from_endpoint;
 
 /// Holds exclusive ownership of a translated port until the reuse delay ends.
 /// The lock serializes packet state changes with expiry and publication withdrawal.
@@ -71,13 +72,26 @@ pub fn lookup_assignment(client: &ClientFlow, target: &mut FlowTarget, now_ns: u
 /// Try the client's original port before drawing from the publisher's private address.
 /// The reverse map owns each translated tuple until its reuse deadline has passed.
 #[inline(never)]
-pub fn allocate(client: &ClientFlow, target: &mut FlowTarget, now_ns: u64, tcp_flags: u8) -> u64 {
+pub fn allocate<const INSTALLED_ADDRESSES: bool>(
+    client: &ClientFlow,
+    target: &mut FlowTarget,
+    now_ns: u64,
+    tcp_flags: u8,
+) -> u64 {
     if let Some(index) = unsafe { FLOW_CLIENTS.get(client) } {
         return use_assignment(client, index, target, now_ns);
     }
 
     let preferred = u16::from_be(client.client_port);
-    if let Some(number) = reserve_port(&target.index.port, preferred) {
+    let reservation = if INSTALLED_ADDRESSES {
+        reserve_from_endpoint(&mut target.index.port, preferred)
+    } else {
+        match reserve_port(&target.index.port, preferred) {
+            PortReservation::Reserved(number) => Some(number),
+            PortReservation::Unavailable | PortReservation::MapFailure => None,
+        }
+    };
+    if let Some(number) = reservation {
         target.index.port.source_port = number.to_be();
         let idle_ns = idle_timeout(target.index.port.protocol);
         if claim_candidate(client, target, now_ns, idle_ns, tcp_flags) {

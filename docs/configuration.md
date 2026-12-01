@@ -355,6 +355,9 @@ publishes for services with `public_port`.
   Holds the address blocks provisioned for this node. Use the list from
   `mantissa networks provision render` as the value of this field. Mantissa
   can reload a higher revision that keeps every previously installed block.
+  The publisher starts with one address and adds another when a backend runs
+  low on translated ports. It takes each address from its own blocks. Open
+  connections keep the address and port they already use.
   `mantissa networks inspect` shows the reservation, the local assignment, and
   the addresses installed on the private endpoint.
 - `network.advertise_addr`

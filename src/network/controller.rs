@@ -94,7 +94,7 @@ struct NetworkControllerInner {
     discovery: ServiceDiscovery,
     snat_addresses: AsyncMutex<HashMap<Uuid, Vec<IpAddr>>>,
     #[cfg(target_os = "linux")]
-    selected_snat_addresses: AsyncMutex<HashMap<Uuid, IpAddr>>,
+    selected_snat_addresses: AsyncMutex<HashMap<Uuid, SelectedSnatAddresses>>,
     active_networks: AsyncMutex<HashSet<Uuid>>,
     local_demand: AsyncMutex<HashSet<Uuid>>,
     realization_locks: AsyncMutex<HashMap<Uuid, Arc<AsyncMutex<()>>>>,
@@ -182,6 +182,15 @@ async fn local_host_access_addresses(network_id: Uuid) -> Result<Vec<IpAddr>> {
 #[cfg(not(target_os = "linux"))]
 async fn local_host_access_addresses(_network_id: Uuid) -> Result<Vec<IpAddr>> {
     Ok(Vec::new())
+}
+
+/// Keep selected addresses until publication succeeds so a retry does not
+/// consume another address from the assigned block.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct SelectedSnatAddresses {
+    addresses: Vec<IpAddr>,
+    exhausted_revision: Option<u64>,
 }
 
 impl NetworkController {
@@ -357,12 +366,19 @@ impl NetworkController {
     /// abort the network controller cleanly before starting a replacement node
     /// with the same persisted state.
     pub fn spawn(&self) -> Vec<tokio::task::JoinHandle<()>> {
-        let mut tasks = Vec::with_capacity(2);
+        let mut tasks = Vec::with_capacity(3);
         tasks.push(self.spawn_forwarding_listener());
         let controller = self.clone();
         tasks.push(tokio::task::spawn_local(async move {
             controller.run().await;
         }));
+        #[cfg(target_os = "linux")]
+        if self.inner.provisioner.supports_resolver_bind() && config::nodeport_enabled() {
+            let controller = self.clone();
+            tasks.push(tokio::task::spawn_local(async move {
+                controller.run_snat_growth().await;
+            }));
+        }
         tasks
     }
 
@@ -2391,35 +2407,30 @@ impl NetworkController {
         let prefix = plan
             .subnet_prefix
             .context("SNAT endpoint requires an overlay prefix")?;
-        let address = {
+        let addresses = {
             let mut selected = self.inner.selected_snat_addresses.lock().await;
+            let endpoint = selected.entry(spec.id).or_default();
 
-            // Hold the assignment store only while updating it. A replacement
-            // controller must be able to open it even if old controller handles survive.
-            let directory = mantissa_net::paths::resolve_state_dir_path()?;
-            let accepted =
-                mantissa_store::database::Database::create(directory.join("snat-assignments.redb"))
-                    .context("open persisted SNAT assignments")?;
-            crate::network::snat::record_local_assignment(&accepted, assignment)?;
-
-            if let Some(&address) = selected.get(&spec.id) {
-                address
-            } else {
+            // Validate each locally installed assignment revision, even if a
+            // previous revision already supplied the active addresses.
+            let accepted = Self::open_snat_assignments(assignment)?;
+            if endpoint.addresses.is_empty() {
                 let address = crate::network::snat::activation::select(
                     &accepted,
                     assignment,
                     &spec.subnet_cidr,
-                )?;
-                selected.insert(spec.id, address);
-                address
+                )?
+                .context("no unused source address is available in the assigned blocks")?;
+                endpoint.addresses.push(address);
             }
+            endpoint.addresses.clone()
         };
 
         let mac = crate::network::snat::endpoint_mac(spec.id, self.inner.node_id);
         crate::network::snat::endpoint::prepare(
             spec.id,
             mac,
-            address,
+            &addresses,
             &plan.bridge_name,
             plan.mtu,
             prefix,
@@ -2430,7 +2441,127 @@ impl NetworkController {
             .snat_addresses
             .lock()
             .await
-            .insert(spec.id, vec![address]);
+            .insert(spec.id, addresses);
+        Ok(())
+    }
+
+    /// Persist the assignment before use. Close the store after each activation
+    /// so a replacement controller can reopen it after this process stops.
+    #[cfg(target_os = "linux")]
+    fn open_snat_assignments(
+        assignment: &crate::network::snat::SnatAssignment,
+    ) -> Result<mantissa_store::database::Database> {
+        let directory = mantissa_net::paths::resolve_state_dir_path()?;
+        let accepted =
+            mantissa_store::database::Database::create(directory.join("snat-assignments.redb"))
+                .context("open persisted SNAT assignments")?;
+        crate::network::snat::record_local_assignment(&accepted, assignment)?;
+        Ok(accepted)
+    }
+
+    /// Check for growth independently of discovery and forwarding refreshes.
+    #[cfg(target_os = "linux")]
+    async fn run_snat_growth(&self) {
+        let nodeport = self.nodeport_manager();
+        let mut interval = tokio::time::interval(crate::network::nodeport::SNAT_PRESSURE_INTERVAL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        loop {
+            interval.tick().await;
+            let networks = match nodeport.source_growth_requests().await {
+                Ok(networks) => networks,
+                Err(error) => {
+                    warn!(target: "network", "could not measure NodePort port pressure: {error:#}");
+                    continue;
+                }
+            };
+            for network in networks {
+                if let Err(error) = self.grow_snat_endpoint(network).await {
+                    warn!(target: "network", %network, "could not add a NodePort source address: {error:#}");
+                }
+            }
+        }
+    }
+
+    /// Extend a published endpoint under the same lock used for its repair and
+    /// removal. The private link must be able to receive replies before the
+    /// address becomes available to opening flows.
+    #[cfg(target_os = "linux")]
+    async fn grow_snat_endpoint(&self, network: Uuid) -> Result<()> {
+        let lock = self.realization_lock(network).await;
+        let _guard = lock.lock().await;
+        let current = self.active_snat_addresses(network).await;
+        if current.is_empty() {
+            return Ok(());
+        }
+        let Some(spec) = self
+            .inner
+            .registry
+            .get_spec(network)?
+            .filter(|spec| !spec.is_deleted())
+        else {
+            return Ok(());
+        };
+
+        let settings = config::global_config().network.nodeport;
+        let Some(assignment) = settings
+            .snat_assignments
+            .iter()
+            .find(|entry| entry.network_id == network)
+        else {
+            return Ok(());
+        };
+        assignment.validate_for(self.inner.node_id, &spec.snat_source_cidrs)?;
+        let prefix = parse_overlay_cidr(&spec.subnet_cidr)?.prefix;
+
+        let started = std::time::Instant::now();
+        let addresses = {
+            let mut selected = self.inner.selected_snat_addresses.lock().await;
+            let Some(endpoint) = selected.get_mut(&network) else {
+                return Ok(());
+            };
+            if endpoint.exhausted_revision == Some(assignment.revision) {
+                return Ok(());
+            }
+
+            // If installing the last selection failed, retry the same address.
+            // Every address taken from the block is reserved durably.
+            if endpoint.addresses.len() == current.len() {
+                let accepted = Self::open_snat_assignments(assignment)?;
+                let Some(address) = crate::network::snat::activation::select(
+                    &accepted,
+                    assignment,
+                    &spec.subnet_cidr,
+                )?
+                else {
+                    endpoint.exhausted_revision = Some(assignment.revision);
+                    warn!(
+                        target: "network",
+                        %network,
+                        active_addresses = current.len(),
+                        "NodePort needs more ports but its assignment has no unused source address"
+                    );
+                    return Ok(());
+                };
+                endpoint.addresses.push(address);
+            }
+            endpoint.addresses.clone()
+        };
+
+        crate::network::snat::endpoint::add_addresses(network, &addresses[current.len()..], prefix)
+            .await?;
+        let endpoint = crate::network::nodeport::SourceEndpoint {
+            mac: crate::network::snat::endpoint_mac(network, self.inner.node_id),
+            addresses: addresses.clone(),
+        };
+        self.nodeport_manager()
+            .publish_source_growth(network, endpoint, started)
+            .await?;
+        self.inner
+            .snat_addresses
+            .lock()
+            .await
+            .insert(network, addresses);
         Ok(())
     }
 

@@ -9,7 +9,7 @@ use aya_ebpf::{
     btf_maps::HashOfMaps,
     helpers::{bpf_csum_diff, bpf_ktime_get_ns, bpf_loop},
     macros::{btf_map, classifier, map},
-    maps::{HashMap, PerCpuArray},
+    maps::PerCpuArray,
     programs::TcContext,
 };
 use mantissa_ebpf::{
@@ -17,7 +17,9 @@ use mantissa_ebpf::{
     lb::{ConntrackMetadata, Flow4, Flow6},
     net::{self, EthernetHeader, Ipv4Header, Ipv6Header, TcpHeader, UdpHeader},
     nodeport_flow_events as flow_events,
-    nodeport_flow_keys::{ClientFlow, FlowIndex, FlowTarget, ReclaimRequest, TranslatedPort},
+    nodeport_flow_keys::{
+        ClientFlow, FlowIndex, FlowTarget, ReclaimRequest, SourceHeader, TranslatedPort,
+    },
     nodeport_flows::{
         advance_flow, allocate, lookup_assignment, reclaim_port, retire_flow, reuse_delay,
     },
@@ -28,6 +30,7 @@ use mantissa_ebpf::{
     nodeport_routing::{decrement_ipv4_ttl, decrement_ipv6_hop_limit},
     nodeport_source_keys::ipv4_source_bytes,
     nodeport_source_policy::{ipv4_source_is_allowed, ipv6_source_is_allowed},
+    nodeport_sources::source_header,
     stats::{self, PacketStats},
 };
 
@@ -37,7 +40,6 @@ const IPPROTO_TCP: u8 = 6;
 const IPPROTO_UDP: u8 = 17;
 const LOOPBACK_HDR_LEN: usize = 4;
 const NODEPORT_INGRESS_DROP_REASON_COUNT: u32 = 6;
-const SPARSE_MAP_FLAGS: u32 = BPF_F_NO_PREALLOC;
 
 // The manager inserts the bridge's array for each live publication. A packet holds
 // that array while it reads the count and selected backend.
@@ -67,34 +69,12 @@ enum IngressOutcome {
 #[no_mangle]
 static NODEPORT_LOOPBACK_IFINDEX: u32 = 0;
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct NodePortHost {
-    mac: [u8; 6],
-    tcp_mss: u16,
-    host_ip: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct NodePortHost6 {
-    mac: [u8; 6],
-    tcp_mss: u16,
-    host_ip: [u8; 16],
-}
-
 #[map(name = "NODEPORT_TC_INGRESS_STATS")]
 static mut NODEPORT_TC_INGRESS_STATS: PerCpuArray<PacketStats> = PerCpuArray::pinned(1, 0);
 
 #[map(name = "NODEPORT_TC_INGRESS_DROP_REASONS")]
 static mut NODEPORT_TC_INGRESS_DROP_REASONS: PerCpuArray<u64> =
     PerCpuArray::pinned(NODEPORT_INGRESS_DROP_REASON_COUNT, 0);
-
-#[map(name = "NODEPORT_HOST")]
-static mut NODEPORT_HOST: HashMap<u32, NodePortHost> = HashMap::pinned(256, SPARSE_MAP_FLAGS);
-
-#[map(name = "NODEPORT_HOST_V6")]
-static mut NODEPORT_HOST_V6: HashMap<u32, NodePortHost6> = HashMap::pinned(256, SPARSE_MAP_FLAGS);
 
 /// Intercept external nodeport traffic and redirect it into the overlay dataplane.
 #[classifier]
@@ -216,17 +196,12 @@ fn handle_ipv4_packet(
         return Ok(IngressOutcome::Denied);
     }
 
-    let host = unsafe {
-        NODEPORT_HOST
-            .get(entry.overlay_ifindex)
-            .ok_or(IngressDropReason::MissingHostEntry)?
-    };
+    let host = source_header(entry.overlay_ifindex).ok_or(IngressDropReason::MissingHostEntry)?;
     let mut request = ForwardV4 {
         target: FlowTarget {
             index: FlowIndex {
                 port: TranslatedPort {
                     overlay_ifindex: entry.overlay_ifindex,
-                    source_ip: ipv4_source_bytes(host.host_ip.to_ne_bytes()),
                     target_port: entry.target_port,
                     protocol: proto,
                     family: 4,
@@ -264,8 +239,9 @@ fn handle_ipv4_packet(
 }
 
 /// Recover an existing IPv4 assignment before looking at discovery. Only the
-/// first request needs to choose a backend and reserve a port.
-#[inline(never)]
+/// first request needs to choose a backend and reserve a port. Inlining lets
+/// the verifier count the client key and packet locals in one stack frame.
+#[inline(always)]
 fn resolve_v4_target(
     entry: &NodePortEntry,
     request: &mut ForwardV4,
@@ -295,7 +271,7 @@ fn resolve_v4_target(
         return Err(IngressDropReason::NatInsertFailure);
     }
 
-    if allocate(&client, &mut request.target, now_ns, request.tcp_flags) == 0 {
+    if allocate::<true>(&client, &mut request.target, now_ns, request.tcp_flags) == 0 {
         return Err(IngressDropReason::NatInsertFailure);
     }
 
@@ -355,7 +331,7 @@ struct ForwardV4 {
 fn forward_v4(
     ctx: &mut TcContext,
     ip_offset: usize,
-    host: &NodePortHost,
+    host: &SourceHeader,
     request: &ForwardV4,
 ) -> Result<(), IngressDropReason> {
     let target = &request.target;
@@ -459,17 +435,12 @@ fn handle_ipv6_packet(
         return Ok(IngressOutcome::Denied);
     }
 
-    let host = unsafe {
-        NODEPORT_HOST_V6
-            .get(entry.overlay_ifindex)
-            .ok_or(IngressDropReason::MissingHostEntry)?
-    };
+    let host = source_header(entry.overlay_ifindex).ok_or(IngressDropReason::MissingHostEntry)?;
     let mut request = ForwardV6 {
         target: FlowTarget {
             index: FlowIndex {
                 port: TranslatedPort {
                     overlay_ifindex: entry.overlay_ifindex,
-                    source_ip: host.host_ip,
                     target_port: entry.target_port,
                     protocol: proto,
                     family: 6,
@@ -506,8 +477,9 @@ fn handle_ipv6_packet(
 }
 
 /// Recover an existing IPv6 assignment before looking at discovery. Only the
-/// first request needs to choose a backend and reserve a port.
-#[inline(never)]
+/// first request needs to choose a backend and reserve a port. Inlining lets
+/// the verifier count the client key and packet locals in one stack frame.
+#[inline(always)]
 fn resolve_v6_target(
     entry: &NodePortEntry6,
     request: &mut ForwardV6,
@@ -537,7 +509,7 @@ fn resolve_v6_target(
         return Err(IngressDropReason::NatInsertFailure);
     }
 
-    if allocate(&client, &mut request.target, now_ns, request.tcp_flags) == 0 {
+    if allocate::<true>(&client, &mut request.target, now_ns, request.tcp_flags) == 0 {
         return Err(IngressDropReason::NatInsertFailure);
     }
 
@@ -588,7 +560,7 @@ struct ForwardV6 {
 fn forward_v6(
     ctx: &mut TcContext,
     ip_offset: usize,
-    host: &NodePortHost6,
+    host: &SourceHeader,
     request: &ForwardV6,
 ) -> Result<(), IngressDropReason> {
     let target = &request.target;

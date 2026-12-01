@@ -9,10 +9,12 @@ use crate::common::privileged_networking::{
     privileged_test_subnet, run_isolated_privileged_test,
 };
 use crate::{
-    privileged_nodeport_artifact_dir, privileged_nodeport_overlay_task_template,
-    remove_service_via_rpc,
+    active_source_address, active_source_addresses, privileged_nodeport_artifact_dir,
+    privileged_nodeport_overlay_task_template, remove_service_via_rpc,
 };
 use anyhow::Context;
+use aya::Pod;
+use aya::maps::{HashMap as BpfHashMap, Map, MapData};
 use mantissa::network::types::{NetworkAttachmentState, NetworkStatus};
 use mantissa::runtime::oci::docker::DockerRuntimeBackend;
 use mantissa::runtime::types::RuntimeBackend;
@@ -21,10 +23,11 @@ use mantissa::services::types::{
     ServicePortProtocol, ServiceReadinessProbe, ServiceReadinessProbeKind, TaskTemplateSpecValue,
 };
 use nlink::netlink::namespace::Netns;
+use nlink::netlink::{Connection, Route};
 use std::collections::BTreeSet;
 use std::future::ready;
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpSocket, TcpStream, UdpSocket};
@@ -32,6 +35,18 @@ use tokio::task::JoinSet;
 use tokio::time::timeout;
 use uuid::Uuid;
 
+#[allow(dead_code)]
+#[path = "../../crates/mantissa-ebpf/src/nodeport_flow_keys.rs"]
+mod flow_keys;
+
+use flow_keys::{
+    PAGE_COUNT, PORT_PAGES_MAP, PORTS_PER_PAGE, PortDestination, PortPage, PortPageKey,
+};
+
+unsafe impl Pod for PortPageKey {}
+unsafe impl Pod for PortPage {}
+
+const BPF_F_LOCK: u64 = 4;
 const TEST_CHILD: &str = "MANTISSA_NODEPORT_CAPACITY_TEST_CHILD";
 const INITIAL_CLIENTS_PER_BACKEND: usize = 64;
 const BACKEND_PORT: u16 = 8080;
@@ -44,6 +59,7 @@ const FULL_MAP_TIMEOUT: Duration = Duration::from_millis(300);
 enum CapacityCase {
     Client65,
     FullMaps,
+    GrowSources,
 }
 
 struct EchoBackend {
@@ -80,6 +96,17 @@ local_test!(nodeport_full_flow_map_preserves_live_clients, {
         "nodeport-full-flow-map",
         &PUBLIC_PORTS[..1],
         CapacityCase::FullMaps,
+    )
+    .await;
+});
+
+// A busy backend gets a spare before all ports on its first address are used.
+local_test!(nodeport_adds_an_address_before_ports_run_out, {
+    run_capacity_case(
+        "forwarding::capacity::nodeport_adds_an_address_before_ports_run_out",
+        "nodeport-grow-sources",
+        &PUBLIC_PORTS[..1],
+        CapacityCase::GrowSources,
     )
     .await;
 });
@@ -159,6 +186,9 @@ async fn run_capacity_case(test_name: &str, name: &str, public_ports: &[u16], ca
             assert_udp_capacity(&client, &backends).await;
         }
         CapacityCase::FullMaps => assert_full_flow_map(&node, &client, &backends[0]).await,
+        CapacityCase::GrowSources => {
+            assert_source_growth(&node, network.id, &client, &backends[0]).await;
+        }
     }
 
     servers.shutdown().await;
@@ -319,7 +349,8 @@ async fn assert_tcp_capacity(node: &HeadlessNode, client: &Netns, backends: &[Ec
     let mut streams = Vec::new();
     for index in 0..initial_clients + backends.len() {
         let backend = &backends[index % backends.len()];
-        let socket = bind_tcp_client(client).expect("bind a TCP client in the external namespace");
+        let socket =
+            bind_tcp_client(client, 0).expect("bind a TCP client in the external namespace");
         let connection = timeout(IO_TIMEOUT, socket.connect(backend.public_address)).await;
         let stream = match connection {
             Ok(Ok(stream)) => stream,
@@ -352,7 +383,7 @@ async fn assert_tcp_capacity(node: &HeadlessNode, client: &Netns, backends: &[Ec
 /// Fill the shared client map with one TCP stream and one UDP peer. A new
 /// client in either protocol must fail without interrupting those exchanges.
 async fn assert_full_flow_map(node: &HeadlessNode, client: &Netns, backend: &EchoBackend) {
-    let first_tcp = bind_tcp_client(client).expect("bind the first TCP client");
+    let first_tcp = bind_tcp_client(client, 0).expect("bind the first TCP client");
     let stream = timeout(IO_TIMEOUT, first_tcp.connect(backend.public_address))
         .await
         .expect("the first TCP connection should complete")
@@ -364,7 +395,7 @@ async fn assert_full_flow_map(node: &HeadlessNode, client: &Netns, backend: &Ech
     check_tcp_reply(&mut stream, backend.ip, 1, "before the map fills").await;
     check_udp_reply(&first_udp, backend.ip, 1, "before the map fills").await;
 
-    let next_tcp = bind_tcp_client(client).expect("bind another TCP client");
+    let next_tcp = bind_tcp_client(client, 0).expect("bind another TCP client");
     assert!(
         timeout(FULL_MAP_TIMEOUT, next_tcp.connect(backend.public_address))
             .await
@@ -406,11 +437,162 @@ async fn assert_full_flow_map(node: &HeadlessNode, client: &Netns, backend: &Ech
     check_udp_reply(&first_udp, backend.ip, 1, "after the rejection").await;
 }
 
+/// Create real traffic on both sides of growth. Fill bitmap pages directly to
+/// reach the growth threshold without opening tens of thousands of sockets.
+async fn assert_source_growth(
+    node: &HeadlessNode,
+    network: Uuid,
+    client: &Netns,
+    backend: &EchoBackend,
+) {
+    let primary = active_source_address(node, network)
+        .await
+        .expect("read the first private source address");
+    let IpAddr::V4(primary) = primary else {
+        panic!("this overlay must have an IPv4 source address");
+    };
+    let socket = bind_tcp_client(client, 0).expect("bind the established client");
+    let stream = timeout(IO_TIMEOUT, socket.connect(backend.public_address))
+        .await
+        .expect("the first TCP connection should complete")
+        .expect("connect the first TCP client");
+    let mut established = BufReader::new(stream);
+    check_tcp_reply(&mut established, backend.ip, 1, "before growth").await;
+
+    let mut pages = PortPagesFixture::open(network, primary, backend.ip)
+        .await
+        .expect("open the first source address's TCP port pages");
+    let busy_pages = PAGE_COUNT * 3 / 4 + 1;
+    pages
+        .fill(0..busy_pages)
+        .expect("reserve just over three quarters of the first address");
+
+    // Port 20,000 belongs to a filled page. The SYN signals pressure and
+    // should still connect through one of the free pages on the first address.
+    let socket =
+        bind_tcp_client(client, 20_000).expect("bind a client whose preferred port is busy");
+    let stream = timeout(IO_TIMEOUT, socket.connect(backend.public_address))
+        .await
+        .expect("the connection should complete while the first address has space")
+        .expect("connect the client that signals pressure");
+    let mut pressure_client = BufReader::new(stream);
+    check_tcp_reply(
+        &mut pressure_client,
+        backend.ip,
+        2,
+        "while the address is busy",
+    )
+    .await;
+
+    let grew = wait_until(SETUP_TIMEOUT, Duration::from_millis(100), || async {
+        let addresses = active_source_addresses(node, network)
+            .await
+            .expect("inspect the active private source addresses");
+        addresses.len() >= 2
+    })
+    .await;
+    assert!(
+        grew,
+        "NodePort should activate a spare before the first address runs out of ports"
+    );
+
+    let addresses = active_source_addresses(node, network)
+        .await
+        .expect("read both installed source addresses");
+    assert_eq!(
+        addresses.len(),
+        2,
+        "one active spare should cover this backend's demand"
+    );
+    assert_eq!(
+        addresses[0],
+        IpAddr::V4(primary),
+        "growth should keep the original address"
+    );
+    assert_ne!(
+        addresses[1], addresses[0],
+        "the second address should provide an independent port range"
+    );
+
+    // A client can now connect even with every port on the first address
+    // reserved. The two open connections must still receive their own payloads.
+    pages
+        .fill(busy_pages..PAGE_COUNT)
+        .expect("reserve the rest of the original address");
+    let socket = bind_tcp_client(client, 0).expect("bind a client for the spare address");
+    let stream = timeout(IO_TIMEOUT, socket.connect(backend.public_address))
+        .await
+        .expect("the spare should accept another TCP connection")
+        .expect("connect through the second private source address");
+    let mut newcomer = BufReader::new(stream);
+
+    check_tcp_reply(&mut established, backend.ip, 1, "after growth").await;
+    check_tcp_reply(&mut pressure_client, backend.ip, 2, "after growth").await;
+    check_tcp_reply(&mut newcomer, backend.ip, 3, "on the spare address").await;
+}
+
+/// Represent ports that are already reserved for this backend on the first source address.
+struct PortPagesFixture {
+    pages: BpfHashMap<MapData, PortPageKey, PortPage>,
+    destination: PortDestination,
+    source_ip: [u8; 16],
+}
+
+impl PortPagesFixture {
+    /// Open ingress's bitmap for the same destination tuple that the TCP client will use.
+    async fn open(network: Uuid, source: Ipv4Addr, backend: Ipv4Addr) -> anyhow::Result<Self> {
+        let interface = mantissa::network::snat::bridge_interface(network);
+        let link = Connection::<Route>::new()?
+            .get_link_by_name(&interface)
+            .await?
+            .with_context(|| format!("find the test interface {interface}"))?;
+        let mut source_ip = [0; 16];
+        source_ip[..4].copy_from_slice(&source.octets());
+        let mut backend_ip = [0; 16];
+        backend_ip[..4].copy_from_slice(&backend.octets());
+        let destination = PortDestination {
+            backend_ip,
+            overlay_ifindex: link.ifindex(),
+            target_port: BACKEND_PORT.to_be(),
+            protocol: libc::IPPROTO_TCP as u8,
+            family: 4,
+        };
+
+        let pages = MapData::from_pin(format!("/sys/fs/bpf/mantissa/nodeport/{PORT_PAGES_MAP}"))?;
+        let pages = BpfHashMap::try_from(Map::HashMap(pages))?;
+        Ok(Self {
+            pages,
+            destination,
+            source_ip,
+        })
+    }
+
+    /// Simulate ports held by established or retired connections on the given pages.
+    fn fill(&mut self, range: std::ops::Range<u32>) -> anyhow::Result<()> {
+        let full = PortPage {
+            lock: 0,
+            occupied_count: PORTS_PER_PAGE,
+            full_words: u16::MAX,
+            occupied: [u64::MAX; flow_keys::WORDS_PER_PAGE],
+        };
+        for page in range {
+            let key = PortPageKey {
+                destination: self.destination,
+                source_ip: self.source_ip,
+                page,
+            };
+            self.pages.insert(key, full, BPF_F_LOCK)?;
+        }
+
+        Ok(())
+    }
+}
+
 /// Bind the socket before connecting so its packets enter the publisher's external interface.
-fn bind_tcp_client(client: &Netns) -> anyhow::Result<TcpSocket> {
+fn bind_tcp_client(client: &Netns, port: u16) -> anyhow::Result<TcpSocket> {
     Ok(client.run(|| -> io::Result<_> {
         let socket = TcpSocket::new_v4()?;
-        socket.bind((CLIENT_IP, 0).into())?;
+        socket.bind((CLIENT_IP, port).into())?;
         Ok(socket)
     })??)
 }
