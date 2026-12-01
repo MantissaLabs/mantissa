@@ -1008,7 +1008,7 @@ local_test!(nodeport_applies_source_rule_at_socket_capacity, {
         .await
         .expect("connect the client namespace");
     let (_config, node) = start_ipv4_publisher(&artifacts, |config| {
-        config.vip_capacity = 1;
+        config.vip_capacity = Some(1);
     })
     .await;
     let service_name = "nodeport-source-rule-at-capacity";

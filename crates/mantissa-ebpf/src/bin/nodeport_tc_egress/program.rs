@@ -1,5 +1,16 @@
 use core::mem;
 
+use crate::nodeport::{
+    nodeport_flow_events as flow_events,
+    nodeport_flow_keys::{ReplyPath, TranslatedPort},
+    nodeport_flows::{advance_flow, reply_owner},
+    nodeport_publication::{
+        owns_ipv4_socket, owns_ipv6_socket, NodePortKey, NODEPORT_VIPS, NODEPORT_VIPS_V6,
+    },
+    nodeport_routing::{redirect_ipv4, redirect_ipv6, ForwardingError},
+    nodeport_source_keys::ipv4_source_bytes,
+    nodeport_source_policy::{ipv4_source_is_allowed, ipv6_source_is_allowed},
+};
 use aya_ebpf::{
     bindings::{
         BPF_F_INGRESS, BPF_F_NO_PREALLOC, BPF_F_PSEUDO_HDR, TC_ACT_OK, TC_ACT_REDIRECT, TC_ACT_SHOT,
@@ -11,15 +22,6 @@ use aya_ebpf::{
 };
 use mantissa_ebpf::{
     net::{self, EthernetHeader, Ipv4Header, Ipv6Header, TcpHeader, UdpHeader},
-    nodeport_flow_events as flow_events,
-    nodeport_flow_keys::{ReplyPath, TranslatedPort},
-    nodeport_flows::{advance_flow, reply_owner},
-    nodeport_publication::{
-        owns_ipv4_socket, owns_ipv6_socket, NodePortKey, NODEPORT_VIPS, NODEPORT_VIPS_V6,
-    },
-    nodeport_routing::{redirect_ipv4, redirect_ipv6, ForwardingError},
-    nodeport_source_keys::ipv4_source_bytes,
-    nodeport_source_policy::{ipv4_source_is_allowed, ipv6_source_is_allowed},
     stats::{self, PacketStats},
 };
 

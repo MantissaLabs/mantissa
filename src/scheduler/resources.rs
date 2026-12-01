@@ -263,27 +263,40 @@ impl Scheduler {
         specs
     }
 
-    /// Initializes the scheduler for the provided node using allocatable capacity after reserve.
-    ///
-    /// Returning the active snapshot either way keeps bootstrap callers on one consistent view
-    /// whether initialization happened in this process or a previous one already persisted it.
+    /// Reserve memory for eBPF before publishing allocatable resources.
+    /// On restart, fit the free slots into the new budget without changing
+    /// the IDs or capacity of slots already committed to workloads.
     pub async fn initialize_with_node(
         &self,
         node: &crate::node::Node,
-        runtime_config: crate::config::RuntimeSchedulerConfig,
+        mut runtime_config: crate::config::RuntimeSchedulerConfig,
+        map_memory_bytes: u64,
     ) -> Result<SchedulerSnapshot, SchedulerError> {
+        runtime_config.reserved_memory_bytes = runtime_config
+            .reserved_memory_bytes
+            .saturating_add(map_memory_bytes);
+
         if let Some(snapshot) = self.snapshot().await? {
-            if snapshot.gpu_devices.is_empty() {
-                let gpu_specs = Self::derive_gpu_specs(node);
-                if !gpu_specs.is_empty()
-                    && let Ok(updated) =
-                        self.populate_gpu_devices(snapshot.version, gpu_specs).await
-                {
-                    return Ok(updated);
-                }
-            }
-            self.publish_digest_from_snapshot(&snapshot).await;
-            return Ok(snapshot);
+            let memory_limit = node
+                .system_info
+                .info
+                .mem_info
+                .as_ref()
+                .filter(|_| map_memory_bytes > 0)
+                .map(|memory| {
+                    memory
+                        .total
+                        .saturating_sub(runtime_config.reserved_memory_bytes)
+                });
+            let gpu_specs = if snapshot.gpu_devices.is_empty() {
+                Self::derive_gpu_specs(node)
+            } else {
+                Vec::new()
+            };
+
+            return self
+                .reconcile_recovered_resources(snapshot.version, gpu_specs, memory_limit)
+                .await;
         }
 
         match self
@@ -302,21 +315,15 @@ impl Scheduler {
         }
     }
 
-    /// Populates GPU devices in the snapshot when upgrading from a slot-only scheduler.
-    async fn populate_gpu_devices(
+    /// Update the restored snapshot before it is advertised to other nodes.
+    /// An unchanged budget can reuse the same snapshot version after restart.
+    async fn reconcile_recovered_resources(
         &self,
         expected_version: u64,
         gpu_devices: Vec<GpuDeviceSpec>,
+        memory_limit: Option<u64>,
     ) -> Result<SchedulerSnapshot, SchedulerError> {
         let state_guard = self.lock_recovered_state().await?;
-        if gpu_devices.is_empty() {
-            return self
-                .state
-                .load_full()
-                .as_ref()
-                .ok_or(SchedulerError::Uninitialized)
-                .map(|state| state.snapshot.clone());
-        }
 
         loop {
             let current_opt = self.state.load_full();
@@ -334,12 +341,20 @@ impl Scheduler {
                 });
             }
 
-            if !current.snapshot.gpu_devices.is_empty() {
-                return Ok(current.snapshot.clone());
+            let mut new_snapshot = current.snapshot.clone();
+            if new_snapshot.gpu_devices.is_empty() {
+                new_snapshot.gpu_devices = Self::materialize_gpu_devices(gpu_devices.clone());
+            }
+            if let Some(limit) = memory_limit {
+                fit_free_slot_memory(&mut new_snapshot.slots, limit)?;
             }
 
-            let mut new_snapshot = current.snapshot.clone();
-            new_snapshot.gpu_devices = Self::materialize_gpu_devices(gpu_devices.clone());
+            if new_snapshot == current.snapshot {
+                drop(state_guard);
+                self.publish_digest_from_snapshot(&new_snapshot).await;
+                return Ok(new_snapshot);
+            }
+
             new_snapshot.version = Self::next_snapshot_version(&new_snapshot)?;
 
             let new_state_arc = Arc::new(SchedulerState::new(new_snapshot.clone()));
@@ -361,5 +376,90 @@ impl Scheduler {
             self.publish_digest_from_snapshot(&new_snapshot).await;
             return Ok(new_snapshot);
         }
+    }
+}
+
+/// Rebalance only free memory. A running task can still rely on the capacity
+/// promised by its slots, even after the node adopts a larger system reserve.
+fn fit_free_slot_memory(slots: &mut [ResourceSlot], limit: u64) -> Result<(), SchedulerError> {
+    let (free, occupied) = slots.iter().fold((0u64, 0u64), |(free, occupied), slot| {
+        let bytes = slot.capacity.memory_bytes;
+        if slot.state == SlotState::Free {
+            (free.saturating_add(bytes), occupied)
+        } else {
+            (free, occupied.saturating_add(bytes))
+        }
+    });
+    let allowed_free = limit
+        .checked_sub(occupied)
+        .ok_or(SchedulerError::MemoryReserveUnavailable { occupied, limit })?;
+    if free <= allowed_free {
+        return Ok(());
+    }
+
+    // Scale a running total so rounding does not lose any bytes from the new
+    // budget. The last free slot gets the remaining bytes.
+    let mut original = 0u64;
+    let mut resized = 0u64;
+    for slot in slots
+        .iter_mut()
+        .filter(|slot| slot.state == SlotState::Free)
+    {
+        original = original.saturating_add(slot.capacity.memory_bytes);
+        let next = (u128::from(original) * u128::from(allowed_free) / u128::from(free)) as u64;
+        slot.capacity.memory_bytes = next - resized;
+        resized = next;
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uuid::Uuid;
+
+    /// A restart shrinks the free capacity once and preserves a live lease.
+    #[test]
+    fn map_memory_reserve_preserves_occupied_slots() -> Result<(), SchedulerError> {
+        let leased = ResourceSlot {
+            slot_id: 1,
+            capacity: SlotCapacity::new(100, 100, 0),
+            state: SlotState::Leased(crate::scheduler::LeaseReservation {
+                lease_id: Uuid::new_v4(),
+                coordinator_node_id: Uuid::new_v4(),
+                task_id: Uuid::new_v4(),
+                expires_at_unix_ms: 100,
+                group_id: None,
+            }),
+        };
+        let mut slots = vec![
+            leased.clone(),
+            ResourceSlot {
+                slot_id: 2,
+                capacity: SlotCapacity::new(100, 100, 0),
+                state: SlotState::Free,
+            },
+            ResourceSlot {
+                slot_id: 3,
+                capacity: SlotCapacity::new(100, 100, 0),
+                state: SlotState::Free,
+            },
+        ];
+
+        fit_free_slot_memory(&mut slots, 251)?;
+        let after_first_start = slots.clone();
+        fit_free_slot_memory(&mut slots, 251)?;
+
+        assert_eq!(slots[0], leased, "a live lease keeps its slot capacity");
+        assert_eq!(
+            slots[1].capacity.memory_bytes + slots[2].capacity.memory_bytes,
+            151
+        );
+        assert_eq!(
+            slots, after_first_start,
+            "reapplying the same budget must not shrink slots again"
+        );
+        Ok(())
     }
 }

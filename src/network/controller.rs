@@ -13,6 +13,7 @@ use crate::network::bpf::{NetworkBpfManager, NetworkInterfaceContext};
 use crate::network::defaults::merge_default_bpf_programs;
 use crate::network::discovery::{PublicEndpointSnapshot, ServiceDiscovery, ServiceDiscoveryInit};
 use crate::network::events::ForwardingEvent;
+use crate::network::map_capacity::MapCapacityPlan;
 use crate::network::naming::managed_interface_suffix;
 #[cfg(target_os = "linux")]
 use crate::network::naming::{collect_orphaned_network_suffixes, is_managed_overlay_link_name};
@@ -267,6 +268,16 @@ impl NetworkController {
     #[allow(clippy::arc_with_non_send_sync)]
     /// Construct the network controller and all local platform adapters used by reconciliation.
     pub fn new(init: NetworkControllerInit) -> Result<Self> {
+        let capacity = MapCapacityPlan::for_network(&config::global_config().network)?;
+        Self::with_map_capacity(init, capacity)
+    }
+
+    /// Start reconciliation using the memory already set aside at bootstrap.
+    #[allow(clippy::arc_with_non_send_sync)]
+    pub(crate) fn with_map_capacity(
+        init: NetworkControllerInit,
+        capacity: MapCapacityPlan,
+    ) -> Result<Self> {
         let NetworkControllerInit {
             registry,
             cluster_registry,
@@ -301,7 +312,7 @@ impl NetworkController {
             warn!(target: "network", "failed to initialize attachment provisioner: {err}");
             PlatformAttachmentProvisioner::unavailable()
         });
-        let bpf = NetworkBpfManager::new().unwrap_or_else(|err| {
+        let bpf = NetworkBpfManager::with_capacity(capacity).unwrap_or_else(|err| {
             warn!(target: "network", "failed to initialize bpf manager: {err:#}");
             NetworkBpfManager::unavailable()
         });
@@ -863,6 +874,11 @@ impl NetworkController {
     /// Return the local NodePort manager used by network discovery and public-service publication.
     pub fn nodeport_manager(&self) -> NodePortManager {
         self.inner.discovery.nodeport_manager()
+    }
+
+    /// Report the budget and occupancy of the node's overlay maps.
+    pub(crate) fn load_balancer_status(&self) -> crate::network::lb::LoadBalancerStatus {
+        self.inner.discovery.load_balancer_status()
     }
 
     /// Tombstone network runtime rows owned by a peer that left the cluster.

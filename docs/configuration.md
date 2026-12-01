@@ -106,15 +106,11 @@ setup, node maintenance, and outages.
         bpf: (
             attach: true,
             artifact_dir: "/opt/mantissa/bpf",
-            overlay_flow_capacity: 4096,
         ),
         nodeport: (
             enabled: true,
             iface: "eth0",
             ip: "192.168.1.10",
-            vip_capacity: 2048,
-            host_capacity: 512,
-            flow_capacity: 8192,
         ),
     ),
     health: (
@@ -332,19 +328,20 @@ publishes for services with `public_port`.
   from the publisher's `network.nodeport.snat_assignments`. Replace any
   explicit `snat_host_access` value in the file or environment when upgrading.
 - `network.bpf.overlay_flow_capacity`
-  Sets the pinned overlay VIP flow-map size used by the bridge tc dataplane.
-  The default is `1024` entries per forward or reverse map. Increase it on
-  nodes that carry many concurrent service flows.
+  Sets the number of internal VIP flows each overlay can keep. Omit it to
+  size the flow maps from the node's eBPF memory budget. Larger maps per
+  overlay leave room for fewer overlays on the same node.
 - `network.nodeport.vip_capacity`
-  Sets the pinned NodePort publication-map size. The default is `1024`
-  selectors.
+  Sets the maximum number of published selectors on this node. Omit it to
+  size the index from the available memory.
 - `network.nodeport.host_capacity`
-  Sets the pinned NodePort endpoint-map size. The default is `256` networks.
+  Sets the maximum number of overlays that can publish on this node. Omit it
+  to size the endpoint index from the available memory.
 - `network.nodeport.flow_capacity`
-  Limits active public flows on the node. IPv4, IPv6, TCP, and UDP share the
-  default of 2,048 entries. When the client map fills up, NodePort drops new
-  requests and keeps existing flows. Translated ports have a separate map
-  that also holds retired tuples until their reuse delay ends.
+  Sets the maximum number of active public flows shared by IPv4, IPv6, TCP,
+  and UDP. Omit it to size the maps automatically. When the client map fills
+  up, NodePort drops new requests and keeps existing flows. Translated ports
+  stay reserved through their reuse delay in a separate map.
 - `network.nodeport.default_snat_prefix_bits`
   Sets how much of a new VXLAN subnet Mantissa reserves for private NodePort
   addresses. The default adds two bits to the overlay prefix, reserving the last
@@ -367,6 +364,19 @@ publishes for services with `public_port`.
   interface actually owns that address. If neither value is set, Mantissa
   falls back to the first up, non-loopback, non-WireGuard interface with a
   usable address in the preferred family.
+
+At startup, Mantissa budgets one sixteenth of the smaller of host memory and
+the daemon's effective cgroup limit for network eBPF maps. With NodePort
+enabled, three quarters of that budget goes to public maps. Overlay flow maps,
+VIP indexes, and backend arrays share the rest. The scheduler sets aside the
+budget before handing out memory to workloads. On restart it adjusts free
+slots and preserves memory already committed to leases and workloads.
+
+The explicit entry limits above are checked against this budget before
+startup completes. Changes take effect on restart. A restart that changes
+overlay map sizes rebuilds their pins, so drain traffic if active internal
+connections need to be preserved. `mantissa info` shows the budgets and entry
+limits selected at startup.
 
 Keep one SNAT inventory with deployment provisioning. Run
 `mantissa networks provision init` once and back up the resulting file. Use

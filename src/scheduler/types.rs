@@ -319,6 +319,11 @@ pub enum SchedulerError {
         snapshot: SchedulerSnapshot,
     },
 
+    #[error(
+        "cannot reserve memory for eBPF maps because active scheduler slots hold {occupied} bytes and only {limit} bytes would remain for workloads"
+    )]
+    MemoryReserveUnavailable { occupied: u64, limit: u64 },
+
     #[error("scheduler snapshot version overflow")]
     SnapshotVersionOverflow { snapshot: SchedulerSnapshot },
 }

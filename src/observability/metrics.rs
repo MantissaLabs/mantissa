@@ -307,6 +307,7 @@ pub fn scheduler_error_reason(error: &SchedulerError) -> &'static str {
         SchedulerError::RuntimeOwnership(_) => "runtime_ownership",
         SchedulerError::RuntimeUnavailable { .. } => "runtime_unavailable",
         SchedulerError::Store(_) => "store_error",
+        SchedulerError::MemoryReserveUnavailable { .. } => "memory_reserve_unavailable",
         SchedulerError::AlreadyInitialized { .. } => "already_initialized",
         SchedulerError::Uninitialized => "uninitialized",
         SchedulerError::SnapshotMismatch { .. } => "snapshot_mismatch",

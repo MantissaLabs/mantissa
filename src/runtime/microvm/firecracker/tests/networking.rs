@@ -408,7 +408,7 @@ async fn program_test_vip(
         .collect::<std::result::Result<Vec<_>, _>>()?
         .try_into()
         .map_err(|_| anyhow::anyhow!("test guest MAC must have six octets"))?;
-    BpfLoadBalancer::new().sync_vip(
+    BpfLoadBalancer::new()?.sync_vip(
         network.network_id,
         vip,
         vip_mac,

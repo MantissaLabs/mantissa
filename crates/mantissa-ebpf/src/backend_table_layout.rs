@@ -1,6 +1,5 @@
 //! Map layout shared by discovery and the eBPF programs that select service backends.
 
-pub const MAX_BACKENDS: usize = 1024;
 pub const HEADER_SLOT: u32 = 0;
 pub const FIRST_BACKEND_SLOT: u32 = 1;
 pub const IPV4_BACKEND_TABLE_MAP: &str = "LB_BACKEND_SETS";

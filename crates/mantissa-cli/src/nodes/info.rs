@@ -262,6 +262,18 @@ fn render_info(info: &NodeInfoView) -> String {
         "flow_capacity",
         info.nodeport.flow_capacity,
     );
+    push_field(
+        &mut rendered,
+        "  ",
+        "map_memory_bytes",
+        info.nodeport.map_memory_bytes,
+    );
+    push_field(
+        &mut rendered,
+        "  ",
+        "flow_slot_bytes",
+        info.nodeport.flow_slot_bytes,
+    );
     push_packet_counters(&mut rendered, "    ", "ingress", &info.nodeport.ingress);
     let ingress_drop_reason_fields =
         nodeport_drop_reason_fields(&info.nodeport.ingress_drop_reasons);
@@ -334,6 +346,30 @@ fn render_info(info: &NodeInfoView) -> String {
         "    ",
         "flow_capacity",
         info.load_balancer.flow_capacity,
+    );
+    push_field(
+        &mut rendered,
+        "  ",
+        "map_memory_bytes",
+        info.load_balancer.map_memory_bytes,
+    );
+    push_field(
+        &mut rendered,
+        "  ",
+        "backend_memory_bytes",
+        info.load_balancer.backend_memory_bytes,
+    );
+    push_field(
+        &mut rendered,
+        "  ",
+        "network_capacity",
+        info.load_balancer.network_capacity,
+    );
+    push_field(
+        &mut rendered,
+        "  ",
+        "vip_capacity",
+        info.load_balancer.vip_capacity,
     );
     let _ = writeln!(rendered, "    flow_diagnostics:");
     for (label, value) in
@@ -598,6 +634,8 @@ mod tests {
                 vip_capacity: 1024,
                 host_capacity: 256,
                 flow_capacity: 2048,
+                map_memory_bytes: 32 * 1024 * 1024,
+                flow_slot_bytes: 4096,
                 ingress: PacketCountersView {
                     packets: 0,
                     bytes: 1024,
@@ -636,6 +674,10 @@ mod tests {
                 ipv4_vips: 0,
                 ipv6_vips: 0,
                 flow_capacity: 1024,
+                map_memory_bytes: 8 * 1024 * 1024,
+                backend_memory_bytes: 4 * 1024 * 1024,
+                network_capacity: 12,
+                vip_capacity: 128,
                 flow_diagnostics: LoadBalancerFlowDiagnosticsView {
                     flow_pairs: 0,
                     ipv4_flow_pairs: 0,

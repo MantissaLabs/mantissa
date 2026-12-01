@@ -2,6 +2,7 @@ use super::RuntimeBuilder;
 use crate::config;
 use crate::gossip::Message;
 use crate::ingress::registry::IngressPoolRegistry;
+use crate::network::map_capacity::MapCapacityPlan;
 use crate::network::registry::NetworkRegistry;
 use crate::registry::Registry;
 use crate::runtime::oci::DockerRuntimeBackend;
@@ -35,6 +36,7 @@ use tracing::info;
 pub(super) struct ClusterComponents {
     pub topology: Topology,
     pub scheduler: Rc<Scheduler>,
+    pub map_capacity: MapCapacityPlan,
     pub registries: RuntimeRegistries,
     pub replication: RuntimeReplication,
     pub master_keys: MasterKeyComponents,
@@ -138,7 +140,9 @@ impl RuntimeBuilder<'_> {
             volumes.cluster_view.clone(),
         );
 
-        let scheduler = self.build_scheduler(registry.clone()).await?;
+        let map_capacity = MapCapacityPlan::for_network(&config::global_config().network)
+            .map_err(|error| std::io::Error::other(format!("size eBPF maps: {error:#}")))?;
+        let scheduler = self.build_scheduler(registry.clone(), map_capacity).await?;
         let images = self.build_image_service();
         images.set_guest_approval_catalog(sync_stores.catalog().clone());
         let runtime_set = self
@@ -183,6 +187,7 @@ impl RuntimeBuilder<'_> {
         Ok(ClusterComponents {
             topology,
             scheduler,
+            map_capacity,
             registries: RuntimeRegistries {
                 peers: registry,
                 services: service_registry,
@@ -232,7 +237,11 @@ impl RuntimeBuilder<'_> {
     }
 
     /// Initializes local scheduler slots before topology recovery or workload admission.
-    async fn build_scheduler(&self, registry: Registry) -> BootstrapResult<Rc<Scheduler>> {
+    async fn build_scheduler(
+        &self,
+        registry: Registry,
+        map_capacity: MapCapacityPlan,
+    ) -> BootstrapResult<Rc<Scheduler>> {
         let runtime_config = config::scheduler_runtime_config();
         let scheduler = Rc::new(
             Scheduler::new(
@@ -243,7 +252,11 @@ impl RuntimeBuilder<'_> {
             .map_err(|error| -> Box<dyn std::error::Error> { Box::new(error) })?,
         );
         scheduler
-            .initialize_with_node(&self.ctx.node, runtime_config)
+            .initialize_with_node(
+                &self.ctx.node,
+                runtime_config,
+                map_capacity.reserved_bytes(),
+            )
             .await
             .map_err(|error| -> Box<dyn std::error::Error> { Box::new(error) })?;
 

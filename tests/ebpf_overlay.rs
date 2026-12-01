@@ -5,7 +5,7 @@ mod common;
 
 use anyhow::Context;
 use aya::Pod;
-use aya::maps::{HashMap as BpfHashMap, Map, MapData};
+use aya::maps::{Array, HashMap as BpfHashMap, HashOfMaps, Map, MapData};
 use common::convergence::wait_until;
 use common::privileged_networking::{
     PrivilegedBpfArtifacts, PrivilegedTestGuard, command_stdout, create_privileged_network,
@@ -20,7 +20,7 @@ use futures::TryStreamExt;
 use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_proto::rr::{Name, RData, RecordType};
 use mantissa::network::allocator::{OverlayIpFamily, parse_overlay_cidr};
-use mantissa::network::lb::BpfLoadBalancer;
+use mantissa::network::lb::{BackendAddress, BpfLoadBalancer};
 use mantissa::network::types::{
     NetworkAttachmentDraft, NetworkAttachmentState, NetworkAttachmentValue, NetworkPeerState,
     NetworkPeerStateValue, NetworkRealizationPolicy, NetworkStatus, compute_network_attachment_id,
@@ -51,6 +51,14 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::process::Command as TokioCommand;
 use uuid::Uuid;
+
+#[path = "../crates/mantissa-ebpf/src/backend_table_layout.rs"]
+#[allow(dead_code)]
+mod backend_table_layout;
+
+use backend_table_layout::{BackendTableSlot, HEADER_SLOT, IPV6_BACKEND_TABLE_MAP};
+
+unsafe impl Pod for BackendTableSlot {}
 
 const EBPF_HTTP_PORT: u16 = 18081;
 const EBPF_UDP_PORT: u16 = 18083;
@@ -2259,16 +2267,17 @@ local_test!(ebpf_overlay_status_reports_programmed_vip_traffic, {
         );
     }
 
+    let load_balancer = BpfLoadBalancer::new().expect("resolve the overlay map capacity");
     let status_ready = common::convergence::wait_until(
         Duration::from_secs(15),
         Duration::from_millis(100),
         || async {
-            let status = BpfLoadBalancer::new().status();
+            let status = load_balancer.status();
             status.programmed_networks >= 1 && status.ipv4_vips >= 1
         },
     )
     .await;
-    let status = BpfLoadBalancer::new().status();
+    let status = load_balancer.status();
     assert!(
         status_ready,
         "overlay load-balancer status should report the programmed VIP and bridge traffic: {status:?}"
@@ -3510,3 +3519,96 @@ local_test!(
         );
     }
 );
+
+// Read the complete table from the kernel after publishing more than 1,024 backends.
+local_test!(ebpf_overlay_publishes_all_backend_slots, {
+    let Some(artifacts) = privileged_ebpf_artifact_dir() else {
+        return;
+    };
+    let _config = PrivilegedTestGuard::apply(|config| {
+        config.network.wireguard.enabled = false;
+        config.network.wireguard.manage_firewall = false;
+        config.network.bpf.attach = true;
+        config.network.nodeport.enabled = false;
+        artifacts.apply_to(config);
+    });
+
+    let node = create_privileged_node().await;
+    let subnet = privileged_test_subnet_v6();
+    let network = create_privileged_network(
+        &node,
+        privileged_test_network(
+            "backend-table-capacity",
+            "overlay backend table capacity",
+            &subnet,
+            1450,
+            Vec::new(),
+        ),
+        NetworkStatus::Ready,
+    )
+    .await;
+    let overlay: Ipv6Addr = subnet
+        .split_once('/')
+        .expect("overlay prefix")
+        .0
+        .parse()
+        .expect("IPv6 overlay address");
+    let vip = Ipv6Addr::from_bits(overlay.to_bits() + 16);
+    let mac = [2, 0, 0, 0, 0, 1];
+    let backends: Vec<_> = (0..1025)
+        .map(|offset| BackendAddress {
+            ip: Ipv6Addr::from_bits(overlay.to_bits() + 256 + offset).into(),
+            mac,
+        })
+        .collect();
+
+    BpfLoadBalancer::new()
+        .expect("size the overlay maps")
+        .sync_vip(network.id, vip.into(), mac, &backends)
+        .expect("publish every backend");
+    let index = MapData::from_pin(format!(
+        "/sys/fs/bpf/mantissa/{}/{IPV6_BACKEND_TABLE_MAP}",
+        network.id
+    ))
+    .expect("open the IPv6 backend index");
+    let index = HashOfMaps::<_, [u8; 16], Array<MapData, BackendTableSlot>>::try_from(
+        Map::HashOfMaps(index),
+    )
+    .expect("read the pinned backend index");
+    let table = index
+        .get(&vip.octets(), 0)
+        .expect("find the VIP's backend table");
+
+    let count = unsafe {
+        table
+            .get(&HEADER_SLOT, 0)
+            .expect("read the backend count")
+            .header
+            .count
+    };
+    assert_eq!(
+        count as usize,
+        backends.len(),
+        "the table header must count every backend"
+    );
+    for (offset, backend) in backends.iter().enumerate() {
+        let slot = offset as u32 + 1;
+        let endpoint = unsafe {
+            table
+                .get(&slot, 0)
+                .expect("read the published backend")
+                .backend
+        };
+        assert_eq!(
+            IpAddr::from(Ipv6Addr::from(endpoint.address)),
+            backend.ip,
+            "slot {slot} should hold its backend"
+        );
+        assert_eq!(
+            endpoint.mac, backend.mac,
+            "slot {slot} should hold its backend MAC"
+        );
+    }
+
+    delete_privileged_network(&node, network.id).await;
+});

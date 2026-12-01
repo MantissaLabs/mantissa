@@ -113,6 +113,12 @@ async fn program_service_vip(
             guard.remove(&runtime.network_id);
             true
         }
+        #[cfg(target_os = "linux")]
+        Err(err) if err.is::<crate::network::lb::BackendBudgetExceeded>() => {
+            warn!(target: "network", network = %runtime.network_id, service = %discovery_name, %vip,
+                "backend table cannot fit the eBPF memory budget: {err:#}");
+            false
+        }
         Err(err) => {
             // Attempt to heal the maps by re-ensuring BPF programs, then retry once.
             let healed = heal_lb_maps(&runtime.bpf, &runtime.registry, runtime.network_id).await;

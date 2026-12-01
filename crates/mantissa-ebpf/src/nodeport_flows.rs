@@ -11,14 +11,14 @@ use aya_ebpf::{
     macros::btf_map,
 };
 
-use crate::lb::{ConntrackMetadata, ConntrackVerdict};
-use crate::nodeport_flow_events as events;
-use crate::nodeport_flow_keys::{
+use super::nodeport_flow_events as events;
+use super::nodeport_flow_keys::{
     ClientFlow, FlowIndex, FlowTarget, TranslatedPort, TCP_IDLE_NS, UDP_IDLE_NS,
 };
+use mantissa_ebpf::lb::{ConntrackMetadata, ConntrackVerdict};
 
-use crate::nodeport_ports::{release_port, reserve_exact, reserve_port, PortReservation};
-use crate::nodeport_sources::reserve_from_endpoint;
+use super::nodeport_ports::{release_port, reserve_exact, reserve_port, PortReservation};
+use super::nodeport_sources::reserve_from_endpoint;
 
 /// Holds exclusive ownership of a translated port until the reuse delay ends.
 /// The lock serializes packet state changes with expiry and publication withdrawal.

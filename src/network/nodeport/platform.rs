@@ -1,8 +1,8 @@
 use super::{
     NODEPORT_INGRESS_DROP_REASON_COUNT, NodePortFlowDiagnostics, NodePortIdentitySource,
-    NodePortIngressDropReasons, NodePortMapCapacities, NodePortMapping, NodePortPacketCounters,
-    NodePortProtocol, NodePortPublications, NodePortRuntimeState, NodePortSelector, NodePortStatus,
-    SourceEndpoint, configured_node_ip_from_sources, configured_node_ip_source, flow_events,
+    NodePortIngressDropReasons, NodePortMapping, NodePortPacketCounters, NodePortProtocol,
+    NodePortPublications, NodePortRuntimeState, NodePortSelector, NodePortStatus, SourceEndpoint,
+    configured_node_ip_from_sources, configured_node_ip_source, flow_events,
     flow_keys::{
         PORT_PAGES_MAP, PORT_PRESSURE_MAP, ReplyPath, SOURCE_TABLE_FLAGS, SOURCE_TABLES_MAP,
         SourceHeader, SourceSlot,
@@ -14,6 +14,7 @@ use crate::ip_family::{IpFamily, infer_default_ip_family};
 use crate::network::attachment::host_access_host_iface_name;
 use crate::network::embedded_bpf::{BpfObject, BpfObjectResolver};
 use crate::network::lb::{BackendTable, service_backend_table};
+use crate::network::map_capacity::{PUBLIC_FLOW_SLOT_BYTES, PublicMapCapacity};
 use crate::network::wireguard::MANTISSA_WIREGUARD_IFNAME;
 use crate::services::ServiceRegistry;
 use anyhow::{Context, Result, anyhow};
@@ -475,7 +476,7 @@ pub(super) struct PlatformNodePortManager {
     ports_by_network: HashMap<Uuid, HashMap<NodePortSelector, NodePortPublishedMapping>>,
     port_owner: HashMap<NodePortSelector, Uuid>,
     reply_interfaces: HashMap<Uuid, u32>,
-    capacities: NodePortMapCapacities,
+    capacities: PublicMapCapacity,
     runtime_state: NodePortRuntimeState,
     last_error: Option<String>,
 }
@@ -526,12 +527,11 @@ impl PlatformNodePortManager {
     }
 
     /// Capture nodeport configuration from the global config for later attachment.
-    pub(super) fn new() -> Self {
+    pub(super) fn new(capacity: PublicMapCapacity) -> Self {
         let source_mode = config::nodeport_source_mode();
         let configured_iface = config::nodeport_iface();
         let configured_node_ip = config::nodeport_ip();
         let configured_advertise_addr = config::advertise_addr();
-        let capacities = NodePortMapCapacities::from_config();
         let mut desired_enabled = config::nodeport_enabled();
         let initial_error = if desired_enabled
             && source_mode != config::NodePortSourceMode::SnatPublisher
@@ -575,7 +575,7 @@ impl PlatformNodePortManager {
             ports_by_network: HashMap::new(),
             port_owner: HashMap::new(),
             reply_interfaces: HashMap::new(),
-            capacities,
+            capacities: capacity,
             runtime_state: if desired_enabled {
                 NodePortRuntimeState::Pending
             } else {
@@ -989,12 +989,10 @@ impl PlatformNodePortManager {
             .copied()
             .collect();
         let retained_ports = requested.len() - new_selectors.len();
-        let available_slots = if projected_active_networks > self.capacities.host {
+        let available_slots = if projected_active_networks > self.capacities.endpoints as usize {
             0
         } else {
-            self.capacities
-                .vip
-                .saturating_sub(other_ports + retained_ports)
+            (self.capacities.selectors as usize).saturating_sub(other_ports + retained_ports)
         };
 
         // Count slots freed by withdrawals and pick new sockets in port order so a full
@@ -1063,9 +1061,15 @@ impl PlatformNodePortManager {
             active_networks,
             active_ports: self.port_owner.len(),
             active_host_networks: self.reply_interfaces.len(),
-            vip_capacity: self.capacities.vip,
-            host_capacity: self.capacities.host,
-            flow_capacity: self.capacities.flow,
+            vip_capacity: self.capacities.selectors as usize,
+            host_capacity: self.capacities.endpoints as usize,
+            flow_capacity: self.capacities.flows as usize,
+            map_memory_bytes: self.capacities.memory_bytes,
+            flow_slot_bytes: if self.capacities.flows == 0 {
+                0
+            } else {
+                PUBLIC_FLOW_SLOT_BYTES
+            },
             ingress_stats: None,
             ingress_drop_reasons: None,
             egress_stats: None,
@@ -1918,11 +1922,11 @@ fn ipv6_tcp_mss_from_mtu(mtu: u32) -> Option<u16> {
 /// maps that back public publication and conntrack state.
 fn configure_nodeport_loader_capacities(
     loader: &mut EbpfLoader<'_>,
-    capacities: NodePortMapCapacities,
-) -> Result<()> {
-    let vip_capacity = capacities.vip_u32()?;
-    let host_capacity = capacities.host_u32()?;
-    let flow_capacity = capacities.flow_u32()?;
+    capacities: PublicMapCapacity,
+) {
+    let vip_capacity = capacities.selectors;
+    let host_capacity = capacities.endpoints;
+    let flow_capacity = capacities.flows;
 
     for map_name in [IPV4_VIP_MAP, IPV6_VIP_MAP] {
         loader.map_max_entries(map_name, vip_capacity);
@@ -1942,12 +1946,10 @@ fn configure_nodeport_loader_capacities(
     loader.map_max_entries(PORT_PAGES_MAP, reverse_capacity);
     loader.map_max_entries(SOURCE_TABLES_MAP, host_capacity);
     loader.map_max_entries(PORT_PRESSURE_MAP, reverse_capacity);
-
-    Ok(())
 }
 
 /// Load a tc program from embedded bytecode or an explicit BPF artifact override.
-fn load_program(name: &str, capacities: NodePortMapCapacities) -> Result<Ebpf> {
+fn load_program(name: &str, capacities: PublicMapCapacity) -> Result<Ebpf> {
     let resolver = ArtifactResolver::new();
     let object = resolver
         .resolve(name)
@@ -1977,8 +1979,7 @@ fn load_program(name: &str, capacities: NodePortMapCapacities) -> Result<Ebpf> {
         loader.override_global("NODEPORT_LOOPBACK_IFINDEX", &loopback_ifindex, true);
     }
 
-    configure_nodeport_loader_capacities(&mut loader, capacities)
-        .context("configure nodeport bpf map capacities")?;
+    configure_nodeport_loader_capacities(&mut loader, capacities);
     let bpf = load_bpf_object(&mut loader, &object)
         .with_context(|| format!("load nodeport ebpf object {}", object.label()))?;
     Ok(bpf)

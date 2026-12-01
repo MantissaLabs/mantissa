@@ -1,3 +1,4 @@
+use crate::network::map_capacity::MapCapacityPlan;
 use crate::network::naming::host_access_peer_iface_name;
 use crate::network::types::{BpfAttachPoint, BpfProgramSpec, NetworkSpecValue};
 use anyhow::Result;
@@ -97,14 +98,26 @@ pub(crate) fn overlay_bpf_program_specs() -> Vec<BpfProgramSpec> {
 #[derive(Clone)]
 pub struct NetworkBpfManager {
     platform: PlatformBpfManager,
+    capacity: MapCapacityPlan,
 }
 
 impl NetworkBpfManager {
     /// Build a manager backed by the host platform implementation so reconciliation loops can
     /// request eBPF attachments.
     pub fn new() -> Result<Self> {
-        let platform = PlatformBpfManager::new()?;
-        Ok(Self { platform })
+        let capacity = MapCapacityPlan::for_network(&crate::config::global_config().network)?;
+        Self::with_capacity(capacity)
+    }
+
+    /// Share the startup sizing calculation with discovery and the scheduler.
+    pub(super) fn with_capacity(capacity: MapCapacityPlan) -> Result<Self> {
+        let platform = PlatformBpfManager::new(capacity.overlay)?;
+        Ok(Self { platform, capacity })
+    }
+
+    /// Tell discovery the budget already reserved for the dataplane.
+    pub(super) fn capacity(&self) -> MapCapacityPlan {
+        self.capacity
     }
 
     /// Construct a manager that never attempts to touch the kernel, used when initialization fails
@@ -112,6 +125,7 @@ impl NetworkBpfManager {
     pub fn unavailable() -> Self {
         Self {
             platform: PlatformBpfManager::unavailable(),
+            capacity: MapCapacityPlan::default(),
         }
     }
 

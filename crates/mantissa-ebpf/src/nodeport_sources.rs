@@ -8,8 +8,8 @@ use aya_ebpf::{
     macros::btf_map,
 };
 
-use crate::nodeport_flow_keys::{SourceHeader, SourceSlot, TranslatedPort, SOURCE_TABLE_FLAGS};
-use crate::nodeport_ports::{reserve_port, PortReservation};
+use super::nodeport_flow_keys::{SourceHeader, SourceSlot, TranslatedPort, SOURCE_TABLE_FLAGS};
+use super::nodeport_ports::{reserve_port, PortReservation};
 
 type SourceTable = Array<SourceSlot, 1, { SOURCE_TABLE_FLAGS as usize }>;
 

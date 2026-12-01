@@ -1,7 +1,7 @@
 use crate::info_capnp::info as SystemInfo;
 use crate::network::controller::NetworkController;
 use crate::network::discovery::{PublicEndpointIngressMode, PublicEndpointSnapshot};
-use crate::network::lb::BpfLoadBalancer;
+
 use crate::network::nodeport::{NodePortManager, NodePortProtocol};
 use crate::node::id::new_node_id_v7;
 use crate::node::info::NodeInfo;
@@ -100,11 +100,14 @@ impl node::Server for Node {
             None => None,
         };
         let network_controller = self.network_controller.borrow().clone();
-        let public_endpoints = match network_controller {
+        let public_endpoints = match &network_controller {
             Some(controller) => controller.public_endpoint_snapshots().await,
             None => Vec::new(),
         };
-        let load_balancer_status = BpfLoadBalancer::new().status();
+        let load_balancer_status = network_controller
+            .as_ref()
+            .map(NetworkController::load_balancer_status)
+            .unwrap_or_default();
 
         {
             let builder = &mut builder;
@@ -228,6 +231,8 @@ impl node::Server for Node {
                     nodeport.set_vip_capacity(usize_to_u32(status.vip_capacity));
                     nodeport.set_host_capacity(usize_to_u32(status.host_capacity));
                     nodeport.set_flow_capacity(usize_to_u32(status.flow_capacity));
+                    nodeport.set_map_memory_bytes(status.map_memory_bytes);
+                    nodeport.set_flow_slot_bytes(status.flow_slot_bytes);
                     nodeport.set_last_error(status.last_error.as_deref().unwrap_or(""));
                     nodeport.set_stats_error(status.stats_error.as_deref().unwrap_or(""));
 
@@ -298,6 +303,10 @@ impl node::Server for Node {
                 load_balancer.set_ipv4_vips(usize_to_u32(status.ipv4_vips));
                 load_balancer.set_ipv6_vips(usize_to_u32(status.ipv6_vips));
                 load_balancer.set_flow_capacity(usize_to_u32(status.flow_capacity));
+                load_balancer.set_map_memory_bytes(status.map_memory_bytes);
+                load_balancer.set_backend_memory_bytes(status.backend_memory_bytes);
+                load_balancer.set_network_capacity(status.network_capacity);
+                load_balancer.set_vip_capacity(status.vip_capacity);
                 load_balancer.set_stats_error(status.stats_error.as_deref().unwrap_or(""));
 
                 let mut flow_diagnostics = load_balancer.reborrow().init_flow_diagnostics();

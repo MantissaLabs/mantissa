@@ -4,7 +4,7 @@ use aya_ebpf::{
     macros::btf_map,
 };
 
-use crate::{
+use super::{
     nodeport_socket_key::NodePortSocketKey,
     nodeport_source_keys::{ipv4_source_bytes, SOURCE_POLICY_PREFIX_CAPACITY},
 };

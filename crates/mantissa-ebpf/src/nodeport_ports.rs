@@ -10,8 +10,8 @@ use aya_ebpf::{
     macros::btf_map,
 };
 
-use crate::nodeport_flow_events as events;
-use crate::nodeport_flow_keys::{
+use super::nodeport_flow_events as events;
+use super::nodeport_flow_keys::{
     PortDestination, PortPage, PortPageKey, TranslatedPort, FIRST_SOURCE_PORT, PAGE_COUNT,
     PORTS_PER_PAGE, REMOVING_PAGE, WORDS_PER_PAGE,
 };

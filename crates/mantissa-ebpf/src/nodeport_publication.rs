@@ -5,7 +5,7 @@ use aya_ebpf::{
     maps::HashMap,
 };
 
-use crate::nodeport_socket_key::NodePortSocketKey;
+use super::nodeport_socket_key::NodePortSocketKey;
 
 const SPARSE_MAP_FLAGS: u32 = aya_ebpf::bindings::BPF_F_NO_PREALLOC;
 

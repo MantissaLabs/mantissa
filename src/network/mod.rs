@@ -10,6 +10,7 @@ pub(crate) mod embedded_bpf;
 pub mod events;
 pub mod gossip;
 pub mod lb;
+pub(crate) mod map_capacity;
 pub(crate) mod naming;
 pub mod nodeport;
 pub mod registry;

@@ -745,8 +745,13 @@ pub struct BpfConfig {
     pub attach: bool,
     #[serde(default)]
     pub artifact_dir: Option<String>,
-    #[serde(default = "default_bpf_overlay_flow_capacity")]
-    pub overlay_flow_capacity: usize,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_map_capacity",
+        serialize_with = "serialize_map_capacity",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub overlay_flow_capacity: Option<usize>,
 }
 
 impl Default for BpfConfig {
@@ -757,7 +762,7 @@ impl Default for BpfConfig {
         Self {
             attach: true,
             artifact_dir: None,
-            overlay_flow_capacity: default_bpf_overlay_flow_capacity(),
+            overlay_flow_capacity: None,
         }
     }
 }
@@ -775,12 +780,27 @@ pub struct NodePortConfig {
     pub ip: Option<String>,
     #[serde(default)]
     pub source_mode: NodePortSourceMode,
-    #[serde(default = "default_nodeport_vip_capacity")]
-    pub vip_capacity: usize,
-    #[serde(default = "default_nodeport_host_capacity")]
-    pub host_capacity: usize,
-    #[serde(default = "default_nodeport_flow_capacity")]
-    pub flow_capacity: usize,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_map_capacity",
+        serialize_with = "serialize_map_capacity",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub vip_capacity: Option<usize>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_map_capacity",
+        serialize_with = "serialize_map_capacity",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub host_capacity: Option<usize>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_map_capacity",
+        serialize_with = "serialize_map_capacity",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub flow_capacity: Option<usize>,
     #[serde(default = "default_snat_prefix_bits")]
     pub default_snat_prefix_bits: u8,
     #[serde(default)]
@@ -797,9 +817,9 @@ impl Default for NodePortConfig {
             iface: None,
             ip: None,
             source_mode: NodePortSourceMode::default(),
-            vip_capacity: default_nodeport_vip_capacity(),
-            host_capacity: default_nodeport_host_capacity(),
-            flow_capacity: default_nodeport_flow_capacity(),
+            vip_capacity: None,
+            host_capacity: None,
+            flow_capacity: None,
             default_snat_prefix_bits: default_snat_prefix_bits(),
             snat_assignments: Vec::new(),
         }
@@ -1306,26 +1326,6 @@ static GLOBAL_LOADED: AtomicBool = AtomicBool::new(false);
 
 /// # Description:
 ///
-/// Default max entry count for one overlay VIP forward or reverse flow map.
-pub const DEFAULT_BPF_OVERLAY_FLOW_CAPACITY: usize = 1024;
-
-/// # Description:
-///
-/// Default max entry count for one NodePort VIP publication map.
-pub const DEFAULT_NODEPORT_VIP_CAPACITY: usize = 1024;
-
-/// # Description:
-///
-/// Default max entry count for one NodePort forward or reverse flow map.
-pub const DEFAULT_NODEPORT_FLOW_CAPACITY: usize = 2048;
-
-/// # Description:
-///
-/// Default max entry count for one NodePort host-access attachment map.
-pub const DEFAULT_NODEPORT_HOST_CAPACITY: usize = 256;
-
-/// # Description:
-///
 /// Default interval between store GC maintenance passes.
 pub const DEFAULT_STORE_GC_INTERVAL_MS: u64 = 60_000;
 
@@ -1499,35 +1499,6 @@ pub fn bpf_artifact_dir() -> Option<PathBuf> {
 
 /// # Description:
 ///
-/// Resolve the configured overlay flow-map capacity used when bridge tc programs pin their
-/// shared conntrack state.
-pub fn bpf_overlay_flow_capacity() -> usize {
-    global_config().network.bpf.overlay_flow_capacity
-}
-
-/// # Description:
-///
-/// Resolve the configured NodePort VIP-map capacity used when publishing external selectors.
-pub fn nodeport_vip_capacity() -> usize {
-    global_config().network.nodeport.vip_capacity
-}
-
-/// # Description:
-///
-/// Resolve the configured NodePort host-access map capacity used for per-network SNAT state.
-pub fn nodeport_host_capacity() -> usize {
-    global_config().network.nodeport.host_capacity
-}
-
-/// # Description:
-///
-/// Read the configured limit on active public flows across both address families.
-pub fn nodeport_flow_capacity() -> usize {
-    global_config().network.nodeport.flow_capacity
-}
-
-/// # Description:
-///
 /// Resolve the scheduler reserve configuration used while deriving allocatable capacity.
 pub fn scheduler_runtime_config() -> RuntimeSchedulerConfig {
     let configuration = global_config();
@@ -1690,7 +1661,11 @@ fn validate_advertise_addr(raw: &str) -> Result<()> {
 ///
 /// Validate one configured eBPF map capacity so the loader can program it directly into the
 /// kernel before map creation.
-fn validate_map_capacity(name: &str, value: usize) -> Result<()> {
+fn validate_map_capacity(name: &str, configured: Option<usize>) -> Result<()> {
+    let Some(value) = configured else {
+        return Ok(());
+    };
+
     if value == 0 {
         anyhow::bail!("{name} must be greater than zero");
     }
@@ -1700,6 +1675,25 @@ fn validate_map_capacity(name: &str, value: usize) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Keep explicit limits as numbers in configuration files. An omitted number
+/// lets the daemon size the map from its memory budget at startup.
+fn deserialize_map_capacity<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<usize>, D::Error> {
+    usize::deserialize(deserializer).map(Some)
+}
+
+/// Write an explicit entry limit as a number. The field is skipped when omitted.
+fn serialize_map_capacity<S: serde::Serializer>(
+    value: &Option<usize>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match value {
+        Some(entries) => entries.serialize(serializer),
+        None => serializer.serialize_none(),
+    }
 }
 
 /// # Description:
@@ -1781,34 +1775,6 @@ fn default_metrics_sample_interval_ms() -> u64 {
 /// Returns the default slow state database size sampler interval.
 fn default_metrics_state_db_sample_interval_ms() -> u64 {
     DEFAULT_METRICS_STATE_DB_SAMPLE_INTERVAL_MS
-}
-
-/// # Description:
-///
-/// Returns the default overlay conntrack flow-map capacity.
-fn default_bpf_overlay_flow_capacity() -> usize {
-    DEFAULT_BPF_OVERLAY_FLOW_CAPACITY
-}
-
-/// # Description:
-///
-/// Returns the default NodePort VIP-map capacity.
-fn default_nodeport_vip_capacity() -> usize {
-    DEFAULT_NODEPORT_VIP_CAPACITY
-}
-
-/// # Description:
-///
-/// Returns the default NodePort host-access map capacity.
-fn default_nodeport_host_capacity() -> usize {
-    DEFAULT_NODEPORT_HOST_CAPACITY
-}
-
-/// # Description:
-///
-/// Returns the default NodePort public flow-map capacity.
-fn default_nodeport_flow_capacity() -> usize {
-    DEFAULT_NODEPORT_FLOW_CAPACITY
 }
 
 /// Keep three quarters of each new overlay available to ordinary address writers.
@@ -2110,7 +2076,7 @@ impl Config {
             }
         }
 
-        applied |= apply_positive_usize_env_override(
+        applied |= apply_map_capacity_env_override(
             "MANTISSA_BPF_OVERLAY_FLOW_CAPACITY",
             &mut self.network.bpf.overlay_flow_capacity,
         );
@@ -2145,15 +2111,15 @@ impl Config {
             }
         }
 
-        applied |= apply_positive_usize_env_override(
+        applied |= apply_map_capacity_env_override(
             "MANTISSA_NODEPORT_VIP_CAPACITY",
             &mut self.network.nodeport.vip_capacity,
         );
-        applied |= apply_positive_usize_env_override(
+        applied |= apply_map_capacity_env_override(
             "MANTISSA_NODEPORT_HOST_CAPACITY",
             &mut self.network.nodeport.host_capacity,
         );
-        applied |= apply_positive_usize_env_override(
+        applied |= apply_map_capacity_env_override(
             "MANTISSA_NODEPORT_FLOW_CAPACITY",
             &mut self.network.nodeport.flow_capacity,
         );
@@ -2615,6 +2581,17 @@ fn apply_positive_usize_env_override(name: &str, dest: &mut usize) -> bool {
     }
 
     true
+}
+
+/// Set a map limit only when the environment provides a positive number.
+fn apply_map_capacity_env_override(name: &str, destination: &mut Option<usize>) -> bool {
+    let mut limit = destination.unwrap_or_default();
+    let applied = apply_positive_usize_env_override(name, &mut limit);
+    if limit > 0 {
+        *destination = Some(limit);
+    }
+
+    applied
 }
 
 /// # Description:
@@ -3422,25 +3399,40 @@ mod tests {
         );
     }
 
+    /// Omit a limit for automatic sizing. Explicit settings remain plain RON integers.
+    #[test]
+    fn resolves_automatic_and_explicit_map_limits_from_ron() -> Result<()> {
+        let config: Config = ron::from_str("(network: (nodeport: (flow_capacity: 17)))")?;
+        assert_eq!(config.network.nodeport.flow_capacity, Some(17));
+        assert_eq!(config.network.nodeport.vip_capacity, None);
+        assert_eq!(config.network.bpf.overlay_flow_capacity, None);
+
+        let encoded = ron::to_string(&config)?;
+        let decoded: Config = ron::from_str(&encoded)?;
+        assert_eq!(decoded.network.nodeport.flow_capacity, Some(17));
+
+        Ok(())
+    }
+
     #[test]
     fn rejects_zero_bpf_map_capacity() {
         let mut config = Config::default();
-        config.network.bpf.overlay_flow_capacity = 0;
+        config.network.bpf.overlay_flow_capacity = Some(0);
         assert!(config.validate().is_err());
     }
 
     #[test]
     fn rejects_zero_nodeport_map_capacity() {
         let mut config = Config::default();
-        config.network.nodeport.vip_capacity = 0;
+        config.network.nodeport.vip_capacity = Some(0);
         assert!(config.validate().is_err());
 
-        config.network.nodeport.vip_capacity = DEFAULT_NODEPORT_VIP_CAPACITY;
-        config.network.nodeport.host_capacity = 0;
+        config.network.nodeport.vip_capacity = None;
+        config.network.nodeport.host_capacity = Some(0);
         assert!(config.validate().is_err());
 
-        config.network.nodeport.host_capacity = DEFAULT_NODEPORT_HOST_CAPACITY;
-        config.network.nodeport.flow_capacity = 0;
+        config.network.nodeport.host_capacity = None;
+        config.network.nodeport.flow_capacity = Some(0);
         assert!(config.validate().is_err());
     }
 
@@ -3448,7 +3440,7 @@ mod tests {
     #[cfg(target_pointer_width = "64")]
     fn rejects_oversized_bpf_map_capacity() {
         let mut config = Config::default();
-        config.network.nodeport.flow_capacity = (u32::MAX as usize).saturating_add(1);
+        config.network.nodeport.flow_capacity = Some((u32::MAX as usize).saturating_add(1));
         assert!(config.validate().is_err());
     }
 
@@ -3633,15 +3625,15 @@ mod tests {
         assert_eq!(config.network.wireguard.port, Some(51820));
         assert!(!config.network.bpf.attach);
         assert!(!config.network.nodeport.enabled);
-        assert_eq!(config.network.bpf.overlay_flow_capacity, 4096);
+        assert_eq!(config.network.bpf.overlay_flow_capacity, Some(4096));
         assert_eq!(config.network.nodeport.iface.as_deref(), Some("eth0"));
         assert_eq!(
             config.network.nodeport.source_mode,
             NodePortSourceMode::SnatPublisher
         );
-        assert_eq!(config.network.nodeport.vip_capacity, 2048);
-        assert_eq!(config.network.nodeport.host_capacity, 512);
-        assert_eq!(config.network.nodeport.flow_capacity, 8192);
+        assert_eq!(config.network.nodeport.vip_capacity, Some(2048));
+        assert_eq!(config.network.nodeport.host_capacity, Some(512));
+        assert_eq!(config.network.nodeport.flow_capacity, Some(8192));
         assert_eq!(
             config.network.advertise_addr.as_deref(),
             Some("node-1.example.com:6578")
@@ -3764,12 +3756,10 @@ mod tests {
     fn bpf_and_nodeport_capacity_changes_require_restart() {
         let old = Config::default();
         let mut new = Config::default();
-        new.network.bpf.overlay_flow_capacity =
-            old.network.bpf.overlay_flow_capacity.saturating_add(1024);
-        new.network.nodeport.vip_capacity = old.network.nodeport.vip_capacity.saturating_add(128);
-        new.network.nodeport.host_capacity = old.network.nodeport.host_capacity.saturating_add(64);
-        new.network.nodeport.flow_capacity =
-            old.network.nodeport.flow_capacity.saturating_add(1024);
+        new.network.bpf.overlay_flow_capacity = Some(1024);
+        new.network.nodeport.vip_capacity = Some(128);
+        new.network.nodeport.host_capacity = Some(64);
+        new.network.nodeport.flow_capacity = Some(1024);
 
         let changes = restart_required_changes(&old, &new);
         assert!(

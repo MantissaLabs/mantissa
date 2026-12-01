@@ -6,6 +6,7 @@ use std::sync::Arc;
 use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
 
+use super::map_capacity::PublicMapCapacity;
 #[cfg(any(test, target_os = "linux"))]
 use crate::network::addressing::resolve_advertise_ip;
 use crate::services::registry::ServiceRegistry;
@@ -16,54 +17,16 @@ const NODEPORT_PROTO_TCP: u8 = 6;
 const NODEPORT_PROTO_UDP: u8 = 17;
 /// Default max entry count for one pinned NodePort VIP publication map.
 #[cfg(test)]
-const NODEPORT_VIP_CAPACITY: usize = crate::config::DEFAULT_NODEPORT_VIP_CAPACITY;
+const NODEPORT_VIP_CAPACITY: usize = 1024;
 /// Default max entry count for one pinned NodePort forward or reverse flow map.
 #[cfg(test)]
-const NODEPORT_FLOW_CAPACITY: usize = crate::config::DEFAULT_NODEPORT_FLOW_CAPACITY;
+const NODEPORT_FLOW_CAPACITY: usize = 2048;
 /// Default max entry count for one pinned NodePort private endpoint map.
 #[cfg(test)]
-const NODEPORT_HOST_CAPACITY: usize = crate::config::DEFAULT_NODEPORT_HOST_CAPACITY;
+const NODEPORT_HOST_CAPACITY: usize = 256;
 /// Keep the userspace readers aligned with the ingress drop-reason map size in the tc ingress program.
 #[cfg(target_os = "linux")]
 const NODEPORT_INGRESS_DROP_REASON_COUNT: usize = 6;
-
-/// Capacity limits for the pinned NodePort maps that back publication, private source addresses, and
-/// public conntrack state.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct NodePortMapCapacities {
-    vip: usize,
-    host: usize,
-    flow: usize,
-}
-
-impl NodePortMapCapacities {
-    /// Resolve the current NodePort map-capacity configuration from the global config snapshot.
-    fn from_config() -> Self {
-        Self {
-            vip: crate::config::nodeport_vip_capacity(),
-            host: crate::config::nodeport_host_capacity(),
-            flow: crate::config::nodeport_flow_capacity(),
-        }
-    }
-
-    /// Convert the configured VIP-map capacity into Aya's `u32` max-entry type.
-    #[cfg(target_os = "linux")]
-    fn vip_u32(self) -> Result<u32> {
-        checked_map_capacity("network.nodeport.vip_capacity", self.vip)
-    }
-
-    /// Convert the configured endpoint map capacity into Aya's `u32` max-entry type.
-    #[cfg(target_os = "linux")]
-    fn host_u32(self) -> Result<u32> {
-        checked_map_capacity("network.nodeport.host_capacity", self.host)
-    }
-
-    /// Convert the configured public flow-map capacity into Aya's `u32` max-entry type.
-    #[cfg(target_os = "linux")]
-    fn flow_u32(self) -> Result<u32> {
-        checked_map_capacity("network.nodeport.flow_capacity", self.flow)
-    }
-}
 
 /// Declarative nodeport mapping that connects an external port to an overlay VIP.
 #[derive(Clone, Debug)]
@@ -232,6 +195,8 @@ pub struct NodePortStatus {
     pub vip_capacity: usize,
     pub host_capacity: usize,
     pub flow_capacity: usize,
+    pub map_memory_bytes: u64,
+    pub flow_slot_bytes: u64,
     pub ingress_stats: Option<NodePortPacketCounters>,
     pub ingress_drop_reasons: Option<NodePortIngressDropReasons>,
     pub egress_stats: Option<NodePortPacketCounters>,
@@ -277,14 +242,6 @@ fn configured_node_ip_source(
     None
 }
 
-/// Convert one configured NodePort map capacity into the `u32` value expected by Aya before the
-/// kernel creates the pinned map.
-#[cfg(target_os = "linux")]
-fn checked_map_capacity(name: &str, value: usize) -> Result<u32> {
-    u32::try_from(value)
-        .map_err(|_| anyhow::anyhow!("configured {name} exceeds the kernel map size limit"))
-}
-
 /// Project the active-public-network count after one NodePort sync applies.
 #[cfg(any(test, target_os = "linux"))]
 fn projected_active_networks_after_sync(
@@ -304,18 +261,18 @@ fn projected_active_networks_after_sync(
 fn nodeport_capacity_error(
     projected_active_ports: usize,
     projected_active_networks: usize,
-    capacities: NodePortMapCapacities,
+    capacities: PublicMapCapacity,
 ) -> Option<String> {
-    if projected_active_ports > capacities.vip {
+    if projected_active_ports > capacities.selectors as usize {
         return Some(format!(
             "nodeport VIP capacity exceeded: requested {projected_active_ports} active ports, limit {}",
-            capacities.vip
+            capacities.selectors
         ));
     }
-    if projected_active_networks > capacities.host {
+    if projected_active_networks > capacities.endpoints as usize {
         return Some(format!(
             "nodeport host-access capacity exceeded: requested {projected_active_networks} active public networks, limit {}",
-            capacities.host
+            capacities.endpoints
         ));
     }
     None
@@ -349,18 +306,11 @@ pub struct NodePortManager {
     inner: Arc<AsyncMutex<PlatformNodePortManager>>,
 }
 
-impl Default for NodePortManager {
-    /// Build the default NodePort manager through the same path as explicit construction.
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl NodePortManager {
-    /// Build a nodeport manager using environment configuration for external interfaces.
-    pub fn new() -> Self {
+    /// Build a NodePort manager using the limits chosen at startup.
+    pub(super) fn new(capacity: PublicMapCapacity) -> Self {
         Self {
-            inner: Arc::new(AsyncMutex::new(PlatformNodePortManager::new())),
+            inner: Arc::new(AsyncMutex::new(PlatformNodePortManager::new(capacity))),
         }
     }
 
@@ -417,13 +367,13 @@ impl NodePortManager {
 }
 
 #[cfg(not(target_os = "linux"))]
-struct PlatformNodePortManager;
+struct PlatformNodePortManager(PublicMapCapacity);
 
 #[cfg(not(target_os = "linux"))]
 impl PlatformNodePortManager {
     /// Create a disabled manager on unsupported platforms so callers can stay portable.
-    fn new() -> Self {
-        Self
+    fn new(capacity: PublicMapCapacity) -> Self {
+        Self(capacity)
     }
 
     /// Allow withdrawal on hosts that have no NodePort dataplane to program.
@@ -442,7 +392,7 @@ impl PlatformNodePortManager {
 
     /// Return a disabled runtime snapshot on unsupported platforms.
     fn status(&self) -> NodePortStatus {
-        let capacities = NodePortMapCapacities::from_config();
+        let capacities = self.0;
         NodePortStatus {
             desired_enabled: false,
             state: NodePortRuntimeState::Disabled,
@@ -453,9 +403,11 @@ impl PlatformNodePortManager {
             active_networks: 0,
             active_ports: 0,
             active_host_networks: 0,
-            vip_capacity: capacities.vip,
-            host_capacity: capacities.host,
-            flow_capacity: capacities.flow,
+            vip_capacity: capacities.selectors as usize,
+            host_capacity: capacities.endpoints as usize,
+            flow_capacity: capacities.flows as usize,
+            map_memory_bytes: 0,
+            flow_slot_bytes: 0,
             ingress_stats: None,
             ingress_drop_reasons: None,
             egress_stats: None,

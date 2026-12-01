@@ -128,7 +128,7 @@ async fn run_capacity_case(test_name: &str, name: &str, public_ports: &[u16], ca
         .expect("attach the external client namespace");
     let (_config, node) = start_ipv4_publisher(&artifacts, |config| {
         if matches!(case, CapacityCase::FullMaps) {
-            config.flow_capacity = 2;
+            config.flow_capacity = Some(2);
         }
     })
     .await;

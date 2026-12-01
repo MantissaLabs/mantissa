@@ -5,7 +5,6 @@ use aya_ebpf::btf_maps::Array;
 use crate::{
     backend_table_layout::{
         BackendEndpoint, BackendTableSlot, BACKEND_TABLE_FLAGS, FIRST_BACKEND_SLOT, HEADER_SLOT,
-        MAX_BACKENDS,
     },
     lb::{Flow4, Flow6},
 };
@@ -19,7 +18,7 @@ pub type BackendTable = Array<BackendTableSlot, 1, { BACKEND_TABLE_FLAGS as usiz
 #[inline(always)]
 pub fn select_backend(table: &BackendTable, hash: u64) -> Option<BackendEndpoint> {
     let header = unsafe { table.get(HEADER_SLOT)?.header };
-    if header.count == 0 || header.count > MAX_BACKENDS as u32 {
+    if header.count == 0 {
         return None;
     }
 

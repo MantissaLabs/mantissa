@@ -4,27 +4,6 @@
 pub mod backend_table;
 pub mod backend_table_layout;
 
-#[cfg(target_arch = "bpf")]
-pub mod nodeport_flow_events;
-#[cfg(target_arch = "bpf")]
-pub mod nodeport_flow_keys;
-#[cfg(target_arch = "bpf")]
-pub mod nodeport_flows;
-#[cfg(target_arch = "bpf")]
-mod nodeport_ports;
-#[cfg(target_arch = "bpf")]
-pub mod nodeport_publication;
-#[cfg(target_arch = "bpf")]
-pub mod nodeport_routing;
-#[cfg(target_arch = "bpf")]
-pub mod nodeport_socket_key;
-#[cfg(target_arch = "bpf")]
-pub mod nodeport_source_keys;
-#[cfg(target_arch = "bpf")]
-pub mod nodeport_source_policy;
-#[cfg(target_arch = "bpf")]
-pub mod nodeport_sources;
-
 pub mod stats {
     use aya_ebpf::maps::PerCpuArray;
 

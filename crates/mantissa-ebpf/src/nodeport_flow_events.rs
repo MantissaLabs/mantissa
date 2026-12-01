@@ -27,6 +27,9 @@ static mut NODEPORT_TC_FLOW_EVENTS: aya_ebpf::maps::PerCpuArray<u64> =
 #[inline(always)]
 pub fn record(event: u32) {
     unsafe {
-        crate::stats::increment_reason(core::ptr::addr_of_mut!(NODEPORT_TC_FLOW_EVENTS), event)
+        mantissa_ebpf::stats::increment_reason(
+            core::ptr::addr_of_mut!(NODEPORT_TC_FLOW_EVENTS),
+            event,
+        )
     };
 }

@@ -1,3 +1,4 @@
+use super::map_capacity::{MapCapacityPlan, OverlayMapCapacity};
 use std::net::IpAddr;
 use uuid::Uuid;
 
@@ -7,6 +8,11 @@ pub(super) mod backend_table_layout;
 
 #[cfg(target_os = "linux")]
 pub(super) use platform::{BackendTable, service_backend_table};
+
+#[cfg(target_os = "linux")]
+mod backend_budget;
+#[cfg(target_os = "linux")]
+pub(super) use backend_budget::BackendBudgetExceeded;
 
 /// Backend coordinates used when populating dataplane maps.
 #[derive(Clone, Debug)]
@@ -30,22 +36,32 @@ pub struct LoadBalancerStatus {
     pub ipv4_vips: usize,
     pub ipv6_vips: usize,
     pub flow_capacity: usize,
+    pub map_memory_bytes: u64,
+    pub backend_memory_bytes: u64,
+    pub network_capacity: u32,
+    pub vip_capacity: u32,
     pub flow_diagnostics: Option<LoadBalancerFlowDiagnostics>,
     pub stats_error: Option<String>,
 }
 
 /// Platform abstraction that either programs real eBPF maps (Linux) or acts as a no-op shim on
 /// unsupported hosts so higher layers can remain platform-agnostic.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct BpfLoadBalancer {
     inner: PlatformBpfLoadBalancer,
 }
 
 impl BpfLoadBalancer {
     /// Build the platform load balancer wrapper used by service discovery.
-    pub fn new() -> Self {
+    pub fn new() -> anyhow::Result<Self> {
+        let capacity = MapCapacityPlan::for_network(&crate::config::global_config().network)?;
+        Ok(Self::with_capacity(capacity.overlay))
+    }
+
+    /// Share the overlay map budget chosen when the controller starts.
+    pub(super) fn with_capacity(capacity: OverlayMapCapacity) -> Self {
         Self {
-            inner: PlatformBpfLoadBalancer::new(),
+            inner: PlatformBpfLoadBalancer::new(capacity),
         }
     }
 
@@ -74,12 +90,14 @@ impl BpfLoadBalancer {
 
 #[cfg(target_os = "linux")]
 mod platform {
+    use super::backend_budget::{BackendBudget, BackendBudgetExceeded};
     use super::backend_table_layout::{
         BACKEND_TABLE_FLAGS, BackendEndpoint, BackendTableHeader, BackendTableSlot,
         FIRST_BACKEND_SLOT, HEADER_SLOT, IPV4_BACKEND_TABLE_MAP, IPV6_BACKEND_TABLE_MAP,
-        MAX_BACKENDS,
     };
-    use super::{BackendAddress, LoadBalancerFlowDiagnostics, LoadBalancerStatus};
+    use super::{
+        BackendAddress, LoadBalancerFlowDiagnostics, LoadBalancerStatus, OverlayMapCapacity,
+    };
     use crate::network::attachment::{
         bridge_name, host_access_host_iface_name, host_access_peer_iface_name, vxlan_name,
     };
@@ -88,16 +106,22 @@ mod platform {
     use aya::maps::{Array, HashMap, HashOfMaps, Map, MapData, MapError};
     use nix::mount::{MsFlags, mount};
     use nix::sys::statfs::{BPF_FS_MAGIC, statfs};
+    use parking_lot::Mutex;
+    use std::collections::HashSet;
     use std::fs;
     use std::mem;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     use std::os::fd::{AsFd, AsRawFd};
     use std::path::Path;
+    use std::sync::Arc;
     use tracing::warn;
     use uuid::Uuid;
 
-    #[derive(Clone, Default)]
-    pub struct PlatformBpfLoadBalancer;
+    #[derive(Clone)]
+    pub struct PlatformBpfLoadBalancer {
+        capacity: OverlayMapCapacity,
+        backend_budget: Arc<Mutex<BackendBudget>>,
+    }
 
     /// Names of the pinned BPF maps backing one load-balancer family.
     struct LbMapNames {
@@ -145,8 +169,11 @@ mod platform {
             Ok(addresses)
         }
         /// Build the Linux load balancer map programmer.
-        pub fn new() -> Self {
-            Self
+        pub fn new(capacity: OverlayMapCapacity) -> Self {
+            Self {
+                capacity,
+                backend_budget: Arc::new(Mutex::new(BackendBudget::new(capacity.backend_bytes))),
+            }
         }
 
         /// Return the current overlay VIP dataplane status by aggregating the pinned per-network
@@ -154,7 +181,11 @@ mod platform {
         pub fn status(&self) -> LoadBalancerStatus {
             let mut status = LoadBalancerStatus {
                 desired_enabled: crate::config::bpf_attach_enabled(),
-                flow_capacity: crate::config::bpf_overlay_flow_capacity(),
+                flow_capacity: self.capacity.flows as usize,
+                map_memory_bytes: self.capacity.memory_bytes,
+                backend_memory_bytes: self.capacity.backend_bytes,
+                network_capacity: self.capacity.networks,
+                vip_capacity: self.capacity.vips,
                 ..LoadBalancerStatus::default()
             };
 
@@ -204,15 +235,10 @@ mod platform {
             backends: &[BackendAddress],
         ) -> Result<()> {
             let base = map_pin_dir(network_id)?;
-            if backends.len() > MAX_BACKENDS {
-                warn!(
-                    target: "network",
-                    network_id = %network_id,
-                    vip = %vip,
-                    requested_backends = backends.len(),
-                    admitted_backends = MAX_BACKENDS,
-                    "service backend count exceeds the per-VIP limit"
-                );
+            let mut budget = self.backend_budget.lock();
+            if !budget.adopted_pins {
+                adopt_backend_tables(&mut budget)?;
+                budget.adopted_pins = true;
             }
 
             let endpoints = backend_endpoints(vip, backends)?;
@@ -221,20 +247,47 @@ mod platform {
                     let key = VipKey {
                         vip: u32::from_ne_bytes(vip.octets()),
                     };
-                    if publish_vip(&base, &IPV4_MAPS, &key, vip_mac, &endpoints)? {
+                    let update =
+                        publish_vip(&base, &IPV4_MAPS, &key, vip_mac, &endpoints, &mut budget);
+                    if backend_selection_changed(&update) {
                         let _ = clear_vip_flows_v4(&base, key.vip);
                     }
+                    update?;
                 }
                 IpAddr::V6(vip) => {
                     let key = VipKey6 { vip: vip.octets() };
-                    if publish_vip(&base, &IPV6_MAPS, &key, vip_mac, &endpoints)? {
+                    let update =
+                        publish_vip(&base, &IPV6_MAPS, &key, vip_mac, &endpoints, &mut budget);
+                    if backend_selection_changed(&update) {
                         let _ = clear_vip_flows_v6(&base, key.vip);
                     }
+                    update?;
                 }
             }
 
             Ok(())
         }
+    }
+
+    /// Replacing or withdrawing a table invalidates the bridge's cached selections.
+    fn backend_selection_changed(update: &Result<bool>) -> bool {
+        match update {
+            Ok(changed) => *changed,
+            Err(error) => error
+                .downcast_ref::<BackendBudgetExceeded>()
+                .is_some_and(|budget| budget.withdrew_previous),
+        }
+    }
+
+    /// Reconcile arrays held by either packet path before admitting new tables.
+    fn adopt_backend_tables(budget: &mut BackendBudget) -> Result<()> {
+        for base in load_balancer_network_dirs()? {
+            budget.adopt::<VipKey>(&base.join(IPV4_MAPS.backend_map))?;
+            budget.adopt::<VipKey6>(&base.join(IPV6_MAPS.backend_map))?;
+        }
+
+        let public_index = map_root_dir()?.join("nodeport").join("NODEPORT_BACKENDS");
+        budget.adopt::<u64>(&public_index)
     }
 
     /// bpf(2) command used to delete stale flow entries.
@@ -371,28 +424,58 @@ mod platform {
         key: &K,
         vip_mac: [u8; 6],
         endpoints: &[BackendEndpoint],
+        budget: &mut BackendBudget,
     ) -> Result<bool> {
         let vip_map = open_map(base, maps.vip_map).context("open VIP metadata map")?;
         let mut vips = HashMap::<_, K, VipEntry>::try_from(Map::HashMap(vip_map))?;
 
         let mut tables = open_backend_tables(base, maps.backend_map)?;
-        let current_header = match tables.get(key, 0) {
-            Ok(table) => Some(unsafe { table.get(&HEADER_SLOT, 0)?.header }),
+        let current = match tables.get(key, 0) {
+            Ok(table) => Some(table),
             Err(MapError::KeyNotFound) => None,
             Err(err) => return Err(err).context("read published backend table"),
         };
 
-        let header = backend_table_header(endpoints);
-        let replacement = if endpoints.is_empty() || current_header == Some(header) {
-            None
-        } else {
-            Some(build_backend_table(header, endpoints)?)
-        };
+        let current_header = current
+            .as_ref()
+            .map(|table| {
+                table
+                    .get(&HEADER_SLOT, 0)
+                    .map(|slot| unsafe { slot.header })
+            })
+            .transpose()?;
+        let header = backend_table_header(endpoints)?;
 
         let mac_changed = match vips.get(key, 0) {
             Ok(entry) => entry.vip_mac != vip_mac,
             Err(MapError::KeyNotFound) => true,
             Err(err) => return Err(err).context("read VIP metadata"),
+        };
+
+        let replacement = if endpoints.is_empty() || current_header == Some(header) {
+            None
+        } else {
+            match build_backend_table(header, endpoints, budget) {
+                Ok(replacement) => Some(replacement),
+                Err(mut error) => {
+                    let Some(budget_error) = error.downcast_mut::<BackendBudgetExceeded>() else {
+                        return Err(error);
+                    };
+                    let Some((table, header)) = current.as_ref().zip(current_header) else {
+                        return Err(error);
+                    };
+                    if !mac_changed && can_keep_backend_table(table, header, endpoints)? {
+                        warn!(target: "network", "keeping the previous healthy backend table after a budget check failed: {error:#}");
+                        return Ok(false);
+                    }
+
+                    tables
+                        .remove(key)
+                        .context("withdraw backends that are no longer eligible")?;
+                    budget_error.withdrew_previous = true;
+                    return Err(error);
+                }
+            }
         };
 
         // The bridge reads the virtual MAC when it starts a flow. Write it before exposing
@@ -422,11 +505,31 @@ mod platform {
         Ok(mac_changed && current_header.is_some())
     }
 
+    /// Keep a previous table only while every backend in it is still eligible.
+    /// Check this on capacity errors so normal refreshes can use the fingerprint.
+    fn can_keep_backend_table(
+        table: &BackendTable,
+        header: BackendTableHeader,
+        desired: &[BackendEndpoint],
+    ) -> Result<bool> {
+        let eligible: HashSet<_> = desired
+            .iter()
+            .map(|backend| (backend.address, backend.mac))
+            .collect();
+        for index in FIRST_BACKEND_SLOT..=header.count {
+            let backend = unsafe { table.get(&index, 0)?.backend };
+            if !eligible.contains(&(backend.address, backend.mac)) {
+                return Ok(false);
+            }
+        }
+
+        Ok(true)
+    }
+
     /// Convert discovery addresses into the layout shared by both IP families.
     fn backend_endpoints(vip: IpAddr, backends: &[BackendAddress]) -> Result<Vec<BackendEndpoint>> {
         backends
             .iter()
-            .take(MAX_BACKENDS)
             .map(|backend| {
                 let address = match (vip, backend.ip) {
                     (IpAddr::V4(_), IpAddr::V4(ip)) => {
@@ -451,7 +554,7 @@ mod platform {
     }
 
     /// Summarize the desired slots so an ordinary refresh only reads one entry from the kernel.
-    fn backend_table_header(endpoints: &[BackendEndpoint]) -> BackendTableHeader {
+    fn backend_table_header(endpoints: &[BackendEndpoint]) -> Result<BackendTableHeader> {
         let mut hasher = blake3::Hasher::new();
         for endpoint in endpoints {
             hasher.update(&endpoint.address);
@@ -461,21 +564,28 @@ mod platform {
         let mut fingerprint = [0; 16];
         fingerprint.copy_from_slice(&hasher.finalize().as_bytes()[..16]);
 
-        BackendTableHeader {
-            count: endpoints.len() as u32,
+        Ok(BackendTableHeader {
+            count: u32::try_from(endpoints.len())
+                .context("too many backends for one kernel array")?,
             padding: [0; 4],
             fingerprint,
-        }
+        })
     }
 
     /// Fill an array before any packet can select a backend from it.
     fn build_backend_table(
         header: BackendTableHeader,
         endpoints: &[BackendEndpoint],
+        budget: &mut BackendBudget,
     ) -> Result<BackendTable> {
+        let slots = FIRST_BACKEND_SLOT
+            .checked_add(header.count)
+            .context("too many backend slots")?;
+        budget.check(slots)?;
+
         let mut table =
-            BackendTable::create(FIRST_BACKEND_SLOT + header.count, BACKEND_TABLE_FLAGS)
-                .context("allocate backend table")?;
+            BackendTable::create(slots, BACKEND_TABLE_FLAGS).context("allocate backend table")?;
+        budget.record(&table)?;
         table
             .set(HEADER_SLOT, BackendTableSlot { header }, 0)
             .context("write backend table header")?;
@@ -906,11 +1016,11 @@ mod platform {
             assert_eq!(diagnostics.ipv4_flow_pairs + diagnostics.ipv6_flow_pairs, 8);
         }
 
-        /// Ensure every admitted address gets its own slot, including at the existing limit.
+        /// Keep every backend when a service grows past the former 1,024-entry limit.
         #[test]
         fn backend_table_retains_every_admitted_endpoint() {
             let vip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
-            let backends: Vec<_> = (0..=MAX_BACKENDS)
+            let backends: Vec<_> = (0..1025)
                 .map(|index| BackendAddress {
                     ip: IpAddr::V4(Ipv4Addr::new(
                         10,
@@ -924,7 +1034,11 @@ mod platform {
 
             let endpoints = backend_endpoints(vip, &backends).expect("encode IPv4 backends");
 
-            assert_eq!(endpoints.len(), MAX_BACKENDS);
+            assert_eq!(
+                endpoints.len(),
+                backends.len(),
+                "every backend must get a slot"
+            );
             for (endpoint, backend) in endpoints.iter().zip(&backends) {
                 let address = &endpoint.address[12..];
                 assert_eq!(
@@ -947,12 +1061,15 @@ mod platform {
             };
             let mut endpoints = backend_endpoints(vip, &[backend]).expect("encode IPv6 backend");
 
-            let original = backend_table_header(&endpoints);
+            let original = backend_table_header(&endpoints).expect("build a one-backend header");
             assert_eq!(original.count, 1);
-            assert_eq!(original, backend_table_header(&endpoints));
+            assert_eq!(
+                original,
+                backend_table_header(&endpoints).expect("build the same header")
+            );
 
             endpoints[0].address[15] += 1;
-            let moved = backend_table_header(&endpoints);
+            let moved = backend_table_header(&endpoints).expect("build a one-backend header");
             assert_ne!(
                 original, moved,
                 "a new address requires a replacement array"
@@ -961,7 +1078,7 @@ mod platform {
             endpoints[0].mac[5] += 1;
             assert_ne!(
                 moved,
-                backend_table_header(&endpoints),
+                backend_table_header(&endpoints).expect("build a header with the new MAC"),
                 "a new MAC requires a replacement array"
             );
         }
@@ -1017,7 +1134,7 @@ mod platform {
         }
 
         /// Build the no-op load balancer used on unsupported platforms.
-        pub fn new() -> Self {
+        pub fn new(_capacity: super::OverlayMapCapacity) -> Self {
             Self
         }
 
@@ -1036,7 +1153,6 @@ mod platform {
         pub fn status(&self) -> LoadBalancerStatus {
             LoadBalancerStatus {
                 desired_enabled: false,
-                flow_capacity: crate::config::bpf_overlay_flow_capacity(),
                 stats_error: Some("overlay load balancer is only available on linux".to_string()),
                 ..LoadBalancerStatus::default()
             }

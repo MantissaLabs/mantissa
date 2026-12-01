@@ -3,8 +3,13 @@
 #[cfg(target_arch = "bpf")]
 use aya_ebpf::{macros::classifier, programs::TcContext};
 #[cfg(target_arch = "bpf")]
-use mantissa_ebpf::{
-    net::ETH_HDR_LEN,
+#[path = "../nodeport.rs"]
+#[allow(dead_code)]
+mod nodeport;
+#[cfg(target_arch = "bpf")]
+use mantissa_ebpf::net::ETH_HDR_LEN;
+#[cfg(target_arch = "bpf")]
+use nodeport::{
     nodeport_flow_keys::{
         FlowIndex, FlowProbe, FlowTarget, PROBE_ALLOCATE, PROBE_RECLAIM, PROBE_REPLY, PROBE_REQUEST,
     },

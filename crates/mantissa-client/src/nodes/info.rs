@@ -137,6 +137,8 @@ pub struct NodePortInfoView {
     pub vip_capacity: u64,
     pub host_capacity: u64,
     pub flow_capacity: u64,
+    pub map_memory_bytes: u64,
+    pub flow_slot_bytes: u64,
     pub ingress: PacketCountersView,
     pub ingress_drop_reasons: NodePortIngressDropReasonsView,
     pub egress: PacketCountersView,
@@ -162,6 +164,10 @@ pub struct LoadBalancerInfoView {
     pub ipv4_vips: u64,
     pub ipv6_vips: u64,
     pub flow_capacity: u64,
+    pub map_memory_bytes: u64,
+    pub backend_memory_bytes: u64,
+    pub network_capacity: u64,
+    pub vip_capacity: u64,
     pub flow_diagnostics: LoadBalancerFlowDiagnosticsView,
     pub stats_error: Option<String>,
 }
@@ -298,6 +304,8 @@ fn decode_nodeport(
         vip_capacity: u64::from(nodeport.get_vip_capacity()),
         host_capacity: u64::from(nodeport.get_host_capacity()),
         flow_capacity: u64::from(nodeport.get_flow_capacity()),
+        map_memory_bytes: nodeport.get_map_memory_bytes(),
+        flow_slot_bytes: nodeport.get_flow_slot_bytes(),
         ingress: PacketCountersView {
             packets: ingress.get_packets(),
             bytes: ingress.get_bytes(),
@@ -354,6 +362,10 @@ fn decode_load_balancer(
         ipv4_vips,
         ipv6_vips,
         flow_capacity: u64::from(load_balancer.get_flow_capacity()),
+        map_memory_bytes: load_balancer.get_map_memory_bytes(),
+        backend_memory_bytes: load_balancer.get_backend_memory_bytes(),
+        network_capacity: u64::from(load_balancer.get_network_capacity()),
+        vip_capacity: u64::from(load_balancer.get_vip_capacity()),
         flow_diagnostics: LoadBalancerFlowDiagnosticsView {
             flow_pairs: u64::from(
                 flow_diagnostics

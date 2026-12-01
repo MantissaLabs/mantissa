@@ -1,6 +1,10 @@
 #![cfg_attr(target_arch = "bpf", no_std, no_main, allow(static_mut_refs))]
 
 #[cfg(target_arch = "bpf")]
+#[path = "../../nodeport.rs"]
+#[allow(dead_code)]
+mod nodeport;
+#[cfg(target_arch = "bpf")]
 mod program;
 
 /// Let Cargo build this binary on the host without linking the kernel classifier.

@@ -435,6 +435,7 @@ impl ServiceDiscovery {
             health_monitor,
             local_node_id,
         } = init;
+        let capacity = bpf.capacity();
         Self {
             registry,
             cluster_registry,
@@ -448,8 +449,8 @@ impl ServiceDiscovery {
             load_balancer: Arc::new(AsyncMutex::new(ServiceLoadBalancer::default())),
             health: Arc::new(AsyncMutex::new(BackendHealth::default())),
             dns_port,
-            bpf_lb: BpfLoadBalancer::new(),
-            nodeport: NodePortManager::new(),
+            bpf_lb: BpfLoadBalancer::with_capacity(capacity.overlay),
+            nodeport: NodePortManager::new(capacity.public),
             missing_lb_maps: Arc::new(AsyncMutex::new(HashSet::new())),
             public_endpoints: Arc::new(AsyncMutex::new(HashMap::new())),
         }
@@ -458,6 +459,11 @@ impl ServiceDiscovery {
     /// Return the shared NodePort manager used by discovery so other local diagnostics can inspect it.
     pub fn nodeport_manager(&self) -> NodePortManager {
         self.nodeport.clone()
+    }
+
+    /// Read the overlay capacity and occupancy from this node's load balancer.
+    pub(super) fn load_balancer_status(&self) -> super::lb::LoadBalancerStatus {
+        self.bpf_lb.status()
     }
 
     /// Return the current node-local public endpoint snapshots sorted for stable diagnostics.

@@ -366,8 +366,9 @@ defines the backend slots shared by discovery and the eBPF programs.
     the table contents. Each remaining slot contains one backend IP and MAC.
   - Discovery fills a new array before replacing the VIP's reference. A packet reads the count and
     selected backend from the same array even when discovery publishes an update during lookup.
-  - Max backends per VIP: 1,024.
-- `LB_FWD` / `LB_REV` (`LruHashMap<Flow4, NatEntry>`, 1024 entries each)
+  - The publisher checks that the old and new arrays both fit in the node's
+    backend table budget before it publishes a replacement.
+- `LB_FWD` / `LB_REV` (`LruHashMap<Flow4, NatEntry>`)
   - `Flow4` is the normalized 5‑tuple.
   - `NatEntry` contains VIP and backend IP/MAC for rewrites.
 - `LB_RUNTIME_V4` (`HashMap<u32, BridgeRuntimeConfig>`, 1 entry)
@@ -465,13 +466,14 @@ out of space. `port_range_full` counts searches that found every page full on
 one source address. A search can still succeed on another installed address.
 `port_search_contention` counts searches that could not finish while port
 records were changing.
-Those NodePort limits come from `network.nodeport.vip_capacity`,
-`network.nodeport.host_capacity`, and `network.nodeport.flow_capacity`.
+The NodePort section shows the map memory budget and the bytes set aside per
+flow slot, including space for retired tuples. The startup budget determines
+the default selector, network, and flow capacities.
 
-The `Network` / `Load Balancer` section reports the local overlay VIP dataplane
-state: how many per-network LB map sets are currently pinned, how many IPv4 and
-IPv6 VIPs are programmed, the configured overlay flow capacity, and the live
-IPv4/IPv6 forward-flow cache occupancy. This is the quickest way to confirm that
+The `Network` / `Load Balancer` section shows the overlay budget, the portion
+available for backend arrays, and the limits on overlays, VIPs, and cached
+flows. It also shows how many overlays are programmed and the live IPv4 and
+IPv6 VIP and flow counts. This is the quickest way to confirm that
 internal service VIP publication is active even when no public NodePort is
 involved.
 
@@ -607,10 +609,6 @@ Prerequisites: Linux host, kernel with XDP+TC and BPF enabled, and `bpf-linker` 
   NodePort identity is configured, but production nodes should still set
   `network.nodeport.iface` explicitly and usually set `network.nodeport.ip` as
   well.
-- Static sizing remains fixed for now: `MAX_VIPS = 4096`,
-  `MAX_BACKENDS_PER_VIP = 1024`, and 1024-entry LRU flow caches in each
-  direction for the overlay LB, plus the fixed NodePort capacities exposed by
-  `mantissa info`.
 - Backends see the publisher's private address after NodePort translates a
   request.
 - Mantissa does not currently provide cloud load balancer integration or full

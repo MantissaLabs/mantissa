@@ -184,7 +184,7 @@ struct NodePortInfo {
   # Maximum number of host-access network entries the pinned NodePort map can hold.
 
   flowCapacity @9 :UInt32;
-  # Maximum number of tracked NodePort NAT flows in each pinned LRU map.
+  # Maximum number of active public flows across both address families.
 
   ingress @10 :PacketCounters;
   # Aggregated ingress counters for packets that matched one published NodePort selector.
@@ -209,6 +209,12 @@ struct NodePortInfo {
 
   identitySource @17 :Text;
   # Why the current NodePort publication identity was selected.
+
+  mapMemoryBytes @18 :UInt64;
+  # Startup memory budget for public flow maps, sockets and private endpoint maps.
+
+  flowSlotBytes @19 :UInt64;
+  # Bytes budgeted for one active flow slot and its share of retained ports.
 }
 
 struct PacketCounters {
@@ -303,6 +309,18 @@ struct LoadBalancerInfo {
 
   statsError @6 :Text;
   # Last error encountered while reading overlay VIP dataplane counters.
+
+  mapMemoryBytes @7 :UInt64;
+  # Startup memory budget for overlay flow maps, VIP indexes and backend tables.
+
+  backendMemoryBytes @8 :UInt64;
+  # Portion of the overlay budget reserved for live and staged backend arrays.
+
+  networkCapacity @9 :UInt32;
+  # Number of overlays the budget can support at the chosen per-network sizes.
+
+  vipCapacity @10 :UInt32;
+  # Number of VIPs each overlay can keep in its index.
 }
 
 struct LoadBalancerFlowDiagnostics {

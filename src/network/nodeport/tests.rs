@@ -2,8 +2,8 @@
 use super::platform::{NodePortPublishedMapping, stale_nodeport_mappings, stale_overlay_ifindices};
 use super::{
     NODEPORT_FLOW_CAPACITY, NODEPORT_HOST_CAPACITY, NODEPORT_VIP_CAPACITY, NodePortFlowDiagnostics,
-    NodePortIdentitySource, NodePortMapCapacities, NodePortPacketCounters, NodePortRuntimeState,
-    NodePortStatus, configured_node_ip_from_sources, configured_node_ip_source,
+    NodePortIdentitySource, NodePortPacketCounters, NodePortRuntimeState, NodePortStatus,
+    PublicMapCapacity, configured_node_ip_from_sources, configured_node_ip_source,
     nodeport_capacity_error, projected_active_networks_after_sync, resolve_advertise_ip,
 };
 #[cfg(target_os = "linux")]
@@ -166,6 +166,8 @@ fn nodeport_status_tracks_active_counts() {
         vip_capacity: NODEPORT_VIP_CAPACITY,
         host_capacity: NODEPORT_HOST_CAPACITY,
         flow_capacity: NODEPORT_FLOW_CAPACITY,
+        map_memory_bytes: 0,
+        flow_slot_bytes: 0,
         ingress_stats: Some(NodePortPacketCounters {
             packets: 10,
             bytes: 2048,
@@ -244,10 +246,11 @@ fn nodeport_capacity_error_reports_vip_limit() {
     let error = nodeport_capacity_error(
         NODEPORT_VIP_CAPACITY + 1,
         1,
-        NodePortMapCapacities {
-            vip: NODEPORT_VIP_CAPACITY,
-            host: NODEPORT_HOST_CAPACITY,
-            flow: NODEPORT_FLOW_CAPACITY,
+        PublicMapCapacity {
+            selectors: NODEPORT_VIP_CAPACITY as u32,
+            endpoints: NODEPORT_HOST_CAPACITY as u32,
+            flows: NODEPORT_FLOW_CAPACITY as u32,
+            ..PublicMapCapacity::default()
         },
     )
     .expect("expected vip capacity error");
@@ -259,10 +262,11 @@ fn nodeport_capacity_error_reports_host_limit() {
     let error = nodeport_capacity_error(
         1,
         NODEPORT_HOST_CAPACITY + 1,
-        NodePortMapCapacities {
-            vip: NODEPORT_VIP_CAPACITY,
-            host: NODEPORT_HOST_CAPACITY,
-            flow: NODEPORT_FLOW_CAPACITY,
+        PublicMapCapacity {
+            selectors: NODEPORT_VIP_CAPACITY as u32,
+            endpoints: NODEPORT_HOST_CAPACITY as u32,
+            flows: NODEPORT_FLOW_CAPACITY as u32,
+            ..PublicMapCapacity::default()
         },
     )
     .expect("expected host capacity error");

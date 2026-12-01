@@ -9,7 +9,7 @@ use aya_ebpf::{
     programs::TcContext,
 };
 
-use crate::net::{Ipv4Header, Ipv6Header, ETH_HDR_LEN};
+use mantissa_ebpf::net::{Ipv4Header, Ipv6Header, ETH_HDR_LEN};
 
 const AF_INET: u8 = 2;
 const AF_INET6: u8 = 10;

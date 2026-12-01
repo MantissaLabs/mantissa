@@ -7,6 +7,7 @@ mod linux {
     use crate::network::lb::backend_table_layout::{
         IPV4_BACKEND_TABLE_MAP, IPV6_BACKEND_TABLE_MAP,
     };
+    use crate::network::map_capacity::OverlayMapCapacity;
     use crate::network::types::{BpfAttachPoint, BpfProgramSpec, NetworkSpecValue};
     use anyhow::{Context, Result, anyhow};
     use aya::maps::MapData;
@@ -104,6 +105,8 @@ mod linux {
         resolver: ArtifactResolver,
         loader: Arc<dyn ProgramLoader>,
         loaded: Arc<AsyncMutex<HashMap<Uuid, LoadedNetwork>>>,
+        overlay_capacity: OverlayMapCapacity,
+        reserved_overlays: Arc<AsyncMutex<HashSet<Uuid>>>,
     }
 
     struct LoadedNetwork {
@@ -169,10 +172,12 @@ mod linux {
 
     impl PlatformBpfManager {
         /// Build a Linux eBPF manager using the configured artifact resolver and Aya loader.
-        pub fn new() -> Result<Self> {
+        pub fn new(overlay_capacity: OverlayMapCapacity) -> Result<Self> {
             Ok(Self {
                 resolver: ArtifactResolver::new(),
-                loader: default_loader(),
+                loader: default_loader(overlay_capacity),
+                overlay_capacity,
+                reserved_overlays: Arc::default(),
                 loaded: Arc::new(AsyncMutex::new(HashMap::new())),
             })
         }
@@ -183,6 +188,8 @@ mod linux {
                 resolver: ArtifactResolver::new(),
                 loader: Arc::new(NoopProgramLoader),
                 loaded: Arc::new(AsyncMutex::new(HashMap::new())),
+                overlay_capacity: OverlayMapCapacity::default(),
+                reserved_overlays: Arc::default(),
             }
         }
 
@@ -283,6 +290,10 @@ mod linux {
                 }
             }
 
+            if lb_family.is_some() {
+                self.reserve_overlay(network_id).await?;
+            }
+
             let mut guard = self.loaded.lock().await;
             if let Some(mut existing) = guard.remove(&network_id) {
                 let can_reconcile_incrementally = can_incrementally_reconcile_loaded_network(
@@ -365,6 +376,24 @@ mod linux {
             }
 
             let map_pin_path = Self::map_pin_dir(network_id)?;
+            if let Some(family) = lb_family
+                && self.pinned_overlay_sizes_changed(&map_pin_path, family)?
+            {
+                // Both classifier directions share these pins. Detach the
+                // old programs before loading a fresh set at the new size.
+                for attachment in &desired {
+                    if let AttachTarget::Tc {
+                        interface,
+                        attach_type,
+                    } = desired_target(attachment)
+                    {
+                        detach_tc_filters(interface, attach_type, Some(&attachment.name))
+                            .context("detach an overlay classifier before resizing its maps")?;
+                    }
+                }
+                Self::remove_map_pin_dir(network_id)?;
+                Self::map_pin_dir(network_id)?;
+            }
 
             self.clear_stale_xdp_targets(programs, interfaces);
             clear_stale_bridge_tc_bridge_master_target(interfaces);
@@ -489,7 +518,43 @@ mod linux {
 
             detach_result?;
             cleanup_result?;
+            self.reserved_overlays.lock().await.remove(&network_id);
             Ok(())
+        }
+
+        /// Allow each realized overlay to reserve its configured map sizes
+        /// once. Detached overlays release their share for another network.
+        async fn reserve_overlay(&self, network: Uuid) -> Result<()> {
+            let mut overlays = self.reserved_overlays.lock().await;
+            if overlays.contains(&network) {
+                return Ok(());
+            }
+
+            let capacity = self.overlay_capacity.networks;
+            anyhow::ensure!(
+                overlays.len() < capacity as usize,
+                "overlay {network} cannot reserve eBPF maps because this node's map budget fits {capacity} overlays"
+            );
+            overlays.insert(network);
+            Ok(())
+        }
+
+        /// Check reused pins before Aya opens them. A different capacity
+        /// means the flow and VIP maps need to be rebuilt together.
+        fn pinned_overlay_sizes_changed(
+            &self,
+            base: &Path,
+            family: OverlayIpFamily,
+        ) -> Result<bool> {
+            for (name, expected) in overlay_map_sizes(family, self.overlay_capacity) {
+                let path = base.join(name);
+                if path.try_exists()? && MapData::from_pin(&path)?.info()?.max_entries() != expected
+                {
+                    return Ok(true);
+                }
+            }
+
+            Ok(false)
         }
 
         /// Returns whether live or pinned eBPF state remains for one overlay network.
@@ -781,11 +846,11 @@ mod linux {
     /// # Description:
     ///
     /// Pick the program loader based on whether BPF attachment is enabled in config.
-    fn default_loader() -> Arc<dyn ProgramLoader> {
+    fn default_loader(capacity: OverlayMapCapacity) -> Arc<dyn ProgramLoader> {
         if !config::bpf_attach_enabled() {
             Arc::new(NoopProgramLoader)
         } else {
-            Arc::new(AyaProgramLoader)
+            Arc::new(AyaProgramLoader { capacity })
         }
     }
 
@@ -858,15 +923,6 @@ mod linux {
             AttachTarget::Xdp { interface } => interface,
             AttachTarget::Tc { interface, .. } => interface,
         }
-    }
-
-    /// # Description:
-    ///
-    /// Convert one configured map capacity into the `u32` value Aya expects before the loader
-    /// creates the pinned kernel map.
-    fn checked_map_capacity(name: &str, value: usize) -> Result<u32> {
-        u32::try_from(value)
-            .with_context(|| format!("configured {name} exceeds the kernel map size limit"))
     }
 
     /// Check whether the optional network interface exists before trying to detach from it.
@@ -1151,26 +1207,24 @@ mod linux {
         Ok(())
     }
 
-    /// # Description:
-    ///
-    /// Apply the configured overlay flow capacity before Aya creates the pinned forward and
-    /// reverse conntrack maps for one bridge tc object.
-    fn configure_overlay_flow_map_capacities(
-        loader: &mut EbpfLoader<'_>,
-        family: Option<OverlayIpFamily>,
-    ) -> Result<()> {
-        let Some(family) = family else {
-            return Ok(());
+    /// Keep the map names and capacities shared by the loader and the pin
+    /// check. Both bridge classifiers must agree on the flow pair sizes.
+    fn overlay_map_sizes(
+        family: OverlayIpFamily,
+        capacity: OverlayMapCapacity,
+    ) -> [(&'static str, u32); 4] {
+        let (vip, backends) = match family {
+            OverlayIpFamily::Ipv4 => ("LB_VIPS", IPV4_BACKEND_TABLE_MAP),
+            OverlayIpFamily::Ipv6 => ("LB_VIPS_V6", IPV6_BACKEND_TABLE_MAP),
         };
+        let flows = lb_flow_map_names(family);
 
-        let flow_capacity = checked_map_capacity(
-            "network.bpf.overlay_flow_capacity",
-            config::bpf_overlay_flow_capacity(),
-        )?;
-        for map_name in lb_flow_map_names(family) {
-            loader.map_max_entries(map_name, flow_capacity);
-        }
-        Ok(())
+        [
+            (vip, capacity.vips),
+            (backends, capacity.vips),
+            (flows[0], capacity.flows),
+            (flows[1], capacity.flows),
+        ]
     }
 
     /// Compute the per-family overlay runtime config that tc ingress uses for SYN MSS clamping.
@@ -1678,7 +1732,9 @@ mod linux {
         }
     }
 
-    struct AyaProgramLoader;
+    struct AyaProgramLoader {
+        capacity: OverlayMapCapacity,
+    }
 
     impl ProgramLoader for AyaProgramLoader {
         /// Load an Aya eBPF object and attach the requested XDP or TC classifier program.
@@ -1698,10 +1754,17 @@ mod linux {
                     OverlayIpFamily::Ipv6 => IPV6_BACKEND_TABLE_MAP,
                 };
                 loader.map_pin_path(backend_tables, map_pin_path.join(backend_tables));
-            }
 
-            configure_overlay_flow_map_capacities(&mut loader, lb_family)
-                .context("configure overlay bpf map capacities")?;
+                // Every bridge port serves the same overlay. Share its counters
+                // as well as its flow maps so adding ports does not duplicate maps.
+                for name in ["BRIDGE_TC_INGRESS_STATS", "BRIDGE_TC_EGRESS_STATS"] {
+                    loader.map_pin_path(name, map_pin_path.join(name));
+                }
+
+                for (name, entries) in overlay_map_sizes(family, self.capacity) {
+                    loader.map_max_entries(name, entries);
+                }
+            }
             let mut bpf = load_bpf_object(&mut loader, object)
                 .with_context(|| format!("load bpf object {}", object.label()))?;
             ensure_lb_maps_pinned(&mut bpf, map_pin_path, lb_family)
@@ -2082,6 +2145,8 @@ mod linux {
                 resolver: ArtifactResolver::new(),
                 loader: Arc::new(NoopProgramLoader),
                 loaded: Arc::new(AsyncMutex::new(HashMap::new())),
+                overlay_capacity: OverlayMapCapacity::default(),
+                reserved_overlays: Arc::default(),
             };
             let network_id = Uuid::new_v4();
             let ctx = NetworkInterfaceContext::new(network_id, "br-test", "vxlan-test");
@@ -2113,6 +2178,8 @@ mod linux {
                 resolver: ArtifactResolver::new(),
                 loader: Arc::new(NoopProgramLoader),
                 loaded: Arc::new(AsyncMutex::new(HashMap::new())),
+                overlay_capacity: OverlayMapCapacity::default(),
+                reserved_overlays: Arc::default(),
             };
             let network_id = Uuid::new_v4();
             let ctx = NetworkInterfaceContext::new(network_id, "br-test", "vxlan-test");
@@ -2158,6 +2225,8 @@ mod linux {
                 resolver: ArtifactResolver::new(),
                 loader: Arc::new(NoopProgramLoader),
                 loaded: Arc::new(AsyncMutex::new(HashMap::new())),
+                overlay_capacity: OverlayMapCapacity::default(),
+                reserved_overlays: Arc::default(),
             };
             let network_id = Uuid::new_v4();
             let ctx = NetworkInterfaceContext::new(network_id, "br-test", "vxlan-test");
@@ -2322,7 +2391,7 @@ mod stub {
 
     impl PlatformBpfManager {
         /// Create the stub backing manager. Non-Linux targets skip eBPF reconciliation entirely.
-        pub fn new() -> Result<Self> {
+        pub fn new(_capacity: crate::network::map_capacity::OverlayMapCapacity) -> Result<Self> {
             Ok(Self)
         }
 
