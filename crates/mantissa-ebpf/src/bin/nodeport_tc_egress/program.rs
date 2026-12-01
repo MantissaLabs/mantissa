@@ -1,6 +1,10 @@
 use core::mem;
 
 use crate::nodeport::{
+    checksum::{
+        rewrite_transport_port, update_transport_checksum, DESTINATION_PORT_OFFSET,
+        SOURCE_PORT_OFFSET, UDP_PROTOCOL as IPPROTO_UDP,
+    },
     flow_events,
     flow_keys::{ReplyPath, TranslatedPort},
     flows::{advance_flow, reply_owner},
@@ -28,7 +32,6 @@ use mantissa_ebpf::{
 const ETH_P_IPV4: u16 = 0x0800;
 const ETH_P_IPV6: u16 = 0x86dd;
 const IPPROTO_TCP: u8 = 6;
-const IPPROTO_UDP: u8 = 17;
 
 #[map(name = "NODEPORT_TC_EGRESS_STATS")]
 static mut NODEPORT_TC_EGRESS_STATS: PerCpuArray<PacketStats> = PerCpuArray::pinned(1, 0);
@@ -196,12 +199,19 @@ fn handle_ipv4_packet(
     rewrite_destination_v4(ctx, ip_offset, l4_offset, proto, client_ip)?;
     rewrite_source_v4(ctx, ip_offset, l4_offset, proto, publication.node_ip)?;
 
-    let checksum_offset = l4_offset + l4_checksum_offset(proto);
-    rewrite_port(ctx, l4_offset, checksum_offset, src_port, owner.public_port)?;
-    rewrite_port(
+    rewrite_transport_port(
         ctx,
-        l4_offset + 2,
-        checksum_offset,
+        l4_offset,
+        SOURCE_PORT_OFFSET,
+        proto,
+        src_port,
+        owner.public_port,
+    )?;
+    rewrite_transport_port(
+        ctx,
+        l4_offset,
+        DESTINATION_PORT_OFFSET,
+        proto,
         dst_port,
         owner.client.client_port,
     )?;
@@ -286,12 +296,19 @@ fn handle_ipv6_packet(
     rewrite_destination_v6(ctx, ip_offset, l4_offset, proto, &owner.client.client_ip)?;
     rewrite_source_v6(ctx, ip_offset, l4_offset, proto, &publication.node_ip)?;
 
-    let checksum_offset = l4_offset + l4_checksum_offset(proto);
-    rewrite_port(ctx, l4_offset, checksum_offset, src_port, owner.public_port)?;
-    rewrite_port(
+    rewrite_transport_port(
         ctx,
-        l4_offset + 2,
-        checksum_offset,
+        l4_offset,
+        SOURCE_PORT_OFFSET,
+        proto,
+        src_port,
+        owner.public_port,
+    )?;
+    rewrite_transport_port(
+        ctx,
+        l4_offset,
+        DESTINATION_PORT_OFFSET,
+        proto,
         dst_port,
         owner.client.client_port,
     )?;
@@ -301,23 +318,6 @@ fn handle_ipv6_packet(
     } else {
         Ok(ReplyDelivery::Local)
     }
-}
-
-/// Restore a public or client transport port and update the transport checksum.
-#[inline(never)]
-fn rewrite_port(
-    ctx: &mut TcContext,
-    port_offset: usize,
-    checksum_offset: usize,
-    translated: u16,
-    original: u16,
-) -> Result<(), ()> {
-    if translated != original {
-        ctx.store(port_offset, &original, 0).map_err(|_| ())?;
-        ctx.l4_csum_replace(checksum_offset, translated as u64, original as u64, 2)
-            .map_err(|_| ())?;
-    }
-    Ok(())
 }
 
 /// Use the same monotonic clock as ingress and the reclaimer.
@@ -368,16 +368,6 @@ fn parse_tcp_flags(data: usize, data_end: usize, l4_offset: usize, proto: u8) ->
     Ok(0)
 }
 
-/// Return the checksum field offset within the TCP or UDP header.
-#[inline(always)]
-fn l4_checksum_offset(proto: u8) -> usize {
-    if proto == IPPROTO_TCP {
-        16
-    } else {
-        6
-    }
-}
-
 /// Rewrite the destination IPv4 address back to the external client after NodePort SNAT.
 #[inline(never)]
 fn rewrite_destination_v4(
@@ -393,15 +383,14 @@ fn rewrite_destination_v4(
     }
     ctx.l3_csum_replace(ip_offset + 10, old_dst as u64, client_ip as u64, 4)
         .map_err(|_| ())?;
-    ctx.l4_csum_replace(
-        l4_offset + l4_checksum_offset(proto),
+    update_transport_checksum(
+        ctx,
+        l4_offset,
+        proto,
         old_dst as u64,
         client_ip as u64,
         (BPF_F_PSEUDO_HDR as u64) | 4,
     )
-    .map_err(|_| ())?;
-
-    Ok(())
 }
 
 /// Restore the published IPv4 address and update the checksums.
@@ -419,15 +408,14 @@ fn rewrite_source_v4(
     }
     ctx.l3_csum_replace(ip_offset + 10, old_src as u64, public_ip as u64, 4)
         .map_err(|_| ())?;
-    ctx.l4_csum_replace(
-        l4_offset + l4_checksum_offset(proto),
+    update_transport_checksum(
+        ctx,
+        l4_offset,
+        proto,
         old_src as u64,
         public_ip as u64,
         (BPF_F_PSEUDO_HDR as u64) | 4,
     )
-    .map_err(|_| ())?;
-
-    Ok(())
 }
 
 /// Rewrite the destination IPv6 address back to the external client after NodePort SNAT.
@@ -444,15 +432,14 @@ fn rewrite_destination_v6(
     ctx.store(offset, client_ip, 0).map_err(|_| ())?;
 
     let checksum_delta = ipv6_address_csum_diff(&old, client_ip)?;
-    ctx.l4_csum_replace(
-        l4_offset + l4_checksum_offset(proto),
+    update_transport_checksum(
+        ctx,
+        l4_offset,
+        proto,
         0,
         checksum_delta,
         BPF_F_PSEUDO_HDR as u64,
     )
-    .map_err(|_| ())?;
-
-    Ok(())
 }
 
 /// Restore the published IPv6 address and update the transport checksum.
@@ -469,15 +456,14 @@ fn rewrite_source_v6(
     ctx.store(offset, public_ip, 0).map_err(|_| ())?;
 
     let checksum_delta = ipv6_address_csum_diff(&old, public_ip)?;
-    ctx.l4_csum_replace(
-        l4_offset + l4_checksum_offset(proto),
+    update_transport_checksum(
+        ctx,
+        l4_offset,
+        proto,
         0,
         checksum_delta,
         BPF_F_PSEUDO_HDR as u64,
     )
-    .map_err(|_| ())?;
-
-    Ok(())
 }
 
 /// Compute the checksum delta for one IPv6 pseudo-header address rewrite.

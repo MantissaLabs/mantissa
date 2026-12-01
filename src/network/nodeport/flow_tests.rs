@@ -4,6 +4,7 @@ use super::source_keys::SourcePolicyProbe;
 use aya::maps::{Array, HashMap as BpfHashMap, HashOfMaps, MapData, PerCpuArray};
 use aya::programs::{SchedClassifier, TestRun, TestRunOptions};
 use aya::{Ebpf, EbpfLoader};
+use etherparse::{Ethernet2Header, Ipv6Header, PacketBuilder, UdpHeader};
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Barrier};
@@ -13,9 +14,9 @@ use crate::network::embedded_bpf::{BpfObject, BpfObjectResolver};
 use super::flow_events;
 use super::flow_keys::{
     ClientFlow, FIRST_SOURCE_PORT, FlowProbe, PAGE_COUNT, PORT_COUNT, PORT_PAGES_MAP,
-    PORTS_PER_PAGE, PROBE_ALLOCATE, PROBE_RECLAIM, PROBE_REPLY, PROBE_REQUEST, PortDestination,
-    PortPage, PortPageKey, REMOVING_PAGE, SOURCE_TABLE_FLAGS, SOURCE_TABLES_MAP, SourceHeader,
-    SourceSlot, TranslatedPort, WORDS_PER_PAGE,
+    PORTS_PER_PAGE, PROBE_ADVANCE, PROBE_ALLOCATE, PROBE_RECLAIM, PROBE_REPLY, PROBE_REQUEST,
+    PortDestination, PortPage, PortPageKey, REMOVING_PAGE, SOURCE_TABLE_FLAGS, SOURCE_TABLES_MAP,
+    SourceHeader, SourceSlot, TCP_CLOSE_GRACE_NS, TranslatedPort, WORDS_PER_PAGE,
 };
 
 const PROBE: &str = "nodeport_flow_probe";
@@ -27,6 +28,9 @@ const LOOPBACK: u8 = 1;
 const OVERLAY_IFINDEX: u32 = 42;
 const SOURCE_IP: Ipv4Addr = Ipv4Addr::new(10, 42, 0, 192);
 const BPF_F_LOCK: u64 = 4;
+const TCP_FIN: u8 = 0x01;
+const TCP_SYN: u8 = 0x02;
+const TCP_ACK: u8 = 0x10;
 
 /// Load isolated maps so the kernel tests cannot change live NodePort state.
 fn load_probe(client_capacity: u32, port_capacity: u32, page_capacity: u32) -> Option<Ebpf> {
@@ -146,7 +150,9 @@ fn request(client: &str, backend: &str, publication_id: u64, source_port: u16) -
         idle_ns: 100,
         reuse_delay_ns: 50,
         public_port: 8443_u16.to_be(),
-        padding: [0; 6],
+        tcp_flags: 0,
+        reverse: 0,
+        padding: [0; 4],
     }
 }
 
@@ -217,6 +223,139 @@ fn reply(program: &SchedClassifier, mut probe: FlowProbe) -> Option<ClientFlow> 
 fn reclaim(program: &SchedClassifier, mut probe: FlowProbe) -> bool {
     probe.operation = PROBE_RECLAIM;
     run(program, probe).0 == 1
+}
+
+/// Send a packet in one direction at a specific point in the TCP close.
+fn advance(
+    program: &SchedClassifier,
+    mut probe: FlowProbe,
+    now_ns: u64,
+    flags: u8,
+    reverse: bool,
+) -> bool {
+    probe.operation = PROBE_ADVANCE;
+    probe.now_ns = now_ns;
+    probe.tcp_flags = flags;
+    probe.reverse = u8::from(reverse);
+    run(program, probe).0 == 1
+}
+
+/// Keep both lookups through the final TCP ACK, then hold the port for late packets.
+#[test]
+fn nodeport_forwards_the_final_tcp_ack_before_retiring_the_flow() {
+    let Some(bpf) = load_probe(2, 2, 2) else {
+        return;
+    };
+    let program = classifier(&bpf);
+    let mut flow = request("192.0.2.10", "10.42.0.8", 1, 40_000);
+    flow.port.protocol = libc::IPPROTO_TCP as u8;
+    flow.operation = PROBE_ALLOCATE;
+    flow.tcp_flags = TCP_SYN;
+    flow.port = assignment(program, flow).expect("assign a translated port for the SYN");
+
+    assert!(advance(program, flow, 101, TCP_SYN | TCP_ACK, true));
+    assert!(advance(program, flow, 102, TCP_ACK, false));
+    assert!(advance(program, flow, 103, TCP_FIN | TCP_ACK, false));
+    assert!(
+        advance(program, flow, 104, TCP_FIN | TCP_ACK, false),
+        "a retransmitted client FIN must leave the reply path open"
+    );
+
+    let backend_fin = 105;
+    assert!(advance(program, flow, backend_fin, TCP_FIN | TCP_ACK, true));
+    assert!(
+        advance(program, flow, 106, TCP_ACK, false),
+        "the backend needs the final ACK to finish closing its socket"
+    );
+    assert!(
+        !advance(program, flow, 107, TCP_SYN, false),
+        "a new handshake must not use the closing connection's translation"
+    );
+
+    let deadline = backend_fin + TCP_CLOSE_GRACE_NS;
+    assert!(
+        advance(program, flow, deadline - 1, TCP_FIN | TCP_ACK, true),
+        "a lost final ACK can make the backend send its FIN again"
+    );
+    assert!(
+        !advance(program, flow, deadline, TCP_ACK, false),
+        "later packets must not extend the close window"
+    );
+    flow.now_ns = deadline;
+    assert!(!reclaim(program, flow), "the port enters its reuse window");
+    flow.now_ns += flow.reuse_delay_ns;
+    assert!(
+        reclaim(program, flow),
+        "the port is free after the reuse window"
+    );
+}
+
+/// A computed zero still needs a UDP checksum on the wire. Linux rejects IPv6
+/// datagrams that carry a zero in the checksum field.
+#[test]
+fn nodeport_encodes_a_zero_udp_checksum_as_all_ones() {
+    let Some(mut bpf) = load_probe(2, 2, 2) else {
+        return;
+    };
+    let program: &mut SchedClassifier = bpf
+        .program_mut("nodeport_udp_checksum_probe")
+        .expect("find the checksum probe")
+        .try_into()
+        .expect("open the checksum probe");
+    program.load().expect("verify the checksum probe");
+
+    let ip = Ipv6Header {
+        source: "2001:db8::1".parse::<Ipv6Addr>().unwrap().octets(),
+        destination: "2001:db8::2".parse::<Ipv6Addr>().unwrap().octets(),
+        ..Ipv6Header::default()
+    };
+    let client_port = 40_000;
+    let public_port = 8443;
+    let backend_port = 8080;
+
+    // Choose a payload whose checksum becomes zero only after replacing the public port.
+    let payload = (0..=u16::MAX)
+        .map(u16::to_be_bytes)
+        .find(|payload| {
+            UdpHeader::with_ipv6_checksum(client_port, backend_port, &ip, payload)
+                .expect("compute a checksum for the two-byte payload")
+                .checksum
+                == u16::MAX
+        })
+        .expect("find a payload that needs the all-ones encoding");
+    let input = PacketBuilder::ethernet2([2, 0, 0, 0, 0, 1], [2, 0, 0, 0, 0, 2])
+        .ipv6(ip.source, ip.destination, 64)
+        .udp(client_port, public_port);
+    let mut frame = Vec::with_capacity(input.size(payload.len()));
+    input
+        .write(&mut frame, &payload)
+        .expect("encode the request");
+    let transport_offset = Ethernet2Header::LEN + Ipv6Header::LEN;
+    let (original, _) =
+        UdpHeader::from_slice(&frame[transport_offset..]).expect("read the request");
+    assert_ne!(
+        original.checksum,
+        u16::MAX,
+        "the rewrite must change the checksum"
+    );
+
+    let mut output = vec![0; frame.len()];
+    let result = program
+        .test_run(TestRunOptions {
+            data_in: Some(&frame),
+            data_out: Some(&mut output),
+            ..Default::default()
+        })
+        .expect("run the checksum rewrite in the kernel");
+    assert_eq!(result.return_value, 1, "the UDP port rewrite must succeed");
+    let (rewritten, _) =
+        UdpHeader::from_slice(&output[transport_offset..]).expect("read the translated request");
+    assert_eq!(rewritten.destination_port, backend_port);
+    assert_eq!(
+        rewritten.checksum,
+        u16::MAX,
+        "IPv6 UDP must carry the all-ones encoding"
+    );
 }
 
 /// Allow reuse between backend addresses while keeping one owner per tuple on the wire.

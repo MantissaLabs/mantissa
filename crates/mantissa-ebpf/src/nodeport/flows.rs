@@ -14,14 +14,20 @@ use aya_ebpf::{
 use super::flow_events as events;
 use super::flow_keys::{
     ClientFlow, FlowIndex, FlowRecord, FlowTarget, TranslatedPort, FLOW_LIVE, FLOW_RETIRED,
-    TCP_IDLE_NS, UDP_IDLE_NS,
+    TCP_CLOSE_GRACE_NS, TCP_IDLE_NS, UDP_IDLE_NS,
 };
-use mantissa_ebpf::lb::{ConntrackMetadata, ConntrackVerdict};
+use mantissa_ebpf::lb::{ConntrackMetadata, ConntrackVerdict, CONNTRACK_STATE_TCP_FIN_WAIT};
+use mantissa_ebpf::net::{TCP_FLAG_FIN, TCP_FLAG_RST, TCP_FLAG_SYN};
 
 use super::ports::{release_port, reserve_exact, reserve_port};
 
 const RETIRING: u32 = 1;
 const RECLAIMING: u32 = 3;
+
+const TCP_PROTOCOL: u8 = 6;
+const CLIENT_SENT_FIN: u8 = 1 << 1;
+const BACKEND_SENT_FIN: u8 = 1 << 2;
+const BOTH_SENT_FIN: u8 = CLIENT_SENT_FIN | BACKEND_SENT_FIN;
 
 const CAPACITY: usize = 8192;
 // Non-preallocated hash maps defer freeing a removed value until BPF readers exit.
@@ -73,7 +79,7 @@ pub fn allocate(client: &ClientFlow, target: &mut FlowTarget, now_ns: u64, tcp_f
 /// Give idle TCP connections more time to resume before reclamation than UDP exchanges.
 #[inline(always)]
 const fn idle_timeout(protocol: u8) -> u64 {
-    if protocol == 6 {
+    if protocol == TCP_PROTOCOL {
         TCP_IDLE_NS
     } else {
         UDP_IDLE_NS
@@ -83,7 +89,7 @@ const fn idle_timeout(protocol: u8) -> u64 {
 /// Keep the translated tuple unavailable while delayed packets may still arrive.
 #[inline(always)]
 pub const fn reuse_delay(protocol: u8) -> u64 {
-    if protocol == 6 {
+    if protocol == TCP_PROTOCOL {
         240_000_000_000
     } else {
         120_000_000_000
@@ -269,16 +275,20 @@ pub fn advance_flow(
             flags: (*record).transport_flags,
             _pad: [0; 5],
         };
-        let verdict = if reverse {
-            conntrack.advance_reverse(tcp_flags, now_ns)
-        } else {
-            conntrack.advance_forward(tcp_flags, now_ns)
-        };
+        let verdict = advance_transport(conntrack, tcp_flags, now_ns, reverse);
         match verdict {
             ConntrackVerdict::Allow(updated) => {
                 (*record).transport_state = updated.state;
                 (*record).transport_flags = updated.flags;
-                (*record).deadline_ns = (*record).deadline_ns.max(now_ns.saturating_add(idle_ns));
+
+                if updated.flags & BOTH_SENT_FIN != BOTH_SENT_FIN {
+                    (*record).deadline_ns =
+                        (*record).deadline_ns.max(now_ns.saturating_add(idle_ns));
+                } else if conntrack.flags & BOTH_SENT_FIN != BOTH_SENT_FIN {
+                    // Both peers have sent FIN. Keep the translation long enough for the final
+                    // ACK and retransmits, then let the reclaimer start the port reuse delay.
+                    (*record).deadline_ns = now_ns.saturating_add(TCP_CLOSE_GRACE_NS);
+                }
             }
             ConntrackVerdict::AllowAndRemove(_) | ConntrackVerdict::Remove => {
                 (*record).state = RETIRING;
@@ -304,6 +314,43 @@ pub fn advance_flow(
             events::record(events::INVALID_TRANSITION);
             false
         }
+    }
+}
+
+/// Track each side of a TCP close. A retransmitted FIN still belongs to the
+/// closing connection and must reach the peer so it can acknowledge the FIN.
+#[inline(always)]
+fn advance_transport(
+    conntrack: ConntrackMetadata,
+    tcp_flags: u8,
+    now_ns: u64,
+    reverse: bool,
+) -> ConntrackVerdict {
+    // The existing translation belongs to the closing connection even if the client sends a SYN.
+    if conntrack.flags & BOTH_SENT_FIN == BOTH_SENT_FIN && tcp_flags & TCP_FLAG_SYN != 0 {
+        return ConntrackVerdict::Reject;
+    }
+
+    let fin = conntrack.protocol == TCP_PROTOCOL
+        && tcp_flags & (TCP_FLAG_FIN | TCP_FLAG_RST) == TCP_FLAG_FIN;
+    let verdict = if fin && conntrack.state == CONNTRACK_STATE_TCP_FIN_WAIT {
+        ConntrackVerdict::Allow(conntrack.with_last_seen_ns(now_ns))
+    } else if reverse {
+        conntrack.advance_reverse(tcp_flags, now_ns)
+    } else {
+        conntrack.advance_forward(tcp_flags, now_ns)
+    };
+
+    match verdict {
+        ConntrackVerdict::Allow(mut updated) if fin => {
+            updated.flags |= if reverse {
+                BACKEND_SENT_FIN
+            } else {
+                CLIENT_SENT_FIN
+            };
+            ConntrackVerdict::Allow(updated)
+        }
+        _ => verdict,
     }
 }
 

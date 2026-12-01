@@ -7,13 +7,15 @@ use aya_ebpf::{macros::classifier, programs::TcContext};
 #[allow(dead_code)]
 mod nodeport;
 #[cfg(target_arch = "bpf")]
-use mantissa_ebpf::net::ETH_HDR_LEN;
+use mantissa_ebpf::net::{Ipv6Header, ETH_HDR_LEN};
 #[cfg(target_arch = "bpf")]
 use nodeport::{
+    checksum::{rewrite_transport_port, DESTINATION_PORT_OFFSET, UDP_PROTOCOL},
     flow_keys::{
-        FlowIndex, FlowProbe, FlowTarget, PROBE_ALLOCATE, PROBE_RECLAIM, PROBE_REPLY, PROBE_REQUEST,
+        FlowIndex, FlowProbe, FlowTarget, PROBE_ADVANCE, PROBE_ALLOCATE, PROBE_RECLAIM,
+        PROBE_REPLY, PROBE_REQUEST,
     },
-    flows::{allocate, claim_flow, reclaim_port, reply_owner},
+    flows::{advance_flow, allocate, claim_flow, lookup_assignment, reclaim_port, reply_owner},
     source_keys::SourcePolicyProbe,
     source_policy::source_is_allowed,
 };
@@ -29,6 +31,7 @@ pub fn nodeport_flow_probe(ctx: TcContext) -> i32 {
         Ok(PROBE_ALLOCATE) => probe_request(&ctx, true),
         Ok(PROBE_REPLY) => probe_reply(&ctx),
         Ok(PROBE_RECLAIM) => probe_reclaim(&ctx),
+        Ok(PROBE_ADVANCE) => probe_advance(&ctx),
         _ => 0,
     }
 }
@@ -60,7 +63,11 @@ fn probe_request(ctx: &TcContext, allocate_port: bool) -> i32 {
     };
 
     let allocation = if allocate_port {
-        allocate(&client, &mut target, now_ns, 0)
+        let Ok(tcp_flags) = ctx.load(ETH_HDR_LEN + core::mem::offset_of!(FlowProbe, tcp_flags))
+        else {
+            return 0;
+        };
+        allocate(&client, &mut target, now_ns, tcp_flags)
     } else {
         let Ok(idle_ns) = ctx.load(ETH_HDR_LEN + core::mem::offset_of!(FlowProbe, idle_ns)) else {
             return 0;
@@ -72,6 +79,37 @@ fn probe_request(ctx: &TcContext, allocate_port: bool) -> i32 {
     }
 
     i32::from(ctx.store(ETH_HDR_LEN, &target.index.port, 0).is_ok())
+}
+
+/// Find the assignment in the packet's direction before applying its TCP flags.
+#[cfg(target_arch = "bpf")]
+#[inline(never)]
+fn probe_advance(ctx: &TcContext) -> i32 {
+    let Ok(probe) = ctx.load::<FlowProbe>(ETH_HDR_LEN) else {
+        return 0;
+    };
+    let reverse = probe.reverse != 0;
+    let allocation = if reverse {
+        let Some(owner) = reply_owner(&probe.port, probe.now_ns) else {
+            return 0;
+        };
+        owner.issued_at_ns
+    } else {
+        let mut target = FlowTarget::default();
+        let allocation = lookup_assignment(&probe.client, &mut target, probe.now_ns);
+        if allocation == 0 || target.index.port != probe.port {
+            return 0;
+        }
+        allocation
+    };
+
+    i32::from(advance_flow(
+        &probe.port,
+        allocation,
+        probe.now_ns,
+        probe.tcp_flags,
+        reverse,
+    ))
 }
 
 /// Return the client recorded for a live translated tuple at the fixture's clock.
@@ -115,6 +153,29 @@ pub fn nodeport_source_policy_probe(ctx: TcContext) -> i32 {
     };
 
     i32::from(source_is_allowed(&probe.socket, &probe.client_address))
+}
+
+/// Rewrite an IPv6 UDP destination port using the same checksum code as NodePort.
+#[cfg(target_arch = "bpf")]
+#[classifier]
+pub fn nodeport_udp_checksum_probe(mut ctx: TcContext) -> i32 {
+    const BACKEND_PORT: u16 = 8080;
+    let transport_offset = ETH_HDR_LEN + core::mem::size_of::<Ipv6Header>();
+    let Ok(destination) = ctx.load(transport_offset + DESTINATION_PORT_OFFSET) else {
+        return 0;
+    };
+
+    i32::from(
+        rewrite_transport_port(
+            &mut ctx,
+            transport_offset,
+            DESTINATION_PORT_OFFSET,
+            UDP_PROTOCOL,
+            destination,
+            BACKEND_PORT.to_be(),
+        )
+        .is_ok(),
+    )
 }
 
 /// Provide an entry point for host builds of the eBPF workspace.

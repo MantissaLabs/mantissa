@@ -1,6 +1,7 @@
 //! Only the public classifiers use these maps. Keeping their definitions here
 //! keeps the overlay objects from allocating a copy on every attachment.
 
+pub(crate) mod checksum;
 pub(crate) mod flow_events;
 pub(crate) mod flow_keys;
 pub(crate) mod flows;

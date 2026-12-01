@@ -1,6 +1,10 @@
 use core::{ffi::c_void, mem};
 
 use crate::nodeport::{
+    checksum::{
+        rewrite_transport_port, transport_checksum_offset, update_transport_checksum,
+        DESTINATION_PORT_OFFSET, SOURCE_PORT_OFFSET, UDP_PROTOCOL as IPPROTO_UDP,
+    },
     flow_events,
     flow_keys::{ClientFlow, FlowIndex, FlowTarget, ReclaimRequest, SourceHeader, TranslatedPort},
     flows::{advance_flow, allocate, lookup_assignment, reclaim_port, retire_flow, reuse_delay},
@@ -35,7 +39,6 @@ use mantissa_ebpf::{
 const ETH_P_IPV4: u16 = 0x0800;
 const ETH_P_IPV6: u16 = 0x86dd;
 const IPPROTO_TCP: u8 = 6;
-const IPPROTO_UDP: u8 = 17;
 const LOOPBACK_HDR_LEN: usize = 4;
 const NODEPORT_INGRESS_DROP_REASON_COUNT: u32 = 6;
 
@@ -358,9 +361,10 @@ fn forward_v4(
         )
         .map_err(|_| IngressDropReason::RewriteFailure)?;
     }
-    rewrite_source_port(
+    rewrite_transport_port(
         ctx,
         l4_offset,
+        SOURCE_PORT_OFFSET,
         proto,
         request.src_port,
         translated.source_port,
@@ -585,9 +589,10 @@ fn forward_v6(
         )
         .map_err(|_| IngressDropReason::RewriteFailure)?;
     }
-    rewrite_source_port(
+    rewrite_transport_port(
         ctx,
         l4_offset,
+        SOURCE_PORT_OFFSET,
         proto,
         request.src_port,
         translated.source_port,
@@ -717,7 +722,7 @@ fn clamp_tcp_mss(ctx: &mut TcContext, l4_offset: usize, max_mss: u16) -> Result<
     let new_wire = max_mss.to_be();
     ctx.store(option_offset, &new_wire, 0).map_err(|_| ())?;
     ctx.l4_csum_replace(
-        l4_offset + l4_checksum_offset(IPPROTO_TCP),
+        l4_offset + transport_checksum_offset(IPPROTO_TCP),
         old_wire as u64,
         new_wire as u64,
         2,
@@ -830,30 +835,26 @@ fn rewrite_destination_v4(
     ctx.l3_csum_replace(ip_offset + 10, old_dst as u64, backend_ip as u64, 4)
         .map_err(|_| ())?;
 
-    let checksum_offset = l4_checksum_offset(proto);
-    ctx.l4_csum_replace(
-        l4_offset + checksum_offset,
+    update_transport_checksum(
+        ctx,
+        l4_offset,
+        proto,
         old_dst as u64,
         backend_ip as u64,
         (BPF_F_PSEUDO_HDR as u64) | 4,
-    )
-    .map_err(|_| ())?;
+    )?;
 
-    let dest_offset = l4_offset + 2;
-    let old_port: u16 = ctx.load(dest_offset).map_err(|_| ())?;
-    if old_port != target.target_port {
-        ctx.store(dest_offset, &target.target_port, 0)
-            .map_err(|_| ())?;
-        ctx.l4_csum_replace(
-            l4_offset + checksum_offset,
-            old_port as u64,
-            target.target_port as u64,
-            2,
-        )
+    let old_port = ctx
+        .load(l4_offset + DESTINATION_PORT_OFFSET)
         .map_err(|_| ())?;
-    }
-
-    Ok(())
+    rewrite_transport_port(
+        ctx,
+        l4_offset,
+        DESTINATION_PORT_OFFSET,
+        proto,
+        old_port,
+        target.target_port,
+    )
 }
 
 /// Rewrite one IPv4 packet source to the private address so replies return to this publisher.
@@ -872,16 +873,14 @@ fn rewrite_source_v4(
     ctx.l3_csum_replace(ip_offset + 10, old_src as u64, new_src as u64, 4)
         .map_err(|_| ())?;
 
-    let checksum_offset = l4_checksum_offset(proto);
-    ctx.l4_csum_replace(
-        l4_offset + checksum_offset,
+    update_transport_checksum(
+        ctx,
+        l4_offset,
+        proto,
         old_src as u64,
         new_src as u64,
         (BPF_F_PSEUDO_HDR as u64) | 4,
     )
-    .map_err(|_| ())?;
-
-    Ok(())
 }
 
 /// Rewrite one IPv6 packet destination to the selected backend address and port.
@@ -899,30 +898,26 @@ fn rewrite_destination_v6(
         .map_err(|_| ())?;
 
     let checksum_delta = ipv6_address_csum_diff(&old_dst, &target.backend_ip)?;
-    let checksum_offset = l4_checksum_offset(proto);
-    ctx.l4_csum_replace(
-        l4_offset + checksum_offset,
+    update_transport_checksum(
+        ctx,
+        l4_offset,
+        proto,
         0,
         checksum_delta,
         BPF_F_PSEUDO_HDR as u64,
-    )
-    .map_err(|_| ())?;
+    )?;
 
-    let dest_offset = l4_offset + 2;
-    let old_port: u16 = ctx.load(dest_offset).map_err(|_| ())?;
-    if old_port != target.target_port {
-        ctx.store(dest_offset, &target.target_port, 0)
-            .map_err(|_| ())?;
-        ctx.l4_csum_replace(
-            l4_offset + checksum_offset,
-            old_port as u64,
-            target.target_port as u64,
-            2,
-        )
+    let old_port = ctx
+        .load(l4_offset + DESTINATION_PORT_OFFSET)
         .map_err(|_| ())?;
-    }
-
-    Ok(())
+    rewrite_transport_port(
+        ctx,
+        l4_offset,
+        DESTINATION_PORT_OFFSET,
+        proto,
+        old_port,
+        target.target_port,
+    )
 }
 
 /// Rewrite one IPv6 packet source to the private address so replies return to this publisher.
@@ -939,38 +934,14 @@ fn rewrite_source_v6(
 
     let checksum_delta = ipv6_address_csum_diff(old_src, new_src)?;
     let l4_offset = ip_offset + mem::size_of::<Ipv6Header>();
-    ctx.l4_csum_replace(
-        l4_offset + l4_checksum_offset(proto),
+    update_transport_checksum(
+        ctx,
+        l4_offset,
+        proto,
         0,
         checksum_delta,
         BPF_F_PSEUDO_HDR as u64,
     )
-    .map_err(|_| ())?;
-
-    Ok(())
-}
-
-/// Write the assigned source port into the TCP or UDP header and adjust its checksum so the
-/// backend accepts the translated request.
-#[inline(never)]
-fn rewrite_source_port(
-    ctx: &mut TcContext,
-    l4_offset: usize,
-    proto: u8,
-    original: u16,
-    translated: u16,
-) -> Result<(), ()> {
-    if original != translated {
-        ctx.store(l4_offset, &translated, 0).map_err(|_| ())?;
-        ctx.l4_csum_replace(
-            l4_offset + l4_checksum_offset(proto),
-            original as u64,
-            translated as u64,
-            2,
-        )
-        .map_err(|_| ())?;
-    }
-    Ok(())
 }
 
 /// Handle a manager request submitted through BPF test-run. The in-kernel reclaimer checks
@@ -989,16 +960,6 @@ pub fn nodeport_flow_reclaim(ctx: TcContext) -> i32 {
         now_ns,
         reuse_delay(request.port.protocol),
     ))
-}
-
-/// Return the checksum field offset within the TCP or UDP header.
-#[inline(always)]
-fn l4_checksum_offset(proto: u8) -> usize {
-    if proto == IPPROTO_TCP {
-        16
-    } else {
-        6
-    }
 }
 
 /// Compute the checksum delta for one IPv6 pseudo-header address rewrite.

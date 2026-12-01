@@ -167,6 +167,9 @@ pub const FIRST_SOURCE_PORT: u16 = 1024;
 pub const PORT_PAGES_MAP: &str = "NODEPORT_PORT_PAGES";
 #[cfg(target_arch = "bpf")]
 pub const TCP_IDLE_NS: u64 = 7_440_000_000_000;
+/// Time for TCP close packets to finish after both peers have sent FIN.
+#[cfg(any(test, target_arch = "bpf"))]
+pub const TCP_CLOSE_GRACE_NS: u64 = 10_000_000_000;
 #[cfg(target_arch = "bpf")]
 pub const UDP_IDLE_NS: u64 = 300_000_000_000;
 
@@ -190,6 +193,8 @@ pub const PROBE_REPLY: u32 = 2;
 pub const PROBE_RECLAIM: u32 = 3;
 #[cfg(any(test, target_arch = "bpf"))]
 pub const PROBE_ALLOCATE: u32 = 4;
+#[cfg(any(test, target_arch = "bpf"))]
+pub const PROBE_ADVANCE: u32 = 5;
 
 /// Supplies a deterministic clock and the inputs for one kernel flow test.
 #[repr(C)]
@@ -203,5 +208,9 @@ pub struct FlowProbe {
     pub idle_ns: u64,
     pub reuse_delay_ns: u64,
     pub public_port: u16,
-    pub padding: [u8; 6],
+    /// TCP flags for the packet being passed through the flow logic.
+    pub tcp_flags: u8,
+    /// Set to one for a packet traveling from the backend to the client.
+    pub reverse: u8,
+    pub padding: [u8; 4],
 }
