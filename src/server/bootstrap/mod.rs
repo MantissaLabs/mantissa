@@ -148,8 +148,9 @@ pub async fn start(
             }
             handles.abort();
             runtime.server.release_replicated_volumes();
-            let network_shutdown = runtime.components.controllers.networks.shutdown().await;
+            // Stop the reconcilers before discovery withdraws their sockets.
             runtime.runtime_tasks.abort_and_wait().await;
+            let network_shutdown = runtime.components.controllers.networks.shutdown().await;
             let storage_shutdown = match (
                 runtime.components.replicated_volumes.as_ref(),
                 replicated_shutdown_deadline,

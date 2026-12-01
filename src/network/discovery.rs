@@ -153,6 +153,7 @@ struct DiscoveryRuntime {
     health: Arc<AsyncMutex<BackendHealth>>,
     health_monitor: Arc<HealthMonitor>,
     backend_catalog: Arc<AsyncMutex<NetworkBackendCatalog>>,
+    publication_active: Arc<AsyncMutex<bool>>,
     bpf_lb: BpfLoadBalancer,
     nodeport: NodePortManager,
     missing_lb_maps: Arc<AsyncMutex<HashSet<Uuid>>>,
@@ -488,6 +489,7 @@ impl ServiceDiscovery {
             health: self.health.clone(),
             health_monitor: self.health_monitor.clone(),
             backend_catalog,
+            publication_active: Arc::new(AsyncMutex::new(true)),
             bpf_lb: self.bpf_lb.clone(),
             nodeport: self.nodeport.clone(),
             missing_lb_maps: self.missing_lb_maps.clone(),
@@ -625,6 +627,31 @@ impl ServiceDiscovery {
             guard.remove(&network_id)
         };
 
+        let listener_result = if let Some(mut handle) = handle {
+            // A refresh can already hold a clone of this runtime. Wait for
+            // that refresh, then prevent further publication on the old handle.
+            *handle.runtime.publication_active.lock().await = false;
+            if let Some(tx) = handle.shutdown.take() {
+                let _ = tx.send(true);
+            }
+            let stopped = handle.task.await.with_context(|| {
+                format!("wait for service discovery listener shutdown for network {network_id}")
+            });
+
+            if let Err(err) =
+                reconcile_managed_host_vip_neighbors(&handle.runtime, HashSet::new()).await
+            {
+                warn!(
+                    target: "network",
+                    network = %network_id,
+                    "failed to clear host vip neighbours during discovery teardown: {err:#}"
+                );
+            }
+            stopped
+        } else {
+            Ok(())
+        };
+
         if let Err(err) = self
             .nodeport
             .sync_ports(network_id, &[], &self.services)
@@ -638,25 +665,7 @@ impl ServiceDiscovery {
         }
         self.clear_public_endpoint_snapshots(network_id).await;
 
-        if let Some(mut handle) = handle {
-            if let Err(err) =
-                reconcile_managed_host_vip_neighbors(&handle.runtime, HashSet::new()).await
-            {
-                warn!(
-                    target: "network",
-                    network = %network_id,
-                    "failed to clear host vip neighbours during discovery teardown: {err:#}"
-                );
-            }
-            if let Some(tx) = handle.shutdown.take() {
-                let _ = tx.send(true);
-            }
-            handle.task.await.with_context(|| {
-                format!("wait for service discovery listener shutdown for network {network_id}")
-            })?;
-        }
-
-        Ok(())
+        listener_result
     }
 
     /// Remove all derived public endpoint rows owned by one local network runtime.
@@ -1611,6 +1620,11 @@ fn health_status_discriminant(status: HealthStatus) -> u8 {
 /// Periodically refresh health and BPF state for all services attached to a specific network so
 /// dataplane programming keeps up with container restarts even when no DNS queries arrive.
 async fn refresh_network_services(runtime: &DiscoveryRuntime) -> Result<()> {
+    let active = runtime.publication_active.lock().await;
+    if !*active {
+        return Ok(());
+    }
+
     let health_snapshot = runtime.health_monitor.snapshot();
     refresh_backend_catalog_if_needed(runtime, &health_snapshot).await?;
     let entries: Vec<ServiceBackendCatalogEntry> = {

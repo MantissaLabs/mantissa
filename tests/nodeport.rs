@@ -936,6 +936,8 @@ local_test!(nodeport_restart_restores_public_service_publication, {
     node.shutdown()
         .await
         .expect("shut down first persisted NodePort node");
+    std::net::TcpListener::bind(&addr)
+        .expect("shutting down the first publisher should release the public TCP port");
 
     let restarted = HeadlessNode::new_with(
         db,

@@ -1072,8 +1072,8 @@ impl HeadlessNode {
     ///
     /// Restart tests use this instead of plain `stop()` when they need to
     /// model a real daemon exit. The method stops peer loops, drops cached peer
-    /// sessions, stops the exported transport, tears down local networking, and
-    /// then aborts the long-running runtime actors started during boot.
+    /// sessions, and stops the exported transport. It stops runtime actors
+    /// before releasing local networking, so reconcilers cannot republish it.
     /// Reports the active task cleanup step and last error if its deadline expires.
     pub async fn shutdown(mut self: Box<Self>) -> io::Result<()> {
         self.stop().await?;
@@ -1131,10 +1131,10 @@ impl HeadlessNode {
         self.controllers.topology.stop_cluster_background_tasks();
         self.registries.peers.clear().await;
         self.lifecycle.server.release_replicated_volumes();
-        let network_result = self.controllers.networks.shutdown().await.map_err(to_io);
         if let Some(runtime_tasks) = self.lifecycle.runtime_tasks.take() {
             runtime_tasks.abort_and_wait().await;
         }
+        let network_result = self.controllers.networks.shutdown().await.map_err(to_io);
 
         let storage_result = match self.lifecycle.replicated_volumes.take() {
             Some(storage) => {
