@@ -24,8 +24,8 @@ use aya::Pod;
 use aya::maps::{Array, HashOfMaps, Map, MapData, MapError, PerCpuArray};
 use aya::programs::ProgramError;
 use aya::programs::tc::{
-    NlOptions, SchedClassifier, TcAttachOptions, TcAttachType, TcError, qdisc_add_clsact,
-    qdisc_detach_program,
+    NlOptions, SchedClassifier, SchedClassifierLink, SchedClassifierLinkId, TcAttachOptions,
+    TcAttachType, TcError, qdisc_add_clsact, qdisc_detach_program,
 };
 use aya::{Ebpf, EbpfLoader};
 use futures::TryStreamExt;
@@ -465,10 +465,18 @@ impl NodePortPinnedMaps {
     }
 }
 
+/// Each overlay owns its reply filter. Dropping the link detaches that filter even while
+/// other overlays continue using the same eBPF program.
+struct ReplyHook {
+    ifindex: u32,
+    _link: SchedClassifierLink,
+}
+
 struct NodePortAttachment {
     // Aya keeps the public ingress links attached while this object is alive.
     _ingress: Ebpf,
     reply: Ebpf,
+    reply_hooks: HashMap<Uuid, ReplyHook>,
     public_sockets: PublicSockets,
     source_policies: SourcePolicies,
     port_pressure: PortPressure,
@@ -515,7 +523,6 @@ pub(super) struct PlatformNodePortManager {
     flow_reclaimer: Option<FlowReclaimer>,
     ports_by_network: HashMap<Uuid, HashMap<NodePortSelector, NodePortPublishedMapping>>,
     port_owner: HashMap<NodePortSelector, Uuid>,
-    reply_interfaces: HashMap<Uuid, u32>,
     capacities: PublicMapCapacity,
     runtime_state: NodePortRuntimeState,
     last_error: Option<String>,
@@ -555,7 +562,7 @@ impl PlatformNodePortManager {
 
         attachment
             .port_pressure
-            .growth_requests(&self.reply_interfaces, &self.source_endpoints)
+            .growth_requests(&attachment.reply_hooks, &self.source_endpoints)
     }
 
     /// Replace the installed address list without changing selector IDs or
@@ -568,12 +575,12 @@ impl PlatformNodePortManager {
         started: std::time::Instant,
     ) -> Result<()> {
         if let Some(attachment) = &mut self.attachment
-            && let Some(&index) = self.reply_interfaces.get(&network)
+            && let Some(hook) = attachment.reply_hooks.get(&network)
         {
             NodePortPinnedMaps::open()?
                 .program_source_table(
                     network,
-                    index,
+                    hook.ifindex,
                     &endpoint,
                     self.flow_reclaimer
                         .as_ref()
@@ -637,7 +644,6 @@ impl PlatformNodePortManager {
             flow_reclaimer: None,
             ports_by_network: HashMap::new(),
             port_owner: HashMap::new(),
-            reply_interfaces: HashMap::new(),
             capacities: capacity,
             runtime_state: if desired_enabled {
                 NodePortRuntimeState::Pending
@@ -768,6 +774,10 @@ impl PlatformNodePortManager {
 
         self.limit_new_publications(&previous_mappings, requested, publications);
         if requested.is_empty() && previous_mappings.is_empty() {
+            // An earlier attempt may have attached the reply hook before publication failed.
+            if let Some(attachment) = &mut self.attachment {
+                attachment.reply_hooks.remove(&network_id);
+            }
             self.report_publication_errors(publications);
             return Ok(());
         }
@@ -926,7 +936,9 @@ impl PlatformNodePortManager {
         }
         if desired_mappings.is_empty() {
             self.ports_by_network.remove(&network_id);
-            self.reply_interfaces.remove(&network_id);
+            if let Some(attachment) = &mut self.attachment {
+                attachment.reply_hooks.remove(&network_id);
+            }
         } else {
             self.ports_by_network.insert(network_id, desired_mappings);
         }
@@ -1188,7 +1200,10 @@ impl PlatformNodePortManager {
             resolved_node_ip: self.node_ip,
             active_networks,
             active_ports: self.port_owner.len(),
-            active_host_networks: self.reply_interfaces.len(),
+            active_host_networks: self
+                .attachment
+                .as_ref()
+                .map_or(0, |attachment| attachment.reply_hooks.len()),
             vip_capacity: self.capacities.selectors as usize,
             host_capacity: self.capacities.endpoints as usize,
             flow_capacity: self.capacities.flows as usize,
@@ -1556,22 +1571,11 @@ impl PlatformNodePortManager {
             .context("load nodeport reply classifier")?;
         reclaimer.verify_ownership_map(&reply)?;
 
-        attach_tc(
-            &mut ingress,
-            &iface,
-            TcAttachType::Ingress,
-            "nodeport_tc_ingress",
-        )
-        .context("attach nodeport ingress tc")?;
+        let program = load_classifier(&mut ingress, "nodeport_tc_ingress")?;
+        attach_tc(program, &iface, TcAttachType::Ingress).context("attach nodeport ingress tc")?;
         if iface != "lo"
-            && let Err(err) = ensure_clsact("lo").and_then(|()| {
-                attach_tc(
-                    &mut ingress,
-                    "lo",
-                    TcAttachType::Ingress,
-                    "nodeport_tc_ingress",
-                )
-            })
+            && let Err(err) =
+                ensure_clsact("lo").and_then(|()| attach_tc(program, "lo", TcAttachType::Ingress))
         {
             warn!(target: "network", "unable to attach nodeport ingress on loopback: {err:#}");
         }
@@ -1587,6 +1591,7 @@ impl PlatformNodePortManager {
         self.attachment = Some(NodePortAttachment {
             _ingress: ingress,
             reply,
+            reply_hooks: HashMap::new(),
             public_sockets,
             source_policies,
             port_pressure,
@@ -1616,7 +1621,6 @@ impl PlatformNodePortManager {
         detach_tc(&iface, TcAttachType::Ingress, "nodeport_tc_ingress")?;
         let _ = detach_tc("lo", TcAttachType::Ingress, "nodeport_tc_ingress");
 
-        self.reply_interfaces.clear();
         self.attached_iface = None;
         self.attached_node_ip = None;
         Ok(())
@@ -1645,7 +1649,11 @@ impl PlatformNodePortManager {
 
         let iface = crate::network::snat::bridge_interface(network_id);
         let index = ifindex(&iface)?;
-        if self.reply_interfaces.get(&network_id) == Some(&index) {
+        if attachment
+            .reply_hooks
+            .get(&network_id)
+            .is_some_and(|hook| hook.ifindex == index)
+        {
             return Ok(());
         }
 
@@ -1653,15 +1661,23 @@ impl PlatformNodePortManager {
         configure_host_access_sysctls(&host_access)
             .with_context(|| format!("configure NodePort host access on {host_access}"))?;
         ensure_clsact(&iface)?;
-        attach_tc(
-            &mut attachment.reply,
-            &iface,
-            TcAttachType::Egress,
-            "nodeport_tc_egress",
-        )
-        .context("attach NodePort private endpoint egress")?;
 
-        self.reply_interfaces.insert(network_id, index);
+        // A previous process may have left a netlink filter on this interface. Remove it
+        // before installing the reply program that uses this publisher's flow maps.
+        attachment.reply_hooks.remove(&network_id);
+        detach_tc(&iface, TcAttachType::Egress, "nodeport_tc_egress")?;
+        let program = load_classifier(&mut attachment.reply, "nodeport_tc_egress")?;
+        let id = attach_tc(program, &iface, TcAttachType::Egress)
+            .context("attach NodePort private endpoint egress")?;
+        let link = program.take_link(id)?;
+        attachment.reply_hooks.insert(
+            network_id,
+            ReplyHook {
+                ifindex: index,
+                _link: link,
+            },
+        );
+
         Ok(())
     }
 }
@@ -2191,35 +2207,29 @@ fn write_ipv4_sysctl(iface: &str, key: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
-/// Attach a tc program to the provided interface, tolerating existing attachments.
-fn attach_tc(
-    bpf: &mut Ebpf,
-    iface: &str,
-    attach_type: TcAttachType,
-    program_name: &str,
-) -> Result<()> {
+/// Load the classifier once so the same program can attach to multiple interfaces.
+fn load_classifier<'a>(bpf: &'a mut Ebpf, name: &str) -> Result<&'a mut SchedClassifier> {
     let program = bpf
-        .program_mut(program_name)
-        .ok_or_else(|| anyhow!("nodeport program missing"))?;
+        .program_mut(name)
+        .with_context(|| format!("find NodePort classifier {name}"))?;
     let tc: &mut SchedClassifier = program.try_into()?;
     match tc.load() {
-        Ok(()) => {}
-        Err(ProgramError::AlreadyLoaded) => {}
-        Err(err) => return Err(err.into()),
+        Ok(()) | Err(ProgramError::AlreadyLoaded) => Ok(tc),
+        Err(error) => Err(error.into()),
     }
-    // NodePort replaces classifiers by their stable netlink names. Explicitly retain netlink
-    // attachment on kernels where Aya otherwise selects TCX, which cannot be removed by the
-    // named cleanup path and would stack stale programs with obsolete map references.
-    match tc.attach_with_options(
+}
+
+/// Use a named netlink filter so a new publisher can remove it after a daemon crash.
+fn attach_tc(
+    program: &mut SchedClassifier,
+    iface: &str,
+    attach_type: TcAttachType,
+) -> Result<SchedClassifierLinkId> {
+    Ok(program.attach_with_options(
         iface,
         attach_type,
         TcAttachOptions::Netlink(NlOptions::default()),
-    ) {
-        Ok(_) => {}
-        Err(ProgramError::AlreadyAttached) => {}
-        Err(err) => return Err(err.into()),
-    }
-    Ok(())
+    )?)
 }
 
 /// Removes TC programs without failing if another cleanup pass already removed them.

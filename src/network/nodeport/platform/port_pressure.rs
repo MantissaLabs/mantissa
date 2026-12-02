@@ -12,6 +12,7 @@ use super::super::flow_keys::{
     PortPageKey, REMOVING_PAGE,
 };
 use super::super::{SNAT_PRESSURE_INTERVAL, SourceEndpoint};
+use super::ReplyHook;
 use super::source_policies::source_address;
 
 const BATCH_SIZE: usize = 16;
@@ -59,7 +60,7 @@ impl PortPressure {
     /// needs another address.
     pub(super) fn growth_requests(
         &mut self,
-        reply_interfaces: &HashMap<Uuid, u32>,
+        reply_hooks: &HashMap<Uuid, ReplyHook>,
         endpoints: &HashMap<Uuid, SourceEndpoint>,
     ) -> Result<HashSet<Uuid>> {
         let pending = self
@@ -78,9 +79,9 @@ impl PortPressure {
             self.pending
                 .remove(&destination)
                 .context("acknowledge NodePort port pressure")?;
-            let Some((network, _)) = reply_interfaces
+            let Some((network, _)) = reply_hooks
                 .iter()
-                .find(|(_, index)| **index == destination.overlay_ifindex)
+                .find(|(_, hook)| hook.ifindex == destination.overlay_ifindex)
             else {
                 continue;
             };

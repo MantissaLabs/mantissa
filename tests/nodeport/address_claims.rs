@@ -4,20 +4,6 @@ use mantissa::network::types::{NetworkStatus, compute_network_id};
 use mantissa::store::replicated::networks::open_network_address_store;
 use mantissa_store::database::Database;
 
-/// Enables the real bridge and NodePort programs for the duration of a traffic test.
-fn enable_forwarding() -> Option<PrivilegedTestGuard> {
-    let artifacts = privileged_nodeport_artifact_dir()?;
-    Some(PrivilegedTestGuard::apply(|config| {
-        config.network.wireguard.enabled = false;
-        config.network.wireguard.manage_firewall = false;
-        config.network.bpf.attach = true;
-        artifacts.apply_to(config);
-        config.network.nodeport.enabled = true;
-        config.network.nodeport.iface = Some("lo".into());
-        config.network.nodeport.ip = Some(Ipv4Addr::LOCALHOST.to_string());
-    }))
-}
-
 /// Keeps a second publisher's claims on a separate disk until the test reconnects it.
 struct IsolatedPublisher {
     _directory: tempfile::TempDir,
@@ -48,13 +34,6 @@ impl IsolatedPublisher {
             .await?;
         Ok(())
     }
-}
-
-/// Requests a fresh connection so an old keep-alive socket cannot hide a change of backend.
-async fn serves(address: &str, body: &str) -> bool {
-    http_get(address)
-        .await
-        .is_ok_and(|response| response.contains(body))
 }
 
 // Payments and search prefer the same VIP on this overlay. Give each a chance to publish in
