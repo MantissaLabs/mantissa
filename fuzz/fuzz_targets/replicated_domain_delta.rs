@@ -4,19 +4,20 @@ use std::sync::Arc;
 
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
-use mantissa::cluster::SUPPORTED_ROOT_SCHEMA_VERSION;
+use mantissa::cluster::{ClusterViewId, SUPPORTED_ROOT_SCHEMA_VERSION};
 use mantissa::store::replicated::agents::open_agent_store;
 use mantissa::store::replicated::cluster_operations::open_cluster_operation_domain_store;
 use mantissa::store::replicated::cluster_views::ClusterViewDomainStoreInner;
 use mantissa::store::replicated::ingress::open_ingress_pool_store;
 use mantissa::store::replicated::jobs::open_job_store;
 use mantissa::store::replicated::networks::{
-    open_network_attachment_store, open_network_peer_store, open_network_spec_store,
+    open_network_address_store, open_network_attachment_store, open_network_peer_store,
+    open_network_spec_store,
 };
 use mantissa::store::replicated::peers::open_peers_store;
 use mantissa::store::replicated::registry::{
     EncodedRegisters, EncodedTombstones, REPLICATED_DOMAINS, ReplicatedStoreHandles,
-    ReplicatedStoreRegistry, replicated_store_registry,
+    ReplicatedStoreRegistry,
 };
 use mantissa::store::replicated::scheduler_digests::open_scheduler_digest_store;
 use mantissa::store::replicated::secret_key_sync::open_secret_master_key_store;
@@ -136,9 +137,10 @@ async fn apply_delta(
         .await
         .expect("domain root should load before delta");
 
+    let view = Some(ClusterViewId::legacy_default());
     let result = entry
         .store
-        .apply_delta_encoded(registers.clone(), tombstones.clone())
+        .apply_delta_encoded(registers.clone(), tombstones.clone(), view)
         .await;
     let after = entry
         .store
@@ -153,7 +155,7 @@ async fn apply_delta(
 
     entry
         .store
-        .apply_delta_encoded(registers, tombstones)
+        .apply_delta_encoded(registers, tombstones, view)
         .await
         .expect("accepted delta should replay");
     let replayed = entry
@@ -181,6 +183,8 @@ async fn open_registry(actor: Uuid) -> (TempDir, ReplicatedStoreRegistry) {
         secrets: open_secret_store(db.clone(), actor).expect("open secrets store"),
         secret_master_keys: open_secret_master_key_store(db.clone(), actor)
             .expect("open secret master key store"),
+        network_addresses: open_network_address_store(db.clone(), actor)
+            .expect("open address claims"),
         networks: open_network_spec_store(db.clone(), actor).expect("open networks store"),
         network_peers: open_network_peer_store(db.clone(), actor)
             .expect("open network peers store"),
@@ -201,10 +205,16 @@ async fn open_registry(actor: Uuid) -> (TempDir, ReplicatedStoreRegistry) {
         volume_capacity_requests: open_replicated_volume_capacity_request_store(db.clone(), actor)
             .expect("open volume capacity requests store"),
         ingress_pools: open_ingress_pool_store(db.clone(), actor).expect("open ingress pool store"),
-        scheduler_digests: open_scheduler_digest_store(db, actor)
+        scheduler_digests: open_scheduler_digest_store(db.clone(), actor)
             .expect("open scheduler digest store"),
     };
-    let registry = replicated_store_registry(handles);
+    let registry = ReplicatedStoreRegistry::for_test_view(
+        handles,
+        &db,
+        actor,
+        ClusterViewId::legacy_default(),
+    )
+    .expect("open the replicated stores for this cluster view");
     registry
         .rebuild_msts_for_root_schema_version(SUPPORTED_ROOT_SCHEMA_VERSION)
         .await

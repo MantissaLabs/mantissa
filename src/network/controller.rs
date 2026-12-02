@@ -5,7 +5,7 @@ use crate::ingress::registry::IngressPoolRegistry;
 use crate::ingress::types::{IngressPoolSpecValue, select_ingress_pool_nodes};
 #[cfg(target_os = "linux")]
 use crate::network::VXLAN_PORT;
-use crate::network::allocator::{parse_overlay_cidr, resolver_ip_address};
+use crate::network::allocator::parse_overlay_cidr;
 use crate::network::attachment::{PlatformAttachmentProvisioner, host_iface_name};
 #[cfg(target_os = "linux")]
 use crate::network::bpf::overlay_bpf_program_specs;
@@ -237,6 +237,11 @@ impl NetworkController {
         writers.check_applications(&blocks)?;
         self.inner
             .registry
+            .addresses
+            .check_snat_reservation(network_id, &blocks)
+            .await?;
+        self.inner
+            .registry
             .check_snat_task_addresses(network_id, self.inner.node_id, &blocks)?;
 
         let mut resolvers = local_host_access_addresses(network_id).await?;
@@ -442,7 +447,7 @@ impl NetworkController {
             .get_spec(network_id)?
             .filter(|spec| !spec.is_deleted())
             .with_context(|| format!("network {network_id} disappeared during TAP setup"))?;
-        let (plan, _) = self.prepare_plan(&mut spec)?;
+        let (plan, _) = self.prepare_plan(&mut spec).await?;
         let interfaces = self.build_interface_context(&plan)?;
 
         self.inner.bpf.ensure_network(&spec, &interfaces).await
@@ -955,6 +960,11 @@ impl NetworkController {
 
         let _ = self.reconcile_wireguard_underlay().await?;
         Ok((removed_peer_states, removed_attachments))
+    }
+
+    /// Returns the address of the running DNS listener so workloads can detect a resolver change.
+    pub(crate) async fn local_resolver_address(&self, network: Uuid) -> Option<IpAddr> {
+        self.inner.discovery.local_resolver_address(network).await
     }
 
     /// Return node-local public endpoint snapshots derived by service discovery refreshes.
@@ -2086,7 +2096,15 @@ impl NetworkController {
                 continue;
             }
 
-            let (mut plan, _) = self.prepare_plan(&mut spec)?;
+            let (mut plan, _) = self.prepare_plan(&mut spec).await?;
+            if let Some(bound) = self.inner.discovery.local_resolver_address(spec.id).await
+                && Some(bound) != plan.resolver_ip
+            {
+                if let Err(error) = self.reconcile_network(spec).await {
+                    warn!(target: "network", network = %plan.network_id, "failed to move the local resolver: {error:#}");
+                }
+                continue;
+            }
             if spec.driver.supports_remote_forwarding() {
                 self.apply_wireguard_overrides(&mut plan).await?;
                 if self.require_wireguard_ready(&spec).await.is_err() {
@@ -2214,7 +2232,7 @@ impl NetworkController {
 
         // Resolving the underlay can yield while a spec update or deletion arrives.
         let observed = spec.clone();
-        let (mut plan, spec_changed) = self.prepare_plan(&mut spec)?;
+        let (mut plan, spec_changed) = self.prepare_plan(&mut spec).await?;
         if spec.driver.requires_wireguard_underlay() {
             self.apply_wireguard_overrides(&mut plan).await?;
             self.inner
@@ -2331,17 +2349,14 @@ impl NetworkController {
 
         self.require_wireguard_ready(&spec).await?;
         if self.inner.provisioner.supports_resolver_bind() {
-            let resolver_ip = plan.resolver_ip.ok_or_else(|| {
+            self.ensure_service_discovery(&spec, plan.resolver_ip)
+                .await?;
+            plan.resolver_ip.ok_or_else(|| {
                 anyhow!(
                     "network {} has no resolver address for local discovery",
                     plan.network_id
                 )
             })?;
-            self.ensure_service_discovery(&spec, Some(resolver_ip))
-                .await
-                .with_context(|| {
-                    format!("ensure service discovery for network {}", plan.network_id)
-                })?;
             self.inner
                 .discovery
                 .refresh_network(plan.network_id)
@@ -2953,7 +2968,7 @@ impl NetworkController {
     }
 
     /// Normalize one network spec and derive the local deterministic dataplane plan.
-    fn prepare_plan(&self, spec: &mut NetworkSpecValue) -> Result<(NetworkPlan, bool)> {
+    async fn prepare_plan(&self, spec: &mut NetworkSpecValue) -> Result<(NetworkPlan, bool)> {
         let mut changed = false;
 
         // Normalize defaults to keep the CRDT state consistent across nodes.
@@ -2987,17 +3002,13 @@ impl NetworkController {
             .registry
             .address_exclusions()
             .effective_spec(spec);
-        let resolver_ip = match resolver_ip_address(&effective, self.inner.node_id) {
-            Ok(ip) => Some(ip),
-            Err(err) => {
-                warn!(
-                    target: "network",
-                    network = %spec.id,
-                    "failed to compute resolver address: {err}"
-                );
-                None
-            }
-        };
+        let resolver_ip = self
+            .inner
+            .registry
+            .addresses
+            .resolver(&effective, self.inner.node_id)
+            .await
+            .context("read or reserve the local resolver address")?;
 
         let subnet_prefix = match parse_overlay_cidr(&spec.subnet_cidr) {
             Ok(subnet) => Some(subnet.prefix),

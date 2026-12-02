@@ -1,3 +1,4 @@
+use crate::network::claims::AddressClaim;
 use crate::network::types::{
     NetworkAttachmentStateRank, NetworkAttachmentValue, NetworkPeerStateRank,
     NetworkPeerStateValue, NetworkSpecValue,
@@ -13,6 +14,43 @@ use mantissa_store::uuid_key::UuidKey;
 use std::cmp::Reverse;
 use std::sync::Arc;
 use uuid::Uuid;
+
+/// Each row records one owner's use of an overlay address. Separate rows preserve both
+/// claims when two isolated nodes assign the same address.
+pub struct NetworkAddressTables;
+
+impl TableSet for NetworkAddressTables {
+    const VALUES: &'static str = "network_address_values";
+    const TOMBS: &'static str = "network_address_tombs";
+    const TOMBS_BY_OBSERVED: &'static str = "network_address_tombs_by_observed";
+    const META: &'static str = "network_address_meta";
+}
+
+/// Concurrent writers of an immutable claim all record the same value. Compaction can
+/// retain one copy without losing either owner of a disputed address, which has two row keys.
+pub struct AddressClaimRank;
+
+impl MvRegCompactionRanker<AddressClaim, Uuid> for AddressClaimRank {
+    type Rank = ();
+
+    /// Every copy of the same claim has equal rank.
+    fn rank(_entry: &MvRegEntry<AddressClaim, Uuid>) {}
+}
+
+type AddressClaimAdapter =
+    CompactingStoreMvRegAdapterSorted<UuidKey, AddressClaim, Uuid, AddressClaimRank>;
+
+/// Replicates the addresses issued to services and resolvers through ordinary anti-entropy.
+pub type NetworkAddressStore =
+    Arc<CrdtMstStore<AddressClaimAdapter, XXHash128, NetworkAddressTables>>;
+
+/// Opens the address claims that service discovery and resolver setup share with other nodes.
+pub fn open_network_address_store(
+    db: Arc<mantissa_store::database::Database>,
+    actor: Uuid,
+) -> std::io::Result<NetworkAddressStore> {
+    open_arc_store(db, actor, CrdtMstStore::open)
+}
 
 /// Redb table names for network specifications (desired state).
 pub struct NetworkSpecTables;

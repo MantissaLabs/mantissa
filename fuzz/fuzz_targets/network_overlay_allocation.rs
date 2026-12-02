@@ -5,8 +5,9 @@ use std::net::IpAddr;
 use libfuzzer_sys::fuzz_target;
 use mantissa::network::allocator::{
     OverlayAddressAllocator, OverlayIpFamily, ParsedOverlaySubnet, allocate_overlay_address,
-    parse_overlay_cidr, resolver_ip_address,
+    parse_overlay_cidr,
 };
+use mantissa::network::claims::preferred_resolver_address;
 use mantissa::network::types::{
     NetworkDriver, NetworkRealizationPolicy, NetworkSpecValue, NetworkStatus,
 };
@@ -81,7 +82,7 @@ impl OverlayInput {
         assert!(ip_in_subnet(assigned_ip, parsed));
         assert_mac_address(&allocation.mac_address);
 
-        let resolver = resolver_ip_address(&network, node_id)
+        let resolver = preferred_resolver_address(&network, node_id)
             .expect("generated overlay should allocate a resolver address");
         assert!(ip_in_subnet(resolver, parsed));
         assert_ne!(resolver, assigned_ip);

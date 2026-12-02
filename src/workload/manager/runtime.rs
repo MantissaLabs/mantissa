@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use crate::config;
 use crate::gossip::Message;
-use crate::network::allocator::{parse_overlay_cidr, resolver_ip_address};
+use crate::network::allocator::parse_overlay_cidr;
 use crate::network::attachment::{AttachmentProvisioningRequest, bridge_name};
 use crate::network::controller::{DEFAULT_BRIDGE_MTU, DEFAULT_MTU};
 use crate::network::events::ForwardingEvent;
@@ -993,8 +993,13 @@ impl WorkloadManager {
                     .context("save attachment before runtime network setup")?;
             }
 
-            let resolver =
-                resolver_ip_address(&exclusions.effective_spec(&spec), self.local_node_id)?;
+            let resolver = registry
+                .addresses
+                .resolver(&exclusions.effective_spec(&spec), self.local_node_id)
+                .await?
+                .with_context(|| {
+                    format!("network {} has no available resolver address", spec.id)
+                })?;
             drop(writer);
             drop(assignment);
 
@@ -1063,6 +1068,16 @@ impl WorkloadManager {
                     network.attachment_id
                 );
             }
+
+            let resolver = registry
+                .addresses
+                .resolver(&spec, self.local_node_id)
+                .await?;
+            anyhow::ensure!(
+                resolver == Some(network.resolver),
+                "resolver changed before attachment {} could use it",
+                network.attachment_id
+            );
 
             applications.push(writers.track_application(network.address, network.resolver));
         }

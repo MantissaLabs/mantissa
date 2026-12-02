@@ -11,7 +11,8 @@ use crate::services::ownership::{
 };
 use crate::services::types::TaskTemplateNetworkRequirement;
 use crate::store::replicated::networks::{
-    open_network_attachment_store, open_network_peer_store, open_network_spec_store,
+    open_network_address_store, open_network_attachment_store, open_network_peer_store,
+    open_network_spec_store,
 };
 use crate::store::replicated::volumes::{
     open_replicated_volume_capacity_request_store, open_replicated_volume_group_status_store,
@@ -413,8 +414,14 @@ async fn make_test_network_registry() -> TestNetworkRegistry {
         .await
         .expect("rebuild network attachment store");
     TestNetworkRegistry {
-        registry: NetworkRegistry::new(spec_store, peer_store, attachment_store, db)
-            .expect("restore local network state"),
+        registry: NetworkRegistry::new(
+            spec_store,
+            peer_store,
+            attachment_store,
+            open_network_address_store(db.clone(), actor).expect("open address claims"),
+            db,
+        )
+        .expect("restore local network state"),
         _dir: dir,
     }
 }

@@ -39,7 +39,8 @@ use crate::services::types::{
 };
 use crate::store::local::{LocalSessionStore, SecretMasterStore};
 use crate::store::replicated::networks::{
-    open_network_attachment_store, open_network_peer_store, open_network_spec_store,
+    open_network_address_store, open_network_attachment_store, open_network_peer_store,
+    open_network_spec_store,
 };
 use crate::store::replicated::peers::open_peers_store;
 use crate::store::replicated::scheduler::open_scheduler_store;
@@ -1339,6 +1340,7 @@ async fn setup_manager_with_workload_database(
         network_spec_store,
         network_peer_store,
         network_attachment_store,
+        open_network_address_store(network_db.clone(), actor).expect("open address claims"),
         network_db,
     )
     .expect("restore local network state");
@@ -9187,6 +9189,7 @@ impl RetiredServiceAttachmentFixture {
             open_network_spec_store(database.clone(), node_id).unwrap(),
             open_network_peer_store(database.clone(), node_id).unwrap(),
             attachment_store.clone(),
+            open_network_address_store(database.clone(), node_id).expect("open address claims"),
             database.clone(),
         )
         .expect("restore local network state");
@@ -11763,23 +11766,31 @@ async fn runtime_attachments_retry_transient_provision_errors() {
     );
 }
 
+/// Runs real attachment provisioning in private namespaces for the node and the workload.
 #[cfg(target_os = "linux")]
-#[tokio::test]
-async fn runtime_attachments_real_provisioning_runs_when_enabled() {
-    if std::env::var("MANTISSA_NETWORK_TESTS").ok().as_deref() != Some("1") {
-        eprintln!("skipping real networking test; set MANTISSA_NETWORK_TESTS=1 to enable");
-        return;
+#[test]
+fn runtime_attachments_real_provisioning_runs_when_enabled() -> Result<()> {
+    if std::env::var("MANTISSA_RUN_NETWORKING_TESTS").as_deref() != Ok("1") {
+        return Ok(());
     }
 
-    let provisioner = match AttachmentProvisioner::new() {
-        Ok(provisioner) => Arc::new(provisioner) as Arc<dyn AttachmentProvisionerApi>,
-        Err(err) => {
-            eprintln!("skipping real networking test; failed to initialize rtnetlink: {err}");
-            return;
-        }
-    };
+    // Keep the host's network namespace intact even if a test assertion fails.
+    std::thread::spawn(|| {
+        nix::sched::unshare(nix::sched::CloneFlags::CLONE_NEWNET)?;
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(provision_workload_on_test_bridge())
+    })
+    .join()
+    .expect("join the attachment provisioning test thread")
+}
 
-    let (manager, scheduler, _mock_cm, network_registry) =
+/// Builds the bridge that a node controller would normally create before launching the workload.
+#[cfg(target_os = "linux")]
+async fn provision_workload_on_test_bridge() -> Result<()> {
+    let provisioner = Arc::new(AttachmentProvisioner::new()?);
+    let (manager, scheduler, backend, network_registry) =
         setup_manager_with_forwarding(None, Some(provisioner)).await;
 
     scheduler
@@ -11800,6 +11811,24 @@ async fn runtime_attachments_real_provisioning_runs_when_enabled() {
         sealed: false,
         bpf_programs: vec![],
     });
+
+    let (connection, handle, _) = rtnetlink::new_connection()?;
+    tokio::spawn(connection);
+    let bridge = crate::network::naming::bridge_name(spec.id);
+    handle
+        .link()
+        .add(rtnetlink::LinkBridge::new(&bridge).up().build())
+        .execute()
+        .await?;
+
+    // The provisioner's netlink socket stays bound to the node. Give the mock runtime a real
+    // workload namespace so the kernel can move the other end of the veth into it.
+    nix::sched::unshare(nix::sched::CloneFlags::CLONE_NEWNET)?;
+    backend.network_targets.lock().await.insert(
+        spec.id,
+        RuntimeAttachmentTarget::NetworkNamespacePid(nix::unistd::gettid().as_raw()),
+    );
+
     network_registry
         .upsert_spec(spec.clone())
         .await
@@ -11835,24 +11864,12 @@ async fn runtime_attachments_real_provisioning_runs_when_enabled() {
         target_node: None,
     };
 
-    let mut specs = match manager.start_workloads_batch(vec![request]).await {
-        Ok(specs) => specs,
-        Err(err) => {
-            if err
-                .chain()
-                .any(|cause| cause.to_string().contains("Operation not permitted"))
-            {
-                eprintln!("skipping real networking test; missing CAP_NET_ADMIN privileges: {err}");
-                return;
-            }
-            panic!("failed to start networked task: {err:#}");
-        }
-    };
-
+    let mut specs = manager.start_workloads_batch(vec![request]).await?;
     let task_spec = specs.remove(0);
     let attachments = network_registry
         .list_attachments_for_task(task_spec.id)
         .expect("list attachments");
+
     assert_eq!(attachments.len(), 1);
     let attachment = &attachments[0];
     assert_eq!(attachment.network_id, spec.id);
@@ -11866,6 +11883,7 @@ async fn runtime_attachments_real_provisioning_runs_when_enabled() {
         .reconcile_local_task(requested)
         .await
         .expect("reconcile stop real networked task");
+    Ok(())
 }
 
 #[test]

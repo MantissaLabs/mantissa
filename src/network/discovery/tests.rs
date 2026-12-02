@@ -15,7 +15,8 @@ use crate::services::types::{
 use crate::store::local::LocalSessionStore;
 use crate::store::replicated::ingress::open_ingress_pool_store;
 use crate::store::replicated::networks::{
-    open_network_attachment_store, open_network_peer_store, open_network_spec_store,
+    open_network_address_store, open_network_attachment_store, open_network_peer_store,
+    open_network_spec_store,
 };
 use crate::store::replicated::peers::open_peers_store;
 use crate::store::replicated::services::open_service_store;
@@ -414,15 +415,20 @@ fn filter_cached_backends_excludes_unknown_backends_from_routing() {
 async fn service_vip_address_class_is_disjoint_from_task_allocations() {
     let harness = setup_catalog_harness().await;
     let discovery_name = discovery_service_key("vip-service", "backend");
-    let backends = vec![backend([10, 88, 0, 10], [0x02, 0, 0, 0, 0, 1])];
-    let (vip, _) = compute_service_vip(
-        &harness.registry,
-        harness.network.id,
-        &discovery_name,
-        &backends,
-    )
-    .expect("compute service vip")
-    .expect("service vip");
+    harness
+        .registry
+        .addresses
+        .assign_services(&harness.network, [discovery_name.clone()].into_iter())
+        .await
+        .expect("issue the service VIP");
+    let vip = harness
+        .registry
+        .addresses
+        .service(&harness.network, &discovery_name)
+        .await
+        .expect("compute service vip")
+        .expect("service vip")
+        .address;
     let IpAddr::V4(vip_v4) = vip else {
         panic!("catalog harness should use an IPv4 network")
     };
@@ -653,8 +659,14 @@ async fn setup_catalog_harness_with_driver(driver: NetworkDriver) -> CatalogHarn
         .rebuild_mst_from_disk()
         .await
         .expect("rebuild network attachment store");
-    let registry = NetworkRegistry::new(spec_store, peer_store, attachment_store, network_db)
-        .expect("restore local network state");
+    let registry = NetworkRegistry::new(
+        spec_store,
+        peer_store,
+        attachment_store,
+        open_network_address_store(network_db.clone(), actor).expect("open address claims"),
+        network_db,
+    )
+    .expect("restore local network state");
 
     let task_dir = tempdir().expect("task tempdir");
     let task_path = task_dir
@@ -1566,24 +1578,36 @@ async fn backend_catalog_scopes_same_template_names_by_service() {
     assert_eq!(entry_a.candidates[0].ip, IpAddr::V4(ip_a));
     assert_eq!(entry_b.candidates[0].ip, IpAddr::V4(ip_b));
 
-    let vip_a = compute_service_vip(
-        &harness.registry,
-        harness.network.id,
-        &entry_a.discovery_name,
-        &entry_a.candidates,
-    )
-    .expect("compute payments vip")
-    .expect("payments vip")
-    .0;
-    let vip_b = compute_service_vip(
-        &harness.registry,
-        harness.network.id,
-        &entry_b.discovery_name,
-        &entry_b.candidates,
-    )
-    .expect("compute billing vip")
-    .expect("billing vip")
-    .0;
+    harness
+        .registry
+        .addresses
+        .assign_services(
+            &harness.network,
+            [
+                entry_a.discovery_name.clone(),
+                entry_b.discovery_name.clone(),
+            ]
+            .into_iter(),
+        )
+        .await
+        .expect("issue both service VIPs");
+
+    let vip_a = harness
+        .registry
+        .addresses
+        .service(&harness.network, &entry_a.discovery_name)
+        .await
+        .expect("compute payments vip")
+        .expect("payments vip")
+        .address;
+    let vip_b = harness
+        .registry
+        .addresses
+        .service(&harness.network, &entry_b.discovery_name)
+        .await
+        .expect("compute billing vip")
+        .expect("billing vip")
+        .address;
     assert_ne!(
         vip_a, vip_b,
         "same-template services must not share one VIP"

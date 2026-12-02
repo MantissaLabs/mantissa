@@ -846,14 +846,15 @@ fn is_disconnected_capnp(error: &capnp::Error) -> bool {
     text.contains("Disconnected") || text.contains("disconnected")
 }
 
-/// Returns true when a completed delta stream included replicated attachment changes.
-///
-/// Attachment deltas require a follow-up forwarding refresh on the receiving node so the local
-/// VXLAN FDB catches up before clients try to send traffic to newly replicated remote backends.
+/// Wakes forwarding after attachment or address deltas. A new claim can require the node to
+/// move its DNS listener and withdraw a VIP even when the backend attachments are unchanged.
 fn should_notify_network_attachment_sync(delta_requests: &[DomainDeltaRequest]) -> bool {
-    delta_requests
-        .iter()
-        .any(|request| request.domain == Domain::NetworkAttachments)
+    delta_requests.iter().any(|request| {
+        matches!(
+            request.domain,
+            Domain::NetworkAttachments | Domain::NetworkAddresses
+        )
+    })
 }
 
 /// Returns true when a completed delta stream changed derived on-demand network demand.
@@ -1242,12 +1243,14 @@ mod tests {
         );
     }
 
-    /// Attachment deltas should wake the network controller on the receiving node immediately.
+    /// Learning a claim or an attachment can change forwarding before the periodic refresh.
     #[test]
-    fn attachment_domain_requests_forwarding_refresh_notification() {
-        let wants = vec![delta_request_for(Domain::NetworkAttachments)];
-
-        assert!(should_notify_network_attachment_sync(&wants));
+    fn network_address_and_attachment_deltas_request_a_forwarding_refresh() {
+        for domain in [Domain::NetworkAttachments, Domain::NetworkAddresses] {
+            assert!(should_notify_network_attachment_sync(&[delta_request_for(
+                domain
+            )]));
+        }
     }
 
     /// Non-attachment deltas must not trigger unnecessary forwarding refresh work.

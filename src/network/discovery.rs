@@ -1,10 +1,11 @@
 use crate::ingress::registry::IngressPoolRegistry;
 use crate::ingress::types::IngressPoolSpecValue;
-use crate::network::allocator::{OverlayIpFamily, parse_overlay_cidr, vip_address_slots};
+use crate::network::allocator::{OverlayIpFamily, parse_overlay_cidr};
 #[cfg(target_os = "linux")]
 use crate::network::attachment::host_access_host_iface_name;
 use crate::network::attachment::{bridge_name, vxlan_name};
 use crate::network::bpf::{NetworkBpfManager, NetworkInterfaceContext};
+use crate::network::claims::ServiceVip;
 use crate::network::lb::{BackendAddress, BpfLoadBalancer};
 use crate::network::nodeport::{
     AppliedSourcePolicy, NodePortManager, NodePortManifest, NodePortMapping, NodePortProtocol,
@@ -154,6 +155,7 @@ struct DiscoveryRuntime {
     health_monitor: Arc<HealthMonitor>,
     backend_catalog: Arc<AsyncMutex<NetworkBackendCatalog>>,
     publication_active: Arc<AsyncMutex<bool>>,
+    published_vips: Arc<parking_lot::RwLock<HashSet<IpAddr>>>,
     bpf_lb: BpfLoadBalancer,
     nodeport: NodePortManager,
     missing_lb_maps: Arc<AsyncMutex<HashSet<Uuid>>>,
@@ -496,6 +498,7 @@ impl ServiceDiscovery {
             health_monitor: self.health_monitor.clone(),
             backend_catalog,
             publication_active: Arc::new(AsyncMutex::new(true)),
+            published_vips: Arc::default(),
             bpf_lb: self.bpf_lb.clone(),
             nodeport: self.nodeport.clone(),
             missing_lb_maps: self.missing_lb_maps.clone(),
@@ -1149,14 +1152,6 @@ fn ip_family(ip: IpAddr) -> OverlayIpFamily {
     }
 }
 
-/// Resolve the driver backing one discovery network.
-fn network_driver(registry: &NetworkRegistry, network_id: Uuid) -> Result<NetworkDriver> {
-    let Some(spec) = registry.get_spec(network_id)? else {
-        bail!("network {network_id} is missing while resolving service records");
-    };
-    Ok(spec.driver)
-}
-
 /// Keep backend ordering stable across nodes by comparing family first and octets second.
 fn compare_ip_addrs(left: IpAddr, right: IpAddr) -> std::cmp::Ordering {
     match (left, right) {
@@ -1339,76 +1334,6 @@ fn ingress_pool_candidate_nodes(
         ));
     }
     Ok(candidates)
-}
-
-/// Derive the deterministic service VIP from the DNS identity, network, and IP family.
-fn compute_service_vip(
-    registry: &NetworkRegistry,
-    network_id: Uuid,
-    discovery_name: &str,
-    backends: &[BackendAddress],
-) -> Result<Option<(IpAddr, [u8; 6])>> {
-    let Some(spec) = registry.get_spec(network_id)? else {
-        return Ok(None);
-    };
-    let spec = registry.address_exclusions().effective_spec(&spec);
-    let subnet = match parse_overlay_cidr(&spec.subnet_cidr) {
-        Ok(subnet) => subnet,
-        Err(_) => return Ok(None),
-    };
-    let address_bits = match subnet.family {
-        OverlayIpFamily::Ipv4 => 32u8,
-        OverlayIpFamily::Ipv6 => 128u8,
-    };
-    let host_bits = address_bits.saturating_sub(subnet.prefix);
-    if host_bits < 4 || host_bits == 128 {
-        return Ok(None);
-    }
-
-    let digest = {
-        let mut hasher = Hasher::new();
-        hasher.update(network_id.as_bytes());
-        hasher.update(discovery_name.as_bytes());
-        hasher.finalize()
-    };
-    let mut slot_seed = [0u8; 16];
-    slot_seed.copy_from_slice(&digest.as_bytes()[..16]);
-    let slot_seed = u128::from_le_bytes(slot_seed);
-
-    let slots = vip_address_slots(&spec)?;
-    if slots.available() == 0 {
-        return Ok(None);
-    }
-
-    let backend_ips: HashSet<IpAddr> = backends
-        .iter()
-        .filter_map(|backend| match (subnet.family, backend.ip) {
-            (OverlayIpFamily::Ipv4, IpAddr::V4(_)) => Some(backend.ip),
-            (OverlayIpFamily::Ipv6, IpAddr::V6(_)) => Some(backend.ip),
-            _ => None,
-        })
-        .collect();
-    if backend_ips.len() != backends.len() {
-        return Ok(None);
-    }
-
-    let mut slot = slot_seed % slots.count;
-    let probe_budget = slots.available().min(16);
-    for _ in 0..probe_budget {
-        let (selected, vip) = slots.at_or_after(slot);
-        if !backend_ips.contains(&vip) {
-            let mut mac = [0u8; 6];
-            mac[0] = 0x02;
-            mac[1..].copy_from_slice(&digest.as_bytes()[4..9]);
-
-            return Ok(Some((vip, mac)));
-        }
-
-        // Walk to the next usable VIP if an existing backend occupies this address.
-        slot = (selected + 1) % slots.count;
-    }
-
-    Ok(None)
 }
 
 /// Parse a persisted attachment MAC string into the fixed byte array expected by dataplane maps.
@@ -1649,8 +1574,38 @@ async fn refresh_network_services(runtime: &DiscoveryRuntime) -> Result<()> {
         .writers(runtime.network_id);
     let _writer = writers.allocations.read().await;
 
+    let spec = runtime
+        .registry
+        .get_spec(runtime.network_id)?
+        .context("network disappeared during service discovery")?;
+    let effective = runtime.registry.address_exclusions().effective_spec(&spec);
+    let assignments = if spec.driver.supports_service_vip() {
+        let names = entries.iter().map(|entry| entry.discovery_name.clone());
+        let assignments = runtime
+            .registry
+            .addresses
+            .assign_services(&effective, names)
+            .await?;
+
+        // Pinned maps survive a daemon restart. Withdraw old addresses before publishing new
+        // tables so a cached answer for a disputed VIP cannot select either service.
+        let assigned: HashSet<_> = assignments.values().map(|vip| vip.address).collect();
+        for vip in runtime.bpf_lb.programmed_vips(runtime.network_id)? {
+            if !assigned.contains(&vip) {
+                runtime.bpf_lb.withdraw_vip(runtime.network_id, vip)?;
+                runtime.host_vip_neighbors.lock().await.insert(vip);
+            }
+        }
+        assignments
+    } else {
+        HashMap::new()
+    };
+
+    let mut published_vips = HashSet::with_capacity(assignments.len());
     for entry in entries {
-        let result = refresh_single_service(runtime, &entry).await?;
+        let vip = assignments.get(&entry.discovery_name).copied();
+        let result =
+            refresh_single_service(runtime, &entry, spec.driver, vip, &mut published_vips).await;
         nodeport_entries.extend(result.nodeport_mappings);
         if let Some(observation) = result.public_endpoint {
             public_endpoint_observations.push(observation);
@@ -1659,6 +1614,8 @@ async fn refresh_network_services(runtime: &DiscoveryRuntime) -> Result<()> {
             host_vips.insert(vip);
         }
     }
+
+    *runtime.published_vips.write() = published_vips;
 
     let publications = runtime
         .nodeport
@@ -1762,7 +1719,10 @@ async fn reconcile_managed_host_vip_neighbors(
 async fn refresh_single_service(
     runtime: &DiscoveryRuntime,
     service: &ServiceBackendCatalogEntry,
-) -> Result<ServiceRefreshResult> {
+    driver: NetworkDriver,
+    assignment: Option<ServiceVip>,
+    published_vips: &mut HashSet<IpAddr>,
+) -> ServiceRefreshResult {
     let service_name = service.discovery_name.as_str();
     let candidates = service.candidates.clone();
     let mut backends = evaluate_backend_health(
@@ -1784,9 +1744,8 @@ async fn refresh_single_service(
         "refresh",
     );
 
-    let driver = network_driver(&runtime.registry, runtime.network_id)?;
     if !driver.supports_service_vip() {
-        return Ok(ServiceRefreshResult {
+        return ServiceRefreshResult {
             nodeport_mappings: Vec::new(),
             public_endpoint: service.public_port.and_then(|port| {
                 public_endpoint_observation(
@@ -1800,12 +1759,12 @@ async fn refresh_single_service(
                 )
             }),
             host_vip: None,
-        });
+        };
     }
 
     if backends.is_empty() {
-        let _ = sync_service_vip_for_backends(runtime, service_name, &[], false).await?;
-        return Ok(ServiceRefreshResult {
+        let _ = sync_service_vip_for_backends(runtime, service_name, assignment, &[], false).await;
+        return ServiceRefreshResult {
             nodeport_mappings: Vec::new(),
             public_endpoint: service.public_port.and_then(|port| {
                 public_endpoint_observation(
@@ -1820,17 +1779,23 @@ async fn refresh_single_service(
             }),
             // Only keep the host VIP neighbour alive while at least one backend is published.
             host_vip: None,
-        });
+        };
     }
 
     let publish_nodeport = should_publish_nodeport(service, &backends);
-    if let Some((vip, programmed)) = sync_service_vip_for_backends(
+    let published = sync_service_vip_for_backends(
         runtime,
         service_name,
+        assignment,
         &backends,
         service.expose_to_host && publish_nodeport,
     )
-    .await?
+    .await;
+    if let Some((vip, true)) = published {
+        published_vips.insert(vip);
+    }
+
+    if let Some((vip, programmed)) = published
         && let Some(port) = service.public_port
     {
         let vip_port = service.public_target_port.unwrap_or(port);
@@ -1838,15 +1803,15 @@ async fn refresh_single_service(
             let public_endpoint = public_ingress_suppression_detail(service).and_then(|detail| {
                 public_endpoint_observation(runtime, service, false, Some(detail))
             });
-            return Ok(ServiceRefreshResult {
+            return ServiceRefreshResult {
                 nodeport_mappings: Vec::new(),
                 public_endpoint,
                 host_vip: None,
-            });
+            };
         }
 
         if !programmed {
-            return Ok(ServiceRefreshResult {
+            return ServiceRefreshResult {
                 nodeport_mappings: Vec::new(),
                 public_endpoint: public_endpoint_observation(
                     runtime,
@@ -1858,7 +1823,7 @@ async fn refresh_single_service(
                     )),
                 ),
                 host_vip: (service.expose_to_host && publish_nodeport).then_some(vip),
-            });
+            };
         }
 
         let manifest = NodePortManifest {
@@ -1877,14 +1842,14 @@ async fn refresh_single_service(
                 manifest: manifest.clone(),
             });
         }
-        return Ok(ServiceRefreshResult {
+        return ServiceRefreshResult {
             nodeport_mappings: mappings,
             public_endpoint: public_endpoint_observation(runtime, service, true, None),
             host_vip: service.expose_to_host.then_some(vip),
-        });
+        };
     }
 
-    Ok(ServiceRefreshResult {
+    ServiceRefreshResult {
         nodeport_mappings: Vec::new(),
         public_endpoint: service.public_port.and_then(|port| {
             public_endpoint_observation(
@@ -1892,13 +1857,13 @@ async fn refresh_single_service(
                 service,
                 false,
                 Some(format!(
-                    "template '{}' public port {} could not assign a stable service VIP",
+                    "template '{}' public port {} has no usable service VIP on this overlay",
                     service.template_name, port
                 )),
             )
         }),
         host_vip: None,
-    })
+    }
 }
 
 /// Decide whether this node should publish the public NodePort for a service template.

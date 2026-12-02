@@ -213,30 +213,10 @@ fn gcd(mut left: u128, mut right: u128) -> u128 {
     left
 }
 
-/// Compute a deterministic resolver address for the provided network and node combination.
-pub fn resolver_ip_address(network: &NetworkSpecValue, node_id: Uuid) -> Result<IpAddr> {
+/// Select the odd host offsets reserved for node-local DNS resolvers.
+pub(super) fn resolver_address_slots(network: &NetworkSpecValue) -> Result<OverlayAddressSlots> {
     let layout = overlay_layout(network)?;
-    let slots = OverlayAddressSlots::new(network, layout, 1, 2, layout.node_slots)?;
-    if slots.available() == 0 {
-        bail!(
-            "subnet {} lacks capacity for resolver addresses",
-            network.subnet_cidr
-        );
-    }
-
-    let digest = {
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(network.id.as_bytes());
-        hasher.update(node_id.as_bytes());
-        hasher.update(b"resolver");
-        hasher.finalize()
-    };
-
-    let mut digest_words = [0u8; 16];
-    digest_words.copy_from_slice(&digest.as_bytes()[..16]);
-    let digest_value = u128::from_le_bytes(digest_words);
-    let slot = digest_value % layout.node_slots;
-    Ok(slots.at_or_after(slot).1)
+    OverlayAddressSlots::new(network, layout, 1, 2, layout.node_slots)
 }
 
 /// Parse an overlay subnet CIDR into a strongly typed base address, prefix, and family.
@@ -294,7 +274,7 @@ pub(crate) struct OverlayAddressSlots {
     layout: OverlayLayout,
     first: u128,
     stride: u128,
-    pub(crate) count: u128,
+    count: u128,
     reserved: Vec<Range<u128>>,
     available: u128,
 }
@@ -308,7 +288,7 @@ impl OverlayAddressSlots {
         stride: u128,
         count: u128,
     ) -> Result<Self> {
-        let start = layout.base + first;
+        let start = layout.base.saturating_add(first);
         let mut reserved = Vec::with_capacity(network.snat_source_cidrs.len());
         for cidr in &network.snat_source_cidrs {
             let block = CidrBlock::parse(cidr).map_err(|error| anyhow!(error))?;
@@ -350,32 +330,43 @@ impl OverlayAddressSlots {
         self.available
     }
 
+    /// Keeps the original hash choice when it is usable. If a reservation covers it, distribute
+    /// those owners across all usable slots so they do not all start at the edge of the prefix.
+    pub(super) fn preferred_rank(&self, seed: u128) -> u128 {
+        let slot = seed % self.count;
+        let address = self.layout.address_at(self.first + slot * self.stride);
+        self.rank_of(address)
+            .unwrap_or_else(|| seed % self.available)
+    }
+
     /// Check whether an existing address still belongs to this allocation class.
-    fn contains(&self, address: IpAddr) -> bool {
+    pub(super) fn contains(&self, address: IpAddr) -> bool {
+        self.rank_of(address).is_some()
+    }
+
+    /// Returns an address's position among usable slots, skipping the SNAT reservations.
+    pub(super) fn rank_of(&self, address: IpAddr) -> Option<u128> {
         let raw = match (self.layout.family, address) {
             (OverlayIpFamily::Ipv4, IpAddr::V4(address)) => u128::from(u32::from(address)),
             (OverlayIpFamily::Ipv6, IpAddr::V6(address)) => u128::from(address),
-            _ => return false,
+            _ => return None,
         };
-        let Some(offset) = raw.checked_sub(self.layout.base + self.first) else {
-            return false;
-        };
+        let offset = raw.checked_sub(self.layout.base)?.checked_sub(self.first)?;
         let slot = offset / self.stride;
-        offset.is_multiple_of(self.stride) && slot < self.count && self.skip_reserved(slot) == slot
-    }
-
-    /// Keep a hashed resolver or VIP slot when it remains outside the reservation.
-    /// If it is reserved, jump to the end of that range and wrap when necessary.
-    pub(crate) fn at_or_after(&self, index: u128) -> (u128, IpAddr) {
-        let mut index = self.skip_reserved(index);
-        if index == self.count {
-            index = self.skip_reserved(0);
+        if !offset.is_multiple_of(self.stride)
+            || slot >= self.count
+            || self.skip_reserved(slot) != slot
+        {
+            return None;
         }
 
-        (
-            index,
-            self.layout.address_at(self.first + index * self.stride),
-        )
+        let skipped: u128 = self
+            .reserved
+            .iter()
+            .take_while(|range| range.end <= slot)
+            .map(|range| range.end - range.start)
+            .sum();
+        Some(slot - skipped)
     }
 
     /// Advance past all reserved ranges that touch the current candidate.
@@ -390,7 +381,7 @@ impl OverlayAddressSlots {
     }
 
     /// Map a rank in the free slots back to its overlay address for workload probing.
-    fn address_at_rank(&self, mut rank: u128) -> IpAddr {
+    pub(super) fn address_at_rank(&self, mut rank: u128) -> IpAddr {
         for range in &self.reserved {
             if rank < range.start {
                 break;
@@ -536,10 +527,10 @@ mod tests {
             for raw in 1..65 {
                 let id = Uuid::from_u128(raw);
                 let task = allocate_overlay_address(&network, id)?;
-                let resolver = resolver_ip_address(&network, id)?;
+                let resolver_slots = resolver_address_slots(&network)?;
+                let resolver = resolver_slots.address_at_rank(raw % resolver_slots.available());
                 let vip_slots = vip_address_slots(&network)?;
-                let slot = vip_slots.count - 1 - (raw - 1) % vip_slots.count;
-                let (_, vip) = vip_slots.at_or_after(slot);
+                let vip = vip_slots.address_at_rank(raw % vip_slots.available());
 
                 for (kind, address) in [
                     ("task", task.assigned_ip.parse()?),

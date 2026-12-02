@@ -153,18 +153,21 @@ impl WorkloadManager {
             "launching runtime instance with networks"
         );
 
-        let dns_servers = request
-            .deadline
-            .run(
-                "preparing runtime DNS",
-                self.resolve_dns_servers(request.networks),
-            )
-            .await??;
-        let dns_servers = if dns_servers.is_empty() {
-            None
-        } else {
-            Some(dns_servers)
-        };
+        // A task receives the resolver from the same plan as its gateway. Preserve the network
+        // order in the manifest because it determines which DNS server the runtime tries first.
+        let resolvers: HashMap<_, _> = networks
+            .iter()
+            .map(|network| (network.network_id, network.resolver))
+            .collect();
+        let mut seen = std::collections::HashSet::new();
+        let servers: Vec<_> = request
+            .networks
+            .iter()
+            .filter_map(|network| resolvers.get(network))
+            .filter(|address| seen.insert(**address))
+            .map(ToString::to_string)
+            .collect();
+        let dns_servers = (!servers.is_empty()).then_some(servers);
 
         let secrets = request
             .deadline
@@ -223,6 +226,12 @@ impl WorkloadManager {
                 request.isolation_mode.as_str().to_string(),
             ),
         ]);
+        for network in &networks {
+            labels.insert(
+                format!("mantissa.resolver.{}", network.network_id),
+                network.resolver.to_string(),
+            );
+        }
         if let Some(profile) = request
             .isolation_profile
             .filter(|value| !value.trim().is_empty())

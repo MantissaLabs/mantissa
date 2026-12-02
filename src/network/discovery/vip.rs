@@ -57,27 +57,27 @@ fn summarize_public_endpoint_issues(issues: &BTreeSet<&str>) -> Option<String> {
     ))
 }
 
-/// Compute and synchronize one service VIP for the provided backend set.
+/// Programs the committed VIP with the backends selected for this service.
 ///
 /// Returns the selected VIP and whether dataplane programming succeeded.
 pub(super) async fn sync_service_vip_for_backends(
     runtime: &DiscoveryRuntime,
     discovery_name: &str,
+    assignment: Option<ServiceVip>,
     backends: &[BackendAddress],
     expose_to_host: bool,
-) -> Result<Option<(IpAddr, bool)>> {
-    let Some((vip, mac)) = compute_service_vip(
-        &runtime.registry,
-        runtime.network_id,
-        discovery_name,
-        backends,
-    )?
-    else {
-        return Ok(None);
-    };
+) -> Option<(IpAddr, bool)> {
+    let ServiceVip { address: vip, mac } = assignment?;
+    if backends
+        .iter()
+        .any(|backend| backend.ip == vip || backend.ip.is_ipv4() != vip.is_ipv4())
+    {
+        return None;
+    }
+
     let programmed =
         program_service_vip(runtime, discovery_name, vip, mac, backends, expose_to_host).await;
-    Ok(Some((vip, programmed)))
+    Some((vip, programmed))
 }
 
 /// Attempt to synchronize VIP metadata into the eBPF maps if they are available, returning whether

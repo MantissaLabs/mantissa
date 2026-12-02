@@ -273,41 +273,29 @@ async fn answer_query(query: &Query, runtime: &DiscoveryRuntime) -> Result<Looku
         "dns",
     );
 
-    let writers = runtime
-        .registry
-        .address_exclusions()
-        .writers(runtime.network_id);
-    let _writer = writers.allocations.read().await;
-    let driver = network_driver(&runtime.registry, runtime.network_id)?;
     if backends.is_empty() {
-        if driver.supports_service_vip() {
-            let _ = sync_service_vip_for_backends(
-                runtime,
-                &catalog_entry.discovery_name,
-                &[],
-                catalog_entry.expose_to_host,
-            )
-            .await?;
-        }
         return Ok(LookupOutcome::NxDomain);
     }
 
-    if driver.supports_service_vip()
-        && let Some((vip, programmed)) = sync_service_vip_for_backends(
-            runtime,
-            &catalog_entry.discovery_name,
-            &backends,
-            catalog_entry.expose_to_host,
-        )
-        .await?
-        && programmed
-    {
-        // Service names should resolve to one stable VIP whenever the dataplane is available so
-        // clients do not depend on backend-record ordering for load-balancing.
-        return Ok(LookupOutcome::Records(vec![address_record(
-            query.name(),
-            vip,
-        )]));
+    // Only the refresh loop writes forwarding tables. A DNS query arriving during a merge
+    // can return the VIP once its claim is uncontested and the local table is ready.
+    let Some(spec) = runtime.registry.get_spec(runtime.network_id)? else {
+        return Ok(LookupOutcome::NxDomain);
+    };
+    if spec.driver.supports_service_vip() {
+        let effective = runtime.registry.address_exclusions().effective_spec(&spec);
+        if let Some(vip) = runtime
+            .registry
+            .addresses
+            .service(&effective, &catalog_entry.discovery_name)
+            .await?
+            && runtime.published_vips.read().contains(&vip.address)
+        {
+            return Ok(LookupOutcome::Records(vec![address_record(
+                query.name(),
+                vip.address,
+            )]));
+        }
     }
 
     let offset = {

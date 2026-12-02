@@ -667,6 +667,14 @@ mod linux {
                     })?,
                 )
             } else {
+                // With no replacement resolver, the old address must still stop answering ARP or
+                // NDP. This veth belongs to Mantissa and exists solely for host access.
+                let (name, _) = Self::host_access_ifnames(plan.network_id);
+                if let Some(handle) = self.handle()
+                    && let Some(index) = self.link_index(&name).await?
+                {
+                    self.delete_link_if_present(handle, index, &name).await?;
+                }
                 None
             };
 

@@ -2,6 +2,7 @@ pub(crate) mod addressing;
 pub mod allocator;
 pub mod attachment;
 pub mod bpf;
+pub mod claims;
 pub mod controller;
 pub mod defaults;
 pub mod discovery;

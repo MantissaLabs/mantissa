@@ -24,7 +24,8 @@ use mantissa::services::types::{
 use mantissa::store::local::LocalSessionStore;
 use mantissa::store::replicated::ingress::open_ingress_pool_store;
 use mantissa::store::replicated::networks::{
-    open_network_attachment_store, open_network_peer_store, open_network_spec_store,
+    open_network_address_store, open_network_attachment_store, open_network_peer_store,
+    open_network_spec_store,
 };
 use mantissa::store::replicated::peers::open_peers_store;
 use mantissa::store::replicated::services::open_service_store;
@@ -115,8 +116,14 @@ async fn setup_discovery_harness_with_subnet(dns_port: u16, subnet_cidr: &str) -
         .expect("rebuild service store");
     let services = ServiceRegistry::new(service_store);
 
-    let registry = NetworkRegistry::new(spec_store, peer_store, attachment_store, network_db)
-        .expect("restore local network state");
+    let registry = NetworkRegistry::new(
+        spec_store,
+        peer_store,
+        attachment_store,
+        open_network_address_store(network_db.clone(), actor).expect("open address claims"),
+        network_db,
+    )
+    .expect("restore local network state");
     let discovery = ServiceDiscovery::new_with_dns_port(
         ServiceDiscoveryInit {
             registry: registry.clone(),

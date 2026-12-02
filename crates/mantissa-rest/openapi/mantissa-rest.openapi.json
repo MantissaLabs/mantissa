@@ -2364,6 +2364,15 @@
           "sealed": {
             "type": "boolean"
           },
+          "snat_source_cidrs": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "subnet_cidr": {
             "type": [
               "string",
@@ -2421,6 +2430,24 @@
       "NetworkInspect": {
         "description": "REST-facing network inspection response.",
         "properties": {
+          "active_snat_addresses": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "assigned_snat_cidrs": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "attachment_count": {
             "format": "int32",
             "minimum": 0,
@@ -2434,6 +2461,18 @@
               "$ref": "#/components/schemas/NetworkPeerStatus"
             },
             "type": "array"
+          },
+          "reporting_node_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "snat_readiness_error": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "spec": {
             "$ref": "#/components/schemas/NetworkSpec"
@@ -2528,6 +2567,12 @@
           "sealed": {
             "type": "boolean"
           },
+          "snat_source_cidrs": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "status": {
             "type": "string"
           },
@@ -2549,6 +2594,7 @@
           "description",
           "driver",
           "subnet_cidr",
+          "snat_source_cidrs",
           "vni",
           "mtu",
           "created_at",

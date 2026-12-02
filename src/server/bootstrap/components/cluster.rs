@@ -123,6 +123,7 @@ impl RuntimeBuilder<'_> {
             self.stores.networks.clone(),
             self.stores.network_peers.clone(),
             self.stores.network_attachments.clone(),
+            self.stores.network_addresses.clone(),
             self.ctx.db.clone(),
         )?;
         let workload_registry = WorkloadRegistry::new(self.stores.workloads.clone());
@@ -400,6 +401,7 @@ fn build_sync_stores(
             networks: stores.networks.clone(),
             network_peers: stores.network_peers.clone(),
             network_attachments: stores.network_attachments.clone(),
+            network_addresses: stores.network_addresses.clone(),
             cluster_views: stores.cluster_view.cluster_view_domain_store(),
             cluster_operations: stores.cluster_operations.domain_store(),
             volumes: stores.volumes.clone(),

@@ -85,6 +85,9 @@ enum Domain {
   volumeCapacityRequests @18;
   # Latest desired capacity for replicated volume generations.
 
+  networkAddresses @20;
+  # Issued service and resolver addresses survive partitions and reconcile through this domain.
+
   registryCatalog @19;
   # Registry metadata and grants scoped to the active cluster view.
 }

@@ -1111,6 +1111,7 @@ fn nodeport_state_label(state: NodePortRuntimeState) -> &'static str {
 fn metrics_domain_label(domain: Domain) -> &'static str {
     match domain {
         Domain::NetworkPeers => "network_peers",
+        Domain::NetworkAddresses => "network_addresses",
         Domain::NetworkAttachments => "network_attachments",
         Domain::ClusterViews => "cluster_views",
         Domain::RegistryCatalog => "registry_catalog",

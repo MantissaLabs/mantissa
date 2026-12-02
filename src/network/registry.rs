@@ -438,6 +438,7 @@ fn active_subnet_key(spec: &NetworkSpecValue) -> Option<String> {
 /// Registry providing ergonomic accessors around replicated network state.
 #[derive(Clone)]
 pub struct NetworkRegistry {
+    pub(crate) addresses: crate::network::claims::AddressRegistry,
     specs: NetworkSpecStore,
     peers: NetworkPeerStore,
     attachments: NetworkAttachmentStore,
@@ -451,9 +452,11 @@ impl NetworkRegistry {
         specs: NetworkSpecStore,
         peers: NetworkPeerStore,
         attachments: NetworkAttachmentStore,
+        addresses: crate::store::replicated::networks::NetworkAddressStore,
         database: Arc<mantissa_store::database::Database>,
     ) -> Result<Self> {
         Ok(Self {
+            addresses: crate::network::claims::AddressRegistry::new(addresses),
             specs,
             peers,
             attachments,
@@ -1376,7 +1379,8 @@ mod tests {
     use crate::network::types::NetworkPeerState;
     use crate::network::types::{NetworkDriver, NetworkSpecDraft};
     use crate::store::replicated::networks::{
-        open_network_attachment_store, open_network_peer_store, open_network_spec_store,
+        open_network_address_store, open_network_attachment_store, open_network_peer_store,
+        open_network_spec_store,
     };
     use mantissa_store::database::Database;
     use std::sync::Arc;
@@ -1392,7 +1396,14 @@ mod tests {
         let peers = open_network_peer_store(db.clone(), actor).expect("open network peer store");
         let attachments = open_network_attachment_store(db.clone(), actor)
             .expect("open network attachment store");
-        NetworkRegistry::new(specs, peers, attachments, db).expect("restore local network state")
+        NetworkRegistry::new(
+            specs,
+            peers,
+            attachments,
+            open_network_address_store(db.clone(), actor).expect("open address claims"),
+            db,
+        )
+        .expect("restore local network state")
     }
 
     /// Builds one deterministic spec row used by registry projection tests.

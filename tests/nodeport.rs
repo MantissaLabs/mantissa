@@ -3,6 +3,9 @@
 #[macro_use]
 mod common;
 
+#[path = "nodeport/address_claims.rs"]
+mod address_claims;
+
 #[path = "nodeport/forwarding.rs"]
 mod forwarding;
 

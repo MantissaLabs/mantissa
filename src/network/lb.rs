@@ -77,6 +77,11 @@ impl BpfLoadBalancer {
         self.inner.sync_vip(network_id, vip, vip_mac, backends)
     }
 
+    /// Withdraws a retired VIP from forwarding and from address discovery on the bridge.
+    pub(crate) fn withdraw_vip(&self, network_id: Uuid, vip: IpAddr) -> anyhow::Result<()> {
+        self.inner.withdraw_vip(network_id, vip)
+    }
+
     /// Return the current node-local overlay VIP dataplane status for diagnostics.
     pub fn status(&self) -> LoadBalancerStatus {
         self.inner.status()
@@ -153,13 +158,13 @@ mod platform {
             let base = Path::new("/sys/fs/bpf/mantissa").join(network_id.to_string());
             let mut addresses = Vec::new();
 
-            if let Some(map) = read_vip_map(&base, IPV4_MAPS.vip_map)? {
+            if let Some(map) = read_network_map(&base, IPV4_MAPS.vip_map)? {
                 visit_map_keys::<VipKey, _>(map.fd().as_fd().as_raw_fd(), |key| {
                     addresses.push(Ipv4Addr::from(key.vip.to_ne_bytes()).into());
                     Ok(false)
                 })?;
             }
-            if let Some(map) = read_vip_map(&base, IPV6_MAPS.vip_map)? {
+            if let Some(map) = read_network_map(&base, IPV6_MAPS.vip_map)? {
                 visit_map_keys::<VipKey6, _>(map.fd().as_fd().as_raw_fd(), |key| {
                     addresses.push(Ipv6Addr::from(key.vip).into());
                     Ok(false)
@@ -168,6 +173,29 @@ mod platform {
 
             Ok(addresses)
         }
+        /// Removes the backend table and virtual MAC before clearing flows. Both packet hooks
+        /// check the VIP, so an in-flight packet cannot make a retired translation usable again.
+        pub fn withdraw_vip(&self, network_id: Uuid, vip: IpAddr) -> Result<()> {
+            let base = map_pin_dir(network_id)?;
+            let _guard = self.backend_budget.lock();
+            match vip {
+                IpAddr::V4(address) => {
+                    let key = VipKey {
+                        vip: u32::from_ne_bytes(address.octets()),
+                    };
+                    remove_vip_maps(&base, &IPV4_MAPS, &key)?;
+                    clear_vip_flows_v4(&base, key.vip)
+                }
+                IpAddr::V6(address) => {
+                    let key = VipKey6 {
+                        vip: address.octets(),
+                    };
+                    remove_vip_maps(&base, &IPV6_MAPS, &key)?;
+                    clear_vip_flows_v6(&base, key.vip)
+                }
+            }
+        }
+
         /// Build the Linux load balancer map programmer.
         pub fn new(capacity: OverlayMapCapacity) -> Self {
             Self {
@@ -267,6 +295,16 @@ mod platform {
 
             Ok(())
         }
+    }
+
+    /// Removes the table before the virtual MAC. If either call fails, the remaining MAC tells
+    /// the next refresh to retry. Deleting a key that is already absent succeeds.
+    fn remove_vip_maps<K: Pod>(base: &Path, maps: &LbMapNames, key: &K) -> Result<()> {
+        for name in [maps.backend_map, maps.vip_map] {
+            let map = open_map(base, name)?;
+            delete_elem(map.fd().as_fd().as_raw_fd(), key)?;
+        }
+        Ok(())
     }
 
     /// Replacing or withdrawing a table invalidates the bridge's cached selections.
@@ -604,24 +642,20 @@ mod platform {
     ///
     /// This resets sticky selections so new packets select from the updated backend list.
     fn clear_vip_flows_v4(base: &Path, vip: u32) -> Result<()> {
-        if let Ok(fwd_map) = open_map(base, IPV4_MAPS.forward_map) {
-            let _ = clear_vip_forward_flows_v4(fwd_map.fd().as_fd().as_raw_fd(), vip);
-        }
-        if let Ok(rev_map) = open_map(base, IPV4_MAPS.reverse_map) {
-            let _ = clear_vip_reverse_flows_v4(rev_map.fd().as_fd().as_raw_fd(), vip);
-        }
-        Ok(())
+        let forward = open_map(base, IPV4_MAPS.forward_map)?;
+        clear_vip_forward_flows_v4(forward.fd().as_fd().as_raw_fd(), vip)?;
+
+        let reverse = open_map(base, IPV4_MAPS.reverse_map)?;
+        clear_vip_reverse_flows_v4(reverse.fd().as_fd().as_raw_fd(), vip)
     }
 
     /// Clear cached IPv6 flow mappings that still point to a VIP whose backend set changed.
     fn clear_vip_flows_v6(base: &Path, vip: [u8; 16]) -> Result<()> {
-        if let Ok(fwd_map) = open_map(base, IPV6_MAPS.forward_map) {
-            let _ = clear_vip_forward_flows_v6(fwd_map.fd().as_fd().as_raw_fd(), vip);
-        }
-        if let Ok(rev_map) = open_map(base, IPV6_MAPS.reverse_map) {
-            let _ = clear_vip_reverse_flows_v6(rev_map.fd().as_fd().as_raw_fd(), vip);
-        }
-        Ok(())
+        let forward = open_map(base, IPV6_MAPS.forward_map)?;
+        clear_vip_forward_flows_v6(forward.fd().as_fd().as_raw_fd(), vip)?;
+
+        let reverse = open_map(base, IPV6_MAPS.reverse_map)?;
+        clear_vip_reverse_flows_v6(reverse.fd().as_fd().as_raw_fd(), vip)
     }
 
     /// Aggregate one network's pinned load-balancer state into the node-wide diagnostics snapshot.
@@ -735,6 +769,7 @@ mod platform {
         }
 
         let mut cursor: Option<K> = None;
+        let mut remove_cursor = false;
         loop {
             let mut next: K = K::default();
             let mut iter = BpfAttrKeyIter {
@@ -753,16 +788,21 @@ mod platform {
                 )
             };
 
-            if ret < 0 {
-                break;
+            let error = (ret < 0).then(std::io::Error::last_os_error);
+            if remove_cursor && let Some(key) = &cursor {
+                delete_elem(fd, key)?;
+            }
+            if let Some(error) = error {
+                if error.raw_os_error() == Some(libc::ENOENT) {
+                    break;
+                }
+                return Err(error.into());
             }
 
-            if visitor(next)? {
-                let _ = delete_elem(fd, &next);
-                cursor = None;
-            } else {
-                cursor = Some(next);
-            }
+            // Deleting the cursor before fetching its successor makes the kernel restart at
+            // the first key. Keep it until the next iteration so a withdrawal takes one pass.
+            remove_cursor = visitor(next)?;
+            cursor = Some(next);
         }
 
         Ok(())
@@ -906,19 +946,9 @@ mod platform {
     /// Node-wide diagnostics aggregate every network directory independently, so they must avoid
     /// the shared `tc/globals` fallback or the same map could be counted multiple times.
     fn scoped_map_path(base: &Path, name: &str) -> Option<std::path::PathBuf> {
-        [base.join(name), base.join("tc").join("globals").join(name)]
+        map_pin_candidates(base, name)
             .into_iter()
             .find(|candidate| candidate.exists())
-    }
-
-    /// Open one network-scoped pinned map if it exists for the requested network directory.
-    fn open_network_map(base: &Path, name: &str) -> Result<Option<MapData>> {
-        let Some(path) = scoped_map_path(base, name) else {
-            return Ok(None);
-        };
-        Ok(Some(MapData::from_pin(&path).with_context(|| {
-            format!("open pinned load-balancer map {}", path.display())
-        })?))
     }
 
     /// Count the number of live entries in one network-scoped pinned map, returning zero when the
@@ -927,28 +957,21 @@ mod platform {
     where
         K: Pod + Copy + Default,
     {
-        let Some(map) = open_network_map(base, name)? else {
+        let Some(map) = read_network_map(base, name)? else {
             return Ok(0);
         };
         count_map_keys::<K>(map.fd().as_fd().as_raw_fd())
     }
 
-    /// Try to open a pinned map from the expected mantissa directory, falling back to the tc/globals
-    /// location Aya may use for TC programs on some kernels.
+    /// Opens a required pin from this overlay. Reading a node-wide fallback would mix addresses
+    /// from different overlays when a network is missing its own maps.
     fn open_map(base: &Path, name: &str) -> Result<MapData> {
-        for candidate in map_pin_candidates(base, name) {
-            if let Ok(map) = MapData::from_pin(&candidate) {
-                return Ok(map);
-            }
-        }
-
-        Err(anyhow::anyhow!(
-            "map {name} not found in expected pin locations"
-        ))
+        read_network_map(base, name)?
+            .with_context(|| format!("network map {name} is missing in {}", base.display()))
     }
 
     /// Validate each pin location without treating an unreadable VIP map as empty.
-    fn read_vip_map(base: &Path, name: &str) -> Result<Option<MapData>> {
+    fn read_network_map(base: &Path, name: &str) -> Result<Option<MapData>> {
         for path in map_pin_candidates(base, name) {
             if path
                 .try_exists()
@@ -964,12 +987,8 @@ mod platform {
     }
 
     /// Keep the migration scan and the VIP writer on the same lookup order.
-    fn map_pin_candidates(base: &Path, name: &str) -> [std::path::PathBuf; 3] {
-        [
-            base.join(name),
-            base.join("tc").join("globals").join(name),
-            Path::new("/sys/fs/bpf/tc/globals").join(name),
-        ]
+    fn map_pin_candidates(base: &Path, name: &str) -> [std::path::PathBuf; 2] {
+        [base.join(name), base.join("tc").join("globals").join(name)]
     }
 
     /// Ensure bpffs is mounted at /sys/fs/bpf so TC maps can be pinned predictably.
@@ -1128,6 +1147,11 @@ mod platform {
     pub struct PlatformBpfLoadBalancer;
 
     impl PlatformBpfLoadBalancer {
+        /// Platforms without pinned BPF maps have no VIP state to withdraw.
+        pub fn withdraw_vip(&self, _network_id: Uuid, _vip: IpAddr) -> Result<()> {
+            Ok(())
+        }
+
         /// An unsupported platform never programs an overlay VIP.
         pub fn programmed_vips(&self, _network_id: Uuid) -> Result<Vec<IpAddr>> {
             Ok(Vec::new())

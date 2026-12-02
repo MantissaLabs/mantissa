@@ -1533,6 +1533,7 @@ fn domain_label(domain: Domain) -> &'static str {
         Domain::SecretMasterKeys => "secret_master_keys",
         Domain::Networks => "networks",
         Domain::NetworkPeers => "network_peers",
+        Domain::NetworkAddresses => "network_addresses",
         Domain::NetworkAttachments => "network_attachments",
         Domain::ClusterViews => "cluster_views",
         Domain::Volumes => "volumes",

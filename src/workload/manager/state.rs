@@ -2959,60 +2959,6 @@ impl WorkloadManager {
         error
     }
 
-    pub(super) async fn resolve_dns_servers(
-        &self,
-        network_ids: &[Uuid],
-    ) -> anyhow::Result<Vec<String>> {
-        if network_ids.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let mut servers = Vec::new();
-        let mut seen = HashSet::new();
-
-        for network_id in network_ids {
-            match self.networking.network_registry.get_spec(*network_id) {
-                Ok(Some(spec)) => {
-                    match crate::network::allocator::resolver_ip_address(&spec, self.local_node_id)
-                    {
-                        Ok(addr) => {
-                            if seen.insert(addr) {
-                                servers.push(addr.to_string());
-                            }
-                        }
-                        Err(err) => {
-                            warn!(
-                                target: "task",
-                                network = %network_id,
-                                "failed to compute resolver address: {err}"
-                            );
-                        }
-                    }
-                }
-                Ok(None) => {
-                    warn!(
-                        target: "task",
-                        network = %network_id,
-                        "missing network spec while computing resolver"
-                    );
-                }
-                Err(err) => {
-                    warn!(
-                        target: "task",
-                        network = %network_id,
-                        "failed to load network spec while computing resolver: {err:#}"
-                    );
-                }
-            }
-        }
-
-        if servers.is_empty() && !network_ids.is_empty() {
-            anyhow::bail!("no DNS resolvers available for task networks: {network_ids:?}");
-        }
-
-        Ok(servers)
-    }
-
     /// Lists local running service metadata without contacting the runtime before policy selection.
     ///
     /// Autoscale sampling only needs the local service slice, so this walks the cached workload
@@ -4089,6 +4035,20 @@ impl WorkloadManager {
                 continue;
             }
 
+            if value.state == WorkloadPhase::Running
+                && self.uses_retired_resolver(&spec, &instance.info).await
+            {
+                if let Some(_guard) = self.try_begin_stop(task_id).await {
+                    match self.stop_local_task_resources(&spec, false).await {
+                        Ok(()) => inventory.remove(&instance),
+                        Err(error) => {
+                            warn!(target: "task", task = %task_id, "failed to stop instance using a retired resolver: {error:#}")
+                        }
+                    }
+                }
+                continue;
+            }
+
             if matches!(value.state, WorkloadPhase::Running)
                 && !value.volumes.is_empty()
                 && let Err(err) = self.publish_task_volume_mounts(&spec).await
@@ -4141,6 +4101,27 @@ impl WorkloadManager {
         }
 
         Ok(inventory)
+    }
+
+    /// DNS servers and the microVM gateway are fixed at launch. Wait for the replacement
+    /// listener before restarting an instance that still has the old resolver configured.
+    async fn uses_retired_resolver(&self, spec: &WorkloadSpec, runtime: &RuntimeInfo) -> bool {
+        let Some(controller) = &self.networking.network_controller else {
+            return false;
+        };
+
+        for network in &spec.networks {
+            let label = format!("mantissa.resolver.{network}");
+            let Some(configured) = runtime.labels.get(&label) else {
+                continue;
+            };
+            if let Some(bound) = controller.local_resolver_address(*network).await
+                && configured != &bound.to_string()
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// Decide whether local attachments should be refreshed for the given task.

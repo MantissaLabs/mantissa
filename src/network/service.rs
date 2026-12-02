@@ -1019,7 +1019,8 @@ mod tests {
         BpfAttachPoint, compute_network_attachment_id, compute_network_peer_state_id,
     };
     use crate::store::replicated::networks::{
-        open_network_attachment_store, open_network_peer_store, open_network_spec_store,
+        open_network_address_store, open_network_attachment_store, open_network_peer_store,
+        open_network_spec_store,
     };
     use mantissa_store::uuid_key::UuidKey;
     use std::sync::Arc;
@@ -1177,6 +1178,7 @@ mod tests {
             open_network_peer_store(db.clone(), actor).expect("open network peer store"),
             open_network_attachment_store(db.clone(), actor)
                 .expect("open network attachment store"),
+            open_network_address_store(db.clone(), actor).expect("open address claims"),
             db,
         )
         .expect("restore local network state")

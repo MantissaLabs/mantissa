@@ -138,6 +138,13 @@ fn handle_ipv6_packet(ctx: &mut TcContext, data: usize, data_end: usize) -> Resu
 
             if let Some(mut entry) = unsafe { LB_REV_V6.get(flow_key).copied() } {
                 let forward_key = forward_key_from_reverse_flow(flow_key, entry.vip);
+
+                // A packet already in flight can save its translation after userspace clears the
+                // cache. Check the VIP before using that translation on another packet.
+                if unsafe { LB_VIPS_V6.get(&VipKey6 { vip: entry.vip }) }.is_none() {
+                    return Err(());
+                }
+
                 match entry.conntrack.advance_reverse(tcp_flags, now_ns) {
                     ConntrackVerdict::Reject => return Ok(TC_ACT_OK),
                     ConntrackVerdict::Remove => {
@@ -160,6 +167,10 @@ fn handle_ipv6_packet(ctx: &mut TcContext, data: usize, data_end: usize) -> Resu
 
             let choice = if let Some(mut entry) = unsafe { LB_FWD_V6.get(flow_key).copied() } {
                 let reverse_key = reverse_key_from_forward_flow(flow_key, entry.backend_ip);
+                if unsafe { LB_VIPS_V6.get(&VipKey6 { vip: entry.vip }) }.is_none() {
+                    return Err(());
+                }
+
                 match entry.conntrack.advance_forward(tcp_flags, now_ns) {
                     ConntrackVerdict::Reject => return Ok(TC_ACT_OK),
                     ConntrackVerdict::Remove => {

@@ -13,7 +13,7 @@ use crate::store::replicated::cluster_views::{ClusterViewDomainStore, ClusterVie
 use crate::store::replicated::ingress::IngressPoolStore;
 use crate::store::replicated::jobs::JobStore;
 use crate::store::replicated::networks::{
-    NetworkAttachmentStore, NetworkPeerStore, NetworkSpecStore,
+    NetworkAddressStore, NetworkAttachmentStore, NetworkPeerStore, NetworkSpecStore,
 };
 use crate::store::replicated::peers::PeersStore;
 use crate::store::replicated::scheduler_digests::SchedulerDigestStore;
@@ -62,7 +62,7 @@ type DecodedRegisters<C> = Registers<UuidKey, <C as RegAdapter>::Reg>;
 type DecodedDelta<C> = (DecodedRegisters<C>, Tombstones<UuidKey>);
 
 /// Canonical full-sync domain set shared by all replicated-store callers.
-pub const REPLICATED_DOMAINS: [Domain; 20] = [
+pub const REPLICATED_DOMAINS: [Domain; 21] = [
     Domain::Peers,
     Domain::Workloads,
     Domain::Services,
@@ -72,6 +72,7 @@ pub const REPLICATED_DOMAINS: [Domain; 20] = [
     Domain::Networks,
     Domain::NetworkPeers,
     Domain::NetworkAttachments,
+    Domain::NetworkAddresses,
     Domain::ClusterViews,
     Domain::Volumes,
     Domain::VolumeNodes,
@@ -98,6 +99,7 @@ pub fn domain_label(domain: Domain) -> &'static str {
         Domain::Networks => "networks",
         Domain::NetworkPeers => "network peers",
         Domain::NetworkAttachments => "network attachments",
+        Domain::NetworkAddresses => "network address claims",
         Domain::ClusterViews => "cluster views",
         Domain::ClusterOperations => "cluster operations",
         Domain::Volumes => "volumes",
@@ -134,6 +136,7 @@ pub fn domain_key(domain: Domain) -> u16 {
         Domain::IngressPools => 16,
         Domain::ClusterOperations => 17,
         Domain::RegistryCatalog => 19,
+        Domain::NetworkAddresses => 20,
     }
 }
 
@@ -399,6 +402,23 @@ pub struct ReplicatedStoreRegistry {
 }
 
 impl ReplicatedStoreRegistry {
+    /// Opens every sync domain in one view so tests can replay a peer's deltas against them.
+    #[cfg(feature = "testkit")]
+    pub fn for_test_view(
+        stores: ReplicatedStoreHandles,
+        database: &mantissa_store::database::Database,
+        node: uuid::Uuid,
+        view: ClusterViewId,
+    ) -> Result<Self, CatalogError> {
+        let catalog = RegistryCatalog::new(
+            database,
+            crate::cluster::ClusterViewState::new(view),
+            node,
+            Default::default(),
+        )?;
+        replicated_store_registry(stores, catalog).with_catalog_view(view)
+    }
+
     /// Builds a replicated-store registry in canonical domain order.
     fn new(
         entries: impl IntoIterator<Item = ReplicatedStoreEntry>,
@@ -536,6 +556,7 @@ pub fn replicated_store_registry(
             ReplicatedStoreEntry::new(Domain::Networks, stores.networks),
             ReplicatedStoreEntry::new(Domain::NetworkPeers, stores.network_peers),
             ReplicatedStoreEntry::new(Domain::NetworkAttachments, stores.network_attachments),
+            ReplicatedStoreEntry::new(Domain::NetworkAddresses, stores.network_addresses),
             ReplicatedStoreEntry::new(Domain::ClusterViews, stores.cluster_views),
             ReplicatedStoreEntry::new(Domain::Volumes, stores.volumes),
             ReplicatedStoreEntry::new(Domain::VolumeNodes, stores.volume_nodes),
@@ -564,6 +585,7 @@ pub struct ReplicatedStoreHandles {
     pub secrets: SecretStore,
     pub secret_master_keys: SecretMasterKeyStore,
     pub networks: NetworkSpecStore,
+    pub network_addresses: NetworkAddressStore,
     pub network_peers: NetworkPeerStore,
     pub network_attachments: NetworkAttachmentStore,
     pub cluster_views: ClusterViewDomainStore,

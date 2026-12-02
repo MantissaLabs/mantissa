@@ -5,15 +5,15 @@
 use core::{mem, ptr};
 
 use aya_ebpf::{
-    bindings::{BPF_F_PSEUDO_HDR, TC_ACT_OK, TC_ACT_SHOT},
+    bindings::{BPF_F_NO_PREALLOC, BPF_F_PSEUDO_HDR, TC_ACT_OK, TC_ACT_SHOT},
     helpers::bpf_csum_diff,
     helpers::bpf_ktime_get_ns,
     macros::{classifier, map},
-    maps::{LruHashMap, PerCpuArray},
+    maps::{HashMap, LruHashMap, PerCpuArray},
     programs::TcContext,
 };
 use mantissa_ebpf::{
-    lb::{ConntrackVerdict, Flow6, NatEntry6},
+    lb::{ConntrackVerdict, Flow6, NatEntry6, VipEntry, VipKey6, MAX_VIPS},
     net::{self, EthernetHeader, Ipv6Header, TcpHeader, UdpHeader},
     stats::{self, PacketStats},
 };
@@ -26,6 +26,10 @@ const IPV6_SRC_OFFSET: usize = net::ETH_HDR_LEN + 8;
 
 #[map(name = "BRIDGE_TC_EGRESS_STATS")]
 static mut BRIDGE_TC_EGRESS_STATS: PerCpuArray<PacketStats> = PerCpuArray::with_max_entries(1, 0);
+
+#[map(name = "LB_VIPS_V6")]
+static mut LB_VIPS_V6: HashMap<VipKey6, VipEntry> =
+    HashMap::pinned(MAX_VIPS as u32, BPF_F_NO_PREALLOC);
 
 #[map(name = "LB_REV_V6")]
 static mut LB_REV_V6: LruHashMap<Flow6, NatEntry6> = LruHashMap::pinned(1024, 0);
@@ -100,6 +104,13 @@ fn handle_ipv6_packet(ctx: &mut TcContext, data: usize, data_end: usize) -> Resu
     };
 
     let forward_key = forward_key_from_reverse_flow(reverse_key, entry.vip);
+
+    // A packet already in flight can save its translation after userspace clears the
+    // cache. Check the VIP before using that translation on another packet.
+    if unsafe { LB_VIPS_V6.get(&VipKey6 { vip: entry.vip }) }.is_none() {
+        return Err(());
+    }
+
     match entry.conntrack.advance_reverse(tcp_flags, now_ns) {
         ConntrackVerdict::Reject => return Ok(TC_ACT_OK),
         ConntrackVerdict::Remove => {

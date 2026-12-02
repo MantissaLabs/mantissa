@@ -17,8 +17,9 @@ use crate::store::replicated::cluster_views::ClusterViewStore;
 use crate::store::replicated::ingress::{IngressPoolStore, open_ingress_pool_store};
 use crate::store::replicated::jobs::{JobStore, open_job_store};
 use crate::store::replicated::networks::{
-    NetworkAttachmentStore, NetworkPeerStore, NetworkSpecStore, open_network_attachment_store,
-    open_network_peer_store, open_network_spec_store,
+    NetworkAddressStore, NetworkAttachmentStore, NetworkPeerStore, NetworkSpecStore,
+    open_network_address_store, open_network_attachment_store, open_network_peer_store,
+    open_network_spec_store,
 };
 use crate::store::replicated::peers::{PeersStore, open_peers_store};
 use crate::store::replicated::scheduler::{SchedulerStore, open_scheduler_store};
@@ -74,6 +75,7 @@ pub struct BootstrapStores {
     pub secrets: SecretStore,
     pub secret_master_keys: SecretMasterKeyStore,
     pub networks: NetworkSpecStore,
+    pub network_addresses: NetworkAddressStore,
     pub network_peers: NetworkPeerStore,
     pub network_attachments: NetworkAttachmentStore,
     pub volumes: VolumeSpecStore,
@@ -166,6 +168,9 @@ impl BootstrapStores {
         let networks = open_network_spec_store(ctx.db.clone(), ctx.self_id)?;
         networks.rebuild_mst_from_disk().await?;
 
+        let network_addresses = open_network_address_store(ctx.db.clone(), ctx.self_id)?;
+        network_addresses.rebuild_mst_from_disk().await?;
+
         let network_peers = open_network_peer_store(ctx.db.clone(), ctx.self_id)?;
         network_peers.rebuild_mst_from_disk().await?;
 
@@ -215,6 +220,7 @@ impl BootstrapStores {
             secret_master_keys,
             networks,
             network_peers,
+            network_addresses,
             network_attachments,
             volumes,
             volume_nodes,

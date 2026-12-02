@@ -31,7 +31,8 @@ use mantissa::secrets::types::{SecretMetadata, SecretValue, SecretVersion, compu
 use mantissa::services::registry::ServiceRegistry;
 use mantissa::store::local::{LocalSessionStore, SecretMasterStore};
 use mantissa::store::replicated::networks::{
-    open_network_attachment_store, open_network_peer_store, open_network_spec_store,
+    open_network_address_store, open_network_attachment_store, open_network_peer_store,
+    open_network_spec_store,
 };
 use mantissa::store::replicated::peers::open_peers_store;
 use mantissa::store::replicated::scheduler::open_scheduler_store;
@@ -459,6 +460,7 @@ async fn setup_workload_manager() -> TestHarness {
             network_spec_store,
             network_peer_store,
             network_attachment_store,
+            open_network_address_store(network_db.clone(), actor).expect("open address claims"),
             network_db,
         )
         .expect("restore local network state"),
