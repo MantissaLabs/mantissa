@@ -97,10 +97,12 @@ impl SparseMemoryHandler {
 impl BlockHandler for SparseMemoryHandler {
     /// Reads complete 4 KiB blocks without allocating the logical capacity.
     async fn read(&self, offset: u64, output: &mut [u8]) -> Result<(), BlockIoError> {
-        for (index, part) in output.chunks_exact_mut(BLOCK_BYTES).enumerate() {
+        let (blocks, _) = output.as_chunks_mut::<BLOCK_BYTES>();
+        for (index, block) in blocks.iter_mut().enumerate() {
             let part_offset = offset + (index * BLOCK_BYTES) as u64;
-            self.read_block(part_offset, part);
+            self.read_block(part_offset, block);
         }
+
         Ok(())
     }
 
@@ -130,10 +132,13 @@ impl BlockHandler for SparseMemoryHandler {
         if force_unit_access {
             self.forced_writes.fetch_add(1, Ordering::SeqCst);
         }
-        for (index, part) in input.chunks_exact(BLOCK_BYTES).enumerate() {
+
+        let (blocks, _) = input.as_chunks::<BLOCK_BYTES>();
+        for (index, block) in blocks.iter().enumerate() {
             let part_offset = offset + (index * BLOCK_BYTES) as u64;
-            self.save_block(part_offset, part);
+            self.save_block(part_offset, block);
         }
+
         Ok(())
     }
 

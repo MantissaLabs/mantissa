@@ -87,6 +87,10 @@ where
     }
 }
 
+#[allow(
+    clippy::result_large_err,
+    reason = "GroupError exposes typed OpenRaft errors without an extra allocation"
+)]
 impl<A> InMemoryNode<A>
 where
     A: RaftApplication,

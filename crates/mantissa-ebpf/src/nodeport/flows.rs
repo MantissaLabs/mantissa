@@ -112,6 +112,10 @@ pub fn claim_flow(client: &ClientFlow, target: &mut FlowTarget, now_ns: u64, idl
 
 /// Save the reverse record before publishing the client index. The backend can
 /// reply as soon as the request leaves ingress, so both lookups must be ready.
+#[allow(
+    clippy::needless_borrows_for_generic_args,
+    reason = "map inserts use the existing key and value storage to limit BPF stack usage"
+)]
 #[inline(never)]
 fn claim_candidate(
     client: &ClientFlow,
@@ -184,6 +188,10 @@ fn find_winner(client: &ClientFlow, target: &mut FlowTarget, now_ns: u64) -> u64
 
 /// Recover the saved backend and source port. A later packet must pass conntrack
 /// before it can renew the deadline.
+#[allow(
+    clippy::needless_borrows_for_generic_args,
+    reason = "the map lookup can use the port key directly from the saved index"
+)]
 #[inline(always)]
 fn use_assignment(
     client: &ClientFlow,
@@ -224,6 +232,10 @@ pub fn reply_owner(port: &TranslatedPort, now_ns: u64) -> Option<FlowOwner> {
 }
 
 /// Check if the client index still owns this exact reverse tuple.
+#[allow(
+    clippy::needless_borrows_for_generic_args,
+    reason = "the map lookup can use the client key directly from the reverse record"
+)]
 #[inline(always)]
 unsafe fn index_names_record(record: *mut FlowRecord, port: &TranslatedPort) -> bool {
     FLOW_CLIENTS
@@ -384,6 +396,10 @@ pub fn retire_flow(port: &TranslatedPort, issued_at_ns: u64, now_ns: u64) {
 
 /// Release the client index once so a new connection can use the same original
 /// tuple. The reverse tuple stays reserved until reclamation after the reuse delay.
+#[allow(
+    clippy::needless_borrows_for_generic_args,
+    reason = "map removal can use the client key directly from the reverse record"
+)]
 #[inline(always)]
 unsafe fn finish_retirement(record: *mut FlowRecord, port: &TranslatedPort) {
     // RETIRING gives this call sole responsibility for deleting the index.

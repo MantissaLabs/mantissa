@@ -508,6 +508,10 @@ impl BlockHandler for DriverDeviceGate {
 }
 
 /// Narrow permit-carrying boundary between ublk and the fixed replica path.
+#[allow(
+    clippy::double_must_use,
+    reason = "async_trait adds must_use to the future"
+)]
 #[async_trait]
 trait DriverPath: Send + Sync {
     /// Reads while transferring admitted fencing into accepted disk work.

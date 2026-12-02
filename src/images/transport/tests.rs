@@ -159,8 +159,8 @@ async fn image_admission_reports_retirement_from_the_registry() {
     let error = admission
         .send(request(&registry))
         .await
-        .err()
-        .expect("retirement blocks admission");
+        .expect_err("retirement blocks admission");
+
     assert!(matches!(
         error.downcast_ref::<ImageError>(),
         Some(ImageError::Authorization(reason)) if reason == "image digest is being retired"

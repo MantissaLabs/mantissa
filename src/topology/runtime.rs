@@ -483,12 +483,6 @@ impl WorkloadRepairHintState {
         self.members.clear();
         self.order.drain(..).collect()
     }
-
-    /// Returns the number of fresh-or-pending hints before the next pruning pass.
-    #[cfg(any(test, feature = "testkit"))]
-    pub(super) fn len(&self) -> usize {
-        self.order.len()
-    }
 }
 
 #[derive(Default)]
@@ -611,7 +605,7 @@ mod tests {
         );
 
         assert!(selected.is_empty());
-        assert_eq!(hints.len(), 0);
+        assert!(hints.order.is_empty());
     }
 
     /// Ensures stale or already-synced hints do not spend workload repair budget.

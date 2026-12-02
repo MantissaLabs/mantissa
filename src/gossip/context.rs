@@ -5,6 +5,10 @@ use async_trait::async_trait;
 use mantissa_protocol::gossip::gossip::Client as GossipClient;
 use uuid::Uuid;
 
+#[allow(
+    clippy::double_must_use,
+    reason = "async_trait adds must_use to the future"
+)]
 #[async_trait(?Send)]
 pub trait GossipContext: PeerProvider {
     /// Returns the currently active cluster view used for observability tags.

@@ -35,6 +35,10 @@ pub use ublk_types::{
 pub use ublk_unsupported::{UblkDevice, UblkError, UblkSystem};
 
 /// Handles checked block requests received from a local driver.
+#[allow(
+    clippy::double_must_use,
+    reason = "async_trait adds must_use to the future"
+)]
 #[async_trait]
 pub trait BlockHandler: Send + Sync + 'static {
     /// Fills `output` with bytes starting at `offset`.

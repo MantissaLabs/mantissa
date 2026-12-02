@@ -84,9 +84,11 @@ impl MemoryBlocks {
 impl BlockHandler for MemoryBlocks {
     /// Reads complete 4 KiB blocks from the sparse test store.
     async fn read(&self, offset: u64, output: &mut [u8]) -> Result<(), BlockIoError> {
-        for (index, block) in output.chunks_exact_mut(BLOCK_BYTES).enumerate() {
+        let (blocks, _) = output.as_chunks_mut::<BLOCK_BYTES>();
+        for (index, block) in blocks.iter_mut().enumerate() {
             self.read_block(offset + (index * BLOCK_BYTES) as u64, block);
         }
+
         Ok(())
     }
 
@@ -100,9 +102,12 @@ impl BlockHandler for MemoryBlocks {
         if force_unit_access {
             self.forced_writes.fetch_add(1, Ordering::SeqCst);
         }
-        for (index, block) in input.chunks_exact(BLOCK_BYTES).enumerate() {
+
+        let (blocks, _) = input.as_chunks::<BLOCK_BYTES>();
+        for (index, block) in blocks.iter().enumerate() {
             self.save_block(offset + (index * BLOCK_BYTES) as u64, block);
         }
+
         Ok(())
     }
 

@@ -130,7 +130,7 @@ fn handle_ipv4_packet(ctx: &mut TcContext, data: usize, data_end: usize) -> Resu
     let (src_port, dst_port) = parse_ports(data, data_end, l4_offset, proto)?;
     let tcp_flags = parse_tcp_flags(data, data_end, l4_offset, proto)?;
     let now_ns = flow_now_ns();
-    let reverse_key = Flow4 {
+    let reverse_key = &Flow4 {
         src: ip_hdr.src,
         dst: ip_hdr.dst,
         src_port,
@@ -140,32 +140,32 @@ fn handle_ipv4_packet(ctx: &mut TcContext, data: usize, data_end: usize) -> Resu
         padding: [0u8; 2],
     };
 
-    if let Some(mut entry) = unsafe { LB_REV.get(&reverse_key).copied() } {
+    if let Some(mut entry) = unsafe { LB_REV.get(reverse_key).copied() } {
         if has_more_fragments {
             return Err(());
         }
-        let forward_key = forward_key_from_reverse_flow(&reverse_key, entry.vip);
+        let forward_key = forward_key_from_reverse_flow(reverse_key, entry.vip);
         match entry.conntrack.advance_reverse(tcp_flags, now_ns) {
             ConntrackVerdict::Reject => return Ok(TC_ACT_OK),
             ConntrackVerdict::Remove => {
-                remove_flow_pair(&forward_key, &reverse_key);
+                remove_flow_pair(&forward_key, reverse_key);
                 return Ok(TC_ACT_OK);
             }
             ConntrackVerdict::Allow(updated) => entry.conntrack = updated,
             ConntrackVerdict::AllowAndRemove(updated) => {
                 entry.conntrack = updated;
                 apply_snat_v4(ctx, eth_hdr, ip_hdr, ip_offset, l4_offset, proto, &entry)?;
-                remove_flow_pair(&forward_key, &reverse_key);
+                remove_flow_pair(&forward_key, reverse_key);
                 return Ok(TC_ACT_OK);
             }
         }
 
         apply_snat_v4(ctx, eth_hdr, ip_hdr, ip_offset, l4_offset, proto, &entry)?;
-        persist_flow_pair(&forward_key, &reverse_key, &entry)?;
+        persist_flow_pair(&forward_key, reverse_key, &entry)?;
         return Ok(TC_ACT_OK);
     }
 
-    let client_flow = Flow4 {
+    let client_flow = &Flow4 {
         src: ip_hdr.src,
         dst: ip_hdr.dst,
         src_port,
@@ -175,19 +175,19 @@ fn handle_ipv4_packet(ctx: &mut TcContext, data: usize, data_end: usize) -> Resu
         padding: [0u8; 2],
     };
     if has_more_fragments {
-        let vip_key = VipKey { vip: ip_hdr.dst };
-        if unsafe { LB_VIPS.get(&vip_key) }.is_some() {
+        let vip_key = &VipKey { vip: ip_hdr.dst };
+        if unsafe { LB_VIPS.get(vip_key) }.is_some() {
             return Err(());
         }
         return Ok(TC_ACT_OK);
     }
 
-    let choice = if let Some(mut entry) = unsafe { LB_FWD.get(&client_flow).copied() } {
-        let reverse_key = reverse_key_from_forward_flow(&client_flow, entry.backend_ip);
+    let choice = if let Some(mut entry) = unsafe { LB_FWD.get(client_flow).copied() } {
+        let reverse_key = reverse_key_from_forward_flow(client_flow, entry.backend_ip);
         match entry.conntrack.advance_forward(tcp_flags, now_ns) {
             ConntrackVerdict::Reject => return Ok(TC_ACT_OK),
             ConntrackVerdict::Remove => {
-                remove_flow_pair(&client_flow, &reverse_key);
+                remove_flow_pair(client_flow, &reverse_key);
                 return Ok(TC_ACT_OK);
             }
             ConntrackVerdict::Allow(updated) => {
@@ -197,7 +197,7 @@ fn handle_ipv4_packet(ctx: &mut TcContext, data: usize, data_end: usize) -> Resu
             ConntrackVerdict::AllowAndRemove(updated) => {
                 entry.conntrack = updated;
                 apply_dnat_v4(ctx, eth_hdr, ip_hdr, ip_offset, l4_offset, proto, &entry)?;
-                remove_flow_pair(&client_flow, &reverse_key);
+                remove_flow_pair(client_flow, &reverse_key);
                 return Ok(TC_ACT_OK);
             }
         }
@@ -205,7 +205,7 @@ fn handle_ipv4_packet(ctx: &mut TcContext, data: usize, data_end: usize) -> Resu
         let Some(conntrack) = ConntrackMetadata::begin_flow(proto, tcp_flags, now_ns) else {
             return Ok(TC_ACT_OK);
         };
-        let Some(mut entry) = select_backend_v4(&client_flow, ip_hdr.dst) else {
+        let Some(mut entry) = select_backend_v4(client_flow, ip_hdr.dst) else {
             return Ok(TC_ACT_OK);
         };
         entry.conntrack = conntrack;
@@ -226,8 +226,8 @@ fn handle_ipv4_packet(ctx: &mut TcContext, data: usize, data_end: usize) -> Resu
     let ip_hdr = unsafe { &mut *ip };
     apply_dnat_v4(ctx, eth_hdr, ip_hdr, ip_offset, l4_offset, proto, &choice)?;
 
-    let reverse_key = reverse_key_from_forward_flow(&client_flow, choice.backend_ip);
-    persist_flow_pair(&client_flow, &reverse_key, &choice)?;
+    let reverse_key = reverse_key_from_forward_flow(client_flow, choice.backend_ip);
+    persist_flow_pair(client_flow, &reverse_key, &choice)?;
 
     Ok(TC_ACT_OK)
 }
@@ -256,8 +256,8 @@ fn handle_arp(
         return Ok(TC_ACT_OK);
     }
 
-    let vip_key = VipKey { vip: arp.tpa };
-    let Some(config) = (unsafe { LB_VIPS.get(&vip_key) }) else {
+    let vip_key = &VipKey { vip: arp.tpa };
+    let Some(config) = (unsafe { LB_VIPS.get(vip_key) }) else {
         return Ok(TC_ACT_OK);
     };
 
@@ -290,9 +290,9 @@ fn handle_arp(
 
 /// Choose a backend for a new IPv4 flow and keep its coordinates for subsequent packets.
 fn select_backend_v4(flow: &Flow4, vip: u32) -> Option<NatEntry> {
-    let vip_key = VipKey { vip };
-    let config = unsafe { *LB_VIPS.get(&vip_key)? };
-    let table = unsafe { LB_BACKEND_SETS.get(&vip_key)? };
+    let vip_key = &VipKey { vip };
+    let config = unsafe { *LB_VIPS.get(vip_key)? };
+    let table = unsafe { LB_BACKEND_SETS.get(vip_key)? };
     let backend = select_backend(table, hash_flow_v4(flow))?;
     let address = backend.address;
 
@@ -335,10 +335,9 @@ fn read_tcp_header(data: usize, data_end: usize, l4_offset: usize) -> Result<Tcp
 /// SYN MSS without duplicating MTU math or service-level policy in the tc program.
 #[inline(always)]
 fn configured_tcp_mss() -> u16 {
-    let key = 0u32;
     unsafe {
         LB_RUNTIME_V4
-            .get(&key)
+            .get(0u32)
             .map(|config| config.tcp_mss)
             .unwrap_or(0)
     }

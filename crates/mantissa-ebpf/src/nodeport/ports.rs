@@ -181,6 +181,10 @@ unsafe extern "C" fn visit_page(_: u32, context: *mut c_void) -> i64 {
 
 /// Look up the page or create it on first use. A different CPU may remove an
 /// empty page between lookup and lock acquisition, so check the removal marker.
+#[allow(
+    clippy::needless_borrows_for_generic_args,
+    reason = "the empty page stays in static storage to limit BPF stack usage"
+)]
 #[inline(never)]
 fn reserve_in_page(key: &PortPageKey, slot: u16) -> PageVisit {
     let page = if let Some(page) = NODEPORT_PORT_PAGES.get_ptr_mut(key) {
@@ -267,8 +271,8 @@ unsafe fn reserve_bit(page: *mut PortPage, slot: u16) -> PageVisit {
 #[inline(never)]
 pub(crate) fn release_port(port: &TranslatedPort) {
     let offset = u16::from_be(port.source_port) - FIRST_SOURCE_PORT;
-    let key = page_key(port, u32::from(offset / PORTS_PER_PAGE));
-    let Some(page) = NODEPORT_PORT_PAGES.get_ptr_mut(&key) else {
+    let key = &page_key(port, u32::from(offset / PORTS_PER_PAGE));
+    let Some(page) = NODEPORT_PORT_PAGES.get_ptr_mut(key) else {
         return;
     };
 
@@ -296,7 +300,7 @@ pub(crate) fn release_port(port: &TranslatedPort) {
     };
 
     if removing {
-        let _ = NODEPORT_PORT_PAGES.remove(&key);
+        let _ = NODEPORT_PORT_PAGES.remove(key);
     }
 }
 

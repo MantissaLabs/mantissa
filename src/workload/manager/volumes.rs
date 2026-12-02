@@ -47,6 +47,10 @@ pub(crate) struct ReplicatedVolumeTaskQuiescence {
 }
 
 /// Storage actions the workload manager needs from the local replicated-volume runtime.
+#[allow(
+    clippy::double_must_use,
+    reason = "async_trait adds must_use to the future"
+)]
 #[async_trait]
 pub(super) trait ReplicatedVolumeAccess: Send + Sync {
     /// Returns authoritative catalog and kernel mount paths on this node.

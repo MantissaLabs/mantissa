@@ -33,6 +33,10 @@ pub struct AttachmentProvisioningRequest<'a> {
     pub attachment_target: &'a RuntimeAttachmentTarget,
 }
 
+#[allow(
+    clippy::double_must_use,
+    reason = "async_trait adds must_use to the future"
+)]
 #[async_trait]
 pub trait AttachmentProvisionerApi: Send + Sync {
     /// Report whether the host-side attachment interface for this attachment still exists.

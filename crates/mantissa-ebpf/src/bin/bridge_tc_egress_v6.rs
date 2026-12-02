@@ -86,7 +86,7 @@ fn handle_ipv6_packet(ctx: &mut TcContext, data: usize, data_end: usize) -> Resu
     let (src_port, dst_port) = parse_ports(data, data_end, l4_offset, proto)?;
     let tcp_flags = parse_tcp_flags(data, data_end, l4_offset, proto)?;
     let now_ns = flow_now_ns();
-    let reverse_key = Flow6 {
+    let reverse_key = &Flow6 {
         src: ip_hdr.src,
         dst: ip_hdr.dst,
         src_port,
@@ -95,28 +95,28 @@ fn handle_ipv6_packet(ctx: &mut TcContext, data: usize, data_end: usize) -> Resu
         padding: [0u8; 3],
     };
 
-    let Some(mut entry) = (unsafe { LB_REV_V6.get(&reverse_key).copied() }) else {
+    let Some(mut entry) = (unsafe { LB_REV_V6.get(reverse_key).copied() }) else {
         return Ok(TC_ACT_OK);
     };
 
-    let forward_key = forward_key_from_reverse_flow(&reverse_key, entry.vip);
+    let forward_key = forward_key_from_reverse_flow(reverse_key, entry.vip);
     match entry.conntrack.advance_reverse(tcp_flags, now_ns) {
         ConntrackVerdict::Reject => return Ok(TC_ACT_OK),
         ConntrackVerdict::Remove => {
-            remove_flow_pair(&forward_key, &reverse_key);
+            remove_flow_pair(&forward_key, reverse_key);
             return Ok(TC_ACT_OK);
         }
         ConntrackVerdict::Allow(updated) => entry.conntrack = updated,
         ConntrackVerdict::AllowAndRemove(updated) => {
             entry.conntrack = updated;
-            apply_snat_v6(ctx, l4_offset, proto, &reverse_key, &entry)?;
-            remove_flow_pair(&forward_key, &reverse_key);
+            apply_snat_v6(ctx, l4_offset, proto, reverse_key, &entry)?;
+            remove_flow_pair(&forward_key, reverse_key);
             return Ok(TC_ACT_OK);
         }
     }
 
-    apply_snat_v6(ctx, l4_offset, proto, &reverse_key, &entry)?;
-    persist_flow_pair(&forward_key, &reverse_key, &entry)?;
+    apply_snat_v6(ctx, l4_offset, proto, reverse_key, &entry)?;
+    persist_flow_pair(&forward_key, reverse_key, &entry)?;
     Ok(TC_ACT_OK)
 }
 

@@ -127,7 +127,7 @@ fn handle_ipv6_packet(ctx: &mut TcContext, data: usize, data_end: usize) -> Resu
             let (src_port, dst_port) = parse_ports(data, data_end, l4_offset, proto)?;
             let tcp_flags = parse_tcp_flags(data, data_end, l4_offset, proto)?;
             let now_ns = flow_now_ns();
-            let flow_key = Flow6 {
+            let flow_key = &Flow6 {
                 src: ip_hdr.src,
                 dst: ip_hdr.dst,
                 src_port,
@@ -136,34 +136,34 @@ fn handle_ipv6_packet(ctx: &mut TcContext, data: usize, data_end: usize) -> Resu
                 padding: [0u8; 3],
             };
 
-            if let Some(mut entry) = unsafe { LB_REV_V6.get(&flow_key).copied() } {
-                let forward_key = forward_key_from_reverse_flow(&flow_key, entry.vip);
+            if let Some(mut entry) = unsafe { LB_REV_V6.get(flow_key).copied() } {
+                let forward_key = forward_key_from_reverse_flow(flow_key, entry.vip);
                 match entry.conntrack.advance_reverse(tcp_flags, now_ns) {
                     ConntrackVerdict::Reject => return Ok(TC_ACT_OK),
                     ConntrackVerdict::Remove => {
-                        remove_flow_pair(&forward_key, &flow_key);
+                        remove_flow_pair(&forward_key, flow_key);
                         return Ok(TC_ACT_OK);
                     }
                     ConntrackVerdict::Allow(updated) => entry.conntrack = updated,
                     ConntrackVerdict::AllowAndRemove(updated) => {
                         entry.conntrack = updated;
-                        apply_snat_v6(ctx, l4_offset, proto, &flow_key, &entry)?;
-                        remove_flow_pair(&forward_key, &flow_key);
+                        apply_snat_v6(ctx, l4_offset, proto, flow_key, &entry)?;
+                        remove_flow_pair(&forward_key, flow_key);
                         return Ok(TC_ACT_OK);
                     }
                 }
 
-                apply_snat_v6(ctx, l4_offset, proto, &flow_key, &entry)?;
-                persist_flow_pair(&forward_key, &flow_key, &entry)?;
+                apply_snat_v6(ctx, l4_offset, proto, flow_key, &entry)?;
+                persist_flow_pair(&forward_key, flow_key, &entry)?;
                 return Ok(TC_ACT_OK);
             }
 
-            let choice = if let Some(mut entry) = unsafe { LB_FWD_V6.get(&flow_key).copied() } {
-                let reverse_key = reverse_key_from_forward_flow(&flow_key, entry.backend_ip);
+            let choice = if let Some(mut entry) = unsafe { LB_FWD_V6.get(flow_key).copied() } {
+                let reverse_key = reverse_key_from_forward_flow(flow_key, entry.backend_ip);
                 match entry.conntrack.advance_forward(tcp_flags, now_ns) {
                     ConntrackVerdict::Reject => return Ok(TC_ACT_OK),
                     ConntrackVerdict::Remove => {
-                        remove_flow_pair(&flow_key, &reverse_key);
+                        remove_flow_pair(flow_key, &reverse_key);
                         return Ok(TC_ACT_OK);
                     }
                     ConntrackVerdict::Allow(updated) => {
@@ -172,8 +172,8 @@ fn handle_ipv6_packet(ctx: &mut TcContext, data: usize, data_end: usize) -> Resu
                     }
                     ConntrackVerdict::AllowAndRemove(updated) => {
                         entry.conntrack = updated;
-                        apply_dnat_v6(ctx, l4_offset, proto, &flow_key, &entry)?;
-                        remove_flow_pair(&flow_key, &reverse_key);
+                        apply_dnat_v6(ctx, l4_offset, proto, flow_key, &entry)?;
+                        remove_flow_pair(flow_key, &reverse_key);
                         return Ok(TC_ACT_OK);
                     }
                 }
@@ -182,7 +182,7 @@ fn handle_ipv6_packet(ctx: &mut TcContext, data: usize, data_end: usize) -> Resu
                 else {
                     return Ok(TC_ACT_OK);
                 };
-                let Some(mut entry) = select_backend_v6(&flow_key, ip_hdr.dst) else {
+                let Some(mut entry) = select_backend_v6(flow_key, ip_hdr.dst) else {
                     return Ok(TC_ACT_OK);
                 };
                 entry.conntrack = conntrack;
@@ -192,10 +192,10 @@ fn handle_ipv6_packet(ctx: &mut TcContext, data: usize, data_end: usize) -> Resu
             if proto == IPPROTO_TCP && (tcp_flags & net::TCP_FLAG_SYN) != 0 {
                 clamp_tcp_mss(ctx, l4_offset, configured_tcp_mss())?;
             }
-            apply_dnat_v6(ctx, l4_offset, proto, &flow_key, &choice)?;
+            apply_dnat_v6(ctx, l4_offset, proto, flow_key, &choice)?;
 
-            let reverse_key = reverse_key_from_forward_flow(&flow_key, choice.backend_ip);
-            persist_flow_pair(&flow_key, &reverse_key, &choice)?;
+            let reverse_key = reverse_key_from_forward_flow(flow_key, choice.backend_ip);
+            persist_flow_pair(flow_key, &reverse_key, &choice)?;
 
             Ok(TC_ACT_OK)
         }
@@ -229,8 +229,8 @@ fn handle_icmpv6_neighbor(
     }
     let target = load_neighbor_target(ctx, l4_offset)?;
 
-    let vip_key = VipKey6 { vip: target };
-    let Some(config) = (unsafe { LB_VIPS_V6.get(&vip_key) }) else {
+    let vip_key = &VipKey6 { vip: target };
+    let Some(config) = (unsafe { LB_VIPS_V6.get(vip_key) }) else {
         return Ok(TC_ACT_OK);
     };
 
@@ -280,9 +280,9 @@ fn load_neighbor_target(ctx: &TcContext, l4_offset: usize) -> Result<[u8; 16], (
 
 /// Choose a backend for a new IPv6 flow and keep its coordinates for subsequent packets.
 fn select_backend_v6(flow: &Flow6, vip: [u8; 16]) -> Option<NatEntry6> {
-    let vip_key = VipKey6 { vip };
-    let config = unsafe { *LB_VIPS_V6.get(&vip_key)? };
-    let table = unsafe { LB_BACKEND_SETS_V6.get(&vip_key)? };
+    let vip_key = &VipKey6 { vip };
+    let config = unsafe { *LB_VIPS_V6.get(vip_key)? };
+    let table = unsafe { LB_BACKEND_SETS_V6.get(vip_key)? };
     let backend = select_backend(table, hash_flow_v6(flow))?;
 
     Some(NatEntry6 {
@@ -324,10 +324,9 @@ fn read_tcp_header(data: usize, data_end: usize, l4_offset: usize) -> Result<Tcp
 /// map lookup before it clamps SYN options.
 #[inline(always)]
 fn configured_tcp_mss() -> u16 {
-    let key = 0u32;
     unsafe {
         LB_RUNTIME_V6
-            .get(&key)
+            .get(0u32)
             .map(|config| config.tcp_mss)
             .unwrap_or(0)
     }

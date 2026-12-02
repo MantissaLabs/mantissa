@@ -558,6 +558,10 @@ impl RuntimeEvents {
 }
 
 /// Interface for backend-specific runtime management operations.
+#[allow(
+    clippy::double_must_use,
+    reason = "async_trait adds must_use to the future"
+)]
 #[async_trait]
 pub trait RuntimeBackend {
     /// Returns a local startup budget for backends that bound the complete launch attempt.

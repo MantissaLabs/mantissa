@@ -66,6 +66,10 @@ struct ServerJoinHandshake {
 ///
 /// The server uses this abstraction so token storage and rotation stay outside
 /// the transport crate.
+#[allow(
+    clippy::double_must_use,
+    reason = "async_trait adds must_use to the future"
+)]
 #[async_trait(?Send)]
 pub trait NoisePskProvider {
     /// Return the current Noise PSK used to authenticate transport connections.
@@ -75,6 +79,10 @@ pub trait NoisePskProvider {
 /// Verify whether a remote static public key is allowed for peer handshakes.
 ///
 /// This decouples cluster membership policy from the transport handshake logic.
+#[allow(
+    clippy::double_must_use,
+    reason = "async_trait adds must_use to the future"
+)]
 #[async_trait(?Send)]
 pub trait NoisePeerVerifier {
     /// Return true if `remote_static` is an authorized peer static key.

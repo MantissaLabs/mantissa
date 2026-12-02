@@ -64,6 +64,10 @@ where
     durable_log_shutdown: Arc<DurableLogShutdown>,
 }
 
+#[allow(
+    clippy::result_large_err,
+    reason = "TcpNodeError exposes the same typed group errors as the in-memory node"
+)]
 impl<A, GID, G, N, C, D> TcpNode<A, GID, G, N, C, D>
 where
     A: RaftApplication<Node = EmptyNode>,

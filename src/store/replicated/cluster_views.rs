@@ -414,10 +414,10 @@ fn encode_out_of_view_node_ids(node_ids: &HashSet<Uuid>) -> Vec<u8> {
 
 /// Decodes the sibling-view node set and rejects truncated or duplicate UUIDs.
 fn decode_out_of_view_node_ids(bytes: &[u8]) -> io::Result<HashSet<Uuid>> {
-    let mut chunks = bytes.chunks_exact(16);
-    let mut peer_ids = HashSet::with_capacity(chunks.len());
-    for chunk in &mut chunks {
-        let node_id = Uuid::from_slice(chunk).map_err(into_io)?;
+    let (node_ids, remainder) = bytes.as_chunks::<16>();
+    let mut peer_ids = HashSet::with_capacity(node_ids.len());
+    for &node_bytes in node_ids {
+        let node_id = Uuid::from_bytes(node_bytes);
         if !peer_ids.insert(node_id) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -425,12 +425,14 @@ fn decode_out_of_view_node_ids(bytes: &[u8]) -> io::Result<HashSet<Uuid>> {
             ));
         }
     }
-    if !chunks.remainder().is_empty() {
+
+    if !remainder.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "out-of-view node data is not a sequence of UUIDs",
         ));
     }
+
     Ok(peer_ids)
 }
 

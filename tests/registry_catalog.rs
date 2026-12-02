@@ -741,7 +741,7 @@ local_test!(registry_replaces_a_failed_owner_and_preserves_retirement, {
         .expect("check the rollback references across every member");
     assert_eq!(
         in_use,
-        [rollback.clone()],
+        std::slice::from_ref(&rollback),
         "the check finds the rollback on a node without the image and reports the repository it uses"
     );
 

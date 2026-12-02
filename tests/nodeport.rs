@@ -421,13 +421,16 @@ async fn capture_tcpdump_line(
 
 /// Compute the IPv4 header checksum for one synthetic raw packet used in privileged fragment tests.
 fn ipv4_header_checksum(header: &[u8]) -> u16 {
+    let (words, _) = header.as_chunks::<2>();
     let mut sum = 0u32;
-    for chunk in header.chunks_exact(2) {
-        sum = sum.saturating_add(u16::from_be_bytes([chunk[0], chunk[1]]) as u32);
+    for &word in words {
+        sum = sum.saturating_add(u16::from_be_bytes(word) as u32);
     }
+
     while (sum >> 16) != 0 {
         sum = (sum & 0xffff) + (sum >> 16);
     }
+
     !(sum as u16)
 }
 

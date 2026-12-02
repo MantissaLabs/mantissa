@@ -37,6 +37,10 @@ impl ClusterParticipantReport {
 }
 
 /// Domain hook invoked by the cluster transition coordinator during operation commit.
+#[allow(
+    clippy::double_must_use,
+    reason = "async_trait adds must_use to the future"
+)]
 #[async_trait(?Send)]
 pub trait ClusterTransitionParticipant {
     /// Returns the stable participant identifier for tracing.
