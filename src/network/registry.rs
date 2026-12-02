@@ -438,6 +438,8 @@ fn active_subnet_key(spec: &NetworkSpecValue) -> Option<String> {
 /// Registry providing ergonomic accessors around replicated network state.
 #[derive(Clone)]
 pub struct NetworkRegistry {
+    #[cfg(target_os = "linux")]
+    pub(super) local_database: Arc<mantissa_store::database::Database>,
     pub(crate) addresses: crate::network::claims::AddressRegistry,
     specs: NetworkSpecStore,
     peers: NetworkPeerStore,
@@ -456,6 +458,8 @@ impl NetworkRegistry {
         database: Arc<mantissa_store::database::Database>,
     ) -> Result<Self> {
         Ok(Self {
+            #[cfg(target_os = "linux")]
+            local_database: database.clone(),
             addresses: crate::network::claims::AddressRegistry::new(addresses),
             specs,
             peers,

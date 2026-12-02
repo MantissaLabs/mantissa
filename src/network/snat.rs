@@ -3,10 +3,6 @@
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result, anyhow, bail};
-#[cfg(any(target_os = "linux", test))]
-use mantissa_store::database::Database;
-#[cfg(any(target_os = "linux", test))]
-use redb::{ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -21,39 +17,6 @@ mod inventory;
 pub mod migration;
 
 pub use inventory::SnatInventory;
-
-#[cfg(any(target_os = "linux", test))]
-const ACCEPTED_ASSIGNMENTS: TableDefinition<(&[u8], &[u8]), &str> =
-    TableDefinition::new("accepted-snat-assignments");
-
-/// Remember the accepted revision across daemon restarts before programming addresses.
-#[cfg(any(target_os = "linux", test))]
-pub(crate) fn record_local_assignment(
-    database: &Database,
-    assignment: &SnatAssignment,
-) -> Result<()> {
-    let node = assignment.node_id.as_bytes().as_slice();
-    let network = assignment.network_id.as_bytes().as_slice();
-    let write = database.begin_write()?;
-    {
-        let mut assignments = write.open_table(ACCEPTED_ASSIGNMENTS)?;
-        if let Some(value) = assignments.get((node, network))? {
-            let accepted: SnatAssignment = ron::from_str(value.value())?;
-            if accepted == *assignment {
-                return Ok(());
-            }
-            validate_assignment_reload(
-                std::slice::from_ref(&accepted),
-                std::slice::from_ref(assignment),
-            )?;
-        }
-        let rendered = ron::to_string(assignment)?;
-        assignments.insert((node, network), rendered.as_str())?;
-    }
-
-    write.commit()?;
-    Ok(())
-}
 
 /// Name the bridge-side port that carries traffic for the private source endpoint.
 pub fn bridge_interface(network: Uuid) -> String {
@@ -257,39 +220,4 @@ pub(crate) fn default_reservation(subnet: &str, driver: NetworkDriver) -> Result
         .tail(prefix_bits)
         .ok_or_else(|| anyhow!("default SNAT reservation does not fit in overlay {subnet}"))?;
     Ok(vec![reservation.canonical()])
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// An older file can return after a restart. The publisher must still remember
-    /// the latest revision and the blocks it was allowed to use.
-    #[test]
-    fn snat_publisher_remembers_accepted_assignment_after_restart() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let path = directory.path().join("accepted.redb");
-        let first = SnatAssignment {
-            network_id: Uuid::new_v4(),
-            node_id: Uuid::new_v4(),
-            revision: 1,
-            cidrs: vec!["10.0.0.192/29".to_owned()],
-        };
-        let mut appended = first.clone();
-        appended.revision += 1;
-        appended.cidrs.push("10.0.0.200/29".to_owned());
-
-        let database = Database::create(&path)?;
-        record_local_assignment(&database, &first)?;
-        record_local_assignment(&database, &appended)?;
-        drop(database);
-
-        let database = Database::open(&path)?;
-        assert!(
-            record_local_assignment(&database, &first).is_err(),
-            "a stale configuration must remain invalid after a restart"
-        );
-        record_local_assignment(&database, &appended)?;
-        Ok(())
-    }
 }

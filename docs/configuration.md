@@ -465,10 +465,17 @@ NodePort source mode, identity source, and dataplane limits are reported in
   pages until it finds a free port for that backend.
 - An idle assignment expires after two hours and four minutes for TCP or five
   minutes for UDP. After expiry or close, the tuple remains reserved for four
-  minutes for TCP or two minutes for UDP. A restarted publisher selects a
-  fresh address from its assignment. Addresses used before restart remain
-  reserved. When no unused address remains, provision a fresh block to restore
-  publication.
+  minutes for TCP or two minutes for UDP.
+- After a daemon restart, the publisher can immediately reuse an address with
+  no outstanding translations in its previous kernel map. It reserves each
+  busy address until its last translation and reuse interval have expired.
+  In the meantime it can serve new connections from another assigned address.
+- An orderly shutdown saves these waits in the node database. After a host
+  reboot the publisher counts the new kernel's uptime toward the remaining
+  wait. If an abrupt shutdown also loses the kernel map, the publisher keeps
+  previously published addresses reserved for the full TCP idle and reuse
+  intervals (two hours and eight minutes) from recovery. It can immediately
+  use an address that it only prepared or one from a newly assigned block.
 - `public_port + protocol` is cluster-global unique while a service still
   reserves that endpoint.
 - Mantissa checks external requests at public ingress and checks replies at

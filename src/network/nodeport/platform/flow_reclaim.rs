@@ -4,6 +4,7 @@ use crate::network::lb::backend_table_layout::{FIRST_BACKEND_SLOT, HEADER_SLOT};
 use crate::network::nodeport::flow_keys::{
     FLOW_LIVE, FLOW_RETIRED, FlowRecord, ReclaimRequest, TranslatedPort,
 };
+use crate::network::snat::activation::PublisherAddresses;
 use anyhow::{Context, Result};
 use aya::maps::{HashMap as BpfHashMap, IterableMap, MapData, MapError};
 use aya::programs::{SchedClassifier, TestRun, TestRunOptions};
@@ -22,7 +23,7 @@ const BATCH_TIME: Duration = Duration::from_millis(1);
 pub(super) const IDLE_PAUSE: Duration = Duration::from_millis(250);
 const SCAN_PAUSE: Duration = Duration::from_millis(10);
 const BUSY_PAUSE: Duration = Duration::from_millis(2);
-const BPF_F_LOCK: u64 = 4;
+pub(in crate::network::nodeport) const FLOW_RECORD_LOCK: u64 = 4;
 
 unsafe impl Pod for FlowRecord {}
 unsafe impl Pod for TranslatedPort {}
@@ -37,6 +38,7 @@ struct PublishedBackends {
 /// Walk flow ownership in short passes. The worker keeps these handles when the
 /// packet hooks detach so retired ports can become available while idle.
 pub(super) struct FlowReclaimer {
+    pin: super::super::recovery::OwnershipPin,
     program: SchedClassifier,
     ports: BpfHashMap<MapData, TranslatedPort, FlowRecord>,
     publications: HashMap<u64, PublishedBackends>,
@@ -66,11 +68,30 @@ impl FlowReclaimer {
             .context("unpin the NodePort port reclaimer")?;
 
         Ok(Self {
+            pin: super::super::recovery::OwnershipPin::new(),
             program: opened.context("open the NodePort port reclaimer")?,
             ports: map.try_into().context("open NodePort port ownership")?,
             publications: HashMap::new(),
             cursor: None,
         })
+    }
+
+    /// Identify the reverse map whose live and retired tuples protect published addresses.
+    pub(super) fn pin_ownership(&self, publisher: &PublisherAddresses) -> Result<()> {
+        self.pin.ensure(publisher, self.ports.map())
+    }
+
+    /// Both packet hooks must use the map we will inspect after a restart. A replaced
+    /// pin could otherwise make a busy address appear unused.
+    pub(super) fn verify_ownership_map(&self, program: &Ebpf) -> Result<()> {
+        let Some(aya::maps::Map::HashMap(map)) = program.map(FLOW_PORTS_MAP) else {
+            anyhow::bail!("missing NodePort port ownership map");
+        };
+        anyhow::ensure!(
+            map.info()?.id() == self.ports.map().info()?.id(),
+            "NodePort packet hooks and reclaimer have different port ownership maps"
+        );
+        Ok(())
     }
 
     /// Save the backends the kernel can select for this publication. A normal
@@ -169,7 +190,7 @@ impl FlowReclaimer {
 
     /// Read a consistent ownership record while packet hooks may be renewing its deadline.
     fn record(&self, port: &TranslatedPort) -> Result<Option<FlowRecord>> {
-        match self.ports.get(port, BPF_F_LOCK) {
+        match self.ports.get(port, FLOW_RECORD_LOCK) {
             Ok(record) => Ok(Some(record)),
             Err(MapError::KeyNotFound) => Ok(None),
             Err(error) => Err(error).context("read NodePort port ownership"),
@@ -206,7 +227,7 @@ fn run_reclaimer(program: &SchedClassifier, port: TranslatedPort, allocation: u6
 }
 
 /// Use the classifiers' monotonic time base so manager and kernel agree on expiry.
-pub(super) fn monotonic_ns() -> Result<u64> {
+pub(in crate::network) fn monotonic_ns() -> Result<u64> {
     let mut now = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,

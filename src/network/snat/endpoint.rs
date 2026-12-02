@@ -11,15 +11,14 @@ const PEER: &str = "snat0";
 const TABLE: &str = "mantissa_snat";
 
 /// Prepare the private return endpoint before advertising it in overlay forwarding.
-/// The caller has recorded the source address before installing it here.
-pub(crate) async fn prepare(
+/// Return the bridge-side index that the packet hooks use to distinguish flow ownership.
+pub(crate) async fn prepare_link(
     network_id: Uuid,
     mac: [u8; 6],
-    addresses: &[IpAddr],
     bridge: &str,
     mtu: u32,
-    prefix: u8,
-) -> Result<()> {
+    ipv6: bool,
+) -> Result<u32> {
     let name = namespace_name(network_id);
     let namespace = match Netns::open(&name) {
         Ok(namespace) => namespace,
@@ -51,15 +50,19 @@ pub(crate) async fn prepare(
         // Provisioning establishes exclusive ownership of IPv6 addresses. Skip
         // duplicate address detection so it cannot delay readiness. An IPv4-only
         // link with an MTU below 1280 may have no per-link IPv6 settings.
-        if addresses.first().is_some_and(IpAddr::is_ipv6) {
+        if ipv6 {
             std::fs::write("/proc/sys/net/ipv6/conf/snat0/accept_dad", "0")?;
         }
         Ok(())
     })??;
-    install_addresses(&private, addresses, prefix).await?;
     private.set_link_up(PEER).await?;
     root.set_link_up(port.as_str()).await?;
-    Ok(())
+
+    Ok(root
+        .get_link_by_name(port.as_str())
+        .await?
+        .context("private SNAT link disappeared")?
+        .ifindex())
 }
 
 /// Add addresses to the existing endpoint without rebuilding its link or filter.

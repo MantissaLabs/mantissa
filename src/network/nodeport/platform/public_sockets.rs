@@ -41,6 +41,11 @@ impl PublicSockets {
         })
     }
 
+    /// After the last socket closes, the old packet hooks can no longer admit traffic.
+    pub(super) fn is_empty(&self) -> bool {
+        self.by_network.values().all(HashMap::is_empty)
+    }
+
     /// Keep each successful bind and record the reason for omitting each failed socket.
     pub(super) fn stage(
         &self,

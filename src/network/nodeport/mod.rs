@@ -301,6 +301,7 @@ pub(crate) const SNAT_PRESSURE_INTERVAL: std::time::Duration =
 /// A private overlay endpoint prepared by the network controller before NodePort uses it.
 #[cfg(target_os = "linux")]
 pub(crate) struct SourceEndpoint {
+    pub publisher: Arc<crate::network::snat::activation::PublisherAddresses>,
     pub mac: [u8; 6],
     pub addresses: Vec<IpAddr>,
 }
@@ -341,6 +342,20 @@ impl NodePortManager {
             .lock()
             .await
             .revoke_unconfirmed_source_rules(network_id, services, None)
+    }
+
+    /// Save restart deadlines only after the manager has withdrawn all public selectors.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn finish_address_recovery(
+        &self,
+        publisher: &Arc<crate::network::snat::activation::PublisherAddresses>,
+    ) -> Result<()> {
+        let manager = self.inner.lock().await;
+        anyhow::ensure!(
+            manager.publications_withdrawn(),
+            "NodePort still owns public sockets at shutdown"
+        );
+        publisher.shutdown().await
     }
 
     /// Share the source addresses that the network controller prepared for this overlay.
@@ -461,6 +476,10 @@ mod flow_events;
 mod flow_keys;
 #[cfg(target_os = "linux")]
 mod platform;
+#[cfg(target_os = "linux")]
+const MAP_DIRECTORY: &str = "/sys/fs/bpf/mantissa/nodeport";
+#[cfg(target_os = "linux")]
+pub(crate) mod recovery;
 #[cfg(target_os = "linux")]
 #[path = "../../../crates/mantissa-ebpf/src/nodeport/socket_key.rs"]
 mod socket_key;

@@ -12,17 +12,15 @@ use aya_ebpf::{
 };
 
 use super::flow_events as events;
+pub use super::flow_keys::reuse_delay;
 use super::flow_keys::{
-    ClientFlow, FlowIndex, FlowRecord, FlowTarget, TranslatedPort, FLOW_LIVE, FLOW_RETIRED,
-    TCP_CLOSE_GRACE_NS, TCP_IDLE_NS, UDP_IDLE_NS,
+    ClientFlow, FlowIndex, FlowRecord, FlowTarget, TranslatedPort, FLOW_LIVE, FLOW_RECLAIMING,
+    FLOW_RETIRED, FLOW_RETIRING, TCP_CLOSE_GRACE_NS, TCP_IDLE_NS, UDP_IDLE_NS,
 };
 use mantissa_ebpf::lb::{ConntrackMetadata, ConntrackVerdict, CONNTRACK_STATE_TCP_FIN_WAIT};
 use mantissa_ebpf::net::{TCP_FLAG_FIN, TCP_FLAG_RST, TCP_FLAG_SYN};
 
 use super::ports::{release_port, reserve_exact, reserve_port};
-
-const RETIRING: u32 = 1;
-const RECLAIMING: u32 = 3;
 
 const TCP_PROTOCOL: u8 = 6;
 const CLIENT_SENT_FIN: u8 = 1 << 1;
@@ -83,16 +81,6 @@ const fn idle_timeout(protocol: u8) -> u64 {
         TCP_IDLE_NS
     } else {
         UDP_IDLE_NS
-    }
-}
-
-/// Keep the translated tuple unavailable while delayed packets may still arrive.
-#[inline(always)]
-pub const fn reuse_delay(protocol: u8) -> u64 {
-    if protocol == TCP_PROTOCOL {
-        240_000_000_000
-    } else {
-        120_000_000_000
     }
 }
 
@@ -303,7 +291,7 @@ pub fn advance_flow(
                 }
             }
             ConntrackVerdict::AllowAndRemove(_) | ConntrackVerdict::Remove => {
-                (*record).state = RETIRING;
+                (*record).state = FLOW_RETIRING;
                 (*record).deadline_ns = now_ns.saturating_add(reuse_ns);
             }
             ConntrackVerdict::Reject => {}
@@ -383,7 +371,7 @@ pub fn retire_flow(port: &TranslatedPort, issued_at_ns: u64, now_ns: u64) {
         lock(record_lock);
         let retiring = (*record).state == FLOW_LIVE;
         if retiring {
-            (*record).state = RETIRING;
+            (*record).state = FLOW_RETIRING;
             (*record).deadline_ns = deadline;
         }
         unlock(record_lock);
@@ -402,7 +390,7 @@ pub fn retire_flow(port: &TranslatedPort, issued_at_ns: u64, now_ns: u64) {
 )]
 #[inline(always)]
 unsafe fn finish_retirement(record: *mut FlowRecord, port: &TranslatedPort) {
-    // RETIRING gives this call sole responsibility for deleting the index.
+    // FLOW_RETIRING gives this call sole responsibility for deleting the index.
     // Reclamation waits for FLOW_RETIRED, so it cannot delete it a second time.
     let _ = FLOW_CLIENTS.remove(&(*record).client);
     let record_lock = addr_of_mut!((*record).lock);
@@ -432,7 +420,7 @@ pub fn reclaim_port(port: &TranslatedPort, now_ns: u64, reuse_delay_ns: u64) -> 
         let expired = published && (*record).state == FLOW_LIVE && now_ns >= (*record).deadline_ns;
         if expired {
             (*record).deadline_ns = (*record).deadline_ns.saturating_add(reuse_delay_ns);
-            (*record).state = RETIRING;
+            (*record).state = FLOW_RETIRING;
         }
         unlock(record_lock);
         expired
@@ -446,7 +434,7 @@ pub fn reclaim_port(port: &TranslatedPort, now_ns: u64, reuse_delay_ns: u64) -> 
         lock(record_lock);
         let reusable = (*record).state == FLOW_RETIRED && now_ns >= (*record).deadline_ns;
         if reusable {
-            (*record).state = RECLAIMING;
+            (*record).state = FLOW_RECLAIMING;
         }
         unlock(record_lock);
         reusable

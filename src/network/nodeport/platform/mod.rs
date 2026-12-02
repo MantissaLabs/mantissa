@@ -50,6 +50,8 @@ use uuid::Uuid;
 mod public_sockets;
 use public_sockets::{PublicSockets, SOCKET_MAP_NAME};
 mod flow_reclaim;
+pub(super) use flow_reclaim::FLOW_RECORD_LOCK;
+pub(in crate::network) use flow_reclaim::monotonic_ns;
 use flow_reclaim::{FLOW_CLIENTS_MAP, FLOW_PORTS_MAP, FlowReclaimer, IDLE_PAUSE, RECLAIM_PROGRAM};
 mod port_pressure;
 use port_pressure::PortPressure;
@@ -287,6 +289,7 @@ impl NodePortPinnedMaps {
         &mut self,
         network_id: Uuid,
         source: Option<&SourceEndpoint>,
+        reclaimer: &FlowReclaimer,
         previous: &HashMap<NodePortSelector, NodePortPublishedMapping>,
         desired: &HashMap<NodePortSelector, NodePortPublishedMapping>,
     ) -> Result<()> {
@@ -305,7 +308,7 @@ impl NodePortPinnedMaps {
                 ));
             }
 
-            self.program_source_table(network_id, mapping.overlay_ifindex, endpoint)
+            self.program_source_table(network_id, mapping.overlay_ifindex, endpoint, reclaimer)
                 .await?;
 
             let reply = ReplyPath {
@@ -343,6 +346,7 @@ impl NodePortPinnedMaps {
         network_id: Uuid,
         index: u32,
         endpoint: &SourceEndpoint,
+        reclaimer: &FlowReclaimer,
     ) -> Result<()> {
         let first = *endpoint
             .addresses
@@ -389,6 +393,11 @@ impl NodePortPinnedMaps {
                 .context("write a NodePort source address")?;
         }
 
+        // A packet can acquire a translated port as soon as the table is visible.
+        reclaimer.pin_ownership(&endpoint.publisher)?;
+        endpoint
+            .publisher
+            .publish(network_id, index, &endpoint.addresses)?;
         self.source_tables
             .insert(index, &table, 0)
             .context("publish the NodePort source addresses")
@@ -513,6 +522,13 @@ pub(super) struct PlatformNodePortManager {
 }
 
 impl PlatformNodePortManager {
+    /// Once the last socket is withdrawn, no packet can acquire or renew a translated port.
+    pub(super) fn publications_withdrawn(&self) -> bool {
+        self.attachment
+            .as_ref()
+            .is_none_or(|attachment| attachment.public_sockets.is_empty())
+    }
+
     /// Keep the controller's current private endpoint for the next publication refresh.
     pub(super) fn set_source_endpoint(&mut self, network: Uuid, endpoint: Option<SourceEndpoint>) {
         if let Some(endpoint) = endpoint {
@@ -555,7 +571,14 @@ impl PlatformNodePortManager {
             && let Some(&index) = self.reply_interfaces.get(&network)
         {
             NodePortPinnedMaps::open()?
-                .program_source_table(network, index, &endpoint)
+                .program_source_table(
+                    network,
+                    index,
+                    &endpoint,
+                    self.flow_reclaimer
+                        .as_ref()
+                        .context("missing NodePort flow reclaimer")?,
+                )
                 .await?;
             attachment
                 .port_pressure
@@ -801,6 +824,7 @@ impl PlatformNodePortManager {
         maps.sync_source_endpoints(
             network_id,
             self.source_endpoints.get(&network_id),
+            reclaimer,
             &previous_mappings,
             &desired_mappings,
         )
@@ -1519,14 +1543,18 @@ impl PlatformNodePortManager {
             .context("load nodeport ingress")?;
         let public_sockets = PublicSockets::open(&mut ingress)?;
         let source_policies = SourcePolicies::open(&mut ingress)?;
-        let reclaimer = if self.flow_reclaimer.is_none() {
-            Some(FlowReclaimer::open(&mut ingress, &map_root)?)
-        } else {
-            None
+        let mut new_reclaimer = None;
+        let reclaimer = match &self.flow_reclaimer {
+            Some(existing) => {
+                existing.verify_ownership_map(&ingress)?;
+                existing
+            }
+            None => new_reclaimer.insert(FlowReclaimer::open(&mut ingress, &map_root)?),
         };
         let port_pressure = PortPressure::open(&mut ingress)?;
         let reply = load_program("nodeport_tc_egress", self.capacities)
             .context("load nodeport reply classifier")?;
+        reclaimer.verify_ownership_map(&reply)?;
 
         attach_tc(
             &mut ingress,
@@ -1563,7 +1591,7 @@ impl PlatformNodePortManager {
             source_policies,
             port_pressure,
         });
-        if let Some(reclaimer) = reclaimer {
+        if let Some(reclaimer) = new_reclaimer {
             self.flow_reclaimer = Some(reclaimer);
         }
 
@@ -2235,7 +2263,7 @@ impl ArtifactResolver {
 /// Return the nodeport map pin directory and ensure it exists.
 fn map_pin_dir() -> Result<PathBuf> {
     ensure_bpffs().context("prepare bpffs mount")?;
-    let path = PathBuf::from("/sys/fs/bpf/mantissa/nodeport");
+    let path = PathBuf::from(super::MAP_DIRECTORY);
     fs::create_dir_all(&path)
         .with_context(|| format!("create nodeport map directory {}", path.display()))?;
     Ok(path)

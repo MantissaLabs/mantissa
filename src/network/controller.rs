@@ -19,6 +19,10 @@ use crate::network::naming::managed_interface_suffix;
 use crate::network::naming::{collect_orphaned_network_suffixes, is_managed_overlay_link_name};
 use crate::network::nodeport::NodePortManager;
 use crate::network::registry::NetworkRegistry;
+#[cfg(target_os = "linux")]
+use crate::network::snat::SnatAssignment;
+#[cfg(target_os = "linux")]
+use crate::network::snat::activation::{AddressWait, PublisherAddresses, Selection};
 use crate::network::types::{
     BpfProgramSpec, NetworkAttachmentState, NetworkDriver, NetworkEvent,
     NetworkLocalRealizationState, NetworkPeerState, NetworkPeerStateValue,
@@ -94,6 +98,8 @@ struct NetworkControllerInner {
     bpf: NetworkBpfManager,
     discovery: ServiceDiscovery,
     snat_addresses: AsyncMutex<HashMap<Uuid, Vec<IpAddr>>>,
+    #[cfg(target_os = "linux")]
+    publisher_addresses: Arc<PublisherAddresses>,
     #[cfg(target_os = "linux")]
     selected_snat_addresses: AsyncMutex<HashMap<Uuid, SelectedSnatAddresses>>,
     active_networks: AsyncMutex<HashSet<Uuid>>,
@@ -191,7 +197,54 @@ async fn local_host_access_addresses(_network_id: Uuid) -> Result<Vec<IpAddr>> {
 #[derive(Default)]
 struct SelectedSnatAddresses {
     addresses: Vec<IpAddr>,
-    exhausted_revision: Option<u64>,
+    assignment: Option<SnatAssignment>,
+    exhausted: Option<AddressWait>,
+    interface: Option<u32>,
+}
+
+#[cfg(target_os = "linux")]
+impl SelectedSnatAddresses {
+    /// An appended block can satisfy a request that exhausted the previous assignment.
+    fn accept(
+        &mut self,
+        publisher: &PublisherAddresses,
+        assignment: &SnatAssignment,
+    ) -> Result<()> {
+        if self.assignment.as_ref() != Some(assignment) {
+            publisher.accept(assignment)?;
+            self.assignment = Some(assignment.clone());
+            self.exhausted = None;
+        }
+        Ok(())
+    }
+
+    /// Remember the selection across installation retries. Once all addresses are in use,
+    /// wait until a hold expires or provisioning supplies another block.
+    fn add_address(
+        &mut self,
+        publisher: &PublisherAddresses,
+        assignment: &SnatAssignment,
+        subnet: &str,
+    ) -> Result<bool> {
+        if let Some(wait) = self.exhausted
+            && !wait.should_retry()?
+        {
+            return Ok(false);
+        }
+
+        match publisher.select(assignment, subnet, &self.addresses)? {
+            Selection::Address(address) => {
+                self.addresses.push(address);
+                self.exhausted = None;
+                Ok(true)
+            }
+            Selection::Exhausted(wait) => {
+                self.exhausted = Some(wait);
+                warn!(target: "network", network = %assignment.network_id, "no source address is available in this publisher's assigned blocks");
+                Ok(false)
+            }
+        }
+    }
 }
 
 impl NetworkController {
@@ -337,6 +390,11 @@ impl NetworkController {
 
         Ok(Self {
             inner: Arc::new(NetworkControllerInner {
+                #[cfg(target_os = "linux")]
+                publisher_addresses: Arc::new(PublisherAddresses::new(
+                    registry.local_database.clone(),
+                    node_id,
+                )),
                 registry,
                 node_id,
                 node_name,
@@ -1660,18 +1718,19 @@ impl NetworkController {
         })
     }
 
-    /// Tear down discovery-owned per-network resources before a headless restart.
-    ///
-    /// The headless restart harness reuses the same node identity and durable
-    /// state in one process. Stopping discovery listeners explicitly here keeps
-    /// the replacement node from racing stale DNS sockets or NodePort
-    /// publication left behind by the previous runtime instance.
+    /// Withdraw every public socket before recording which translated ports still need
+    /// protection. Both daemon shutdown and the restart harness stop the workers first.
     pub async fn shutdown(&self) -> Result<()> {
         self.inner
             .discovery
             .shutdown()
             .await
-            .context("shut down service discovery before headless restart")
+            .context("shut down service discovery")?;
+        #[cfg(target_os = "linux")]
+        self.nodeport_manager()
+            .finish_address_recovery(&self.inner.publisher_addresses)
+            .await?;
+        Ok(())
     }
 
     /// Queue every persisted network with local demand for one startup reconcile.
@@ -2394,7 +2453,6 @@ impl NetworkController {
                 // An endpoint can survive a daemon restart. Withdraw it if this
                 // process could not verify any assignment before using it.
                 if self.active_snat_addresses(spec.id).await.is_empty() {
-                    // Keep the durable selection for another attempt if setup itself failed.
                     crate::network::snat::endpoint::remove(spec.id)?;
                 }
             }
@@ -2442,35 +2500,45 @@ impl NetworkController {
         let prefix = plan
             .subnet_prefix
             .context("SNAT endpoint requires an overlay prefix")?;
+        let publisher = &self.inner.publisher_addresses;
+        publisher.recover().await?;
+
+        let mac = crate::network::snat::endpoint_mac(spec.id, self.inner.node_id);
+        let interface = crate::network::snat::endpoint::prepare_link(
+            spec.id,
+            mac,
+            &plan.bridge_name,
+            plan.mtu,
+            plan.resolver_ip.is_some_and(|ip| ip.is_ipv6()),
+        )
+        .await?;
+
+        let previous_interface = self
+            .inner
+            .selected_snat_addresses
+            .lock()
+            .await
+            .get(&spec.id)
+            .and_then(|endpoint| endpoint.interface);
+        if previous_interface.is_some_and(|index| index != interface) {
+            // A replacement link has a different index in the translated port keys. Withdraw
+            // the old selectors before choosing addresses for the new link.
+            self.withdraw_snat_addresses(spec.id).await?;
+        }
+
         let addresses = {
             let mut selected = self.inner.selected_snat_addresses.lock().await;
             let endpoint = selected.entry(spec.id).or_default();
-
-            // Validate each locally installed assignment revision, even if a
-            // previous revision already supplied the active addresses.
-            let accepted = Self::open_snat_assignments(assignment)?;
-            if endpoint.addresses.is_empty() {
-                let address = crate::network::snat::activation::select(
-                    &accepted,
-                    assignment,
-                    &spec.subnet_cidr,
-                )?
-                .context("no unused source address is available in the assigned blocks")?;
-                endpoint.addresses.push(address);
+            endpoint.interface = Some(interface);
+            endpoint.accept(publisher, assignment)?;
+            if endpoint.addresses.is_empty()
+                && !endpoint.add_address(publisher, assignment, &spec.subnet_cidr)?
+            {
+                anyhow::bail!("no private source address is available for this overlay");
             }
             endpoint.addresses.clone()
         };
-
-        let mac = crate::network::snat::endpoint_mac(spec.id, self.inner.node_id);
-        crate::network::snat::endpoint::prepare(
-            spec.id,
-            mac,
-            &addresses,
-            &plan.bridge_name,
-            plan.mtu,
-            prefix,
-        )
-        .await?;
+        crate::network::snat::endpoint::add_addresses(spec.id, &addresses, prefix).await?;
 
         self.inner
             .snat_addresses
@@ -2478,20 +2546,6 @@ impl NetworkController {
             .await
             .insert(spec.id, addresses);
         Ok(())
-    }
-
-    /// Persist the assignment before use. Close the store after each activation
-    /// so a replacement controller can reopen it after this process stops.
-    #[cfg(target_os = "linux")]
-    fn open_snat_assignments(
-        assignment: &crate::network::snat::SnatAssignment,
-    ) -> Result<mantissa_store::database::Database> {
-        let directory = mantissa_net::paths::resolve_state_dir_path()?;
-        let accepted =
-            mantissa_store::database::Database::create(directory.join("snat-assignments.redb"))
-                .context("open persisted SNAT assignments")?;
-        crate::network::snat::record_local_assignment(&accepted, assignment)?;
-        Ok(accepted)
     }
 
     /// Reclaim expired ports without waiting for a discovery refresh. The
@@ -2572,30 +2626,15 @@ impl NetworkController {
             let Some(endpoint) = selected.get_mut(&network) else {
                 return Ok(());
             };
-            if endpoint.exhausted_revision == Some(assignment.revision) {
-                return Ok(());
-            }
+            let publisher = &self.inner.publisher_addresses;
+            endpoint.accept(publisher, assignment)?;
 
-            // If installing the last selection failed, retry the same address.
-            // Every address taken from the block is reserved durably.
-            if endpoint.addresses.len() == current.len() {
-                let accepted = Self::open_snat_assignments(assignment)?;
-                let Some(address) = crate::network::snat::activation::select(
-                    &accepted,
-                    assignment,
-                    &spec.subnet_cidr,
-                )?
-                else {
-                    endpoint.exhausted_revision = Some(assignment.revision);
-                    warn!(
-                        target: "network",
-                        %network,
-                        active_addresses = current.len(),
-                        "NodePort needs more ports but its assignment has no unused source address"
-                    );
-                    return Ok(());
-                };
-                endpoint.addresses.push(address);
+            // A previous attempt may already have selected an address that Linux or
+            // NodePort still needs to install.
+            if endpoint.addresses.len() == current.len()
+                && !endpoint.add_address(publisher, assignment, &spec.subnet_cidr)?
+            {
+                return Ok(());
             }
             endpoint.addresses.clone()
         };
@@ -2603,6 +2642,7 @@ impl NetworkController {
         crate::network::snat::endpoint::add_addresses(network, &addresses[current.len()..], prefix)
             .await?;
         let endpoint = crate::network::nodeport::SourceEndpoint {
+            publisher: self.inner.publisher_addresses.clone(),
             mac: crate::network::snat::endpoint_mac(network, self.inner.node_id),
             addresses: addresses.clone(),
         };
@@ -2622,6 +2662,7 @@ impl NetworkController {
     async fn publish_snat_endpoint(&self, network_id: Uuid) {
         let addresses = self.active_snat_addresses(network_id).await;
         let endpoint = (!addresses.is_empty()).then(|| crate::network::nodeport::SourceEndpoint {
+            publisher: self.inner.publisher_addresses.clone(),
             mac: crate::network::snat::endpoint_mac(network_id, self.inner.node_id),
             addresses,
         });
@@ -2630,24 +2671,34 @@ impl NetworkController {
             .await;
     }
 
+    /// Stop new translations before recording that addresses can begin to drain.
+    #[cfg(target_os = "linux")]
+    async fn withdraw_snat_addresses(&self, network: Uuid) -> Result<()> {
+        let nodeport = self.nodeport_manager();
+        nodeport.set_source_endpoint(network, None).await;
+        if !self.active_snat_addresses(network).await.is_empty() {
+            nodeport
+                .sync_ports(network, &[], &self.inner.service_registry)
+                .await?;
+            self.inner.publisher_addresses.withdraw(network)?;
+        }
+        self.inner
+            .selected_snat_addresses
+            .lock()
+            .await
+            .remove(&network);
+        self.inner.snat_addresses.lock().await.remove(&network);
+        Ok(())
+    }
+
     /// Remove the private endpoint when this node stops realizing the overlay.
     async fn remove_snat_endpoint(&self, network_id: Uuid) -> Result<()> {
         #[cfg(target_os = "linux")]
         {
-            let nodeport = self.nodeport_manager();
-            nodeport.set_source_endpoint(network_id, None).await;
-            if !self.active_snat_addresses(network_id).await.is_empty() {
-                nodeport
-                    .sync_ports(network_id, &[], &self.inner.service_registry)
-                    .await?;
-            }
+            self.withdraw_snat_addresses(network_id).await?;
             crate::network::snat::endpoint::remove(network_id)?;
-            self.inner
-                .selected_snat_addresses
-                .lock()
-                .await
-                .remove(&network_id);
         }
+        #[cfg(not(target_os = "linux"))]
         self.inner.snat_addresses.lock().await.remove(&network_id);
         Ok(())
     }

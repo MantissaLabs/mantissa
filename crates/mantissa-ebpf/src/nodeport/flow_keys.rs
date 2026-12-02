@@ -128,7 +128,9 @@ pub struct FlowRecord {
 }
 
 pub const FLOW_LIVE: u32 = 0;
+pub const FLOW_RETIRING: u32 = 1;
 pub const FLOW_RETIRED: u32 = 2;
+pub const FLOW_RECLAIMING: u32 = 3;
 
 /// Carries a manager request to the BPF reclaimer. An allocation of zero checks expiry.
 /// A timestamp asks the kernel to retire that specific allocation after withdrawal
@@ -165,13 +167,21 @@ pub struct FlowIndex {
 pub const FIRST_SOURCE_PORT: u16 = 1024;
 #[cfg(not(target_arch = "bpf"))]
 pub const PORT_PAGES_MAP: &str = "NODEPORT_PORT_PAGES";
-#[cfg(target_arch = "bpf")]
 pub const TCP_IDLE_NS: u64 = 7_440_000_000_000;
 /// Time for TCP close packets to finish after both peers have sent FIN.
 #[cfg(any(test, target_arch = "bpf"))]
 pub const TCP_CLOSE_GRACE_NS: u64 = 10_000_000_000;
-#[cfg(target_arch = "bpf")]
 pub const UDP_IDLE_NS: u64 = 300_000_000_000;
+
+/// Keep late backend replies away from a new owner after a translated port is retired.
+#[inline(always)]
+pub const fn reuse_delay(protocol: u8) -> u64 {
+    if protocol == 6 {
+        240_000_000_000
+    } else {
+        120_000_000_000
+    }
+}
 
 /// The host-access interface that supplies the routing context for a private endpoint reply.
 #[repr(C)]

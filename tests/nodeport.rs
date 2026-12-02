@@ -965,9 +965,9 @@ local_test!(nodeport_restart_restores_public_service_publication, {
         .expect("shutting down the first publisher should release the public TCP port");
 
     let restarted = HeadlessNode::new_with(
-        db,
+        db.clone(),
         self_id,
-        HeadlessKeys::new(noise_keys, signing),
+        HeadlessKeys::new(noise_keys.clone(), signing.clone()),
         privileged_headless_config(),
     )
     .await
@@ -1103,6 +1103,18 @@ local_test!(nodeport_restart_restores_public_service_publication, {
         "persisted public service should not remain degraded after restart; service={service:?}"
     );
 
+    // This publisher has opened the public socket, but it has not translated a request.
+    // Restart once more to check that publication alone does not consume another address.
+    restarted.shutdown().await.expect("stop the idle publisher");
+    let restarted = HeadlessNode::new_with(
+        db,
+        self_id,
+        HeadlessKeys::new(noise_keys, signing),
+        privileged_headless_config(),
+    )
+    .await
+    .expect("restart the idle publisher");
+
     let http_ok_after_restart = wait_until(
         Duration::from_secs(60),
         Duration::from_millis(100),
@@ -1129,6 +1141,14 @@ local_test!(nodeport_restart_restores_public_service_publication, {
             "restart should restore public NodePort reachability for the persisted service; status={status:?}; last_http_error={last_http_error}"
         );
     }
+
+    let idle_source = active_source_address(&restarted, network_id)
+        .await
+        .expect("read the private source after restarting the idle publisher");
+    assert_eq!(
+        idle_source, restored_source,
+        "an address with no outstanding translations should be reusable immediately"
+    );
 
     remove_service_via_rpc(&restarted.clients.cluster.services, service_id).await;
     assert!(
