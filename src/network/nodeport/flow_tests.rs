@@ -16,7 +16,8 @@ use super::flow_keys::{
     ClientFlow, FIRST_SOURCE_PORT, FlowProbe, PAGE_COUNT, PORT_COUNT, PORT_PAGES_MAP,
     PORTS_PER_PAGE, PROBE_ADVANCE, PROBE_ALLOCATE, PROBE_RECLAIM, PROBE_REPLY, PROBE_REQUEST,
     PortDestination, PortPage, PortPageKey, REMOVING_PAGE, SOURCE_TABLE_FLAGS, SOURCE_TABLES_MAP,
-    SourceHeader, SourceSlot, TCP_CLOSE_GRACE_NS, TranslatedPort, WORDS_PER_PAGE,
+    SourceHeader, SourceSlot, TCP_CLOSE_GRACE_NS, TCP_IDLE_NS, TCP_OPENING_IDLE_NS, TranslatedPort,
+    WORDS_PER_PAGE, reuse_delay,
 };
 
 const PROBE: &str = "nodeport_flow_probe";
@@ -225,7 +226,7 @@ fn reclaim(program: &SchedClassifier, mut probe: FlowProbe) -> bool {
     run(program, probe).0 == 1
 }
 
-/// Send a packet in one direction at a specific point in the TCP close.
+/// Advance a TCP flow with a packet from the client or backend at the supplied time.
 fn advance(
     program: &SchedClassifier,
     mut probe: FlowProbe,
@@ -240,6 +241,105 @@ fn advance(
     run(program, probe).0 == 1
 }
 
+/// Allocate the first SYN through the same port allocator as public ingress.
+fn opening_tcp_flow(program: &SchedClassifier, client: &str) -> FlowProbe {
+    let mut flow = request(client, "10.42.0.8", 1, 40_000);
+    flow.port.protocol = libc::IPPROTO_TCP as u8;
+    flow.operation = PROBE_ALLOCATE;
+    flow.tcp_flags = TCP_SYN;
+    flow.port = assignment(program, flow).expect("assign a translated port for the SYN");
+    flow
+}
+
+/// An unanswered SYN must expire on the opening timer, including after a SYN retransmission.
+#[test]
+fn nodeport_reclaims_an_unanswered_handshake_after_the_opening_timeout() {
+    let Some(bpf) = load_probe(2, 2, 2) else {
+        return;
+    };
+    let program = classifier(&bpf);
+    let mut flow = opening_tcp_flow(program, "192.0.2.10");
+    let retry = flow.now_ns + TCP_OPENING_IDLE_NS - 1;
+    assert!(
+        advance(program, flow, retry, TCP_SYN, false),
+        "accept a SYN retransmission"
+    );
+
+    let expiry = retry + TCP_OPENING_IDLE_NS;
+    assert!(
+        !advance(program, flow, expiry, TCP_SYN, false),
+        "the opening translation has expired"
+    );
+
+    flow.now_ns = expiry;
+    flow.reuse_delay_ns = reuse_delay(flow.port.protocol);
+    assert!(
+        !reclaim(program, flow),
+        "the retired port must still wait for delayed replies"
+    );
+    flow.now_ns += flow.reuse_delay_ns - 1;
+    assert!(
+        !reclaim(program, flow),
+        "the port is still reserved just before its reuse deadline"
+    );
+    flow.now_ns += 1;
+    assert!(
+        reclaim(program, flow),
+        "the port becomes reusable at the deadline"
+    );
+}
+
+/// Only a completed handshake can earn the established TCP idle timeout.
+#[test]
+fn nodeport_promotes_the_idle_timeout_after_the_client_acknowledges_the_backend() {
+    let Some(bpf) = load_probe(3, 3, 3) else {
+        return;
+    };
+    let program = classifier(&bpf);
+    let mut opening = opening_tcp_flow(program, "192.0.2.10");
+    let mut established = opening_tcp_flow(program, "192.0.2.11");
+    let mut client_only = opening_tcp_flow(program, "192.0.2.12");
+
+    let backend_reply = opening.now_ns + 1;
+    for flow in [opening, established] {
+        assert!(advance(
+            program,
+            flow,
+            backend_reply,
+            TCP_SYN | TCP_ACK,
+            true
+        ));
+    }
+
+    let client_ack = backend_reply + 1;
+    assert!(advance(program, established, client_ack, TCP_ACK, false));
+    assert!(advance(program, client_only, client_ack, TCP_ACK, false));
+
+    opening.now_ns = backend_reply + TCP_OPENING_IDLE_NS;
+    assert!(
+        reply(program, opening).is_none(),
+        "a SYN-ACK alone still has the opening timeout"
+    );
+
+    client_only.now_ns = client_ack + TCP_OPENING_IDLE_NS;
+    assert!(
+        reply(program, client_only).is_none(),
+        "a client ACK alone still has the opening timeout"
+    );
+
+    established.now_ns = client_ack + TCP_IDLE_NS - 1;
+    assert_eq!(
+        reply(program, established),
+        Some(established.client),
+        "the completed handshake should retain its port through the established idle interval"
+    );
+    established.now_ns += 1;
+    assert!(
+        reply(program, established).is_none(),
+        "the established flow expires at its idle deadline"
+    );
+}
+
 /// Keep both lookups through the final TCP ACK, then hold the port for late packets.
 #[test]
 fn nodeport_forwards_the_final_tcp_ack_before_retiring_the_flow() {
@@ -247,11 +347,7 @@ fn nodeport_forwards_the_final_tcp_ack_before_retiring_the_flow() {
         return;
     };
     let program = classifier(&bpf);
-    let mut flow = request("192.0.2.10", "10.42.0.8", 1, 40_000);
-    flow.port.protocol = libc::IPPROTO_TCP as u8;
-    flow.operation = PROBE_ALLOCATE;
-    flow.tcp_flags = TCP_SYN;
-    flow.port = assignment(program, flow).expect("assign a translated port for the SYN");
+    let mut flow = opening_tcp_flow(program, "192.0.2.10");
 
     assert!(advance(program, flow, 101, TCP_SYN | TCP_ACK, true));
     assert!(advance(program, flow, 102, TCP_ACK, false));

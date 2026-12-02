@@ -15,16 +15,18 @@ use super::flow_events as events;
 pub use super::flow_keys::reuse_delay;
 use super::flow_keys::{
     ClientFlow, FlowIndex, FlowRecord, FlowTarget, TranslatedPort, FLOW_LIVE, FLOW_RECLAIMING,
-    FLOW_RETIRED, FLOW_RETIRING, TCP_CLOSE_GRACE_NS, TCP_IDLE_NS, UDP_IDLE_NS,
+    FLOW_RETIRED, FLOW_RETIRING, TCP_CLOSE_GRACE_NS, TCP_IDLE_NS, TCP_OPENING_IDLE_NS, UDP_IDLE_NS,
 };
 use mantissa_ebpf::lb::{ConntrackMetadata, ConntrackVerdict, CONNTRACK_STATE_TCP_FIN_WAIT};
-use mantissa_ebpf::net::{TCP_FLAG_FIN, TCP_FLAG_RST, TCP_FLAG_SYN};
+use mantissa_ebpf::net::{TCP_FLAG_ACK, TCP_FLAG_FIN, TCP_FLAG_RST, TCP_FLAG_SYN};
 
 use super::ports::{release_port, reserve_exact, reserve_port};
 
 const TCP_PROTOCOL: u8 = 6;
 const CLIENT_SENT_FIN: u8 = 1 << 1;
 const BACKEND_SENT_FIN: u8 = 1 << 2;
+const BACKEND_SENT_SYN_ACK: u8 = 1 << 3;
+const CLIENT_ACKED_SYN_ACK: u8 = 1 << 4;
 const BOTH_SENT_FIN: u8 = CLIENT_SENT_FIN | BACKEND_SENT_FIN;
 
 const CAPACITY: usize = 8192;
@@ -65,7 +67,7 @@ pub fn allocate(client: &ClientFlow, target: &mut FlowTarget, now_ns: u64, tcp_f
     let preferred = u16::from_be(client.client_port);
     if let Some(number) = reserve_port(&mut target.index.port, preferred) {
         target.index.port.source_port = number.to_be();
-        let idle_ns = idle_timeout(target.index.port.protocol);
+        let idle_ns = idle_timeout(target.index.port.protocol, 0);
         if claim_candidate(client, target, now_ns, idle_ns, tcp_flags) {
             return now_ns;
         }
@@ -74,14 +76,16 @@ pub fn allocate(client: &ClientFlow, target: &mut FlowTarget, now_ns: u64, tcp_f
     find_winner(client, target, now_ns)
 }
 
-/// Give idle TCP connections more time to resume before reclamation than UDP exchanges.
+/// Keep the shorter TCP idle timeout until the backend and client complete the handshake.
 #[inline(always)]
-const fn idle_timeout(protocol: u8) -> u64 {
-    if protocol == TCP_PROTOCOL {
-        TCP_IDLE_NS
-    } else {
-        UDP_IDLE_NS
+const fn idle_timeout(protocol: u8, transport_flags: u8) -> u64 {
+    if protocol != TCP_PROTOCOL {
+        return UDP_IDLE_NS;
     }
+    if transport_flags & CLIENT_ACKED_SYN_ACK == 0 {
+        return TCP_OPENING_IDLE_NS;
+    }
+    TCP_IDLE_NS
 }
 
 /// Test a single candidate under the same ownership rules as the production port search.
@@ -258,7 +262,6 @@ pub fn advance_flow(
         return false;
     }
 
-    let idle_ns = idle_timeout(port.protocol);
     let reuse_ns = reuse_delay(port.protocol);
     let verdict = unsafe {
         let record_lock = addr_of_mut!((*record).lock);
@@ -282,6 +285,7 @@ pub fn advance_flow(
                 (*record).transport_flags = updated.flags;
 
                 if updated.flags & BOTH_SENT_FIN != BOTH_SENT_FIN {
+                    let idle_ns = idle_timeout(port.protocol, updated.flags);
                     (*record).deadline_ns =
                         (*record).deadline_ns.max(now_ns.saturating_add(idle_ns));
                 } else if conntrack.flags & BOTH_SENT_FIN != BOTH_SENT_FIN {
@@ -317,8 +321,8 @@ pub fn advance_flow(
     }
 }
 
-/// Track each side of a TCP close. A retransmitted FIN still belongs to the
-/// closing connection and must reach the peer so it can acknowledge the FIN.
+/// Track both directions of the TCP handshake and close. The idle deadline depends
+/// on whether the client acknowledged the backend and whether both peers sent FIN.
 #[inline(always)]
 fn advance_transport(
     conntrack: ConntrackMetadata,
@@ -341,17 +345,32 @@ fn advance_transport(
         conntrack.advance_forward(tcp_flags, now_ns)
     };
 
-    match verdict {
-        ConntrackVerdict::Allow(mut updated) if fin => {
-            updated.flags |= if reverse {
-                BACKEND_SENT_FIN
-            } else {
-                CLIENT_SENT_FIN
-            };
-            ConntrackVerdict::Allow(updated)
+    let ConntrackVerdict::Allow(mut updated) = verdict else {
+        return verdict;
+    };
+
+    // Conntrack can forward traffic as soon as the backend sends SYN-ACK. Give the
+    // translation the established idle timeout once the client acknowledges that reply.
+    if updated.protocol == TCP_PROTOCOL && updated.flags & CLIENT_ACKED_SYN_ACK == 0 {
+        let handshake_flags = tcp_flags & (TCP_FLAG_SYN | TCP_FLAG_ACK);
+        if reverse && handshake_flags == (TCP_FLAG_SYN | TCP_FLAG_ACK) {
+            updated.flags |= BACKEND_SENT_SYN_ACK;
+        } else if !reverse
+            && handshake_flags == TCP_FLAG_ACK
+            && updated.flags & BACKEND_SENT_SYN_ACK != 0
+        {
+            updated.flags |= CLIENT_ACKED_SYN_ACK;
         }
-        _ => verdict,
     }
+
+    if fin {
+        updated.flags |= if reverse {
+            BACKEND_SENT_FIN
+        } else {
+            CLIENT_SENT_FIN
+        };
+    }
+    ConntrackVerdict::Allow(updated)
 }
 
 /// Stop forwarding when the publication or selected backend disappears. Check

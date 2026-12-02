@@ -167,6 +167,9 @@ pub struct FlowIndex {
 pub const FIRST_SOURCE_PORT: u16 = 1024;
 #[cfg(not(target_arch = "bpf"))]
 pub const PORT_PAGES_MAP: &str = "NODEPORT_PORT_PAGES";
+/// RFC 7857 recommends four idle minutes for a partially open TCP connection.
+#[cfg(any(test, target_arch = "bpf"))]
+pub const TCP_OPENING_IDLE_NS: u64 = 240_000_000_000;
 pub const TCP_IDLE_NS: u64 = 7_440_000_000_000;
 /// Time for TCP close packets to finish after both peers have sent FIN.
 #[cfg(any(test, target_arch = "bpf"))]

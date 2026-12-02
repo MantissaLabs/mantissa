@@ -463,9 +463,11 @@ NodePort source mode, identity source, and dataplane limits are reported in
   address. It tries the client's source port first when it falls in that range.
   If that port is in use, eBPF starts at a randomly chosen page and skips full
   pages until it finds a free port for that backend.
-- An idle assignment expires after two hours and four minutes for TCP or five
-  minutes for UDP. After expiry or close, the tuple remains reserved for four
-  minutes for TCP or two minutes for UDP.
+- A TCP handshake expires after four idle minutes. Once the client acknowledges
+  the backend's SYN-ACK, the TCP idle timeout becomes two hours and four
+  minutes. A UDP assignment expires after five idle minutes. After expiry or
+  close, the tuple remains reserved for four minutes for TCP or two minutes
+  for UDP.
 - After a daemon restart, the publisher can immediately reuse an address with
   no outstanding translations in its previous kernel map. It reserves each
   busy address until its last translation and reuse interval have expired.
