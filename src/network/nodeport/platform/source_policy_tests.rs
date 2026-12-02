@@ -1,6 +1,6 @@
 use super::*;
 use crate::network::nodeport::flow_keys::{ClientFlow, FlowProbe, PROBE_REQUEST, TranslatedPort};
-use crate::network::nodeport::flow_tests::claim;
+use crate::network::nodeport::flow_tests::{claim, policy_manifest};
 use crate::network::nodeport::socket_key::NodePortSocketKey;
 use aya::maps::{HashMap as BpfHashMap, SockHash};
 use aya::programs::{TestRun, TestRunOptions};
@@ -98,7 +98,10 @@ async fn nodeport_reply_counts_one_drop_after_source_rule_is_removed() {
 
     let mut policies = SourcePolicies::open(&mut bpf).expect("open the source rules");
     let rule = policies
-        .stage(socket, Arc::from([format!("{client_ip}/32")]))
+        .stage(
+            socket,
+            &policy_manifest(Arc::from([format!("{client_ip}/32")])),
+        )
         .expect("stage a rule that admits the reply")
         .expect("the rule contains an IPv4 prefix");
     policies.publish(socket, rule).expect("install the rule");

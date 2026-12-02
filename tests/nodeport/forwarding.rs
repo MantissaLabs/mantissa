@@ -1,5 +1,7 @@
 #[path = "capacity.rs"]
 mod capacity;
+#[path = "policy_updates.rs"]
+mod policy_updates;
 
 use super::{
     NODEPORT_HTTP_PORT, NODEPORT_HTTP_REMAP_PORT, NODEPORT_RESPONSE, NODEPORT_UDP_PORT, http_get,

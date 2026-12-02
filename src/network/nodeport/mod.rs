@@ -2,7 +2,7 @@
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::Arc;
 use tokio::sync::Mutex as AsyncMutex;
@@ -330,6 +330,19 @@ impl NodePortManager {
         guard.sync_ports(network_id, entries, services).await
     }
 
+    /// Withdraw grants whose deployment has changed when discovery cannot finish preparing
+    /// the socket list. Return the affected selectors so their reports can be updated.
+    pub(crate) async fn revoke_unconfirmed_source_rules(
+        &self,
+        network_id: Uuid,
+        services: &ServiceRegistry,
+    ) -> HashSet<NodePortSelector> {
+        self.inner
+            .lock()
+            .await
+            .revoke_unconfirmed_source_rules(network_id, services, None)
+    }
+
     /// Share the source addresses that the network controller prepared for this overlay.
     #[cfg(target_os = "linux")]
     pub(crate) async fn set_source_endpoint(
@@ -385,6 +398,16 @@ impl PlatformNodePortManager {
     /// Create a disabled manager on unsupported platforms so callers can stay portable.
     fn new(capacity: PublicMapCapacity) -> Self {
         Self(capacity)
+    }
+
+    /// Unsupported platforms have no installed grants to withdraw after a failed refresh.
+    fn revoke_unconfirmed_source_rules(
+        &mut self,
+        _network_id: Uuid,
+        _services: &ServiceRegistry,
+        _requested: Option<&HashMap<NodePortSelector, &NodePortMapping>>,
+    ) -> HashSet<NodePortSelector> {
+        HashSet::new()
     }
 
     /// Allow withdrawal on hosts that have no NodePort dataplane to program.

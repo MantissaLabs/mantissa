@@ -871,6 +871,16 @@ fn source_allowed(program: &SchedClassifier, socket: NodePortSocketKey, address:
         == 1
 }
 
+/// Gives the kernel policy tests a deployment identity for the ranges they install.
+pub(super) fn policy_manifest(source_cidrs: Arc<[String]>) -> super::NodePortManifest {
+    super::NodePortManifest {
+        service_id: uuid::Uuid::new_v4(),
+        id: uuid::Uuid::new_v4(),
+        generation: 1,
+        source_cidrs,
+    }
+}
+
 /// Prove a staged rule is invisible until it replaces the installed rule for its own socket.
 #[test]
 fn nodeport_source_policy_replaces_one_socket_rule() {
@@ -902,13 +912,16 @@ fn nodeport_source_policy_replaces_one_socket_rule() {
         "an absent rule must deny access"
     );
 
-    let ranges = Arc::from(["192.0.2.128/25".to_owned(), "2001:db8:20::/48".to_owned()]);
+    let manifest = policy_manifest(Arc::from([
+        "192.0.2.128/25".to_owned(),
+        "2001:db8:20::/48".to_owned(),
+    ]));
     let original = policies
-        .stage(ipv4_udp, Arc::clone(&ranges))
+        .stage(ipv4_udp, &manifest)
         .expect("stage the IPv4 rule")
         .expect("the rule contains an IPv4 prefix");
     let ipv6 = policies
-        .stage(ipv6_udp, ranges)
+        .stage(ipv6_udp, &manifest)
         .expect("stage the IPv6 rule")
         .expect("the rule contains an IPv6 prefix");
 
@@ -939,7 +952,10 @@ fn nodeport_source_policy_replaces_one_socket_rule() {
     );
 
     let replacement = policies
-        .stage(ipv4_udp, Arc::from(["198.51.100.10/32".to_owned()]))
+        .stage(
+            ipv4_udp,
+            &policy_manifest(Arc::from(["198.51.100.10/32".to_owned()])),
+        )
         .expect("stage the replacement IPv4 rule")
         .expect("the replacement contains an IPv4 prefix");
     assert!(

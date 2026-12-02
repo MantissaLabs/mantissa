@@ -465,6 +465,29 @@ struct NodePortAttachment {
     port_pressure: PortPressure,
 }
 
+impl NodePortAttachment {
+    /// Remove the grant through the open rule map. If the kernel rejects that write, release
+    /// the reservation so neither packet hook can forward traffic for this socket.
+    fn revoke_source_rule(
+        &mut self,
+        network_id: Uuid,
+        selector: NodePortSelector,
+        address: IpAddr,
+    ) -> Result<()> {
+        if let Err(error) = self.source_policies.remove(selector, address) {
+            if self.public_sockets.release(network_id, selector, address) {
+                warn!(
+                    target: "network", %network_id, %address, %selector.port, %selector.protocol,
+                    "released the NodePort socket after its source rule could not be removed: {error:#}"
+                );
+            }
+            return Err(error);
+        }
+
+        Ok(())
+    }
+}
+
 /// Linux implementation that loads nodeport tc programs and keeps their maps synchronized.
 pub(super) struct PlatformNodePortManager {
     desired_enabled: bool,
@@ -609,6 +632,47 @@ impl PlatformNodePortManager {
         manager
     }
 
+    /// Recheck live grants when a refresh stops early. Discovery may fail before it knows
+    /// which sockets to request. In that case the selected deployment still determines
+    /// whether a previously installed rule can authorize traffic.
+    pub(super) fn revoke_unconfirmed_source_rules(
+        &mut self,
+        network_id: Uuid,
+        services: &ServiceRegistry,
+        requested: Option<&HashMap<NodePortSelector, &NodePortMapping>>,
+    ) -> HashSet<NodePortSelector> {
+        let mut revoked = HashSet::new();
+        let Some(previous) = self.ports_by_network.get(&network_id) else {
+            return revoked;
+        };
+        let Some(attachment) = &mut self.attachment else {
+            return revoked;
+        };
+
+        for (&selector, mapping) in previous {
+            let Some(manifest) = attachment
+                .source_policies
+                .installed_manifest(selector, mapping.node_ip)
+            else {
+                continue;
+            };
+
+            let still_requested = requested.is_none_or(|entries| {
+                entries
+                    .get(&selector)
+                    .is_some_and(|entry| entry.manifest.service_id == manifest.service_id)
+            });
+            if still_requested && check_selected_manifest(services, manifest).is_ok() {
+                continue;
+            }
+
+            let _ = attachment.revoke_source_rule(network_id, selector, mapping.node_ip);
+            revoked.insert(selector);
+        }
+
+        revoked
+    }
+
     /// Reconcile one network's public sockets with discovery. Withdraw obsolete selectors
     /// before retiring their flows, then install the return path, reservations, and source
     /// rules before publishing the new selectors.
@@ -634,14 +698,33 @@ impl PlatformNodePortManager {
                 .unwrap_or("nodeport runtime disabled");
             return Err(anyhow!("{message}"));
         }
+
+        let mut publications = HashMap::with_capacity(entries.len());
+        let mut requested = self.collect_desired_ports(network_id, entries, &mut publications);
+        if let Err(error) = self
+            .publish_ports(network_id, &mut requested, services, &mut publications)
+            .await
+        {
+            self.revoke_unconfirmed_source_rules(network_id, services, Some(&requested));
+            return Err(error);
+        }
+
+        Ok(publications)
+    }
+
+    /// Prepare the forwarding path and install the rules before publishing the selectors.
+    async fn publish_ports(
+        &mut self,
+        network_id: Uuid,
+        requested: &mut HashMap<NodePortSelector, &NodePortMapping>,
+        services: &ServiceRegistry,
+        publications: &mut NodePortPublications,
+    ) -> Result<()> {
         let previous_mappings = self
             .ports_by_network
             .get(&network_id)
             .cloned()
             .unwrap_or_default();
-
-        let mut publications = HashMap::with_capacity(entries.len());
-        let mut requested = self.collect_desired_ports(network_id, entries, &mut publications);
 
         if self.attachment.is_none() && !requested.is_empty() {
             // Discovery may have queued this request before the service was removed.
@@ -656,14 +739,14 @@ impl PlatformNodePortManager {
                 }
             });
             if requested.is_empty() && previous_mappings.is_empty() {
-                return Ok(publications);
+                return Ok(());
             }
         }
 
-        self.limit_new_publications(&previous_mappings, &mut requested, &mut publications);
+        self.limit_new_publications(&previous_mappings, requested, publications);
         if requested.is_empty() && previous_mappings.is_empty() {
-            self.report_publication_errors(&publications);
-            return Ok(publications);
+            self.report_publication_errors(publications);
+            return Ok(());
         }
 
         // Withdrawal must work from the existing maps even if the public address is gone.
@@ -672,7 +755,7 @@ impl PlatformNodePortManager {
         } else {
             self.prepare_publication(network_id).await?;
             let overlay_index = ifindex(&crate::network::snat::bridge_interface(network_id))?;
-            self.resolve_publications(&requested, overlay_index, &mut publications)
+            self.resolve_publications(requested, overlay_index, publications)
                 .await
         };
         let mut maps = NodePortPinnedMaps::open()?;
@@ -686,7 +769,7 @@ impl PlatformNodePortManager {
                 let update = attachment.public_sockets.stage(
                     network_id,
                     &mut desired_mappings,
-                    &mut publications,
+                    publications,
                 );
                 Some((attachment, update))
             }
@@ -702,9 +785,16 @@ impl PlatformNodePortManager {
 
         if let Some((attachment, _)) = &mut socket_update {
             for (selector, mapping) in &stale_mappings {
-                attachment
-                    .source_policies
-                    .remove(*selector, mapping.node_ip)?;
+                let removal = attachment.revoke_source_rule(network_id, *selector, mapping.node_ip);
+
+                // Closing the socket is enough to finish withdrawal. A replacement that
+                // needs this same bind must retry before it can advertise the port.
+                if desired_mappings
+                    .get(selector)
+                    .is_some_and(|next| next.node_ip == mapping.node_ip)
+                {
+                    removal?;
+                }
             }
         }
 
@@ -717,12 +807,13 @@ impl PlatformNodePortManager {
         .await?;
 
         if let Some((attachment, update)) = &mut socket_update {
-            attachment.public_sockets.install(update)?;
-            let sources = &mut attachment.source_policies;
+            attachment
+                .public_sockets
+                .install(update, &mut attachment.source_policies)?;
             let host_access = host_access_host_iface_name(network_id);
             let mut forwarding_errors = HashMap::new();
 
-            for (&selector, entry) in &requested {
+            for (&selector, entry) in requested.iter() {
                 let Some(mapping) = desired_mappings.get(&selector) else {
                     continue;
                 };
@@ -743,7 +834,7 @@ impl PlatformNodePortManager {
                         .as_deref()
                 };
 
-                let result = match sources.install(
+                let result = match attachment.source_policies.install(
                     selector,
                     mapping.node_ip,
                     &entry.manifest,
@@ -752,17 +843,15 @@ impl PlatformNodePortManager {
                 ) {
                     Ok(publication) => Ok(publication),
                     Err(error) => {
-                        // A failed replacement must close external access. If the
-                        // rule cannot be unlinked, withdraw the socket's selector.
-                        if let Err(revoke_error) = sources.remove(selector, mapping.node_ip) {
-                            maps.delete_public_selector_from_all_families(selector)
-                                .context("withdraw NodePort selector after source rule failure")?;
-                            reclaimer.withdraw(mapping.publication_id);
-                            return Err(revoke_error)
-                                .context("revoke NodePort source rule after replacement failure");
+                        let address = std::net::SocketAddr::new(mapping.node_ip, selector.port);
+                        if let Err(revoke_error) =
+                            attachment.revoke_source_rule(network_id, selector, mapping.node_ip)
+                        {
+                            return Err(revoke_error).with_context(|| {
+                                format!("withdraw the old rule for {address} after the update failed: {error:#}")
+                            });
                         }
 
-                        let address = std::net::SocketAddr::new(mapping.node_ip, selector.port);
                         Err(format!(
                             "apply NodePort {} source rule for {address}: {error:#}",
                             selector.protocol
@@ -777,12 +866,8 @@ impl PlatformNodePortManager {
         // the reply hook has the private endpoint and policy it needs to handle them.
         if let Err(err) = maps.program_public_mappings(network_id, &desired_mappings, reclaimer) {
             for (selector, mapping) in &desired_mappings {
-                if let Some((attachment, _)) = &mut socket_update
-                    && let Err(error) = attachment
-                        .source_policies
-                        .remove(*selector, mapping.node_ip)
-                {
-                    warn!(target: "network", "failed to revoke NodePort source rule: {error:#}");
+                if let Some((attachment, _)) = &mut socket_update {
+                    let _ = attachment.revoke_source_rule(network_id, *selector, mapping.node_ip);
                 }
 
                 if let Err(withdraw_error) =
@@ -825,10 +910,10 @@ impl PlatformNodePortManager {
             self.detach_if_idle().await?;
         }
 
-        if !self.report_publication_errors(&publications) && self.attachment.is_some() {
+        if !self.report_publication_errors(publications) && self.attachment.is_some() {
             self.set_runtime_status(NodePortRuntimeState::Ready, None, "nodeport runtime ready");
         }
-        Ok(publications)
+        Ok(())
     }
 
     /// Preserve the publication ID when a refresh leaves the mapping intact, so existing

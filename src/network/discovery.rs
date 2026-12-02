@@ -1556,6 +1556,38 @@ async fn refresh_network_services(runtime: &DiscoveryRuntime) -> Result<()> {
         return Ok(());
     }
 
+    let Err(error) = publish_network_services(runtime).await else {
+        return Ok(());
+    };
+
+    let revoked = runtime
+        .nodeport
+        .revoke_unconfirmed_source_rules(runtime.network_id, &runtime.services)
+        .await;
+    if revoked.is_empty() {
+        return Err(error);
+    }
+
+    let mut snapshots = runtime.public_endpoints.lock().await;
+    for snapshot in snapshots
+        .values_mut()
+        .filter(|row| row.network_id == runtime.network_id)
+    {
+        let selector = NodePortSelector::new(snapshot.key.public_port, snapshot.key.protocol);
+        if revoked.contains(&selector) {
+            snapshot.ready = false;
+            snapshot.applied_source_policy = None;
+            snapshot.detail = Some(format!(
+                "NodePort source rule withdrawn after discovery failed: {error:#}"
+            ));
+        }
+    }
+
+    Err(error)
+}
+
+/// Publish healthy backends and their public sockets while the network's refresh lock is held.
+async fn publish_network_services(runtime: &DiscoveryRuntime) -> Result<()> {
     let health_snapshot = runtime.health_monitor.snapshot();
     refresh_backend_catalog_if_needed(runtime, &health_snapshot).await?;
     let entries: Vec<ServiceBackendCatalogEntry> = {

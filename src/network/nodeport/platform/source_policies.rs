@@ -21,10 +21,11 @@ use tracing::warn;
 
 type SourcePrefixKey = lpm_trie::Key<SourcePrefix>;
 
-/// Store the applied ranges for readback and their exact trie keys for removal.
+/// Remember which deployment authorized the installed rule, which ranges the socket
+/// admits, and which trie entries to free when the grant is withdrawn.
 pub(in crate::network::nodeport) struct SourceRule {
     generation: u32,
-    requested: Arc<[String]>,
+    manifest: NodePortManifest,
     applied: Arc<[String]>,
     prefixes: Vec<SourcePrefixKey>,
 }
@@ -104,14 +105,15 @@ impl SourcePolicies {
         manifest: &NodePortManifest,
         services: &ServiceRegistry,
     ) -> Result<Arc<[String]>> {
-        if let Some(rule) = self.installed.get(&key)
-            && rule.requested == manifest.source_cidrs
+        if let Some(rule) = self.installed.get_mut(&key)
+            && rule.manifest.source_cidrs == manifest.source_cidrs
         {
             check_selected_manifest(services, manifest)?;
+            rule.manifest = manifest.clone();
             return Ok(Arc::clone(&rule.applied));
         }
 
-        let staged = self.stage(key, Arc::clone(&manifest.source_cidrs))?;
+        let staged = self.stage(key, manifest)?;
         if let Err(error) = check_selected_manifest(services, manifest) {
             if let Some(rule) = staged {
                 self.discard(rule.prefixes);
@@ -133,9 +135,9 @@ impl SourcePolicies {
     pub(in crate::network::nodeport) fn stage(
         &mut self,
         key: NodePortSocketKey,
-        requested: Arc<[String]>,
+        manifest: &NodePortManifest,
     ) -> Result<Option<SourceRule>> {
-        let mut prefixes = parse_source_cidrs(&requested)?;
+        let mut prefixes = parse_source_cidrs(&manifest.source_cidrs)?;
         prefixes.retain(|prefix| prefix.addr().is_ipv4() == (key.family() == 4));
         if prefixes.is_empty() {
             return Ok(None);
@@ -172,7 +174,7 @@ impl SourcePolicies {
 
         Ok(Some(SourceRule {
             generation,
-            requested,
+            manifest: manifest.clone(),
             applied: Arc::from(applied),
             prefixes: inserted,
         }))
@@ -196,6 +198,17 @@ impl SourcePolicies {
         }
 
         Ok(applied)
+    }
+
+    /// Identifies the deployment that authorized the rule currently selected by the packet hooks.
+    pub(super) fn installed_manifest(
+        &self,
+        selector: NodePortSelector,
+        address: IpAddr,
+    ) -> Option<&NodePortManifest> {
+        self.installed
+            .get(&socket_key(selector, address))
+            .map(|rule| &rule.manifest)
     }
 
     /// Revoke external access before freeing the prefixes for a withdrawn socket.

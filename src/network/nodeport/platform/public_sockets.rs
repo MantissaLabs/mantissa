@@ -1,3 +1,4 @@
+use super::source_policies::SourcePolicies;
 use super::{NodePortProtocol, NodePortPublications, NodePortPublishedMapping, NodePortSelector};
 use crate::network::nodeport::socket_key::NodePortSocketKey;
 use anyhow::{Context, Result, anyhow};
@@ -79,13 +80,34 @@ impl PublicSockets {
     }
 
     /// Make the bound sockets visible to ingress after stale selectors have been removed.
-    pub(super) fn install(&mut self, update: &SocketUpdate) -> Result<()> {
+    pub(super) fn install(
+        &mut self,
+        update: &SocketUpdate,
+        source_policies: &mut SourcePolicies,
+    ) -> Result<()> {
         for (key, socket) in &update.staged {
+            // A previous attempt may have released the socket because its rule could not be
+            // removed. Clear that rule before the packet hooks can see the new reservation.
+            source_policies.clear(*key)?;
             self.map
                 .insert(key, socket.as_fd(), BPF_NOEXIST)
                 .context("register reservation with NodePort ingress")?;
         }
         Ok(())
+    }
+
+    /// Both packet hooks check this reservation. Closing it withdraws a live socket even
+    /// when a map error prevents the publisher from removing its source rule.
+    pub(super) fn release(
+        &mut self,
+        network_id: Uuid,
+        selector: NodePortSelector,
+        address: IpAddr,
+    ) -> bool {
+        self.by_network
+            .get_mut(&network_id)
+            .and_then(|sockets| sockets.remove(&socket_key(selector, address)))
+            .is_some()
     }
 
     /// Keep the sockets for installed selectors and release the rest after withdrawal.
