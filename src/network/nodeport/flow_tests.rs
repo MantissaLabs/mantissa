@@ -31,6 +31,7 @@ const SOURCE_IP: Ipv4Addr = Ipv4Addr::new(10, 42, 0, 192);
 const BPF_F_LOCK: u64 = 4;
 const TCP_FIN: u8 = 0x01;
 const TCP_SYN: u8 = 0x02;
+const TCP_RST: u8 = 0x04;
 const TCP_ACK: u8 = 0x10;
 
 /// Load isolated maps so the kernel tests cannot change live NodePort state.
@@ -151,9 +152,10 @@ fn request(client: &str, backend: &str, publication_id: u64, source_port: u16) -
         idle_ns: 100,
         reuse_delay_ns: 50,
         public_port: 8443_u16.to_be(),
-        tcp_flags: 0,
         reverse: 0,
-        padding: [0; 4],
+        padding: 0,
+        tcp: Default::default(),
+        tail_padding: [0; 4],
     }
 }
 
@@ -236,7 +238,7 @@ fn advance(
 ) -> bool {
     probe.operation = PROBE_ADVANCE;
     probe.now_ns = now_ns;
-    probe.tcp_flags = flags;
+    probe.tcp.flags = flags;
     probe.reverse = u8::from(reverse);
     run(program, probe).0 == 1
 }
@@ -246,7 +248,7 @@ fn opening_tcp_flow(program: &SchedClassifier, client: &str) -> FlowProbe {
     let mut flow = request(client, "10.42.0.8", 1, 40_000);
     flow.port.protocol = libc::IPPROTO_TCP as u8;
     flow.operation = PROBE_ALLOCATE;
-    flow.tcp_flags = TCP_SYN;
+    flow.tcp.flags = TCP_SYN;
     flow.port = assignment(program, flow).expect("assign a translated port for the SYN");
     flow
 }
@@ -328,6 +330,28 @@ fn nodeport_reclaims_an_unanswered_handshake_after_the_opening_timeout() {
     );
 }
 
+/// A client can start over as soon as its unanswered opening expires, even before cleanup.
+#[test]
+fn nodeport_accepts_a_new_opening_when_the_previous_handshake_expires() {
+    let Some(bpf) = load_probe(2, 2, 2) else {
+        return;
+    };
+    let program = classifier(&bpf);
+    let first = opening_tcp_flow(program, "192.0.2.10");
+    let mut next = first;
+    next.tcp.sequence = 50_000;
+    let deadline = first.now_ns + TCP_OPENING_IDLE_NS;
+
+    assert!(
+        !advance(program, next, deadline - 1, TCP_SYN, false),
+        "a different SYN cannot replace an opening that is still live"
+    );
+
+    next.now_ns = deadline;
+    let port = assignment(program, next).expect("assign the new opening at the idle deadline");
+    assert_ne!(port, first.port, "the previous translated port is reserved");
+}
+
 /// Only a completed handshake can earn the established TCP idle timeout.
 #[test]
 fn nodeport_promotes_the_idle_timeout_after_the_client_acknowledges_the_backend() {
@@ -351,6 +375,7 @@ fn nodeport_promotes_the_idle_timeout_after_the_client_acknowledges_the_backend(
     }
 
     let client_ack = backend_reply + 1;
+    established.tcp.acknowledgment = 1;
     assert!(advance(program, established, client_ack, TCP_ACK, false));
     assert!(advance(program, client_only, client_ack, TCP_ACK, false));
 
@@ -388,7 +413,9 @@ fn nodeport_forwards_the_final_tcp_ack_before_retiring_the_flow() {
     let program = classifier(&bpf);
     let mut flow = opening_tcp_flow(program, "192.0.2.10");
 
+    flow.tcp.acknowledgment = 1;
     assert!(advance(program, flow, 101, TCP_SYN | TCP_ACK, true));
+    flow.tcp.sequence = 1;
     assert!(advance(program, flow, 102, TCP_ACK, false));
     assert!(advance(program, flow, 103, TCP_FIN | TCP_ACK, false));
     assert!(
@@ -397,14 +424,17 @@ fn nodeport_forwards_the_final_tcp_ack_before_retiring_the_flow() {
     );
 
     let backend_fin = 105;
+    flow.tcp.acknowledgment = 2;
     assert!(advance(program, flow, backend_fin, TCP_FIN | TCP_ACK, true));
     assert!(
         advance(program, flow, 106, TCP_ACK, false),
         "the backend needs the final ACK to finish closing its socket"
     );
+    let mut opening_syn = flow;
+    opening_syn.tcp.sequence = 0;
     assert!(
-        !advance(program, flow, 107, TCP_SYN, false),
-        "a new handshake must not use the closing connection's translation"
+        !advance(program, opening_syn, 107, TCP_SYN, false),
+        "a duplicate of the original SYN must not reopen the closing connection"
     );
 
     let deadline = backend_fin + TCP_CLOSE_GRACE_NS;
@@ -422,6 +452,168 @@ fn nodeport_forwards_the_final_tcp_ack_before_retiring_the_flow() {
     assert!(
         reclaim(program, flow),
         "the port is free after the reuse window"
+    );
+}
+
+/// A reconnect gets a fresh port even if the worker has not visited the previous close yet.
+#[test]
+fn nodeport_reconnects_while_the_previous_translated_port_is_reserved() {
+    for reconnect_delay in [1, TCP_CLOSE_GRACE_NS] {
+        let Some(bpf) = load_probe(2, 4, 8) else {
+            return;
+        };
+        let program = classifier(&bpf);
+        let mut first = opening_tcp_flow(program, "192.0.2.10");
+        first.tcp.acknowledgment = 1;
+        assert!(advance(program, first, 101, TCP_SYN | TCP_ACK, true));
+        first.tcp.sequence = 1;
+        assert!(advance(program, first, 102, TCP_ACK, false));
+        assert!(advance(program, first, 103, TCP_FIN | TCP_ACK, false));
+
+        let mut next = first;
+        next.tcp.sequence = 50_000;
+        next.now_ns = 104;
+        assert!(
+            !advance(program, next, next.now_ns, TCP_SYN, false),
+            "a new opening cannot take over a half-closed flow"
+        );
+
+        first.tcp.acknowledgment = 2;
+        let close = 105;
+        assert!(advance(program, first, close, TCP_FIN | TCP_ACK, true));
+
+        next.now_ns = close + reconnect_delay;
+        next.port = assignment(program, next).expect("assign the reconnect a port before cleanup");
+        assert_ne!(next.port, first.port, "the previous port is still reserved");
+        assert_eq!(
+            assignment(program, next),
+            Some(next.port),
+            "a repeated SYN keeps the new port"
+        );
+
+        let now = next.now_ns + 1;
+        next.tcp.acknowledgment = next.tcp.sequence + 1;
+        assert!(advance(program, next, now, TCP_SYN | TCP_ACK, true));
+        next.tcp.sequence += 1;
+        assert!(advance(program, next, now + 1, TCP_ACK, false));
+
+        first.now_ns = now + 2;
+        assert!(
+            reply(program, first).is_none(),
+            "late backend traffic must lose its reply path"
+        );
+        assert!(
+            !reclaim(program, first),
+            "the previous port must remain reserved for late replies"
+        );
+
+        let mut stale = first;
+        stale.port = next.port;
+        stale.tcp.sequence = 0;
+        assert!(
+            !advance(program, stale, now + 3, TCP_SYN, false),
+            "a delayed opening cannot replace the new flow"
+        );
+        stale.tcp.sequence = 2;
+        assert!(
+            !advance(program, stale, now + 4, TCP_RST, false),
+            "a reset from the old sequence space cannot retire the new flow"
+        );
+
+        stale.tcp.sequence = 1;
+        assert!(
+            advance(program, stale, now + 5, TCP_FIN | TCP_ACK, false),
+            "the backend can evaluate a delayed FIN without closing the replacement"
+        );
+        assert!(
+            advance(program, next, now + 6, TCP_FIN | TCP_ACK, true),
+            "the replacement backend can finish sending before the client"
+        );
+
+        next.now_ns = now + TCP_CLOSE_GRACE_NS + 7;
+        next.tcp.payload_len = 8;
+        assert!(
+            advance(program, next, next.now_ns, TCP_ACK, false),
+            "the client can still send data on the half-closed replacement"
+        );
+        assert_eq!(
+            reply(program, next),
+            Some(next.client),
+            "replies still belong to the reconnect"
+        );
+
+        first.now_ns = now + reuse_delay(first.port.protocol);
+        assert!(
+            reclaim(program, first),
+            "the previous port can now be reused"
+        );
+        next.now_ns = first.now_ns;
+        assert_eq!(
+            reply(program, next),
+            Some(next.client),
+            "reclaiming the old port must preserve the new client index"
+        );
+    }
+}
+
+/// A FIN can carry the last bytes of a stream. Only an ACK covering the FIN itself completes
+/// that direction of the close, including when the client sequence wraps during the payload.
+#[test]
+fn nodeport_waits_for_the_backend_to_acknowledge_data_and_fin() {
+    let Some(bpf) = load_probe(2, 4, 8) else {
+        return;
+    };
+    let program = classifier(&bpf);
+    let mut client = request("192.0.2.10", "10.42.0.8", 1, 40_000);
+    client.operation = PROBE_ALLOCATE;
+    client.port.protocol = libc::IPPROTO_TCP as u8;
+    client.tcp.flags = TCP_SYN;
+    client.tcp.sequence = u32::MAX - 4;
+    client.port = assignment(program, client).expect("allocate the opening SYN");
+
+    let mut backend = client;
+    backend.tcp.sequence = 300;
+    backend.tcp.acknowledgment = client.tcp.sequence + 1;
+    assert!(advance(program, backend, 101, TCP_SYN | TCP_ACK, true));
+
+    client.tcp.sequence += 1;
+    client.tcp.acknowledgment = 20;
+    assert!(
+        !advance(program, client, 102, TCP_FIN | TCP_ACK, false),
+        "a delayed FIN cannot acknowledge a different backend handshake"
+    );
+    client.tcp.acknowledgment = backend.tcp.sequence + 1;
+    assert!(advance(program, client, 103, TCP_ACK, false));
+
+    backend.tcp.sequence += 1;
+    assert!(advance(program, backend, 104, TCP_FIN | TCP_ACK, true));
+    client.tcp.acknowledgment = backend.tcp.sequence + 1;
+    client.tcp.payload_len = 8;
+    assert!(advance(program, client, 105, TCP_FIN | TCP_ACK, false));
+    let payload_end = client.tcp.sequence.wrapping_add(client.tcp.payload_len);
+    backend.tcp.acknowledgment = payload_end;
+    assert!(advance(program, backend, 106, TCP_ACK, true));
+
+    let mut reconnect = client;
+    reconnect.tcp.sequence = 800;
+    reconnect.tcp.payload_len = 0;
+    reconnect.now_ns = 107;
+    assert!(
+        !advance(program, reconnect, reconnect.now_ns, TCP_SYN, false),
+        "acknowledging only the data must leave the previous connection in place"
+    );
+    backend.tcp.acknowledgment = payload_end.wrapping_add(1);
+    assert!(advance(program, backend, 108, TCP_ACK, true));
+
+    reconnect.now_ns = 109;
+    reconnect.port =
+        assignment(program, reconnect).expect("reconnect after acknowledgment of the FIN");
+    assert_ne!(reconnect.port, client.port);
+    reconnect.tcp.sequence += 1;
+    assert!(advance(program, reconnect, 110, TCP_RST, false));
+    assert!(
+        reply(program, reconnect).is_none(),
+        "a reset in the new sequence space must retire the reconnect"
     );
 }
 

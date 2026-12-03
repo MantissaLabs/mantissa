@@ -14,6 +14,7 @@ use crate::nodeport::{
     source_keys::ipv4_source_bytes,
     source_policy::{ipv4_source_is_allowed, ipv6_source_is_allowed},
     sources::source_header,
+    transport::{parse_transport, read_tcp_header},
 };
 use aya_ebpf::{
     bindings::bpf_adj_room_mode::BPF_ADJ_ROOM_MAC,
@@ -30,7 +31,7 @@ use aya_ebpf::{
 use mantissa_ebpf::{
     backend_table::{hash_flow_v4, hash_flow_v6, select_backend, BackendTable},
     lb::{ConntrackMetadata, Flow4, Flow6},
-    net::{self, EthernetHeader, Ipv4Header, Ipv6Header, TcpHeader, UdpHeader},
+    net::{self, EthernetHeader, Ipv4Header, Ipv6Header, TcpHeader},
     stats::{self, PacketStats},
 };
 
@@ -158,7 +159,8 @@ fn handle_ipv4_packet(
         return Ok(IngressOutcome::Ignored);
     }
 
-    let (src_port, dst_port, tcp_flags) = parse_transport(data, data_end, l4_offset, proto)
+    let transport_len = usize::from(u16::from_be(ip_hdr.tot_len)).saturating_sub(ihl);
+    let (src_port, dst_port, tcp) = parse_transport(ctx, l4_offset, proto, transport_len)
         .map_err(|_| IngressDropReason::InvalidL4Header)?;
     let now_ns = flow_now_ns();
     let key = NodePortKey {
@@ -209,6 +211,7 @@ fn handle_ipv4_packet(
                 ..FlowIndex::default()
             },
             public_port: dst_port,
+            tcp,
             ..FlowTarget::default()
         },
         original_src,
@@ -216,7 +219,6 @@ fn handle_ipv4_packet(
         dst_port,
         host_local,
         ttl,
-        tcp_flags,
         l4_offset,
     };
     if !resolve_v4_target(entry, &mut request, now_ns)? {
@@ -227,7 +229,7 @@ fn handle_ipv4_packet(
         &request.target.index.port,
         request.target.index.issued_at_ns,
         now_ns,
-        tcp_flags,
+        &request.target.tcp,
         false,
     ) {
         return Ok(IngressOutcome::Denied);
@@ -258,7 +260,7 @@ fn resolve_v4_target(
     }
 
     let protocol = request.target.index.port.protocol;
-    if ConntrackMetadata::begin_flow(protocol, request.tcp_flags, now_ns).is_none() {
+    if ConntrackMetadata::begin_flow(protocol, request.target.tcp.flags, now_ns).is_none() {
         return Ok(false);
     }
     if !select_v4_backend(
@@ -270,7 +272,7 @@ fn resolve_v4_target(
         return Err(IngressDropReason::NatInsertFailure);
     }
 
-    if allocate(&client, &mut request.target, now_ns, request.tcp_flags) == 0 {
+    if allocate(&client, &mut request.target, now_ns) == 0 {
         return Err(IngressDropReason::NatInsertFailure);
     }
 
@@ -320,7 +322,6 @@ struct ForwardV4 {
     dst_port: u16,
     host_local: u8,
     ttl: u8,
-    tcp_flags: u8,
     l4_offset: usize,
 }
 
@@ -337,7 +338,7 @@ fn forward_v4(
     let translated = &target.index.port;
     let proto = translated.protocol;
     let l4_offset = request.l4_offset;
-    if proto == IPPROTO_TCP && (request.tcp_flags & net::TCP_FLAG_SYN) != 0 {
+    if proto == IPPROTO_TCP && (request.target.tcp.flags & net::TCP_FLAG_SYN) != 0 {
         clamp_tcp_mss(ctx, l4_offset, host.tcp_mss)
             .map_err(|_| IngressDropReason::InvalidL4Header)?;
     }
@@ -404,7 +405,8 @@ fn handle_ipv6_packet(
         return Ok(IngressOutcome::Ignored);
     }
 
-    let (src_port, dst_port, tcp_flags) = parse_transport(data, data_end, l4_offset, proto)
+    let transport_len = usize::from(u16::from_be(ip_hdr.payload_len));
+    let (src_port, dst_port, tcp) = parse_transport(ctx, l4_offset, proto, transport_len)
         .map_err(|_| IngressDropReason::InvalidL4Header)?;
     let now_ns = flow_now_ns();
     let key = NodePortKey {
@@ -449,6 +451,7 @@ fn handle_ipv6_packet(
                 ..FlowIndex::default()
             },
             public_port: dst_port,
+            tcp,
             ..FlowTarget::default()
         },
         original_src,
@@ -456,7 +459,6 @@ fn handle_ipv6_packet(
         dst_port,
         host_local,
         hop_limit,
-        tcp_flags,
     };
     if !resolve_v6_target(entry, &mut request, now_ns)? {
         return Ok(IngressOutcome::Ignored);
@@ -466,7 +468,7 @@ fn handle_ipv6_packet(
         &request.target.index.port,
         request.target.index.issued_at_ns,
         now_ns,
-        tcp_flags,
+        &request.target.tcp,
         false,
     ) {
         return Ok(IngressOutcome::Denied);
@@ -497,7 +499,7 @@ fn resolve_v6_target(
     }
 
     let protocol = request.target.index.port.protocol;
-    if ConntrackMetadata::begin_flow(protocol, request.tcp_flags, now_ns).is_none() {
+    if ConntrackMetadata::begin_flow(protocol, request.target.tcp.flags, now_ns).is_none() {
         return Ok(false);
     }
     if !select_v6_backend(
@@ -509,7 +511,7 @@ fn resolve_v6_target(
         return Err(IngressDropReason::NatInsertFailure);
     }
 
-    if allocate(&client, &mut request.target, now_ns, request.tcp_flags) == 0 {
+    if allocate(&client, &mut request.target, now_ns) == 0 {
         return Err(IngressDropReason::NatInsertFailure);
     }
 
@@ -552,7 +554,6 @@ struct ForwardV6 {
     dst_port: u16,
     host_local: u8,
     hop_limit: u8,
-    tcp_flags: u8,
 }
 
 /// Send the IPv6 request with the private source address that owns this translated port.
@@ -567,7 +568,7 @@ fn forward_v6(
     let translated = &target.index.port;
     let proto = translated.protocol;
     let l4_offset = ip_offset + mem::size_of::<Ipv6Header>();
-    if proto == IPPROTO_TCP && (request.tcp_flags & net::TCP_FLAG_SYN) != 0 {
+    if proto == IPPROTO_TCP && (request.target.tcp.flags & net::TCP_FLAG_SYN) != 0 {
         clamp_tcp_mss(ctx, l4_offset, host.tcp_mss)
             .map_err(|_| IngressDropReason::InvalidL4Header)?;
     }
@@ -658,39 +659,6 @@ fn l3_version_matches(ctx: &TcContext, offset: usize, expected_version: u8) -> R
 #[inline(always)]
 fn flow_now_ns() -> u64 {
     unsafe { bpf_ktime_get_ns() }
-}
-
-/// Load and validate the fixed TCP header prefix at the provided transport offset.
-///
-/// NodePort conntrack only needs the stable header prefix and flag byte, but it still rejects
-/// packets whose advertised TCP header length would run past the skb data window.
-#[inline(always)]
-fn read_tcp_header(data: usize, data_end: usize, l4_offset: usize) -> Result<TcpHeader, ()> {
-    let tcp: TcpHeader = unsafe { net::read_at(data, data_end, l4_offset).map_err(|_| ())? };
-    let header_len = tcp.data_offset();
-    if header_len < core::mem::size_of::<TcpHeader>() || data + l4_offset + header_len > data_end {
-        return Err(());
-    }
-    Ok(tcp)
-}
-
-/// Read the ports and TCP flags together so classification needs only one transport header read.
-#[inline(always)]
-fn parse_transport(
-    data: usize,
-    data_end: usize,
-    l4_offset: usize,
-    proto: u8,
-) -> Result<(u16, u16, u8), ()> {
-    if proto == IPPROTO_TCP {
-        let tcp = read_tcp_header(data, data_end, l4_offset)?;
-        return Ok((tcp.source, tcp.dest, tcp.flags()));
-    }
-    if proto == IPPROTO_UDP {
-        let udp: UdpHeader = unsafe { net::read_at(data, data_end, l4_offset).map_err(|_| ())? };
-        return Ok((udp.source, udp.dest, 0));
-    }
-    Err(())
 }
 
 /// Clamp one TCP SYN MSS option to the configured per-network ceiling before redirecting it.

@@ -190,9 +190,10 @@ async fn nodeport_reply_counts_one_drop_after_source_rule_is_removed() {
         idle_ns: 30_000_000_000,
         reuse_delay_ns: 0,
         public_port: public_port.to_be(),
-        tcp_flags: 0,
         reverse: 0,
-        padding: [0; 4],
+        padding: 0,
+        tcp: Default::default(),
+        tail_padding: [0; 4],
     };
     assert_eq!(
         claim(probe_program, attempt),

@@ -13,6 +13,7 @@ use crate::nodeport::{
     routing::{redirect_ipv4, redirect_ipv6, ForwardingError},
     source_keys::ipv4_source_bytes,
     source_policy::{ipv4_source_is_allowed, ipv6_source_is_allowed},
+    transport::parse_transport,
 };
 use aya_ebpf::{
     bindings::{
@@ -24,7 +25,7 @@ use aya_ebpf::{
     programs::TcContext,
 };
 use mantissa_ebpf::{
-    net::{self, EthernetHeader, Ipv4Header, Ipv6Header, TcpHeader, UdpHeader},
+    net::{self, EthernetHeader, Ipv4Header, Ipv6Header},
     stats::{self, PacketStats},
 };
 
@@ -108,7 +109,7 @@ fn handle_packet(ctx: &mut TcContext, private_mac: &[u8; 6]) -> Result<ReplyDeli
 
     match eth_hdr.protocol() {
         ETH_P_IPV4 => handle_ipv4_packet(ctx, data, data_end),
-        ETH_P_IPV6 => handle_ipv6_packet(ctx, data, data_end),
+        ETH_P_IPV6 => handle_ipv6_packet(ctx),
         _ => Ok(ReplyDelivery::Unchanged),
     }
 }
@@ -143,8 +144,8 @@ fn handle_ipv4_packet(
         return Ok(ReplyDelivery::Unchanged);
     }
 
-    let (src_port, dst_port) = parse_ports(data, data_end, l4_offset, proto)?;
-    let tcp_flags = parse_tcp_flags(data, data_end, l4_offset, proto)?;
+    let transport_len = usize::from(u16::from_be(ip_hdr.tot_len)).saturating_sub(ihl);
+    let (src_port, dst_port, tcp) = parse_transport(ctx, l4_offset, proto, transport_len)?;
     let now_ns = flow_now_ns();
     if has_more_fragments {
         return Err(());
@@ -191,7 +192,7 @@ fn handle_ipv4_packet(
         return Err(());
     }
 
-    if !advance_flow(&translated, owner.issued_at_ns, now_ns, tcp_flags, true) {
+    if !advance_flow(&translated, owner.issued_at_ns, now_ns, &tcp, true) {
         return Err(());
     }
 
@@ -224,11 +225,7 @@ fn handle_ipv4_packet(
 
 /// Restore an IPv6 reply only while the public reservation and flow still permit it.
 #[inline(never)]
-fn handle_ipv6_packet(
-    ctx: &mut TcContext,
-    data: usize,
-    data_end: usize,
-) -> Result<ReplyDelivery, ()> {
+fn handle_ipv6_packet(ctx: &mut TcContext) -> Result<ReplyDelivery, ()> {
     let ip_offset = net::ETH_HDR_LEN;
     let ip_hdr: Ipv6Header = ctx.load(ip_offset).map_err(|_| ())?;
     if ip_hdr.version() != 6 {
@@ -241,8 +238,8 @@ fn handle_ipv6_packet(
     }
 
     let l4_offset = ip_offset + mem::size_of::<Ipv6Header>();
-    let (src_port, dst_port) = parse_ports(data, data_end, l4_offset, proto)?;
-    let tcp_flags = parse_tcp_flags(data, data_end, l4_offset, proto)?;
+    let transport_len = usize::from(u16::from_be(ip_hdr.payload_len));
+    let (src_port, dst_port, tcp) = parse_transport(ctx, l4_offset, proto, transport_len)?;
     let now_ns = flow_now_ns();
     let translated = TranslatedPort {
         backend_ip: ip_hdr.src,
@@ -288,7 +285,7 @@ fn handle_ipv6_packet(
         return Err(());
     }
 
-    if !advance_flow(&translated, owner.issued_at_ns, now_ns, tcp_flags, true) {
+    if !advance_flow(&translated, owner.issued_at_ns, now_ns, &tcp, true) {
         return Err(());
     }
 
@@ -323,48 +320,6 @@ fn handle_ipv6_packet(
 #[inline(always)]
 fn flow_now_ns() -> u64 {
     unsafe { bpf_ktime_get_ns() }
-}
-
-/// Load and validate the fixed TCP header prefix at the provided transport offset.
-///
-/// Reverse-path NodePort matching only needs the stable header fields and flags, but malformed TCP
-/// packets must pass validation before they can change connection state.
-fn read_tcp_header(data: usize, data_end: usize, l4_offset: usize) -> Result<TcpHeader, ()> {
-    let tcp: TcpHeader = unsafe { net::read_at(data, data_end, l4_offset).map_err(|_| ())? };
-    let header_len = tcp.data_offset();
-    if header_len < core::mem::size_of::<TcpHeader>() || data + l4_offset + header_len > data_end {
-        return Err(());
-    }
-    Ok(tcp)
-}
-
-/// Parse the transport ports used to match one reverse flow key.
-fn parse_ports(
-    data: usize,
-    data_end: usize,
-    l4_offset: usize,
-    proto: u8,
-) -> Result<(u16, u16), ()> {
-    if proto == IPPROTO_TCP {
-        let tcp = read_tcp_header(data, data_end, l4_offset)?;
-        return Ok((tcp.source, tcp.dest));
-    }
-    if proto == IPPROTO_UDP {
-        let udp: UdpHeader = unsafe { net::read_at(data, data_end, l4_offset).map_err(|_| ())? };
-        return Ok((udp.source, udp.dest));
-    }
-    Err(())
-}
-
-/// Return the TCP flags byte for the current packet, or zero for UDP packets.
-///
-/// UDP does not carry handshake flags, so the reverse-path state machine treats a zero flag byte
-/// as "not applicable" for that protocol.
-fn parse_tcp_flags(data: usize, data_end: usize, l4_offset: usize, proto: u8) -> Result<u8, ()> {
-    if proto == IPPROTO_TCP {
-        return Ok(read_tcp_header(data, data_end, l4_offset)?.flags());
-    }
-    Ok(0)
 }
 
 /// Rewrite the destination IPv4 address back to the external client after NodePort SNAT.

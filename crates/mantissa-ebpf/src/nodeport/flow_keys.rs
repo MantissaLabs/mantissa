@@ -102,6 +102,18 @@ pub union SourceSlot {
     pub address: [u8; 16],
 }
 
+/// TCP sequence numbers are in host byte order. UDP packets leave these fields at zero.
+#[cfg(any(test, target_arch = "bpf"))]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TcpSegment {
+    pub sequence: u32,
+    pub acknowledgment: u32,
+    pub payload_len: u32,
+    pub flags: u8,
+    pub padding: [u8; 3],
+}
+
 /// The reverse map owns this allocation until the translated port can be reused.
 /// Packet processing and cleanup take the same lock before changing its state.
 #[repr(C)]
@@ -124,7 +136,26 @@ pub struct FlowRecord {
     pub public_port: u16,
     pub transport_state: u8,
     pub transport_flags: u8,
-    pub padding: [u8; 6],
+    pub padding: [u8; 2],
+    /// Retransmissions of the opening SYN have the same sequence number.
+    pub client_initial_sequence: u32,
+    pub sequences: TcpSequences,
+    pub tail_padding: [u8; 4],
+}
+
+/// Sequence numbers used to distinguish closing packets from traffic on a replacement connection.
+/// Only the packet holding the flow record's lock can advance them.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct TcpSequences {
+    /// The latest cumulative acknowledgment from the backend and the end of data sent by the client.
+    pub client_acknowledged: u32,
+    pub client_sent: u32,
+    /// The backend acknowledges this sequence after it receives the client's FIN and any preceding data.
+    pub client_fin_end: u32,
+    /// The range of backend data the client can acknowledge, including data sent with the SYN.
+    pub backend_acknowledged: u32,
+    pub backend_sent: u32,
 }
 
 pub const FLOW_LIVE: u32 = 0;
@@ -152,6 +183,7 @@ pub struct FlowTarget {
     pub index: FlowIndex,
     pub backend_mac: [u8; 6],
     pub public_port: u16,
+    pub tcp: TcpSegment,
 }
 
 /// Points to one allocation of a reusable translated port.
@@ -221,9 +253,9 @@ pub struct FlowProbe {
     pub idle_ns: u64,
     pub reuse_delay_ns: u64,
     pub public_port: u16,
-    /// TCP flags for the packet being passed through the flow logic.
-    pub tcp_flags: u8,
     /// Set to one for a packet traveling from the backend to the client.
     pub reverse: u8,
-    pub padding: [u8; 4],
+    pub padding: u8,
+    pub tcp: TcpSegment,
+    pub tail_padding: [u8; 4],
 }

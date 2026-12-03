@@ -14,20 +14,14 @@ use aya_ebpf::{
 use super::flow_events as events;
 pub use super::flow_keys::reuse_delay;
 use super::flow_keys::{
-    ClientFlow, FlowIndex, FlowRecord, FlowTarget, TranslatedPort, FLOW_LIVE, FLOW_RECLAIMING,
-    FLOW_RETIRED, FLOW_RETIRING, TCP_CLOSE_GRACE_NS, TCP_IDLE_NS, TCP_OPENING_IDLE_NS, UDP_IDLE_NS,
+    ClientFlow, FlowIndex, FlowRecord, FlowTarget, TcpSegment, TcpSequences, TranslatedPort,
+    FLOW_LIVE, FLOW_RECLAIMING, FLOW_RETIRED, FLOW_RETIRING, TCP_CLOSE_GRACE_NS, TCP_IDLE_NS,
+    TCP_OPENING_IDLE_NS, UDP_IDLE_NS,
 };
-use mantissa_ebpf::lb::{ConntrackMetadata, ConntrackVerdict, CONNTRACK_STATE_TCP_FIN_WAIT};
-use mantissa_ebpf::net::{TCP_FLAG_ACK, TCP_FLAG_FIN, TCP_FLAG_RST, TCP_FLAG_SYN};
+use super::transport::{advance_transport, both_finished, handshake_complete, TCP_PROTOCOL};
+use mantissa_ebpf::lb::{ConntrackMetadata, ConntrackVerdict};
 
 use super::ports::{release_port, reserve_exact, reserve_port};
-
-const TCP_PROTOCOL: u8 = 6;
-const CLIENT_SENT_FIN: u8 = 1 << 1;
-const BACKEND_SENT_FIN: u8 = 1 << 2;
-const BACKEND_SENT_SYN_ACK: u8 = 1 << 3;
-const CLIENT_ACKED_SYN_ACK: u8 = 1 << 4;
-const BOTH_SENT_FIN: u8 = CLIENT_SENT_FIN | BACKEND_SENT_FIN;
 
 const CAPACITY: usize = 8192;
 // Non-preallocated hash maps defer freeing a removed value until BPF readers exit.
@@ -53,13 +47,17 @@ pub struct FlowOwner {
 /// discovery's current backend table when this lookup has no live assignment.
 #[inline(never)]
 pub fn lookup_assignment(client: &ClientFlow, target: &mut FlowTarget, now_ns: u64) -> u64 {
-    find_winner(client, target, now_ns)
+    let Some(index) = (unsafe { FLOW_CLIENTS.get(client) }) else {
+        return 0;
+    };
+    use_assignment(client, index, target, now_ns)
 }
 
 /// Try the client's original port before drawing from the publisher's private address.
 /// The reverse map owns each translated tuple until its reuse deadline has passed.
-#[inline(never)]
-pub fn allocate(client: &ClientFlow, target: &mut FlowTarget, now_ns: u64, tcp_flags: u8) -> u64 {
+/// Inline the allocator so its port search fits on the ingress classifier's BPF stack.
+#[inline(always)]
+pub fn allocate(client: &ClientFlow, target: &mut FlowTarget, now_ns: u64) -> u64 {
     if let Some(index) = unsafe { FLOW_CLIENTS.get(client) } {
         return use_assignment(client, index, target, now_ns);
     }
@@ -68,12 +66,12 @@ pub fn allocate(client: &ClientFlow, target: &mut FlowTarget, now_ns: u64, tcp_f
     if let Some(number) = reserve_port(&mut target.index.port, preferred) {
         target.index.port.source_port = number.to_be();
         let idle_ns = idle_timeout(target.index.port.protocol, 0);
-        if claim_candidate(client, target, now_ns, idle_ns, tcp_flags) {
+        if claim_candidate(client, target, now_ns, idle_ns) {
             return now_ns;
         }
     }
 
-    find_winner(client, target, now_ns)
+    lookup_assignment(client, target, now_ns)
 }
 
 /// Keep the shorter TCP idle timeout until the backend and client complete the handshake.
@@ -82,7 +80,7 @@ const fn idle_timeout(protocol: u8, transport_flags: u8) -> u64 {
     if protocol != TCP_PROTOCOL {
         return UDP_IDLE_NS;
     }
-    if transport_flags & CLIENT_ACKED_SYN_ACK == 0 {
+    if !handshake_complete(transport_flags) {
         return TCP_OPENING_IDLE_NS;
     }
     TCP_IDLE_NS
@@ -95,11 +93,11 @@ pub fn claim_flow(client: &ClientFlow, target: &mut FlowTarget, now_ns: u64, idl
         return use_assignment(client, index, target, now_ns);
     }
 
-    if reserve_exact(&target.index.port) && claim_candidate(client, target, now_ns, idle_ns, 0) {
+    if reserve_exact(&target.index.port) && claim_candidate(client, target, now_ns, idle_ns) {
         return now_ns;
     }
 
-    find_winner(client, target, now_ns)
+    lookup_assignment(client, target, now_ns)
 }
 
 /// Save the reverse record before publishing the client index. The backend can
@@ -114,28 +112,15 @@ fn claim_candidate(
     target: &mut FlowTarget,
     now_ns: u64,
     idle_ns: u64,
-    tcp_flags: u8,
 ) -> bool {
     let Some(conntrack) =
-        ConntrackMetadata::begin_flow(target.index.port.protocol, tcp_flags, now_ns)
+        ConntrackMetadata::begin_flow(target.index.port.protocol, target.tcp.flags, now_ns)
     else {
         release_port(&target.index.port);
         return false;
     };
 
-    let translation = FlowRecord {
-        lock: bpf_spin_lock { val: 0 },
-        state: FLOW_LIVE,
-        issued_at_ns: now_ns,
-        deadline_ns: now_ns.saturating_add(idle_ns),
-        client: *client,
-        backend_mac: target.backend_mac,
-        public_port: target.public_port,
-        transport_state: conntrack.state,
-        transport_flags: conntrack.flags,
-        padding: [0; 6],
-    };
-    match FLOW_PORTS.insert(&target.index.port, &translation, BPF_NOEXIST as u64) {
+    match insert_translation(client, target, now_ns, idle_ns, conntrack) {
         Ok(()) => {}
         Err(KEY_EXISTS) => {
             // The reverse map owns this port. Keep its bit set until that record is removed.
@@ -169,13 +154,40 @@ fn claim_candidate(
     false
 }
 
-/// Recover the winning assignment when two packets try to open the same client flow.
-#[inline(always)]
-fn find_winner(client: &ClientFlow, target: &mut FlowTarget, now_ns: u64) -> u64 {
-    let Some(index) = (unsafe { FLOW_CLIENTS.get(client) }) else {
-        return 0;
+/// Build the reverse record in its own BPF stack frame. Port cleanup can then use that
+/// stack space after this call returns if either map rejects the new connection.
+#[inline(never)]
+fn insert_translation(
+    client: &ClientFlow,
+    target: &FlowTarget,
+    now_ns: u64,
+    idle_ns: u64,
+    conntrack: ConntrackMetadata,
+) -> Result<(), i32> {
+    let translation = FlowRecord {
+        lock: bpf_spin_lock { val: 0 },
+        state: FLOW_LIVE,
+        issued_at_ns: now_ns,
+        deadline_ns: now_ns.saturating_add(idle_ns),
+        client: *client,
+        backend_mac: target.backend_mac,
+        public_port: target.public_port,
+        transport_state: conntrack.state,
+        transport_flags: conntrack.flags,
+        padding: [0; 2],
+        client_initial_sequence: target.tcp.sequence,
+        sequences: TcpSequences {
+            client_acknowledged: target.tcp.sequence,
+            client_sent: target
+                .tcp
+                .sequence
+                .wrapping_add(1)
+                .wrapping_add(target.tcp.payload_len),
+            ..TcpSequences::default()
+        },
+        tail_padding: [0; 4],
     };
-    use_assignment(client, index, target, now_ns)
+    FLOW_PORTS.insert(target.index.port, translation, BPF_NOEXIST as u64)
 }
 
 /// Recover the saved backend and source port. A later packet must pass conntrack
@@ -197,6 +209,32 @@ fn use_assignment(
     if unsafe { (*record).client != *client || (*record).issued_at_ns != index.issued_at_ns } {
         return 0;
     }
+
+    let opening_syn = index.port.protocol == TCP_PROTOCOL && target.tcp.opens_connection();
+
+    // A client can reconnect with the same address and port before the old close deadline.
+    // Only the packet that starts retirement may remove the old client index. Its reverse
+    // tuple remains reserved so that delayed backend replies cannot reach the replacement.
+    if opening_syn && unsafe { (*record).client_initial_sequence } != target.tcp.sequence {
+        let retiring = unsafe {
+            let record_lock = addr_of_mut!((*record).lock);
+            lock(record_lock);
+            let closed = both_finished((*record).transport_flags);
+            let retiring =
+                (*record).state == FLOW_LIVE && (closed || now_ns >= (*record).deadline_ns);
+            if retiring {
+                (*record).state = FLOW_RETIRING;
+                (*record).deadline_ns = now_ns.saturating_add(reuse_delay(TCP_PROTOCOL));
+            }
+            unlock(record_lock);
+            retiring
+        };
+        if retiring {
+            unsafe { finish_retirement(record, &index.port) };
+            return 0;
+        }
+    }
+
     if !unsafe { is_live(record, now_ns) } {
         return 0;
     }
@@ -252,7 +290,7 @@ pub fn advance_flow(
     port: &TranslatedPort,
     issued_at_ns: u64,
     now_ns: u64,
-    tcp_flags: u8,
+    tcp: &TcpSegment,
     reverse: bool,
 ) -> bool {
     let Some(record) = FLOW_PORTS.get_ptr_mut(port) else {
@@ -278,17 +316,24 @@ pub fn advance_flow(
             flags: (*record).transport_flags,
             _pad: [0; 5],
         };
-        let verdict = advance_transport(conntrack, tcp_flags, now_ns, reverse);
+        let verdict = advance_transport(
+            &mut (*record).sequences,
+            (*record).client_initial_sequence,
+            conntrack,
+            tcp,
+            now_ns,
+            reverse,
+        );
         match verdict {
             ConntrackVerdict::Allow(updated) => {
                 (*record).transport_state = updated.state;
                 (*record).transport_flags = updated.flags;
 
-                if updated.flags & BOTH_SENT_FIN != BOTH_SENT_FIN {
+                if !both_finished(updated.flags) {
                     let idle_ns = idle_timeout(port.protocol, updated.flags);
                     (*record).deadline_ns =
                         (*record).deadline_ns.max(now_ns.saturating_add(idle_ns));
-                } else if conntrack.flags & BOTH_SENT_FIN != BOTH_SENT_FIN {
+                } else if !both_finished(conntrack.flags) {
                     // Both peers have sent FIN. Keep the translation long enough for the final
                     // ACK and retransmits, then let the reclaimer start the port reuse delay.
                     (*record).deadline_ns = now_ns.saturating_add(TCP_CLOSE_GRACE_NS);
@@ -319,58 +364,6 @@ pub fn advance_flow(
             false
         }
     }
-}
-
-/// Track both directions of the TCP handshake and close. The idle deadline depends
-/// on whether the client acknowledged the backend and whether both peers sent FIN.
-#[inline(always)]
-fn advance_transport(
-    conntrack: ConntrackMetadata,
-    tcp_flags: u8,
-    now_ns: u64,
-    reverse: bool,
-) -> ConntrackVerdict {
-    // The existing translation belongs to the closing connection even if the client sends a SYN.
-    if conntrack.flags & BOTH_SENT_FIN == BOTH_SENT_FIN && tcp_flags & TCP_FLAG_SYN != 0 {
-        return ConntrackVerdict::Reject;
-    }
-
-    let fin = conntrack.protocol == TCP_PROTOCOL
-        && tcp_flags & (TCP_FLAG_FIN | TCP_FLAG_RST) == TCP_FLAG_FIN;
-    let verdict = if fin && conntrack.state == CONNTRACK_STATE_TCP_FIN_WAIT {
-        ConntrackVerdict::Allow(conntrack.with_last_seen_ns(now_ns))
-    } else if reverse {
-        conntrack.advance_reverse(tcp_flags, now_ns)
-    } else {
-        conntrack.advance_forward(tcp_flags, now_ns)
-    };
-
-    let ConntrackVerdict::Allow(mut updated) = verdict else {
-        return verdict;
-    };
-
-    // Conntrack can forward traffic as soon as the backend sends SYN-ACK. Give the
-    // translation the established idle timeout once the client acknowledges that reply.
-    if updated.protocol == TCP_PROTOCOL && updated.flags & CLIENT_ACKED_SYN_ACK == 0 {
-        let handshake_flags = tcp_flags & (TCP_FLAG_SYN | TCP_FLAG_ACK);
-        if reverse && handshake_flags == (TCP_FLAG_SYN | TCP_FLAG_ACK) {
-            updated.flags |= BACKEND_SENT_SYN_ACK;
-        } else if !reverse
-            && handshake_flags == TCP_FLAG_ACK
-            && updated.flags & BACKEND_SENT_SYN_ACK != 0
-        {
-            updated.flags |= CLIENT_ACKED_SYN_ACK;
-        }
-    }
-
-    if fin {
-        updated.flags |= if reverse {
-            BACKEND_SENT_FIN
-        } else {
-            CLIENT_SENT_FIN
-        };
-    }
-    ConntrackVerdict::Allow(updated)
 }
 
 /// Stop forwarding when the publication or selected backend disappears. Check

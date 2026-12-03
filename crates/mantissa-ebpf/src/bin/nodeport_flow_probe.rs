@@ -40,39 +40,28 @@ pub fn nodeport_flow_probe(ctx: TcContext) -> i32 {
 #[cfg(target_arch = "bpf")]
 #[inline(never)]
 fn probe_request(ctx: &TcContext, allocate_port: bool) -> i32 {
-    let Ok(client) = ctx.load(ETH_HDR_LEN + core::mem::offset_of!(FlowProbe, client)) else {
-        return 0;
-    };
-    let Ok(port) = ctx.load(ETH_HDR_LEN + core::mem::offset_of!(FlowProbe, port)) else {
-        return 0;
-    };
-    let Ok(now_ns) = ctx.load(ETH_HDR_LEN + core::mem::offset_of!(FlowProbe, now_ns)) else {
-        return 0;
-    };
-    let Ok(public_port) = ctx.load(ETH_HDR_LEN + core::mem::offset_of!(FlowProbe, public_port))
-    else {
+    let Ok(probe) = ctx.load::<FlowProbe>(ETH_HDR_LEN) else {
         return 0;
     };
     let mut target = FlowTarget {
         index: FlowIndex {
-            port,
+            port: probe.port,
             ..FlowIndex::default()
         },
-        public_port,
+        public_port: probe.public_port,
+        tcp: probe.tcp,
         ..FlowTarget::default()
     };
 
     let allocation = if allocate_port {
-        let Ok(tcp_flags) = ctx.load(ETH_HDR_LEN + core::mem::offset_of!(FlowProbe, tcp_flags))
-        else {
-            return 0;
-        };
-        allocate(&client, &mut target, now_ns, tcp_flags)
+        let existing = lookup_assignment(&probe.client, &mut target, probe.now_ns);
+        if existing != 0 {
+            existing
+        } else {
+            allocate(&probe.client, &mut target, probe.now_ns)
+        }
     } else {
-        let Ok(idle_ns) = ctx.load(ETH_HDR_LEN + core::mem::offset_of!(FlowProbe, idle_ns)) else {
-            return 0;
-        };
-        claim_flow(&client, &mut target, now_ns, idle_ns)
+        claim_flow(&probe.client, &mut target, probe.now_ns, probe.idle_ns)
     };
     if allocation == 0 {
         return 0;
@@ -95,7 +84,10 @@ fn probe_advance(ctx: &TcContext) -> i32 {
         };
         owner.issued_at_ns
     } else {
-        let mut target = FlowTarget::default();
+        let mut target = FlowTarget {
+            tcp: probe.tcp,
+            ..FlowTarget::default()
+        };
         let allocation = lookup_assignment(&probe.client, &mut target, probe.now_ns);
         if allocation == 0 || target.index.port != probe.port {
             return 0;
@@ -107,7 +99,7 @@ fn probe_advance(ctx: &TcContext) -> i32 {
         &probe.port,
         allocation,
         probe.now_ns,
-        probe.tcp_flags,
+        &probe.tcp,
         reverse,
     ))
 }
