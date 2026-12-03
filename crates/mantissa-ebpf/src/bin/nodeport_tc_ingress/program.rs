@@ -8,10 +8,8 @@ use crate::nodeport::{
     flow_events,
     flow_keys::{ClientFlow, FlowIndex, FlowTarget, ReclaimRequest, SourceHeader, TranslatedPort},
     flows::{advance_flow, allocate, lookup_assignment, reclaim_port, retire_flow, reuse_delay},
-    publication::{
-        owns_ipv4_socket, owns_ipv6_socket, NodePortEntry, NodePortEntry6, NodePortKey,
-        NODEPORT_VIPS, NODEPORT_VIPS_V6,
-    },
+    publication::{owns_ipv4_socket, owns_ipv6_socket, NODEPORT_VIPS, NODEPORT_VIPS_V6},
+    publication_layout::{NodePortEntry, NodePortEntry6, NodePortKey},
     routing::{decrement_ipv4_ttl, decrement_ipv6_hop_limit},
     source_keys::ipv4_source_bytes,
     source_policy::{ipv4_source_is_allowed, ipv6_source_is_allowed},

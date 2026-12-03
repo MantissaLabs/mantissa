@@ -9,7 +9,9 @@ use super::{
         PORT_PAGES_MAP, PORT_PRESSURE_MAP, ReplyPath, SOURCE_TABLE_FLAGS, SOURCE_TABLES_MAP,
         SourceHeader, SourceSlot,
     },
-    nodeport_capacity_error, projected_active_networks_after_sync, resolve_advertise_ip,
+    nodeport_capacity_error, projected_active_networks_after_sync,
+    publication_layout::{NodePortEntry, NodePortEntry6, NodePortKey},
+    resolve_advertise_ip,
 };
 use crate::config;
 use crate::ip_family::{IpFamily, infer_default_ip_family};
@@ -62,36 +64,9 @@ use source_policies::{SourcePolicies, check_selected_manifest};
 #[cfg(test)]
 mod source_policy_tests;
 
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct NodePortKey {
-    port: u16,
-    proto: u8,
-    _pad: u8,
-}
+// The publication types contain only integers and byte arrays, with explicit padding.
 unsafe impl Pod for NodePortKey {}
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct NodePortEntry {
-    publication_id: u64,
-    target_port: u16,
-    padding: [u8; 2],
-    overlay_ifindex: u32,
-    node_ip: u32,
-    tail_padding: [u8; 4],
-}
 unsafe impl Pod for NodePortEntry {}
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct NodePortEntry6 {
-    publication_id: u64,
-    target_port: u16,
-    padding: [u8; 2],
-    overlay_ifindex: u32,
-    node_ip: [u8; 16],
-}
 unsafe impl Pod for NodePortEntry6 {}
 
 unsafe impl Pod for NodePortPacketCounters {}

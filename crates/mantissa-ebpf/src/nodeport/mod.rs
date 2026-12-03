@@ -7,6 +7,7 @@ pub(crate) mod flow_keys;
 pub(crate) mod flows;
 pub(crate) mod ports;
 pub(crate) mod publication;
+pub(crate) mod publication_layout;
 pub(crate) mod routing;
 pub(crate) mod socket_key;
 pub(crate) mod source_keys;

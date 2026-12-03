@@ -5,38 +5,10 @@ use aya_ebpf::{
     maps::HashMap,
 };
 
+use super::publication_layout::{NodePortEntry, NodePortEntry6, NodePortKey};
 use super::socket_key::NodePortSocketKey;
 
 const SPARSE_MAP_FLAGS: u32 = aya_ebpf::bindings::BPF_F_NO_PREALLOC;
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct NodePortKey {
-    pub port: u16,
-    pub proto: u8,
-    pub _pad: u8,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct NodePortEntry {
-    pub publication_id: u64,
-    pub target_port: u16,
-    pub padding: [u8; 2],
-    pub overlay_ifindex: u32,
-    pub node_ip: u32,
-    pub tail_padding: [u8; 4],
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct NodePortEntry6 {
-    pub publication_id: u64,
-    pub target_port: u16,
-    pub padding: [u8; 2],
-    pub overlay_ifindex: u32,
-    pub node_ip: [u8; 16],
-}
 
 #[map]
 pub static NODEPORT_VIPS: HashMap<NodePortKey, NodePortEntry> =

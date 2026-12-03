@@ -8,9 +8,8 @@ use crate::nodeport::{
     flow_events,
     flow_keys::{ReplyPath, TranslatedPort},
     flows::{advance_flow, reply_owner},
-    publication::{
-        owns_ipv4_socket, owns_ipv6_socket, NodePortKey, NODEPORT_VIPS, NODEPORT_VIPS_V6,
-    },
+    publication::{owns_ipv4_socket, owns_ipv6_socket, NODEPORT_VIPS, NODEPORT_VIPS_V6},
+    publication_layout::NodePortKey,
     routing::{redirect_ipv4, redirect_ipv6, ForwardingError},
     source_keys::ipv4_source_bytes,
     source_policy::{ipv4_source_is_allowed, ipv6_source_is_allowed},

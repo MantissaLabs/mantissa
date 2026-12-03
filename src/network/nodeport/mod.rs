@@ -479,6 +479,9 @@ mod platform;
 #[cfg(target_os = "linux")]
 const MAP_DIRECTORY: &str = "/sys/fs/bpf/mantissa/nodeport";
 #[cfg(target_os = "linux")]
+#[path = "../../../crates/mantissa-ebpf/src/nodeport/publication_layout.rs"]
+mod publication_layout;
+#[cfg(target_os = "linux")]
 pub(crate) mod recovery;
 #[cfg(target_os = "linux")]
 #[path = "../../../crates/mantissa-ebpf/src/nodeport/socket_key.rs"]
