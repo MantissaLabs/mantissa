@@ -50,8 +50,9 @@ async fn legacy_client_handshake_no_hello(
     let params: NoiseParams = NOISE_PARAMS_JOIN.parse().unwrap();
     let builder = snow::Builder::new(params)
         .prologue(PROLOGUE)
-        .local_private_key(&pk_bytes)
-        .psk(3, psk);
+        .and_then(|builder| builder.local_private_key(&pk_bytes))
+        .and_then(|builder| builder.psk(3, psk))
+        .map_err(io::Error::other)?;
     let mut hs = builder
         .build_initiator()
         .map_err(|e| std::io::Error::other(e.to_string()))?;
@@ -89,8 +90,9 @@ async fn legacy_server_handshake_no_probe(
     let params: NoiseParams = NOISE_PARAMS_JOIN.parse().unwrap();
     let builder = snow::Builder::new(params)
         .prologue(PROLOGUE)
-        .local_private_key(&pk_bytes)
-        .psk(3, psk);
+        .and_then(|builder| builder.local_private_key(&pk_bytes))
+        .and_then(|builder| builder.psk(3, psk))
+        .map_err(io::Error::other)?;
     let mut hs = builder
         .build_responder()
         .map_err(|e| std::io::Error::other(e.to_string()))?;

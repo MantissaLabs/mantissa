@@ -19,7 +19,7 @@ capnp = { workspace = true }
 capnp-rpc = { workspace = true }
 capnp-futures = { workspace = true }
 parking_lot = { workspace = true }
-snow = { version = "0.9.6", default-features = false, features = ["ring-accelerated"] }
+snow = { version = "0.10.1", default-features = false, features = ["ring-accelerated"] }
 hkdf = "0.12.4"
 sha2 = "0.10.9"
 async-trait = "0.1.88"

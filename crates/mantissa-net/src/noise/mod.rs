@@ -68,13 +68,16 @@ pub(crate) const JOIN_PROBE_ACK: &[u8; 8] = b"MNTJNA01";
 /// Upper bound for join-probe round trips during capability negotiation.
 pub(crate) const JOIN_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Parse and validate one configured Noise parameter string.
-///
-/// This keeps the handshake builders on both client and server paths aligned.
-pub(crate) fn parsed_noise_params(params: &str) -> io::Result<snow::params::NoiseParams> {
-    params
+/// Start each join or peer handshake with the Mantissa prologue and the node's private key.
+fn handshake_builder<'a>(params: &str, private_key: &'a [u8; 32]) -> io::Result<snow::Builder<'a>> {
+    let params = params
         .parse()
-        .map_err(|e| io::Error::other(format!("invalid noise params: {e}")))
+        .map_err(|e| io::Error::other(format!("invalid noise params: {e}")))?;
+
+    snow::Builder::new(params)
+        .prologue(prologue())
+        .and_then(|builder| builder.local_private_key(private_key))
+        .map_err(io::Error::other)
 }
 
 /// Return the fixed Mantissa handshake prologue shared by every Noise pattern.

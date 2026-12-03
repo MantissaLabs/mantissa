@@ -14,7 +14,7 @@ use super::transport::NoiseStream;
 use super::{
     JOIN_PROBE_ACK, JOIN_PROBE_HELLO, JOIN_PROBE_REQ, JOIN_PROBE_RESP, JOIN_PROBE_TIMEOUT,
     NOISE_PARAMS_JOIN, NOISE_PARAMS_PEER, TOKEN_PSK_INFO, TOKEN_PSK_LOCATION, TOKEN_PSK_SALT,
-    parsed_noise_params, prologue,
+    handshake_builder,
 };
 
 /// Indicates whether a server-side Noise handshake authenticated a peer or a
@@ -160,10 +160,9 @@ pub async fn client_handshake_join_with_probe(
 ) -> io::Result<ClientJoinHandshake> {
     let pk_bytes = keys.private.to_bytes();
 
-    let builder = snow::Builder::new(parsed_noise_params(NOISE_PARAMS_JOIN)?)
-        .prologue(prologue())
-        .local_private_key(&pk_bytes)
-        .psk(TOKEN_PSK_LOCATION, psk);
+    let builder = handshake_builder(NOISE_PARAMS_JOIN, &pk_bytes)?
+        .psk(TOKEN_PSK_LOCATION, psk)
+        .map_err(io::Error::other)?;
 
     let mut hs = builder
         .build_initiator()
@@ -303,10 +302,9 @@ async fn client_peer_handshake(
 ) -> io::Result<NoiseStream> {
     let pk_bytes = keys.private.to_bytes();
 
-    let builder = snow::Builder::new(parsed_noise_params(NOISE_PARAMS_PEER)?)
-        .prologue(prologue())
-        .local_private_key(&pk_bytes)
-        .remote_public_key(responder_static);
+    let builder = handshake_builder(NOISE_PARAMS_PEER, &pk_bytes)?
+        .remote_public_key(responder_static)
+        .map_err(io::Error::other)?;
 
     let mut hs = builder
         .build_initiator()
@@ -407,10 +405,9 @@ async fn server_handshake_join_with_first_frame_probe(
 
     let pk_bytes = keys.private.to_bytes();
 
-    let builder = snow::Builder::new(parsed_noise_params(NOISE_PARAMS_JOIN)?)
-        .prologue(prologue())
-        .local_private_key(&pk_bytes)
-        .psk(TOKEN_PSK_LOCATION, psk);
+    let builder = handshake_builder(NOISE_PARAMS_JOIN, &pk_bytes)?
+        .psk(TOKEN_PSK_LOCATION, psk)
+        .map_err(io::Error::other)?;
 
     let mut hs = builder
         .build_responder()
@@ -475,9 +472,7 @@ pub async fn server_handshake_peer_identified_with_first_frame(
 ) -> Result<AuthenticatedPeerStream, PeerHandshakeError> {
     let pk_bytes = keys.private.to_bytes();
 
-    let builder = snow::Builder::new(parsed_noise_params(NOISE_PARAMS_PEER)?)
-        .prologue(prologue())
-        .local_private_key(&pk_bytes);
+    let builder = handshake_builder(NOISE_PARAMS_PEER, &pk_bytes)?;
 
     let mut hs = builder
         .build_responder()
@@ -531,9 +526,7 @@ pub async fn server_handshake_select(
 ) -> Result<ServerHandshake, ServerHandshakeError> {
     let pk_bytes = keys.private.to_bytes();
 
-    let builder = snow::Builder::new(parsed_noise_params(NOISE_PARAMS_PEER)?)
-        .prologue(prologue())
-        .local_private_key(&pk_bytes);
+    let builder = handshake_builder(NOISE_PARAMS_PEER, &pk_bytes)?;
 
     let mut hs = builder
         .build_responder()
