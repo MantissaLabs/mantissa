@@ -14,11 +14,17 @@ use crate::{
     wait_for_service_status,
 };
 use aya::maps::MapData;
-use mantissa::network::types::NetworkStatus;
+use mantissa::network::claims::AddressRegistry;
+use mantissa::network::lb::BpfLoadBalancer;
+use mantissa::network::nodeport::{
+    NodePortManifest, NodePortMapping, NodePortProtocol, NodePortSelector,
+};
+use mantissa::network::types::{NetworkSpecValue, NetworkStatus};
 use mantissa::server::headless::HeadlessNode;
 use mantissa::services::types::{ServiceStatus, TaskTemplateSpecValue};
+use nlink::netlink::namespace::Netns;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::os::fd::{AsFd, AsRawFd};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -38,12 +44,10 @@ impl RefreshFailure {
     fn apply(self, network_id: Uuid) -> (Option<UnreadablePin>, &'static str) {
         let root = Path::new("/sys/fs/bpf/mantissa");
         match self {
-            RefreshFailure::OverlayVips => {
-                // Discovery scans both families. The overlay controller can keep maintaining
-                // the IPv4 network while discovery fails to read the IPv6 pin.
-                let pin = root.join(network_id.to_string()).join("LB_VIPS_V6");
-                (Some(UnreadablePin::create(pin)), "read VIP map")
-            }
+            RefreshFailure::OverlayVips => (
+                Some(UnreadablePin::pause_discovery(network_id)),
+                "read VIP map",
+            ),
             RefreshFailure::NodePortBackends => {
                 let pin = root.join("nodeport/NODEPORT_BACKENDS");
                 (
@@ -67,6 +71,15 @@ struct UnreadablePin {
 }
 
 impl UnreadablePin {
+    /// Discovery scans both families before publishing. Hiding the IPv6 VIP pin stops
+    /// that refresh while the IPv4 backend tables and packet hooks remain available.
+    fn pause_discovery(network: Uuid) -> Self {
+        let pin = Path::new("/sys/fs/bpf/mantissa")
+            .join(network.to_string())
+            .join("LB_VIPS_V6");
+        Self::create(pin)
+    }
+
     /// Put a directory at the pin path inside the test's private bpffs mount.
     fn create(path: PathBuf) -> Self {
         let original = path.exists().then(|| path.with_file_name("saved_map"));
@@ -105,9 +118,26 @@ fn freeze_source_rules(pin: &Path) {
     );
 }
 
-/// Deploy a service that accepts both test clients before the firewall update.
+/// Create the IPv4 overlay shared by the services in a publication refresh.
+async fn create_service_network(node: &HeadlessNode) -> NetworkSpecValue {
+    create_nodeport_network(
+        node,
+        privileged_test_network(
+            "public-services",
+            "NodePort publication refreshes",
+            &privileged_test_subnet(),
+            1450,
+            Vec::new(),
+        ),
+        NetworkStatus::Ready,
+    )
+    .await
+}
+
+/// Deploy an HTTP service and confirm that its source rule admits the external client.
 async fn deploy_service(
     node: &HeadlessNode,
+    client: &Netns,
     network: Uuid,
     name: &str,
     port: u16,
@@ -124,8 +154,19 @@ async fn deploy_service(
 
     assert!(
         wait_for_service_status(services, id, ServiceStatus::Running, WAIT).await,
-        "{name} should finish deploying before its firewall rule changes"
+        "{name} should finish deploying before the refresh"
     );
+
+    let address = SocketAddr::from((PUBLIC_IP, port));
+    assert!(
+        wait_until(WAIT, POLL, || async {
+            get_from_external_client(client, CLIENT_IP.into(), address)
+                .is_ok_and(|reply| reply.contains(name))
+        })
+        .await,
+        "{name} should answer external requests on {address} before the refresh"
+    );
+
     (id, template)
 }
 
@@ -145,37 +186,24 @@ async fn check_failed_tightening(test_name: &str, failure: RefreshFailure) {
         .await
         .expect("connect the client namespace");
     let (_config, node) = start_ipv4_publisher(&artifacts, |_| {}).await;
-    let network = create_nodeport_network(
-        &node,
-        privileged_test_network(
-            "policy-refresh",
-            "Firewall updates during a forwarding error",
-            &privileged_test_subnet(),
-            1450,
-            Vec::new(),
-        ),
-        NetworkStatus::Ready,
-    )
-    .await;
+    let network = create_service_network(&node).await;
 
     let (payments, mut template) =
-        deploy_service(&node, network.id, "payments", NODEPORT_HTTP_PORT).await;
-    let (reports, _) = deploy_service(&node, network.id, "reports", NODEPORT_HTTP_REMAP_PORT).await;
+        deploy_service(&node, &client, network.id, "payments", NODEPORT_HTTP_PORT).await;
+    let (reports, _) = deploy_service(
+        &node,
+        &client,
+        network.id,
+        "reports",
+        NODEPORT_HTTP_REMAP_PORT,
+    )
+    .await;
     let payments_address = SocketAddr::from((PUBLIC_IP, NODEPORT_HTTP_PORT));
     let reports_address = SocketAddr::from((PUBLIC_IP, NODEPORT_HTTP_REMAP_PORT));
 
     let serves = |source, address, name: &str| {
         get_from_external_client(&client, source, address).is_ok_and(|reply| reply.contains(name))
     };
-    assert!(
-        wait_until(WAIT, POLL, || async {
-            serves(CLIENT_IP.into(), payments_address, "payments")
-                && serves(CLIENT_IP.into(), reports_address, "reports")
-        })
-        .await,
-        "both services must have a live external grant before the update"
-    );
-
     let connection = client
         .run(|| connect_from(SocketAddr::from((CLIENT_IP, 0)), payments_address))
         .expect("enter the client namespace")
@@ -303,4 +331,163 @@ local_test!(nodeport_releases_the_socket_if_revocation_fails, {
         RefreshFailure::ReadOnlySourceRules,
     )
     .await;
+});
+
+/// Build the request that discovery would send for the service's selected deployment.
+fn publication_request(
+    node: &HeadlessNode,
+    service_id: Uuid,
+    port: u16,
+    vip: IpAddr,
+) -> NodePortMapping {
+    let service = node
+        .registries
+        .services
+        .get(service_id)
+        .expect("read the service registry")
+        .expect("the deployed service should exist");
+
+    NodePortMapping {
+        port,
+        vip,
+        vip_port: NODEPORT_HTTP_PORT,
+        protocol: NodePortProtocol::Tcp,
+        manifest: NodePortManifest {
+            service_id,
+            id: service.manifest_id,
+            generation: service.service_epoch,
+            source_cidrs: service.task_templates[0].public_source_cidrs.clone().into(),
+        },
+    }
+}
+
+// Keep a client connected to payments while the publisher loses the reports backend table.
+local_test!(nodeport_isolates_a_missing_backend_table, {
+    let Some(artifacts) = privileged_nodeport_artifact_dir() else {
+        return;
+    };
+    if std::env::var_os(TEST_CHILD).is_none() {
+        run_isolated_privileged_test(
+            "forwarding::policy_updates::nodeport_isolates_a_missing_backend_table",
+            TEST_CHILD,
+        );
+        return;
+    }
+
+    isolate_publisher().await.expect("isolate the publisher");
+    let client = connect_external_client()
+        .await
+        .expect("connect the client namespace");
+    let (_config, node) = start_ipv4_publisher(&artifacts, |_| {}).await;
+    let network = create_service_network(&node).await;
+
+    let (payments, _) =
+        deploy_service(&node, &client, network.id, "payments", NODEPORT_HTTP_PORT).await;
+    let (reports, _) = deploy_service(
+        &node,
+        &client,
+        network.id,
+        "reports",
+        NODEPORT_HTTP_REMAP_PORT,
+    )
+    .await;
+
+    let payments_address = SocketAddr::from((PUBLIC_IP, NODEPORT_HTTP_PORT));
+    let reports_address = SocketAddr::from((PUBLIC_IP, NODEPORT_HTTP_REMAP_PORT));
+    let serves = |address, name: &str| {
+        get_from_external_client(&client, CLIENT_IP.into(), address)
+            .is_ok_and(|reply| reply.contains(name))
+    };
+    let connection = client
+        .run(|| connect_from(SocketAddr::from((CLIENT_IP, 0)), payments_address))
+        .expect("enter the client namespace")
+        .expect("establish the payments connection before the refresh");
+
+    let addresses = AddressRegistry::new(node.stores.network_addresses.clone());
+    let service_vip = async |name: &str| {
+        addresses
+            .service(&network, name)
+            .await
+            .expect("read the VIP registry")
+            .expect("the published service should have a VIP")
+    };
+    let payments_vip = service_vip("echo.payments").await;
+    let reports_vip = service_vip("echo.reports").await;
+    let requests = [
+        publication_request(&node, payments, NODEPORT_HTTP_PORT, payments_vip.address),
+        publication_request(
+            &node,
+            reports,
+            NODEPORT_HTTP_REMAP_PORT,
+            reports_vip.address,
+        ),
+    ];
+    let publisher = node.controllers.networks.nodeport_manager();
+    let payments_selector = NodePortSelector::new(payments_address.port(), NodePortProtocol::Tcp);
+    let reports_selector = NodePortSelector::new(reports_address.port(), NodePortProtocol::Tcp);
+
+    // Keep discovery from restoring the table until the test has checked both sockets.
+    let discovery = UnreadablePin::pause_discovery(network.id);
+    node.controllers
+        .networks
+        .refresh_publication(network.id)
+        .await;
+    BpfLoadBalancer::new()
+        .expect("open the IPv4 load balancer")
+        .sync_vip(network.id, reports_vip.address, reports_vip.mac, &[])
+        .expect("withdraw the reports backend table");
+
+    // The first failure withdraws an existing socket. A retry also has to release any
+    // new reservation it made for reports while payments was still serving.
+    let expected_error = format!("read backend table for VIP {}", reports_vip.address);
+    for _ in 0..2 {
+        let publications = publisher
+            .sync_ports(network.id, &requests, &node.registries.services)
+            .await
+            .expect("the refresh should report a result for each socket");
+
+        assert!(
+            publications[&payments_selector].is_ok(),
+            "payments should remain published: {publications:?}"
+        );
+        let error = publications[&reports_selector]
+            .as_ref()
+            .expect_err("reports should fail publication");
+        assert!(
+            error.contains(&expected_error),
+            "expected the reports backend table error, got {error}"
+        );
+        let _released_socket = TcpListener::bind(reports_address)
+            .expect("the publisher should release the failed reports socket");
+    }
+
+    let reply = read_http_reply(connection, payments_address)
+        .expect("receive a reply on the existing payments connection");
+    assert!(
+        reply.contains("payments"),
+        "the existing client received {reply}"
+    );
+    assert!(
+        serves(payments_address, "payments"),
+        "a new client should still reach payments"
+    );
+    assert!(
+        get_from_external_client(&client, CLIENT_IP.into(), reports_address).is_err(),
+        "reports should refuse or drop new connections until it has a backend table"
+    );
+
+    discovery.restore();
+    node.controllers
+        .networks
+        .refresh_publication(network.id)
+        .await;
+    assert!(
+        serves(reports_address, "reports"),
+        "discovery should republish reports with its assigned VIP"
+    );
+
+    for service in [payments, reports] {
+        remove_service_via_rpc(&node.clients.cluster.services, service).await;
+    }
+    delete_privileged_network(&node, network.id).await;
 });

@@ -225,23 +225,14 @@ impl NodePortPinnedMaps {
         map.fd().as_fd().as_raw_fd()
     }
 
-    /// Withdraw selectors so neither packet hook can use their old publication IDs.
-    fn remove_stale_public_state(
+    /// Retire the flows and release the backend table after the publication stops serving.
+    fn retire_publication(
         &mut self,
-        stale_mappings: &[(NodePortSelector, NodePortPublishedMapping)],
+        publication_id: u64,
         reclaimer: &mut FlowReclaimer,
     ) -> Result<()> {
-        for (selector, mapping) in stale_mappings {
-            self.delete_public_selector_from_all_families(*selector)?;
-            reclaimer.withdraw(mapping.publication_id);
-            self.remove_backend_table(mapping.publication_id)?;
-        }
+        reclaimer.withdraw(publication_id);
 
-        Ok(())
-    }
-
-    /// Release a publication's reference after its selector is gone.
-    fn remove_backend_table(&mut self, publication_id: u64) -> Result<()> {
         match self.backend_tables.remove(&publication_id) {
             Ok(()) | Err(MapError::KeyNotFound) => Ok(()),
             Err(MapError::SyscallError(err)) if err.io_error.kind() == io::ErrorKind::NotFound => {
@@ -259,7 +250,8 @@ impl NodePortPinnedMaps {
         delete_elem(Self::fd(&self.ipv6_vip_map), &key).context("withdraw IPv6 NodePort selector")
     }
 
-    /// Publish the installed addresses and reply path before making selectors visible.
+    /// Prepare the shared request and reply paths. Return the interface whose entries
+    /// must be removed if none of its public sockets can be published.
     async fn sync_source_endpoints(
         &mut self,
         network_id: Uuid,
@@ -267,8 +259,8 @@ impl NodePortPinnedMaps {
         reclaimer: &FlowReclaimer,
         previous: &HashMap<NodePortSelector, NodePortPublishedMapping>,
         desired: &HashMap<NodePortSelector, NodePortPublishedMapping>,
-    ) -> Result<()> {
-        if let Some(mapping) = desired.values().next() {
+    ) -> Result<Option<u32>> {
+        let overlay_index = if let Some(mapping) = desired.values().next() {
             let endpoint = source.context("missing private NodePort source endpoint")?;
             let first = endpoint
                 .addresses
@@ -297,21 +289,26 @@ impl NodePortPinnedMaps {
                 &reply,
             )
             .context("publish the host-access route for private endpoint replies")?;
-        }
+            Some(mapping.overlay_ifindex)
+        } else {
+            None
+        };
 
         for stale_index in stale_overlay_ifindices(previous, desired) {
-            match self.source_tables.remove(&stale_index) {
-                Ok(()) | Err(MapError::KeyNotFound) => {}
-                Err(MapError::SyscallError(err))
-                    if err.io_error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    return Err(error).context("withdraw the NodePort source address table");
-                }
-            }
-            delete_elem(Self::fd(&self.reply_paths), &stale_index)?;
+            self.remove_source_endpoint(stale_index)?;
         }
 
-        Ok(())
+        Ok(overlay_index)
+    }
+
+    /// Release the shared request and reply entries once the interface serves no public sockets.
+    fn remove_source_endpoint(&mut self, index: u32) -> Result<()> {
+        match self.source_tables.remove(&index) {
+            Ok(()) | Err(MapError::KeyNotFound) => {}
+            Err(MapError::SyscallError(err)) if err.io_error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).context("withdraw the NodePort source address table"),
+        }
+        delete_elem(Self::fd(&self.reply_paths), &index)
     }
 
     /// Build a complete address table and then replace the map reference. A first
@@ -378,23 +375,21 @@ impl NodePortPinnedMaps {
             .context("publish the NodePort source addresses")
     }
 
-    /// Give each selector a reference to the discovery table before it can admit a request.
-    fn program_public_mappings(
+    /// Give the selector and the flow reclaimer the same backend table before admitting requests.
+    fn publish(
         &mut self,
         network_id: Uuid,
-        desired_mappings: &HashMap<NodePortSelector, NodePortPublishedMapping>,
+        selector: NodePortSelector,
+        mapping: NodePortPublishedMapping,
         reclaimer: &mut FlowReclaimer,
     ) -> Result<()> {
-        for (selector, mapping) in desired_mappings {
-            let table = service_backend_table(network_id, mapping.vip)?;
-            self.backend_tables
-                .insert(mapping.publication_id, &table, 0)
-                .context("publish NodePort backend table")?;
-            reclaimer.publish(mapping.publication_id, &table, mapping.vip.is_ipv4())?;
-            self.program_public_mapping(*selector, *mapping)?;
-        }
+        let table = service_backend_table(network_id, mapping.vip)?;
+        self.backend_tables
+            .insert(mapping.publication_id, &table, 0)
+            .context("publish NodePort backend table")?;
+        reclaimer.publish(mapping.publication_id, &table, mapping.vip.is_ipv4())?;
 
-        Ok(())
+        self.program_public_mapping(selector, mapping)
     }
 
     /// Program one public selector and clear the opposite-family selector if it existed.
@@ -458,6 +453,33 @@ struct NodePortAttachment {
 }
 
 impl NodePortAttachment {
+    /// Close the socket before retiring its flows. Both packet hooks check socket
+    /// ownership, so they stop forwarding even if a map removal fails.
+    fn withdraw_failed_publication(
+        &mut self,
+        network_id: Uuid,
+        selector: NodePortSelector,
+        mapping: NodePortPublishedMapping,
+        maps: &mut NodePortPinnedMaps,
+        reclaimer: &mut FlowReclaimer,
+    ) {
+        self.public_sockets
+            .release(network_id, selector, mapping.node_ip);
+
+        for removal in [
+            self.source_policies.remove(selector, mapping.node_ip),
+            maps.delete_public_selector_from_all_families(selector),
+            maps.retire_publication(mapping.publication_id, reclaimer),
+        ] {
+            if let Err(error) = removal {
+                warn!(
+                    target: "network", %network_id, address = %mapping.node_ip, %selector.port, %selector.protocol,
+                    "failed to finish withdrawing the NodePort publication: {error:#}"
+                );
+            }
+        }
+    }
+
     /// Remove the grant through the open rule map. If the kernel rejects that write, release
     /// the reservation so neither packet hook can forward traffic for this socket.
     fn revoke_source_rule(
@@ -678,8 +700,7 @@ impl PlatformNodePortManager {
     }
 
     /// Reconcile one network's public sockets with discovery. Withdraw obsolete selectors
-    /// before retiring their flows, then install the return path, reservations, and source
-    /// rules before publishing the new selectors.
+    /// before retiring their flows. Register each new socket once its forwarding path is ready.
     pub(super) async fn sync_ports(
         &mut self,
         network_id: Uuid,
@@ -789,7 +810,10 @@ impl PlatformNodePortManager {
 
         // Stop admitting packets under the old publication before retiring its flow ownership.
         let stale_mappings = stale_nodeport_mappings(&previous_mappings, &desired_mappings);
-        maps.remove_stale_public_state(&stale_mappings, reclaimer)?;
+        for (selector, mapping) in &stale_mappings {
+            maps.delete_public_selector_from_all_families(*selector)?;
+            maps.retire_publication(mapping.publication_id, reclaimer)?;
+        }
 
         if let Some((attachment, _)) = &mut socket_update {
             for (selector, mapping) in &stale_mappings {
@@ -806,19 +830,19 @@ impl PlatformNodePortManager {
             }
         }
 
-        maps.sync_source_endpoints(
-            network_id,
-            self.source_endpoints.get(&network_id),
-            reclaimer,
-            &previous_mappings,
-            &desired_mappings,
-        )
-        .await?;
+        let prepared_overlay = maps
+            .sync_source_endpoints(
+                network_id,
+                self.source_endpoints.get(&network_id),
+                reclaimer,
+                &previous_mappings,
+                &desired_mappings,
+            )
+            .await?;
 
-        if let Some((attachment, update)) = &mut socket_update {
-            attachment
-                .public_sockets
-                .install(update, &mut attachment.source_policies)?;
+        if let Some((attachment, update)) = socket_update {
+            update.clear_source_rules(&mut attachment.source_policies)?;
+
             let host_access = host_access_host_iface_name(network_id);
             let mut forwarding_errors = HashMap::new();
 
@@ -869,35 +893,43 @@ impl PlatformNodePortManager {
                 };
                 publications.insert(selector, result);
             }
-        }
 
-        // Requests can reach the backend as soon as the public selector is visible. By now
-        // the reply hook has the private endpoint and policy it needs to handle them.
-        if let Err(err) = maps.program_public_mappings(network_id, &desired_mappings, reclaimer) {
-            for (selector, mapping) in &desired_mappings {
-                if let Some((attachment, _)) = &mut socket_update {
-                    let _ = attachment.revoke_source_rule(network_id, *selector, mapping.node_ip);
-                }
+            desired_mappings.retain(|&selector, mapping| {
+                let result = maps
+                    .publish(network_id, selector, *mapping, reclaimer)
+                    .and_then(|()| {
+                        attachment
+                            .public_sockets
+                            .register(&update, selector, mapping.node_ip)
+                    });
+                let Err(error) = result else {
+                    return true;
+                };
 
-                if let Err(withdraw_error) =
-                    maps.delete_public_selector_from_all_families(*selector)
-                {
-                    warn!(target: "network", "failed to withdraw NodePort selector: {withdraw_error:#}");
-                } else {
-                    reclaimer.withdraw(mapping.publication_id);
-                }
-                if let Err(withdraw_error) = maps.remove_backend_table(mapping.publication_id) {
-                    warn!(target: "network", "failed to withdraw NodePort backend table: {withdraw_error:#}");
-                }
-            }
-            self.degrade_runtime(err.to_string(), "nodeport runtime degraded");
-            return Err(err);
-        }
+                let address = std::net::SocketAddr::new(mapping.node_ip, selector.port);
+                let message = format!(
+                    "publish NodePort {} socket {address}: {error:#}",
+                    selector.protocol
+                );
+                publications.insert(selector, Err(message));
 
-        if let Some((attachment, update)) = socket_update {
+                attachment.withdraw_failed_publication(
+                    network_id, selector, *mapping, &mut maps, reclaimer,
+                );
+                false
+            });
+
             attachment
                 .public_sockets
                 .commit(network_id, &desired_mappings, update);
+
+            // If every socket failed publication, the overlay no longer needs the
+            // shared source table and reply path prepared for this refresh.
+            if desired_mappings.is_empty()
+                && let Some(index) = prepared_overlay
+            {
+                maps.remove_source_endpoint(index)?;
+            }
         }
 
         for selector in desired_mappings.keys() {

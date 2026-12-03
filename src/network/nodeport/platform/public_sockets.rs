@@ -29,6 +29,17 @@ pub(super) struct SocketUpdate {
     staged: HashMap<NodePortSocketKey, Socket>,
 }
 
+impl SocketUpdate {
+    /// A failed withdrawal can leave a source rule behind. Clear it before applying
+    /// the selected manifest to a newly bound socket.
+    pub(super) fn clear_source_rules(&self, source_policies: &mut SourcePolicies) -> Result<()> {
+        for key in self.staged.keys() {
+            source_policies.clear(*key)?;
+        }
+        Ok(())
+    }
+}
+
 impl PublicSockets {
     /// Take the socket map shared by the attachment's request and reply hooks.
     pub(super) fn open(ingress: &mut Ebpf) -> Result<Self> {
@@ -84,16 +95,15 @@ impl PublicSockets {
         SocketUpdate { staged }
     }
 
-    /// Make the bound sockets visible to ingress after stale selectors have been removed.
-    pub(super) fn install(
+    /// Let the packet hooks use a new socket once its selector and backend table are ready.
+    pub(super) fn register(
         &mut self,
         update: &SocketUpdate,
-        source_policies: &mut SourcePolicies,
+        selector: NodePortSelector,
+        address: IpAddr,
     ) -> Result<()> {
-        for (key, socket) in &update.staged {
-            // A previous attempt may have released the socket because its rule could not be
-            // removed. Clear that rule before the packet hooks can see the new reservation.
-            source_policies.clear(*key)?;
+        let key = socket_key(selector, address);
+        if let Some(socket) = update.staged.get(&key) {
             self.map
                 .insert(key, socket.as_fd(), BPF_NOEXIST)
                 .context("register reservation with NodePort ingress")?;
@@ -132,8 +142,8 @@ impl PublicSockets {
             .map(|(selector, mapping)| socket_key(*selector, mapping.node_ip))
             .collect();
         let sockets = self.by_network.entry(network_id).or_default();
-        sockets.retain(|key, _| keys.contains(key));
         sockets.extend(update.staged);
+        sockets.retain(|key, _| keys.contains(key));
     }
 }
 
