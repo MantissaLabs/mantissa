@@ -5,11 +5,14 @@ use super::flow_keys::{
     TranslatedPort, UDP_IDLE_NS, reuse_delay,
 };
 use crate::network::snat::activation::PublisherAddresses;
-use anyhow::{Context, Result, bail};
-use aya::maps::{HashMap as BpfHashMap, Map, MapData};
+use anyhow::{Context, Result, bail, ensure};
+use aya::maps::{HashMap as BpfHashMap, IterableMap, Map, MapData};
+use aya_obj::generated::{bpf_attr__bindgen_ty_3 as LookupBatch, bpf_cmd::BPF_MAP_LOOKUP_BATCH};
 use once_cell::sync::OnceCell;
 use std::collections::HashMap;
+use std::io;
 use std::net::{IpAddr, Ipv4Addr};
+use std::os::fd::{AsFd, AsRawFd};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
@@ -71,23 +74,76 @@ pub(crate) fn pin_path(id: Uuid) -> PathBuf {
 #[derive(Default)]
 pub(crate) struct FlowDeadlines(HashMap<(u32, IpAddr), u64>);
 
-impl FlowDeadlines {
-    /// Take one snapshot after the former publisher has stopped. A missing pin is
-    /// unknown ownership. Only a complete walk of the original map can prove it empty.
-    pub(crate) fn read(path: &Path) -> Result<Option<Self>> {
-        if !path.try_exists()? {
-            return Ok(None);
-        }
-        let map = MapData::from_pin(path).context("open the former NodePort ownership map")?;
-        let ports = BpfHashMap::<_, TranslatedPort, FlowRecord>::try_from(Map::HashMap(map))?;
-        let mut deadlines = Self::default();
-        for key in ports.keys() {
-            let key = key?;
-            let record = ports.get(&key, super::platform::FLOW_RECORD_LOCK)?;
-            deadlines.record(&key, record.state, record.deadline_ns)?;
-        }
+type OwnershipMap<'a> = BpfHashMap<&'a MapData, TranslatedPort, FlowRecord>;
+const INITIAL_BATCH_SIZE: usize = 256;
 
-        Ok(Some(deadlines))
+impl FlowDeadlines {
+    /// Only a complete read of the recorded map can prove an address is idle.
+    pub(crate) fn read(path: &Path, include_interface: impl Fn(u32) -> bool) -> Option<Self> {
+        let result = MapData::from_pin(path)
+            .and_then(Map::from_map_data)
+            .context("open the NodePort ownership map")
+            .and_then(|map| Self::scan(&map, include_interface));
+        match result {
+            Ok(deadlines) => Some(deadlines),
+            Err(error) => {
+                tracing::warn!(target: "network", path = %path.display(), "waiting the full flow lifetime because the NodePort ownership map could not be read: {error:#}");
+                None
+            }
+        }
+    }
+
+    /// Scan by hash bucket so deletions on other overlays cannot restart the walk.
+    /// The kernel copies each record under the lock used by both packet hooks.
+    pub(super) fn scan(map: &Map, include_interface: impl Fn(u32) -> bool) -> Result<Self> {
+        ensure!(
+            matches!(map, Map::HashMap(_)),
+            "expected a NodePort ownership map that cannot evict flows"
+        );
+        let ports = OwnershipMap::try_from(map).context("check the NodePort flow record layout")?;
+
+        // FlowRecord contains only integers. Both buffers are initialized before the
+        // kernel writes into them, including when a batch only partially fills them.
+        let empty_record = unsafe { std::mem::zeroed::<FlowRecord>() };
+        let mut keys = vec![TranslatedPort::default(); INITIAL_BATCH_SIZE];
+        let mut records = vec![empty_record; keys.len()];
+        let mut cursor: Option<u32> = None;
+        let mut deadlines = Self::default();
+        loop {
+            let batch = read_flow_batch(&ports, cursor, &mut keys, &mut records);
+            let (count, next) = match batch {
+                Ok(batch) => batch,
+                Err(error) if error.raw_os_error() == Some(libc::ENOSPC) => {
+                    // Linux copies a whole bucket at once. Grow the buffers and retry
+                    // the same bucket if all its records do not fit.
+                    let capacity = keys
+                        .len()
+                        .saturating_mul(2)
+                        .min(ports.map().info()?.max_entries() as usize);
+                    ensure!(
+                        capacity > keys.len(),
+                        "ownership map bucket exceeds map capacity"
+                    );
+                    keys.resize(capacity, TranslatedPort::default());
+                    records.resize(capacity, empty_record);
+                    continue;
+                }
+                Err(error) => {
+                    return Err(error).context("read a batch of NodePort flow records");
+                }
+            };
+
+            for (key, record) in keys.iter().zip(&records).take(count) {
+                if include_interface(key.overlay_ifindex) {
+                    deadlines.record(key, record.state, record.deadline_ns)?;
+                }
+            }
+
+            cursor = next;
+            if cursor.is_none() {
+                return Ok(deadlines);
+            }
+        }
     }
 
     /// Reduce the flow records to one deadline per address on each private link.
@@ -131,6 +187,49 @@ impl FlowDeadlines {
             Err(error) => Err(error).context("release the former NodePort ownership map"),
         }
     }
+}
+
+/// Read locked records from the validated ownership map. A missing cursor in the
+/// result marks the last batch, which can still contain keys and values.
+fn read_flow_batch(
+    map: &OwnershipMap<'_>,
+    cursor: Option<u32>,
+    keys: &mut [TranslatedPort],
+    records: &mut [FlowRecord],
+) -> io::Result<(usize, Option<u32>)> {
+    let mut next = 0u32;
+    let mut batch = LookupBatch {
+        map_fd: map.map().fd().as_fd().as_raw_fd() as u32,
+        in_batch: cursor
+            .as_ref()
+            .map_or(0, |value| std::ptr::from_ref(value) as u64),
+        out_batch: (&raw mut next) as u64,
+        keys: keys.as_mut_ptr() as u64,
+        values: records.as_mut_ptr() as u64,
+        count: keys.len().min(records.len()) as u32,
+        elem_flags: super::platform::FLOW_RECORD_LOCK,
+        flags: 0,
+    };
+
+    // Aya does not expose batch lookup. Both buffers match the kernel map's layout
+    // and stay allocated until the syscall returns.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_bpf,
+            BPF_MAP_LOOKUP_BATCH as libc::c_uint,
+            &raw mut batch,
+            size_of::<LookupBatch>(),
+        )
+    };
+    if result == 0 {
+        return Ok((batch.count as usize, Some(next)));
+    }
+
+    let error = io::Error::last_os_error();
+    if error.kind() == io::ErrorKind::NotFound {
+        return Ok((batch.count as usize, None));
+    }
+    Err(error)
 }
 
 #[cfg(test)]

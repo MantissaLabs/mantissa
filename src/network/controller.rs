@@ -913,6 +913,12 @@ impl NetworkController {
         }
     }
 
+    /// Keep discovery from repairing a backend table while a test checks how NodePort handles its loss.
+    #[cfg(feature = "testkit")]
+    pub async fn pause_publication(&self, network_id: Uuid) -> Result<impl Drop> {
+        self.inner.discovery.pause_publication(network_id).await
+    }
+
     /// Return whether all dependency backends are visible through local service discovery.
     ///
     /// Scheduler admission invokes this only after local network realization succeeds. Keeping the
@@ -2680,7 +2686,7 @@ impl NetworkController {
             nodeport
                 .sync_ports(network, &[], &self.inner.service_registry)
                 .await?;
-            self.inner.publisher_addresses.withdraw(network)?;
+            self.inner.publisher_addresses.withdraw(network).await?;
         }
         self.inner
             .selected_snat_addresses

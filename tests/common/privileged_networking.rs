@@ -384,7 +384,7 @@ pub fn privileged_test_subnet_v6() -> String {
 /// Set aside a private block and install this test node's assignment before the overlay starts.
 pub async fn create_nodeport_network(
     node: &HeadlessNode,
-    mut network: NetworkSpecValue,
+    network: NetworkSpecValue,
     expected_status: NetworkStatus,
 ) -> NetworkSpecValue {
     let (address, prefix) = network
@@ -406,6 +406,16 @@ pub async fn create_nodeport_network(
             format!("{}/124", Ipv6Addr::new(a, b, c, d, 0, 0, 0, 65_520))
         }
     };
+    create_nodeport_network_with_block(node, network, block, expected_status).await
+}
+
+/// Assign the whole reserved block to the test publisher before realizing the overlay.
+pub async fn create_nodeport_network_with_block(
+    node: &HeadlessNode,
+    mut network: NetworkSpecValue,
+    block: String,
+    expected_status: NetworkStatus,
+) -> NetworkSpecValue {
     network.snat_source_cidrs = vec![block.clone()];
 
     let mut config = global_config();

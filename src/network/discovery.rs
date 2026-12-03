@@ -556,6 +556,24 @@ impl ServiceDiscovery {
         refresh_network_services(&runtime).await
     }
 
+    /// Wait for the current refresh to finish and hold subsequent refreshes until the guard drops.
+    #[cfg(feature = "testkit")]
+    pub(crate) async fn pause_publication(&self, network_id: Uuid) -> Result<impl Drop> {
+        let publication = {
+            let servers = self.servers.lock().await;
+            let server = servers
+                .get(&network_id)
+                .context("missing discovery listener")?;
+            Arc::clone(&server.runtime.publication_active)
+        };
+
+        let guard = publication.lock_owned().await;
+        if !*guard {
+            bail!("discovery has stopped publishing for network {network_id}");
+        }
+        Ok(guard)
+    }
+
     /// Return whether this node has an active local resolver runtime for one network.
     pub async fn has_network_runtime(&self, network_id: Uuid) -> bool {
         let guard = self.servers.lock().await;

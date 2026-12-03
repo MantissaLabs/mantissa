@@ -16,6 +16,40 @@ fn single_address_assignment() -> SnatAssignment {
     }
 }
 
+/// A lost pin cannot prove a published address idle. Repeating withdrawal must
+/// preserve the first deadline so the single-address assignment can recover.
+#[tokio::test]
+async fn withdrawal_keeps_one_bounded_wait_when_the_ownership_pin_is_missing() -> Result<()> {
+    let dir = tempdir()?;
+    let database = Arc::new(Database::create(dir.path().join("state.redb"))?);
+    let assignment = single_address_assignment();
+    let publisher = Arc::new(PublisherAddresses::new(database, assignment.node_id));
+    publisher.recover().await?;
+    publisher.accept(&assignment)?;
+    publisher.record_ownership_map(Uuid::new_v4())?;
+    publisher.publish(assignment.network_id, 17, &[FIRST])?;
+
+    let before = RecoveryClock::now()?.now_ns;
+    publisher.withdraw(assignment.network_id).await?;
+    let after = RecoveryClock::now()?.now_ns;
+    let selection = publisher.select(&assignment, SUBNET, &[])?;
+    let Selection::Exhausted(AddressWait::Until(deadline)) = selection else {
+        panic!("the previously published address must be held, got {selection:?}");
+    };
+    assert!(
+        (before + maximum_drain_ns()..=after + maximum_drain_ns()).contains(&deadline),
+        "the full wait should start at the confirmed withdrawal"
+    );
+
+    publisher.withdraw(assignment.network_id).await?;
+    assert_eq!(
+        publisher.select(&assignment, SUBNET, &[])?,
+        selection,
+        "a repeated withdrawal must preserve the reuse deadline"
+    );
+    Ok(())
+}
+
 /// Reopen the node database between attempts to reproduce retries across daemon lifetimes.
 #[tokio::test]
 async fn preparing_an_address_does_not_consume_it_across_restarts() -> Result<()> {

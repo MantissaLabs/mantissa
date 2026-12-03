@@ -45,7 +45,7 @@ impl RefreshFailure {
         let root = Path::new("/sys/fs/bpf/mantissa");
         match self {
             RefreshFailure::OverlayVips => (
-                Some(UnreadablePin::pause_discovery(network_id)),
+                Some(UnreadablePin::hide_ipv6_vip_map(network_id)),
                 "read VIP map",
             ),
             RefreshFailure::NodePortBackends => {
@@ -73,7 +73,7 @@ struct UnreadablePin {
 impl UnreadablePin {
     /// Discovery scans both families before publishing. Hiding the IPv6 VIP pin stops
     /// that refresh while the IPv4 backend tables and packet hooks remain available.
-    fn pause_discovery(network: Uuid) -> Self {
+    fn hide_ipv6_vip_map(network: Uuid) -> Self {
         let pin = Path::new("/sys/fs/bpf/mantissa")
             .join(network.to_string())
             .join("LB_VIPS_V6");
@@ -426,12 +426,13 @@ local_test!(nodeport_isolates_a_missing_backend_table, {
     let payments_selector = NodePortSelector::new(payments_address.port(), NodePortProtocol::Tcp);
     let reports_selector = NodePortSelector::new(reports_address.port(), NodePortProtocol::Tcp);
 
-    // Keep discovery from restoring the table until the test has checked both sockets.
-    let discovery = UnreadablePin::pause_discovery(network.id);
-    node.controllers
+    // Keep the reports table absent until both sockets have been checked.
+    let publication_guard = node
+        .controllers
         .networks
-        .refresh_publication(network.id)
-        .await;
+        .pause_publication(network.id)
+        .await
+        .expect("pause discovery publication on the test network");
     BpfLoadBalancer::new()
         .expect("open the IPv4 load balancer")
         .sync_vip(network.id, reports_vip.address, reports_vip.mac, &[])
@@ -476,14 +477,17 @@ local_test!(nodeport_isolates_a_missing_backend_table, {
         "reports should refuse or drop new connections until it has a backend table"
     );
 
-    discovery.restore();
-    node.controllers
-        .networks
-        .refresh_publication(network.id)
-        .await;
+    drop(publication_guard);
     assert!(
-        serves(reports_address, "reports"),
-        "discovery should republish reports with its assigned VIP"
+        wait_until(WAIT, POLL, || async {
+            let ready = ingress_endpoints(&node, reports, true)
+                .await
+                .expect("read the ready reports endpoints");
+            !ready.is_empty() && serves(reports_address, "reports")
+        })
+        .await,
+        "discovery should republish reports and serve the external client: {:?}",
+        ingress_endpoints(&node, reports, false).await
     );
 
     for service in [payments, reports] {

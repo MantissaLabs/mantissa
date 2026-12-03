@@ -209,6 +209,7 @@ tokio-rustls = "0.26"
 [target.'cfg(target_os = "linux")'.dependencies]
 # eBPF program loading.
 aya = "0.14.0"
+aya-obj = "0.3.0"
 
 # Linux networking, namespaces, firewalling, and WireGuard integration.
 rtnetlink = { version = "0.18.1", default-features = false, features = ["tokio_socket"] }

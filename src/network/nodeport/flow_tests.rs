@@ -251,6 +251,45 @@ fn opening_tcp_flow(program: &SchedClassifier, client: &str) -> FlowProbe {
     flow
 }
 
+/// Every address must retain its deadline even when the ownership map spans several batches.
+#[test]
+fn nodeport_withdrawal_reads_every_batch_of_flow_deadlines() {
+    let Some(bpf) = load_probe(1024, 1024, 1024) else {
+        return;
+    };
+    let program = classifier(&bpf);
+    let mut flow = request("192.0.2.1", "10.42.0.8", 1, 40_000);
+    let mut expected = Vec::new();
+    for slot in 0..513u16 {
+        let [subnet, host] = slot.to_be_bytes();
+        let address = IpAddr::V4(Ipv4Addr::new(10, 42, subnet, host));
+        flow.client.client_port = (10_000 + slot).to_be();
+        flow.port.source_ip = source_address(address);
+        assert_eq!(
+            claim(program, flow),
+            40_000,
+            "allocate a translation on {address}"
+        );
+        let deadline = flow.now_ns + flow.idle_ns + reuse_delay(flow.port.protocol);
+        expected.push((address, deadline));
+        flow.now_ns += 1;
+    }
+
+    let map = bpf
+        .map("FLOW_PORTS")
+        .expect("find the probe's ownership map");
+    let deadlines = super::recovery::FlowDeadlines::scan(map, |index| index == OVERLAY_IFINDEX)
+        .expect("read the ownership map");
+
+    for (address, deadline) in expected {
+        assert_eq!(
+            deadlines.last_deadline(OVERLAY_IFINDEX, address),
+            deadline,
+            "reuse deadline for {address}"
+        );
+    }
+}
+
 /// An unanswered SYN must expire on the opening timer, including after a SYN retransmission.
 #[test]
 fn nodeport_reclaims_an_unanswered_handshake_after_the_opening_timeout() {

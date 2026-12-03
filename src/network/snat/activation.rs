@@ -12,7 +12,9 @@ use uuid::Uuid;
 
 use super::{SnatAssignment, usable_address_bounds, validate_assignment_reload};
 use crate::network::defaults::CidrBlock;
-use crate::network::nodeport::recovery::{FlowDeadlines, RecoveryClock, maximum_drain_ns};
+use crate::network::nodeport::recovery::{
+    FlowDeadlines, RecoveryClock, maximum_drain_ns, pin_path,
+};
 
 const HISTORIES: TableDefinition<(&[u8], &[u8]), &str> =
     TableDefinition::new("local-nodeport-addresses");
@@ -84,39 +86,36 @@ impl PublisherAddresses {
     /// Take one snapshot for the whole publisher before discarding its old flow maps.
     /// Keep the node database available to other writers during the kernel map walk.
     fn finish_publications(&self) -> Result<()> {
-        let node = self.node.as_bytes().as_slice();
-        let old_map = {
-            let read = self.database.begin_read()?;
-            let owners = match read.open_table(OWNERSHIP_MAPS) {
-                Ok(table) => table,
-                Err(redb::TableError::TableDoesNotExist(_)) => return Ok(()),
-                Err(error) => return Err(error.into()),
-            };
-            owners
-                .get(node)?
-                .map(|value| Uuid::from_bytes(*value.value()))
-        };
-        let Some(map) = old_map else {
+        let Some(map) = self.ownership_map()? else {
             return Ok(());
         };
 
-        self.finish_ownership_map(&crate::network::nodeport::recovery::pin_path(map))?;
+        self.finish_ownership_map(&pin_path(map))?;
         let write = self.database.begin_write()?;
-        write.open_table(OWNERSHIP_MAPS)?.remove(node)?;
+        write
+            .open_table(OWNERSHIP_MAPS)?
+            .remove(self.node.as_bytes().as_slice())?;
         write.commit()?;
         Ok(())
+    }
+
+    /// Read the map identifier recorded before the publisher exposed any source addresses.
+    fn ownership_map(&self) -> Result<Option<Uuid>> {
+        let read = self.database.begin_read()?;
+        let owners = match read.open_table(OWNERSHIP_MAPS) {
+            Ok(table) => table,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        Ok(owners
+            .get(self.node.as_bytes().as_slice())?
+            .map(|value| Uuid::from_bytes(*value.value())))
     }
 
     /// Keep the pin until every address deadline is durable. A crash before unlinking it
     /// leaves the next publisher enough information to finish cleanup.
     fn finish_ownership_map(&self, pin: &std::path::Path) -> Result<()> {
-        let deadlines = match FlowDeadlines::read(pin) {
-            Ok(deadlines) => deadlines,
-            Err(error) => {
-                tracing::warn!(target: "network", path = %pin.display(), "waiting the full flow lifetime because the previous ownership map could not be read: {error:#}");
-                None
-            }
-        };
+        let deadlines = FlowDeadlines::read(pin, |_| true);
         self.save_remaining_waits(deadlines.as_ref(), RecoveryClock::now()?)?;
 
         FlowDeadlines::remove_pin(pin)
@@ -286,33 +285,46 @@ impl PublisherAddresses {
         Ok(())
     }
 
-    /// After an overlay withdraws its selectors, hold its published addresses for the
-    /// longest possible remaining flow lifetime. Other overlays can keep allocating ports.
-    pub(crate) fn withdraw(&self, network: Uuid) -> Result<()> {
+    /// Release idle addresses and save the last reuse deadline for each busy address.
+    /// The controller has withdrawn the overlay's sockets and holds its realization lock.
+    pub(crate) async fn withdraw(&self, network: Uuid) -> Result<()> {
         if self.recovered.get().is_none() {
             return Ok(());
         }
-        let clock = RecoveryClock::now()?;
         let key = (
             self.node.as_bytes().as_slice(),
             network.as_bytes().as_slice(),
         );
-        let write = self.database.begin_write()?;
-        {
-            let mut table = write.open_table(HISTORIES)?;
-            let Some(mut local) = table
-                .get(key)?
-                .map(|value| ron::from_str::<AddressHistory>(value.value()))
-                .transpose()?
-            else {
+        let mut history: AddressHistory = {
+            let read = self.database.begin_read()?;
+            let table = read.open_table(HISTORIES)?;
+            let Some(value) = table.get(key)? else {
                 return Ok(());
             };
-            if local.published.is_empty() {
-                return Ok(());
-            }
-            local.finish(None, clock);
-            table.insert(key, ron::to_string(&local)?.as_str())?;
+            ron::from_str(value.value())?
+        };
+        if history.published.is_empty() {
+            return Ok(());
         }
+
+        // The scan can visit flows on every overlay. Run it on a blocking worker
+        // after releasing the database transaction so other tasks can keep publishing.
+        let deadlines = match self.ownership_map()? {
+            Some(map) => {
+                let interfaces: BTreeSet<_> = history.published.values().copied().collect();
+                tokio::task::spawn_blocking(move || {
+                    FlowDeadlines::read(&pin_path(map), |index| interfaces.contains(&index))
+                })
+                .await?
+            }
+            None => None,
+        };
+
+        history.finish(deadlines.as_ref(), RecoveryClock::now()?);
+        let write = self.database.begin_write()?;
+        write
+            .open_table(HISTORIES)?
+            .insert(key, ron::to_string(&history)?.as_str())?;
         write.commit()?;
         Ok(())
     }
