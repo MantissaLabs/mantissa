@@ -1,5 +1,6 @@
 use super::support::*;
 use crate::common;
+use mantissa::services::types::derive_service_replica_id;
 
 local_test!(services_stop_drains_stale_tasks_and_slots, {
     let _guard = RuntimeBackendOverrideGuard::install_default();
@@ -167,6 +168,255 @@ local_test!(services_stop_drains_stale_tasks_and_slots, {
         "inactive service reconciliation should remove stale stopping task rows"
     );
 });
+
+local_test!(
+    services_stop_preserves_a_backend_from_the_next_generation,
+    {
+        let _guard = RuntimeBackendOverrideGuard::install_default();
+        let node = TestNode::new().await;
+        let services = &node.node.controllers.services;
+        let workloads = &node.node.controllers.workloads;
+
+        let name = "restart-with-early-backend";
+        let backend = demo_backend_task_template("backend", 1);
+        let mut frontend = demo_backend_task_template("frontend", 1);
+        frontend.depends_on.push(backend.name.clone());
+        let mut stopped = ServiceSpecValue::new(
+            Uuid::new_v4(),
+            name,
+            name,
+            vec![backend.clone(), frontend],
+            Vec::new(),
+        );
+        let service_id = stopped.id;
+        let mut restarted = stopped.clone();
+        restarted.start_new_generation();
+
+        let backend_assignment = |epoch| {
+            let id = derive_service_replica_id(service_id, epoch, &backend.name, 1);
+            let request = backend.replica_start_request(name, epoch, 1, id, Some(node.id()));
+            (id, request)
+        };
+        let (old_id, old_request) = backend_assignment(stopped.service_epoch);
+        let (new_id, new_request) = backend_assignment(restarted.service_epoch);
+
+        // The backend assignment and the service update travel separately. Deliver
+        // the assignment first so the worker sees both backends when it handles the stop.
+        workloads
+            .start_workloads_batch(vec![old_request, new_request])
+            .await
+            .expect("start both backend generations on the worker");
+        stopped.set_replica_ids(vec![old_id]);
+        stopped.set_status(ServiceStatus::Stopped);
+        services
+            .registry()
+            .upsert(stopped)
+            .await
+            .expect("deliver the stop");
+
+        let old_backend_removed = wait_until(
+            Duration::from_secs(8),
+            Duration::from_millis(50),
+            || async {
+                workloads
+                    .workload_phase_snapshot(&[old_id])
+                    .await
+                    .expect("read old backend phase")
+                    == [(old_id, None)]
+            },
+        )
+        .await;
+        assert!(
+            old_backend_removed,
+            "the stop should remove the old backend"
+        );
+        let new_backend = workloads
+            .inspect_workload(new_id)
+            .await
+            .expect("the next generation's backend should survive the stop");
+        assert_eq!(
+            new_backend.state,
+            WorkloadPhase::Running,
+            "the previous generation's stop should leave the new backend running"
+        );
+
+        restarted.set_replica_ids(vec![new_id]);
+        restarted.set_status(ServiceStatus::Deploying);
+        services
+            .registry()
+            .upsert(restarted)
+            .await
+            .expect("deliver the restarted service");
+        assert!(
+            wait_for_service_status(services, service_id, ServiceStatus::Running).await,
+            "the frontend should start once its backend is ready"
+        );
+        let serving_backend = workloads
+            .inspect_workload(new_id)
+            .await
+            .expect("inspect the backend serving the restarted deployment");
+        assert_eq!(
+            serving_backend.created_at, new_backend.created_at,
+            "the restarted service should keep the backend that arrived early"
+        );
+    }
+);
+
+local_test!(
+    services_restart_converges_when_a_worker_misses_the_new_manifest,
+    {
+        // Keep service gossip queued so only anti-entropy can bring the new manifest to the worker.
+        let config = ClusterConfig {
+            gossip_tick_ms: Some(3_600_000),
+            sync_tick_ms: Some(100),
+            ..ClusterConfig::default()
+        };
+        let owner = TestNode::new_inproc_with_config(config.clone()).await;
+        let worker_runtime = Arc::new(InMemoryRuntimeBackend::default());
+        let worker = {
+            let _guard = RuntimeBackendOverrideGuard::install(worker_runtime.clone());
+            TestNode::new_inproc_with_config(config).await
+        };
+        worker
+            .join(&owner)
+            .await
+            .expect("join the deployment owner");
+        let cluster = [owner, worker];
+        let [owner, worker] = &cluster;
+        let timeout = Duration::from_secs(20);
+        TestNode::wait_cluster_ready_all(&cluster, 2, timeout)
+            .await
+            .expect("both nodes should be ready");
+
+        let restart_epoch = 1;
+        let name = service_name_owned_by(
+            "restart-after-missed-manifest",
+            restart_epoch,
+            owner.id(),
+            &[owner.id(), worker.id()],
+        );
+        let mut backend = demo_backend_task_template("backend", 1);
+        backend.execution.placement.constraints.push(
+            PlacementConstraint::eq(PlacementConstraintSelector::NodeId, worker.id().to_string())
+                .expect("pin the backend to the worker"),
+        );
+        let mut frontend = demo_backend_task_template("frontend", 1);
+        frontend.depends_on.push(backend.name.clone());
+        let templates = vec![backend, frontend];
+
+        let services = &owner.node.controllers.services;
+        let first_manifest = Uuid::new_v4();
+        let service_id = services
+            .submit_deployment(first_manifest, &name, &name, templates.clone())
+            .await
+            .expect("deploy the original service");
+        assert!(
+            wait_for_service_status_all(&cluster, service_id, ServiceStatus::Running, timeout)
+                .await,
+            "both nodes should see the original deployment running"
+        );
+
+        services
+            .submit_stop(service_id)
+            .await
+            .expect("stop the original service");
+        assert!(
+            wait_for_service_status_all(&cluster, service_id, ServiceStatus::Stopped, timeout)
+                .await,
+            "both nodes should observe the stop before the restart"
+        );
+
+        // Pause only the worker's periodic pulls. The owner can still send it a backend
+        // assignment directly and see that backend become ready before starting the frontend.
+        let worker_topology = &worker.node.controllers.topology;
+        worker_topology.stop_periodic_sync();
+        let new_manifest = Uuid::new_v4();
+        services
+            .submit_deployment(new_manifest, &name, &name, templates)
+            .await
+            .expect("restart the service with a fresh manifest ID");
+
+        let backend_id = derive_service_replica_id(service_id, restart_epoch, "backend", 1);
+        assert!(
+            wait_for_task_state(
+                &worker.node.controllers.workloads,
+                backend_id,
+                WorkloadPhase::Running,
+                timeout
+            )
+            .await,
+            "the worker should start the new backend before learning about the restart"
+        );
+        let early_backend = worker_runtime
+            .inspect_instance(&format!("mantissa-{backend_id}"))
+            .await
+            .expect("inspect the early backend on the worker");
+        assert!(
+            wait_for_service_status(services, service_id, ServiceStatus::Running).await,
+            "the owner should bring up the dependent frontend while the worker still sees the stop"
+        );
+
+        let stopped = worker
+            .node
+            .registries
+            .services
+            .get(service_id)
+            .expect("read the worker's service")
+            .expect("the stopped service should exist");
+        assert_eq!(
+            (stopped.manifest_id, stopped.status()),
+            (first_manifest, ServiceStatus::Stopped),
+            "the worker must have missed the restart"
+        );
+
+        let running = services
+            .registry()
+            .get(service_id)
+            .expect("read the owner's service")
+            .expect("the restarted service should exist");
+        assert_eq!(
+            running.manifest_id, new_manifest,
+            "the owner should have accepted the new manifest"
+        );
+        assert!(
+            running.has_assigned_replica_id(backend_id),
+            "the owner should still assign the backend that arrived early"
+        );
+
+        worker_topology.periodic_sync_tick().await;
+        assert!(
+            wait_for_service_spec_all(&cluster, service_id, &running, timeout).await,
+            "one anti-entropy pull should bring both nodes to the same running manifest and assignments"
+        );
+        assert_eq!(
+            worker
+                .node
+                .stores
+                .services
+                .root_hex()
+                .await
+                .expect("read the worker's service root"),
+            owner
+                .node
+                .stores
+                .services
+                .root_hex()
+                .await
+                .expect("read the owner's service root"),
+            "both service stores should have the same MST root after the pull"
+        );
+
+        let surviving_backend = worker_runtime
+            .inspect_instance(&early_backend.id)
+            .await
+            .expect("the original runtime instance should survive convergence");
+        assert_eq!(
+            surviving_backend.state.running,
+            Some(true),
+            "the original backend should still be running"
+        );
+    }
+);
 
 local_test!(
     services_deploy_from_stopped_bootstraps_without_stale_assignments,

@@ -1275,8 +1275,8 @@ impl ServiceController {
         self.stop_local_service_tasks(&spec, inventory).await;
     }
 
-    /// Stops every locally owned task associated with the service, including stale rows that are
-    /// no longer referenced by the current service spec task id list.
+    /// Stops local tasks from this service generation and earlier ones, including tasks
+    /// the service no longer lists as assigned.
     async fn stop_local_service_tasks(&self, spec: &ServiceSpecValue, inventory: &TaskInventory) {
         let spawn_stop_reconcile = |workload_manager: crate::workload::manager::WorkloadManager,
                                     service_name: String,
@@ -1296,9 +1296,20 @@ impl ServiceController {
             let Some(task) = inventory.by_id.get(&task_id) else {
                 continue;
             };
+
             if task.node_id != self.local_node_id {
                 continue;
             }
+
+            // A worker can receive the next generation's task before its service update.
+            // The previous generation's stop must leave that task running.
+            if task
+                .service_owner()
+                .is_some_and(|owner| owner.service_epoch > spec.service_epoch)
+            {
+                continue;
+            }
+
             if matches!(task.state, WorkloadPhase::Stopping | WorkloadPhase::Stopped) {
                 spawn_stop_reconcile(
                     self.workload_manager.clone(),
@@ -1307,6 +1318,7 @@ impl ServiceController {
                 );
                 continue;
             }
+
             match self.workload_manager.request_workload_stop(task_id).await {
                 Ok(updated) => {
                     if updated.node_id == self.local_node_id {

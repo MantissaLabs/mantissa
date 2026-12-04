@@ -1,7 +1,6 @@
 use super::support::*;
 use crate::common;
 use mantissa::scheduler::placement::{PlacementConstraint, PlacementConstraintSelector};
-use mantissa::services::types::compute_service_id;
 
 /// Builds faster control-plane and task loop settings used by sharding convergence tests.
 fn sharded_cluster_config() -> ClusterConfig {
@@ -25,36 +24,6 @@ fn fast_sharded_deployment_options() -> ServiceDeploymentOptions {
         },
         ..ServiceDeploymentOptions::default()
     }
-}
-
-/// Computes the same rendezvous score used by service generation ownership.
-fn generation_owner_score_for_test(service_id: Uuid, service_epoch: u64, node_id: Uuid) -> u128 {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"generation");
-    hasher.update(service_id.as_bytes());
-    hasher.update(&service_epoch.to_le_bytes());
-    hasher.update(node_id.as_bytes());
-    let digest = hasher.finalize();
-    let mut bytes = [0u8; 16];
-    bytes.copy_from_slice(&digest.as_bytes()[..16]);
-    u128::from_le_bytes(bytes)
-}
-
-/// Finds a deterministic service name whose first generation is owned by `owner_id`.
-fn service_name_owned_by(prefix: &str, owner_id: Uuid, candidates: &[Uuid]) -> String {
-    for suffix in 0..10_000u32 {
-        let service_name = format!("{prefix}-{suffix}");
-        let service_id = compute_service_id(&service_name);
-        let selected_owner = candidates
-            .iter()
-            .copied()
-            .max_by_key(|candidate| generation_owner_score_for_test(service_id, 0, *candidate));
-        if selected_owner == Some(owner_id) {
-            return service_name;
-        }
-    }
-
-    panic!("failed to find service name owned by {owner_id}");
 }
 
 /// Waits until every node has observed the requested service lifecycle status.
@@ -730,6 +699,7 @@ local_test!(
         let coordinator_id = cluster[1].id();
         let service_name = service_name_owned_by(
             "sharded-coordinator-unavailable",
+            0,
             owner_id,
             &[owner_id, coordinator_id],
         );

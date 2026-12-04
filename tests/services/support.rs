@@ -38,6 +38,7 @@ pub(crate) use mantissa::services::ServiceController;
 pub(crate) use mantissa::services::manager::{
     ServiceControllerTiming, ServiceDeploymentOptions, ServiceDeploymentOutcome,
 };
+use mantissa::services::types::compute_service_id;
 pub(crate) use mantissa::services::types::{
     PublicIngressPolicy, ServiceDeploymentPolicy, ServiceRollingUpdatePolicy, ServiceRolloutOrder,
     ServiceRolloutPhase, ServiceRolloutState, ServiceSpecValue, ServiceStatus,
@@ -218,6 +219,41 @@ pub(crate) fn empty_service_execution(
         ports: Vec::new(),
         placement: Default::default(),
     }
+}
+
+/// Computes the same rendezvous score used by service generation ownership.
+fn generation_owner_score_for_test(service_id: Uuid, service_epoch: u64, node_id: Uuid) -> u128 {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"generation");
+    hasher.update(service_id.as_bytes());
+    hasher.update(&service_epoch.to_le_bytes());
+    hasher.update(node_id.as_bytes());
+    let digest = hasher.finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest.as_bytes()[..16]);
+    u128::from_le_bytes(bytes)
+}
+
+/// Chooses a service name that gives the requested node responsibility for a specific generation.
+pub(crate) fn service_name_owned_by(
+    prefix: &str,
+    generation: u64,
+    owner_id: Uuid,
+    candidates: &[Uuid],
+) -> String {
+    for suffix in 0..10_000u32 {
+        let service_name = format!("{prefix}-{suffix}");
+        let service_id = compute_service_id(&service_name);
+        let selected_owner = candidates.iter().copied().max_by_key(|candidate| {
+            generation_owner_score_for_test(service_id, generation, *candidate)
+        });
+
+        if selected_owner == Some(owner_id) {
+            return service_name;
+        }
+    }
+
+    panic!("failed to find service name owned by {owner_id}");
 }
 
 /// Builds a lightweight backend template used by placement-focused integration tests.
