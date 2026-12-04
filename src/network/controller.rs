@@ -240,7 +240,6 @@ impl SelectedSnatAddresses {
             }
             Selection::Exhausted(wait) => {
                 self.exhausted = Some(wait);
-                warn!(target: "network", network = %assignment.network_id, "no source address is available in this publisher's assigned blocks");
                 Ok(false)
             }
         }
@@ -1859,6 +1858,9 @@ impl NetworkController {
                     }
                 }
                 _ = attachment_refresh.tick() => {
+                    if let Err(error) = self.reconcile_snat_conflicts().await {
+                        warn!(target: "network", "could not reconcile NodePort address histories: {error:#}");
+                    }
                     match self.reconcile_ingress_pool_store_change().await {
                         Ok(_) => {}
                         Err(err) => {
@@ -2161,6 +2163,10 @@ impl NetworkController {
                 continue;
             }
 
+            if !self.reconcile_snat_domain(&spec).await? {
+                continue;
+            }
+
             let (mut plan, _) = self.prepare_plan(&mut spec).await?;
             if let Some(bound) = self.inner.discovery.local_resolver_address(spec.id).await
                 && Some(bound) != plan.resolver_ip
@@ -2292,6 +2298,10 @@ impl NetworkController {
     async fn reconcile_network(&self, mut spec: NetworkSpecValue) -> Result<()> {
         if self.inner.registry.get_spec(spec.id)?.as_ref() != Some(&spec) {
             self.schedule_spec_change(spec.id).await;
+            return Ok(());
+        }
+
+        if !self.reconcile_snat_domain(&spec).await? {
             return Ok(());
         }
 
@@ -2491,18 +2501,28 @@ impl NetworkController {
         if !self.inner.provisioner.supports_resolver_bind() {
             return Ok(());
         }
-        if !settings.enabled {
+        if !settings.enabled
+            || self
+                .inner
+                .registry
+                .snat
+                .departing(&self.inner.cluster_registry)?
+        {
             return self.remove_snat_endpoint(spec.id).await;
         }
-        let Some(assignment) = settings
-            .snat_assignments
-            .iter()
-            .find(|entry| entry.network_id == spec.id)
-        else {
+        if self.active_snat_addresses(spec.id).await.is_empty()
+            && !self.nodeport_manager().awaiting_source(spec.id).await
+        {
+            return self.remove_snat_endpoint(spec.id).await;
+        }
+
+        let local = self.inner.node_id;
+        let ownership = &self.inner.registry.snat;
+        let Some(assignment) = ownership.assignment(local, spec).await? else {
             return self.remove_snat_endpoint(spec.id).await;
         };
 
-        assignment.validate_for(self.inner.node_id, &spec.snat_source_cidrs)?;
+        assignment.validate_for(local, &spec.snat_source_cidrs)?;
         let prefix = plan
             .subnet_prefix
             .context("SNAT endpoint requires an overlay prefix")?;
@@ -2532,18 +2552,14 @@ impl NetworkController {
             self.withdraw_snat_addresses(spec.id).await?;
         }
 
-        let addresses = {
-            let mut selected = self.inner.selected_snat_addresses.lock().await;
-            let endpoint = selected.entry(spec.id).or_default();
-            endpoint.interface = Some(interface);
-            endpoint.accept(publisher, assignment)?;
-            if endpoint.addresses.is_empty()
-                && !endpoint.add_address(publisher, assignment, &spec.subnet_cidr)?
-            {
-                anyhow::bail!("no private source address is available for this overlay");
-            }
-            endpoint.addresses.clone()
-        };
+        self.inner
+            .selected_snat_addresses
+            .lock()
+            .await
+            .entry(spec.id)
+            .or_default()
+            .interface = Some(interface);
+        let addresses = self.select_snat_addresses(spec, assignment, 1).await?;
         crate::network::snat::endpoint::add_addresses(spec.id, &addresses, prefix).await?;
 
         self.inner
@@ -2552,6 +2568,66 @@ impl NetworkController {
             .await
             .insert(spec.id, addresses);
         Ok(())
+    }
+
+    /// Reuse an idle address first. Request another when all existing grants are serving
+    /// clients or waiting for delayed replies from a previous publication.
+    #[cfg(target_os = "linux")]
+    async fn select_snat_addresses(
+        &self,
+        spec: &NetworkSpecValue,
+        mut assignment: SnatAssignment,
+        needed: usize,
+    ) -> Result<Vec<IpAddr>> {
+        loop {
+            let mut selected = self.inner.selected_snat_addresses.lock().await;
+            let endpoint = selected
+                .get_mut(&spec.id)
+                .context("private NodePort link is missing")?;
+            let publisher = &self.inner.publisher_addresses;
+            endpoint.accept(publisher, &assignment)?;
+            if endpoint.addresses.len() >= needed
+                || endpoint.add_address(publisher, &assignment, &spec.subnet_cidr)?
+            {
+                return Ok(endpoint.addresses.clone());
+            }
+            drop(selected);
+
+            assignment = self
+                .request_snat_address(spec, assignment.revision + 1)
+                .await?;
+        }
+    }
+
+    /// Commit the next grant before exposing its address to Linux or eBPF.
+    #[cfg(target_os = "linux")]
+    async fn request_snat_address(
+        &self,
+        spec: &NetworkSpecValue,
+        ordinal: u64,
+    ) -> Result<SnatAssignment> {
+        let local = self.inner.node_id;
+        let ownership = &self.inner.registry.snat;
+        let grant = ownership
+            .acquire_source(&self.inner.cluster_registry, spec, ordinal)
+            .await?;
+        anyhow::ensure!(
+            grant.is_some(),
+            "no reachable publisher has a free NodePort source address on network {}",
+            spec.id
+        );
+
+        let assignment = ownership
+            .assignment(local, spec)
+            .await?
+            .context("missing committed source address")?;
+        anyhow::ensure!(
+            assignment.revision >= ordinal,
+            "waiting for NodePort address grants to converge on network {}",
+            spec.id
+        );
+        assignment.validate_for(local, &spec.snat_source_cidrs)?;
+        Ok(assignment)
     }
 
     /// Reclaim expired ports without waiting for a discovery refresh. The
@@ -2575,6 +2651,7 @@ impl NetworkController {
     #[cfg(target_os = "linux")]
     async fn run_snat_growth(&self) {
         let nodeport = self.nodeport_manager();
+        let mut failures = HashMap::<Uuid, (std::time::Instant, String)>::new();
         let mut interval = tokio::time::interval(crate::network::nodeport::SNAT_PRESSURE_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -2587,9 +2664,31 @@ impl NetworkController {
                     continue;
                 }
             };
-            for network in networks {
-                if let Err(error) = self.grow_snat_endpoint(network).await {
-                    warn!(target: "network", %network, "could not add a NodePort source address: {error:#}");
+            failures.retain(|network, _| networks.contains_key(network));
+            for (network, needed) in networks {
+                if failures
+                    .get(&network)
+                    .is_some_and(|(next, _)| std::time::Instant::now() < *next)
+                {
+                    continue;
+                }
+
+                match self.grow_snat_endpoint(network, needed).await {
+                    Ok(()) => {
+                        failures.remove(&network);
+                    }
+                    Err(error) => {
+                        let message = format!("{error:#}");
+                        if failures
+                            .get(&network)
+                            .is_none_or(|(_, previous)| previous != &message)
+                        {
+                            warn!(target: "network", %network, "could not add a NodePort source address: {message}");
+                        }
+                        let retry =
+                            std::time::Instant::now() + self.inner.attachment_refresh_interval;
+                        failures.insert(network, (retry, message));
+                    }
                 }
             }
         }
@@ -2599,13 +2698,19 @@ impl NetworkController {
     /// removal. The private link must be able to receive replies before the
     /// address becomes available to opening flows.
     #[cfg(target_os = "linux")]
-    async fn grow_snat_endpoint(&self, network: Uuid) -> Result<()> {
+    async fn grow_snat_endpoint(&self, network: Uuid, needed: usize) -> Result<()> {
         let lock = self.realization_lock(network).await;
         let _guard = lock.lock().await;
         let current = self.active_snat_addresses(network).await;
-        if current.is_empty() {
+
+        // Reconciliation may have satisfied the request while this worker waited for the lock.
+        if current.len() >= needed {
             return Ok(());
         }
+        if current.is_empty() && !self.nodeport_manager().awaiting_source(network).await {
+            return Ok(());
+        }
+
         let Some(spec) = self
             .inner
             .registry
@@ -2615,36 +2720,23 @@ impl NetworkController {
             return Ok(());
         };
 
-        let settings = config::global_config().network.nodeport;
-        let Some(assignment) = settings
-            .snat_assignments
-            .iter()
-            .find(|entry| entry.network_id == network)
-        else {
-            return Ok(());
-        };
-        assignment.validate_for(self.inner.node_id, &spec.snat_source_cidrs)?;
-        let prefix = parse_overlay_cidr(&spec.subnet_cidr)?.prefix;
-
-        let started = std::time::Instant::now();
-        let addresses = {
-            let mut selected = self.inner.selected_snat_addresses.lock().await;
-            let Some(endpoint) = selected.get_mut(&network) else {
-                return Ok(());
-            };
-            let publisher = &self.inner.publisher_addresses;
-            endpoint.accept(publisher, assignment)?;
-
-            // A previous attempt may already have selected an address that Linux or
-            // NodePort still needs to install.
-            if endpoint.addresses.len() == current.len()
-                && !endpoint.add_address(publisher, assignment, &spec.subnet_cidr)?
-            {
-                return Ok(());
+        let local = self.inner.node_id;
+        let ownership = &self.inner.registry.snat;
+        let assignment = ownership.assignment(local, &spec).await?;
+        if current.is_empty() {
+            if assignment.is_none() {
+                self.request_snat_address(&spec, 1).await?;
             }
-            endpoint.addresses.clone()
-        };
+            return self.reconcile_network(spec).await;
+        }
 
+        let assignment =
+            assignment.context("published NodePort source address has no committed grant")?;
+        let prefix = parse_overlay_cidr(&spec.subnet_cidr)?.prefix;
+        let started = std::time::Instant::now();
+        let addresses = self
+            .select_snat_addresses(&spec, assignment, needed)
+            .await?;
         crate::network::snat::endpoint::add_addresses(network, &addresses[current.len()..], prefix)
             .await?;
         let endpoint = crate::network::nodeport::SourceEndpoint {
@@ -2688,13 +2780,19 @@ impl NetworkController {
                 .await?;
             self.inner.publisher_addresses.withdraw(network).await?;
         }
+        self.forget_snat_addresses(network).await;
+        Ok(())
+    }
+
+    /// Drop the local endpoint selection after its published addresses have been withdrawn.
+    #[cfg(target_os = "linux")]
+    async fn forget_snat_addresses(&self, network: Uuid) {
         self.inner
             .selected_snat_addresses
             .lock()
             .await
             .remove(&network);
         self.inner.snat_addresses.lock().await.remove(&network);
-        Ok(())
     }
 
     /// Remove the private endpoint when this node stops realizing the overlay.
@@ -3215,6 +3313,7 @@ impl NetworkController {
     /// Mark the local peer ready after network, BPF, discovery, and forwarding have converged.
     async fn mark_peer_ready(&self, network_id: Uuid) -> Result<()> {
         let snat_endpoint_ready = !self.active_snat_addresses(network_id).await.is_empty();
+        let snat_domain = self.inner.registry.snat.binding(network_id)?;
         if let Some(existing) = self
             .inner
             .registry
@@ -3222,6 +3321,7 @@ impl NetworkController {
             && existing.state == NetworkPeerState::Ready
             && existing.error.is_none()
             && existing.snat_endpoint_ready == snat_endpoint_ready
+            && existing.snat_domain == snat_domain
         {
             return Ok(());
         }
@@ -3234,6 +3334,7 @@ impl NetworkController {
             None,
         );
         state.snat_endpoint_ready = snat_endpoint_ready;
+        state.snat_domain = snat_domain;
         state.touch();
 
         let view = self.inner.cluster_registry.cluster_view().active_view();
@@ -3467,6 +3568,17 @@ impl NetworkController {
         let mut flood_targets: HashMap<IpAddr, usize> = HashMap::new();
         let mut peer_ip_cache: HashMap<Uuid, Option<IpAddr>> = HashMap::new();
 
+        let local_domain = self.inner.registry.snat.binding(plan.network_id)?;
+        let peer_states = self
+            .inner
+            .registry
+            .list_peer_states(Some(plan.network_id))?;
+        let admitted: HashSet<_> = peer_states
+            .iter()
+            .filter(|state| state.is_ready() && state.snat_domain == local_domain)
+            .map(|state| state.peer_id)
+            .collect();
+
         for attachment in attachments {
             if attachment.node_id == self.inner.node_id {
                 continue;
@@ -3474,7 +3586,9 @@ impl NetworkController {
 
             // Network attachment rows are replicated independently from topology membership. A
             // stale Ready attachment for an explicitly left node must not become FDB intent.
-            if !self.peer_is_active_cluster_member(attachment.node_id) {
+            if !admitted.contains(&attachment.node_id)
+                || !self.peer_is_active_cluster_member(attachment.node_id)
+            {
                 continue;
             }
 
@@ -3500,12 +3614,6 @@ impl NetworkController {
         }
 
         if plan.host_access_mac.is_some() {
-            let peer_states = self
-                .inner
-                .registry
-                .list_peer_states(Some(plan.network_id))
-                .context("list peer states for host access forwarding")?;
-
             for state in peer_states {
                 if state.peer_id == self.inner.node_id {
                     continue;
@@ -3517,7 +3625,7 @@ impl NetworkController {
                     continue;
                 }
 
-                if state.state != NetworkPeerState::Ready {
+                if !admitted.contains(&state.peer_id) {
                     continue;
                 }
 
@@ -3809,6 +3917,7 @@ impl NetworkController {
 
 mod plan;
 mod platform;
+mod snat;
 #[cfg(all(test, target_os = "linux"))]
 mod tests;
 

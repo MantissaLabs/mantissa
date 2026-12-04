@@ -60,6 +60,15 @@ const EPHEMERAL_PORT_RANGE: &str = "/proc/sys/net/ipv4/ip_local_port_range";
 /// Isolate the publisher so forwarding and loopback changes cannot affect other tests.
 async fn isolate_publisher() -> anyhow::Result<()> {
     unshare(CloneFlags::CLONE_NEWNET | CloneFlags::CLONE_NEWNS)?;
+    mount_private_filesystems()?;
+    std::fs::write("/proc/sys/net/ipv4/ip_forward", "1")?;
+    std::fs::write(EPHEMERAL_PORT_RANGE, "32768 60999")?;
+    Connection::<Route>::new()?.set_link_up("lo").await?;
+    Ok(())
+}
+
+/// Show the links and BPF pins belonging to this simulated host.
+fn mount_private_filesystems() -> anyhow::Result<()> {
     mount::<str, str, str, str>(None, "/", None, MsFlags::MS_REC | MsFlags::MS_PRIVATE, None)?;
 
     // Sysfs must list the publisher's links. NodePort uses fixed paths for its BPF pins.
@@ -78,9 +87,6 @@ async fn isolate_publisher() -> anyhow::Result<()> {
         None::<&str>,
     )?;
 
-    std::fs::write("/proc/sys/net/ipv4/ip_forward", "1")?;
-    std::fs::write(EPHEMERAL_PORT_RANGE, "32768 60999")?;
-    Connection::<Route>::new()?.set_link_up("lo").await?;
     Ok(())
 }
 
@@ -1279,3 +1285,144 @@ fn fill_source_prefix_map() -> anyhow::Result<()> {
 
     bail!("expected the installed rule to occupy space in the trie")
 }
+
+// A node admitted by a surviving peer must be able to publish on an overlay created
+// after both donors stopped. Use the same names again to exercise durable address history.
+local_test!(
+    nodeport_publishes_and_recreates_an_overlay_after_its_donors_stop,
+    {
+        if privileged_nodeport_artifact_dir().is_none() {
+            return;
+        }
+
+        if std::env::var_os(TEST_CHILD).is_none() {
+            run_isolated_privileged_test(
+                "forwarding::nodeport_publishes_and_recreates_an_overlay_after_its_donors_stop",
+                TEST_CHILD,
+            );
+            return;
+        }
+        isolate_publisher()
+            .await
+            .expect("isolate the publisher from the host network");
+        let _client = connect_external_client()
+            .await
+            .expect("give the overlay a non-loopback underlay");
+        let Some(_config) = crate::enable_forwarding() else {
+            return;
+        };
+        let initial = create_privileged_node().await;
+        let survivor = create_privileged_node().await;
+        join_publisher(&survivor, &initial).await;
+        initial
+            .shutdown()
+            .await
+            .expect("stop the initial node before the next admission");
+
+        let node = create_privileged_node().await;
+        join_publisher(&node, &survivor).await;
+        survivor
+            .shutdown()
+            .await
+            .expect("stop the remaining donor before creating the overlay");
+
+        let name = format!("nodeport-{}", Uuid::new_v4());
+        let mut previous = None;
+        for response in ["first deployment", "second deployment"] {
+            let network = crate::create_default_nodeport_network(&node, &name)
+                .await
+                .expect("create the named overlay with default addressing");
+            let service = crate::deploy_privileged_nodeport_service(
+                &node.controllers.services,
+                "survivor",
+                network,
+                response,
+                NODEPORT_HTTP_PORT,
+                NODEPORT_HTTP_PORT,
+            )
+            .await
+            .expect("deploy the service while both donors are offline");
+            let endpoint = format!("127.0.0.1:{NODEPORT_HTTP_PORT}");
+            assert!(
+                wait_until(Duration::from_secs(120), Duration::from_millis(100), || {
+                    crate::serves(&endpoint, response)
+                })
+                .await,
+                "{response} should answer through the surviving publisher's public socket. Service {:?}, local network {:?}, NodePort {:?}",
+                node.registries
+                    .services
+                    .get(service)
+                    .map(|service| service.map(|spec| (spec.status(), spec.status_detail))),
+                node.registries.networks.get_spec(network),
+                node.controllers.networks.nodeport_manager().status().await
+            );
+
+            let address = crate::active_source_address(&node, network)
+                .await
+                .expect("inspect the address that just carried traffic");
+            if let Some(old) = previous {
+                assert_ne!(
+                    old, address,
+                    "a recreated overlay must keep the previous connection's source address reserved"
+                );
+            }
+            previous = Some(address);
+
+            remove_service_via_rpc(&node.clients.cluster.services, service).await;
+            assert!(
+                wait_until(
+                    Duration::from_secs(60),
+                    Duration::from_millis(100),
+                    || async {
+                        node.registries
+                            .networks
+                            .attachment_count(network)
+                            .is_ok_and(|count| count == 0)
+                    }
+                )
+                .await,
+                "service deletion should release every workload attachment"
+            );
+            let mut delete = node.clients.cluster.networks.delete_request();
+            delete.get().init_ids(1).set(0, network.as_bytes());
+            delete
+                .send()
+                .promise
+                .await
+                .expect("delete the empty overlay through the public API");
+            let private_link = mantissa::network::snat::bridge_interface(network);
+            assert!(
+                wait_until(
+                    Duration::from_secs(30),
+                    Duration::from_millis(100),
+                    || async {
+                        !std::path::Path::new("/sys/class/net")
+                            .join(&private_link)
+                            .exists()
+                            && node
+                                .registries
+                                .networks
+                                .list_peer_states(Some(network))
+                                .is_ok_and(|peers| peers.is_empty())
+                    }
+                )
+                .await,
+                "network deletion must remove the private link and the peer state before recreation"
+            );
+        }
+    }
+);
+
+/// Admit a publisher through the real join protocol before simulating loss of its donor.
+async fn join_publisher(node: &HeadlessNode, anchor: &HeadlessNode) {
+    let token = anchor
+        .current_join_token()
+        .await
+        .expect("read the donor's join token");
+    node.join_anchor_addr(&anchor.client_addr(), &token)
+        .await
+        .expect("join the surviving publisher");
+}
+
+#[path = "ownership.rs"]
+mod ownership;

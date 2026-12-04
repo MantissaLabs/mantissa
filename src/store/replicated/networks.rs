@@ -1,4 +1,4 @@
-use crate::network::claims::AddressClaim;
+use crate::network::claims::NetworkAddressRecord;
 use crate::network::types::{
     NetworkAttachmentStateRank, NetworkAttachmentValue, NetworkPeerStateRank,
     NetworkPeerStateValue, NetworkSpecValue,
@@ -30,15 +30,15 @@ impl TableSet for NetworkAddressTables {
 /// retain one copy without losing either owner of a disputed address, which has two row keys.
 pub struct AddressClaimRank;
 
-impl MvRegCompactionRanker<AddressClaim, Uuid> for AddressClaimRank {
+impl MvRegCompactionRanker<NetworkAddressRecord, Uuid> for AddressClaimRank {
     type Rank = ();
 
     /// Every copy of the same claim has equal rank.
-    fn rank(_entry: &MvRegEntry<AddressClaim, Uuid>) {}
+    fn rank(_entry: &MvRegEntry<NetworkAddressRecord, Uuid>) {}
 }
 
 type AddressClaimAdapter =
-    CompactingStoreMvRegAdapterSorted<UuidKey, AddressClaim, Uuid, AddressClaimRank>;
+    CompactingStoreMvRegAdapterSorted<UuidKey, NetworkAddressRecord, Uuid, AddressClaimRank>;
 
 /// Replicates the addresses issued to services and resolvers through ordinary anti-entropy.
 pub type NetworkAddressStore =

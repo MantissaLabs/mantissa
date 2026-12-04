@@ -253,6 +253,11 @@ where
         self.change_clock.fetch_add(1, Ordering::Release);
     }
 
+    /// Identify the actor that records local CRDT writes in this store.
+    pub fn local_actor(&self) -> &C::Actor {
+        &self.actor
+    }
+
     /// Lets component caches detect domain writes and recovery of the shared database.
     pub fn change_clock(&self) -> u64 {
         self.change_clock.load(Ordering::Acquire) + self.db.generation()

@@ -325,8 +325,7 @@ publishes for services with `public_port`.
 - `network.nodeport.source_mode`
   Controls what source address published backends observe. The current
   supported mode is `snat_publisher`. Backends see a private overlay address
-  from the publisher's `network.nodeport.snat_assignments`. Replace any
-  explicit `snat_host_access` value in the file or environment when upgrading.
+  that Mantissa assigns to the publisher automatically.
 - `network.bpf.overlay_flow_capacity`
   Sets the number of internal VIP flows each overlay can keep. Omit it to
   size the flow maps from the node's eBPF memory budget. Larger maps per
@@ -348,15 +347,6 @@ publishes for services with `public_port`.
   quarter of the subnet. Overlays with fewer than 16 addresses have no default
   reservation. Override the default at creation with `--snat-source-cidr` or
   use `--no-snat-reservation` to leave the whole subnet available to the overlay.
-- `network.nodeport.snat_assignments`
-  Holds the address blocks provisioned for this node. Use the list from
-  `mantissa networks provision render` as the value of this field. Mantissa
-  can reload a higher revision that keeps every previously installed block.
-  The publisher starts with one address and adds another when a backend runs
-  low on translated ports. It takes each address from its own blocks. Open
-  connections keep the address and port they already use.
-  `mantissa networks inspect` shows the reservation, the local assignment, and
-  the addresses installed on the private endpoint.
 - `network.advertise_addr`
   This is the peer address published to the cluster. When `network.nodeport.ip`
   is unset, Mantissa reuses the IP portion of `network.advertise_addr` for
@@ -378,16 +368,37 @@ overlay map sizes rebuilds their pins, so drain traffic if active internal
 connections need to be preserved. `mantissa info` shows the budgets and entry
 limits selected at startup.
 
-Keep one SNAT inventory with deployment provisioning. Run
-`mantissa networks provision init` once and back up the resulting file. Use
-`provision assign` with the network ID, node ID, and a CIDR inside the network
-reservation. Retry a request with the same request ID. Render the node's full
-assignment and install it as one configuration update. The network controller
-chooses an unused address on its next reconciliation when the publisher needs one.
+Mantissa assigns a private source address when a node first publishes a public
+port on the overlay. It adds another address when a backend runs low on
+translated ports. Existing connections keep their address and port.
+`mantissa networks inspect` shows the reservation, the addresses granted to
+the reporting node, and the addresses currently installed on its private link.
 
-Use the same inventory when adding a reservation to an existing overlay or
-extending it. Run `mantissa networks provision migrate` with `--inventory`,
-`--network-id`, and one `--cidr` for each prefix to add. For each other node,
+When an overlay is created, Mantissa divides its reserved addresses among the
+members in the creator's view, excluding peers already reported down. Each
+member can use its own addresses during a partition. If it needs more, it
+asks a reachable owner to transfer unused space. New members use the same
+mechanism. A service owner can use the ordinary
+manifest on any member, including one that joined through a different peer.
+
+When membership admits a peer or merges two cluster views, publishers that
+used the same overlay name independently agree on one allocation history.
+A publisher leaving the other history pauses publication while its old
+addresses are withdrawn and delayed replies drain. Network inspection reports
+when this is waiting for a peer.
+
+A member that leaves returns its remaining space to a survivor. Eviction also
+attempts this handoff. An unreachable member may still be serving traffic or
+may have transferred some addresses to another member. Its space stays reserved
+until Mantissa has positive evidence of withdrawal. Recover a failed node with
+its current database, or give its replacement a fresh identity.
+
+To add address space to an existing overlay, run
+`mantissa networks provision migrate` with `--network-id` and one `--cidr`
+for each prefix to add. Each added prefix uses the overlay's original list
+of owners. A member can return the addresses already reserved when it leaves.
+Its share of a prefix added after it leaves can therefore remain unused.
+For each other node,
 provide `--writer NODE_ID=SOCKET`. An SSH-forwarded admin socket can reach a
 remote writer. The local daemon participates automatically.
 
@@ -399,11 +410,6 @@ or an occupied address blocks publication. If the command is interrupted after
 a node saves the exclusion, retry the same prefixes. That node continues to
 exclude them across restarts. The command finishes once all writers can see the
 published reservation.
-
-Retire a block only after its former owner can no longer use it and other nodes
-have withdrawn its forwarding entries. Provide evidence of both steps to
-`provision retire`. The inventory records the retirement and delays reuse while
-old packets could still arrive.
 
 Recommended production pattern:
 

@@ -72,6 +72,7 @@ pub mod peers;
 mod registry_placement;
 mod runtime;
 mod service;
+mod snat;
 mod swim;
 mod sync;
 

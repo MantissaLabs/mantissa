@@ -13,10 +13,8 @@ use super::types::NetworkDriver;
 pub(crate) mod activation;
 #[cfg(target_os = "linux")]
 pub(crate) mod endpoint;
-mod inventory;
 pub mod migration;
-
-pub use inventory::SnatInventory;
+pub mod ownership;
 
 /// Name the bridge-side port that carries traffic for the private source endpoint.
 pub fn bridge_interface(network: Uuid) -> String {
@@ -35,7 +33,7 @@ pub(crate) fn endpoint_mac(network_id: Uuid, node_id: Uuid) -> [u8; 6] {
     mac
 }
 
-/// One publisher's complete assignment as rendered by deployment provisioning.
+/// The source addresses granted to one publisher on one overlay.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SnatAssignment {
@@ -59,38 +57,6 @@ impl SnatAssignment {
         }
         Ok(())
     }
-}
-
-/// Catch ambiguous or overlapping assignments before accepting the daemon configuration.
-pub(crate) fn validate_assignments(assignments: &[SnatAssignment]) -> Result<()> {
-    let mut networks = HashSet::new();
-    for assignment in assignments {
-        if assignment.revision == 0 {
-            bail!(
-                "SNAT assignment for network {} requires a positive revision",
-                assignment.network_id
-            );
-        }
-        if !networks.insert(assignment.network_id) {
-            bail!(
-                "network {} has multiple SNAT assignments",
-                assignment.network_id
-            );
-        }
-
-        let mut index = CidrOverlapIndex::new();
-        for cidr in &assignment.cidrs {
-            let block = CidrBlock::parse(cidr).map_err(anyhow::Error::msg)?;
-            if block.canonical() != *cidr {
-                bail!("SNAT assignment prefix {cidr} must be canonical");
-            }
-            if index.overlap_count(block) > 0 {
-                bail!("SNAT assignment prefix {cidr} overlaps another block");
-            }
-            index.insert(block);
-        }
-    }
-    Ok(())
 }
 
 /// Keep the last accepted blocks when a reload carries an outdated or partial assignment.

@@ -441,6 +441,7 @@ pub struct NetworkRegistry {
     #[cfg(target_os = "linux")]
     pub(super) local_database: Arc<mantissa_store::database::Database>,
     pub(crate) addresses: crate::network::claims::AddressRegistry,
+    pub(crate) snat: crate::network::snat::ownership::Ownership,
     specs: NetworkSpecStore,
     peers: NetworkPeerStore,
     attachments: NetworkAttachmentStore,
@@ -460,6 +461,10 @@ impl NetworkRegistry {
         Ok(Self {
             #[cfg(target_os = "linux")]
             local_database: database.clone(),
+            snat: crate::network::snat::ownership::Ownership::new(
+                addresses.clone(),
+                database.clone(),
+            ),
             addresses: crate::network::claims::AddressRegistry::new(addresses),
             specs,
             peers,
@@ -709,8 +714,31 @@ impl NetworkRegistry {
         cache.attachment_generation = generation;
     }
 
+    /// Divide a new overlay among members in the creator's view. Once saved,
+    /// these shares stay valid even if the owners later lose contact.
+    pub(crate) fn initialize_snat_owners(
+        &self,
+        spec: &mut NetworkSpecValue,
+        peers: &crate::registry::Registry,
+    ) -> Result<()> {
+        if spec.driver != super::types::NetworkDriver::Vxlan || !spec.snat_owners.is_empty() {
+            return Ok(());
+        }
+
+        let health = peers.health_monitor().snapshot();
+        let mut members = peers.known_peers()?;
+        members.retain(|member| health.get(member) != Some(&mantissa_health::Status::Down));
+        members.sort_unstable();
+        spec.snat_owners.push(*self.specs.local_actor());
+        spec.snat_owners.extend(members);
+        Ok(())
+    }
+
     /// Upsert a network specification into the replicated store.
-    pub async fn upsert_spec(&self, value: NetworkSpecValue) -> Result<()> {
+    pub async fn upsert_spec(&self, mut value: NetworkSpecValue) -> Result<()> {
+        if value.driver == super::types::NetworkDriver::Vxlan && value.snat_owners.is_empty() {
+            value.snat_owners.push(*self.specs.local_actor());
+        }
         self.upsert_spec_in_view(value, None).await
     }
 

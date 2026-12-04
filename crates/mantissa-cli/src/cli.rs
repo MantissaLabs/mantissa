@@ -1755,7 +1755,7 @@ pub enum NetworksCommand {
     /// List network attachments and their assigned addresses
     Attachments(NetworksAttachmentsArgs),
 
-    /// Manage the deployment's durable NodePort address inventory
+    /// Manage the reserved NodePort address space on an existing overlay
     Provision {
         #[command(subcommand)]
         cmd: NetworkProvisionCommand,
@@ -1764,15 +1764,8 @@ pub enum NetworksCommand {
 
 #[derive(Subcommand, Debug)]
 pub enum NetworkProvisionCommand {
-    /// Create a new inventory for a deployment
-    Init {
-        #[arg(long)]
-        inventory: PathBuf,
-    },
     /// Add verified free prefixes to an existing VXLAN reservation
     Migrate {
-        #[arg(long)]
-        inventory: PathBuf,
         #[arg(long)]
         network_id: Uuid,
         #[arg(long = "cidr", required = true)]
@@ -1780,41 +1773,6 @@ pub enum NetworkProvisionCommand {
         /// Local admin socket for each other writer as NODE_ID=SOCKET (repeat flag)
         #[arg(long = "writer")]
         writers: Vec<String>,
-    },
-    /// Append a reserved address block to a publisher's assignment
-    Assign {
-        #[arg(long)]
-        inventory: PathBuf,
-        #[arg(long)]
-        request_id: Uuid,
-        #[arg(long)]
-        network_id: Uuid,
-        #[arg(long)]
-        node_id: Uuid,
-        #[arg(long)]
-        cidr: String,
-    },
-    /// Retire an assigned block after fencing its owner and withdrawing its forwarding entries
-    Retire {
-        #[arg(long)]
-        inventory: PathBuf,
-        #[arg(long)]
-        request_id: Uuid,
-        #[arg(long)]
-        network_id: Uuid,
-        #[arg(long)]
-        node_id: Uuid,
-        #[arg(long)]
-        cidr: String,
-        #[arg(long)]
-        fence_evidence: String,
-    },
-    /// Print a publisher's complete assignment list in daemon RON format
-    Render {
-        #[arg(long)]
-        inventory: PathBuf,
-        #[arg(long)]
-        node_id: Uuid,
     },
 }
 

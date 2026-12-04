@@ -114,6 +114,8 @@ impl WorkloadNetworkPrerequisites {
                 spec = deleted;
             }
 
+            self.network_registry
+                .initialize_snat_owners(&mut spec, &self.cluster_registry)?;
             spec.set_status(NetworkStatus::Ready);
             self.network_registry
                 .upsert_spec_in_view(spec.clone(), Some(view))

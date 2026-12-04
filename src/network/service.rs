@@ -5,6 +5,7 @@ use crate::network::registry::NetworkRegistry;
 use crate::network::snat::migration::{
     check_spec, verify_witnesses, witness_payload, writer_digest,
 };
+use crate::network::snat::ownership::Handoff;
 use crate::network::snat::{default_reservation, validate_reservation};
 use crate::network::types::{
     BpfProgramSpec, NetworkAttachmentDraft, NetworkAttachmentState, NetworkAttachmentValue,
@@ -295,6 +296,13 @@ fn write_network_spec(mut builder: network_spec::Builder<'_>, spec: &NetworkSpec
         let encoded = program.to_wire();
         programs.set(idx as u32, &encoded);
     }
+    let mut owners = builder
+        .reborrow()
+        .init_snat_owners(spec.snat_owners.len() as u32);
+    for (index, node) in spec.snat_owners.iter().enumerate() {
+        owners.set(index as u32, node.as_bytes());
+    }
+
     let mut reservations = builder.init_snat_source_cidrs(spec.snat_source_cidrs.len() as u32);
     for (index, cidr) in spec.snat_source_cidrs.iter().enumerate() {
         reservations.set(index as u32, cidr);
@@ -330,6 +338,9 @@ fn write_network_peer_status(
     builder.set_state(state.state.to_proto());
     builder.set_updated_at(&state.updated_at);
     builder.set_snat_endpoint_ready(state.snat_endpoint_ready);
+    if let Some(domain) = state.snat_domain {
+        builder.set_snat_domain(domain.as_bytes());
+    }
     if let Some(err) = &state.error {
         builder.set_error(err);
     } else {
@@ -409,6 +420,11 @@ fn read_network_spec(reader: network_spec::Reader<'_>) -> Result<NetworkSpecValu
         driver,
         subnet_cidr,
         snat_source_cidrs,
+        snat_owners: reader
+            .get_snat_owners()?
+            .iter()
+            .map(|entry| read_uuid(entry?))
+            .collect::<Result<_, Error>>()?,
         vni,
         mtu,
         created_at,
@@ -447,6 +463,10 @@ fn read_peer_state(
         state,
         error,
         snat_endpoint_ready: reader.get_snat_endpoint_ready(),
+        snat_domain: reader
+            .has_snat_domain()
+            .then(|| read_uuid(reader.get_snat_domain()?))
+            .transpose()?,
         updated_at,
     })
 }
@@ -632,6 +652,95 @@ pub(crate) fn read_network_event(reader: network_event::Reader<'_>) -> Result<Ne
 }
 
 impl networks::Server for NetworksRpc {
+    /// Issue only from the local node's durable share of this address domain.
+    async fn grant_snat(
+        self: Rc<Self>,
+        params: networks::GrantSnatParams,
+        mut results: networks::GrantSnatResults,
+    ) -> Result<(), Error> {
+        let params = params.get()?;
+        let holder = read_uuid(params.get_holder()?)?;
+        let network = read_uuid(params.get_network()?)?;
+        let domain = read_uuid(params.get_domain()?)?;
+        let spec = self
+            .registry
+            .get_spec(network)
+            .map_err(to_capnp)?
+            .filter(|spec| !spec.is_deleted())
+            .ok_or_else(|| Error::failed(format!("network {network} has no live reservation")))?;
+        if crate::network::snat::ownership::domain(&spec) != domain {
+            return Ok(());
+        }
+
+        let peers = self.topology.registry();
+        if self.registry.snat.departing(&peers).map_err(to_capnp)? {
+            return Ok(());
+        }
+        if peers.node_is_out_of_view(holder) {
+            return Ok(());
+        }
+        let Some(member) = peers.peer_value_unscoped(holder) else {
+            return Ok(());
+        };
+        if !member.is_active() || member.membership.incarnation != params.get_incarnation() {
+            return Ok(());
+        }
+        let grant = self
+            .registry
+            .snat
+            .issue(
+                &spec,
+                holder,
+                params.get_ordinal(),
+                params.get_incarnation(),
+            )
+            .await
+            .map_err(to_capnp)?;
+        if let Some(grant) = grant {
+            grant.write(results.get().init_grant());
+        }
+        Ok(())
+    }
+
+    /// Withdraw this member's endpoints and return the transfers to its successor.
+    async fn return_snat(
+        self: Rc<Self>,
+        params: networks::ReturnSnatParams,
+        mut results: networks::ReturnSnatResults,
+    ) -> Result<(), Error> {
+        let params = params.get()?;
+        let successor = read_uuid(params.get_successor()?)?;
+        let local = self.controller.reporting_node_id();
+        if let Some(member) = self.topology.registry().peer_value_unscoped(local)
+            && params.get_incarnation() > member.membership.incarnation.saturating_add(1)
+        {
+            return Err(Error::failed(
+                "eviction is ahead of the local membership incarnation".into(),
+            ));
+        }
+        let transfers = self
+            .controller
+            .return_snat(successor, params.get_incarnation())
+            .await
+            .map_err(to_capnp)?;
+        transfers.write(results.get().init_handoff());
+        Ok(())
+    }
+
+    /// Acknowledge a graceful handoff only after this survivor has saved the transfers.
+    async fn accept_snat(
+        self: Rc<Self>,
+        params: networks::AcceptSnatParams,
+        _results: networks::AcceptSnatResults,
+    ) -> Result<(), Error> {
+        let grants = Handoff::read(params.get()?.get_handoff()?).map_err(to_capnp)?;
+        self.registry
+            .snat
+            .accept_returns(grants)
+            .await
+            .map_err(to_capnp)
+    }
+
     /// Return a signed acknowledgement only after the local writer saved the exclusion.
     async fn check_snat_reservation(
         self: Rc<Self>,
@@ -812,6 +921,9 @@ impl networks::Server for NetworksRpc {
             ),
         };
         spec_value.snat_source_cidrs = snat_source_cidrs;
+        self.registry
+            .initialize_snat_owners(&mut spec_value, &self.topology.registry())
+            .map_err(to_capnp)?;
 
         // Newly created or revived specs are ready once accepted into the registry; per-node
         // dataplane readiness is tracked by NetworkPeerState.
@@ -938,12 +1050,13 @@ impl networks::Server for NetworksRpc {
         builder.set_local_realization_state(local_realization_state.to_proto());
         let node_id = self.controller.reporting_node_id();
         builder.set_reporting_node_id(node_id.as_bytes());
-        let settings = crate::config::global_config().network.nodeport;
-        let assignment = settings
-            .snat_assignments
-            .iter()
-            .find(|entry| entry.network_id == id);
-        match assignment {
+        let assignment = self
+            .registry
+            .snat
+            .assignment(node_id, &spec)
+            .await
+            .map_err(to_capnp)?;
+        match &assignment {
             None => {
                 builder.reborrow().init_assigned_snat_cidrs(0);
             }
@@ -959,11 +1072,10 @@ impl networks::Server for NetworksRpc {
         }
         let active = self.controller.active_snat_addresses(id).await;
 
-        if spec.driver.supports_remote_forwarding() && settings.enabled && active.is_empty() {
+        if active.is_empty() && self.controller.nodeport_manager().awaiting_source(id).await {
             let reason = match assignment {
                 _ if spec.snat_source_cidrs.is_empty() => "snat_reservation_missing",
-                None => "snat_assignment_missing",
-                Some(entry) if entry.cidrs.is_empty() => "snat_assignment_missing",
+                None => "snat_address_pending",
                 Some(_) => "snat_endpoint_unavailable",
             };
             builder.set_snat_readiness_error(reason);
@@ -1035,6 +1147,7 @@ mod tests {
             driver: NetworkDriver::Vxlan,
             subnet_cidr: "10.42.0.0/24".to_string(),
             snat_source_cidrs: vec!["10.42.0.192/27".to_string()],
+            snat_owners: vec![Uuid::new_v4()],
             vni: 42,
             mtu: 1450,
             created_at: "2026-03-25T12:00:00Z".to_string(),
@@ -1139,6 +1252,7 @@ mod tests {
             state: NetworkPeerState::Ready,
             error: None,
             snat_endpoint_ready: true,
+            snat_domain: Some(Uuid::new_v4()),
             updated_at: "2026-03-25T12:02:00Z".to_string(),
         }
     }

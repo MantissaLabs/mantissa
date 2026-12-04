@@ -285,6 +285,60 @@ impl PublisherAddresses {
         Ok(())
     }
 
+    /// Forget the accepted grant list after a verified ownership change. Keep
+    /// address history so a later rejoin still respects outstanding waits.
+    pub(crate) fn release_assignment(&self, network: Uuid) -> Result<()> {
+        let key = (
+            self.node.as_bytes().as_slice(),
+            network.as_bytes().as_slice(),
+        );
+        let write = self.database.begin_write()?;
+        {
+            let mut table = write.open_table(ACCEPTED_ASSIGNMENTS)?;
+            if table.get(key)?.is_some() {
+                let empty = SnatAssignment {
+                    node_id: self.node,
+                    network_id: network,
+                    revision: 0,
+                    cidrs: Vec::new(),
+                };
+                table.insert(key, ron::to_string(&empty)?.as_str())?;
+            }
+        }
+        write.commit()?;
+        Ok(())
+    }
+
+    /// Read the waits saved after endpoint withdrawal. The next owner can
+    /// measure these durations without comparing clocks on different machines.
+    pub(crate) fn remaining_waits(&self, network: Uuid) -> Result<BTreeMap<IpAddr, u64>> {
+        let read = self.database.begin_read()?;
+        let table = match read.open_table(HISTORIES) {
+            Ok(table) => table,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(BTreeMap::new()),
+            Err(error) => return Err(error.into()),
+        };
+        let key = (
+            self.node.as_bytes().as_slice(),
+            network.as_bytes().as_slice(),
+        );
+        let Some(row) = table.get(key)? else {
+            return Ok(BTreeMap::new());
+        };
+
+        let mut history: AddressHistory = ron::from_str(row.value())?;
+        ensure!(
+            history.published.is_empty(),
+            "NodePort sources are still published"
+        );
+        history.expire_holds(RecoveryClock::now()?);
+        Ok(history
+            .held
+            .into_iter()
+            .map(|(ip, hold)| (ip, hold.remaining_ns))
+            .collect())
+    }
+
     /// Release idle addresses and save the last reuse deadline for each busy address.
     /// The controller has withdrawn the overlay's sockets and holds its realization lock.
     pub(crate) async fn withdraw(&self, network: Uuid) -> Result<()> {
@@ -297,7 +351,11 @@ impl PublisherAddresses {
         );
         let mut history: AddressHistory = {
             let read = self.database.begin_read()?;
-            let table = read.open_table(HISTORIES)?;
+            let table = match read.open_table(HISTORIES) {
+                Ok(table) => table,
+                Err(redb::TableError::TableDoesNotExist(_)) => return Ok(()),
+                Err(error) => return Err(error.into()),
+            };
             let Some(value) = table.get(key)? else {
                 return Ok(());
             };

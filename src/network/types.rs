@@ -434,6 +434,9 @@ pub struct NetworkSpecValue {
     pub subnet_cidr: String,
     #[serde(default)]
     pub snat_source_cidrs: Vec<String>,
+    /// Members that divide the initial NodePort reservation. Membership changes leave
+    /// existing transfers intact. The creator takes the first share of a small prefix.
+    pub snat_owners: Vec<Uuid>,
     pub vni: u32,
     pub mtu: u32,
     pub created_at: String,
@@ -485,6 +488,7 @@ impl NetworkSpecValue {
             driver: draft.driver,
             subnet_cidr: draft.subnet_cidr,
             snat_source_cidrs: Vec::new(),
+            snat_owners: Vec::new(),
             vni: draft.vni,
             mtu: draft.mtu,
             created_at: created_at.clone(),
@@ -591,6 +595,7 @@ pub struct NetworkPeerStateValue {
     pub error: Option<String>,
     #[serde(default)]
     pub snat_endpoint_ready: bool,
+    pub snat_domain: Option<Uuid>,
     pub updated_at: String,
 }
 
@@ -612,6 +617,7 @@ impl NetworkPeerStateValue {
             state,
             error,
             snat_endpoint_ready: false,
+            snat_domain: None,
             updated_at: now,
         }
     }

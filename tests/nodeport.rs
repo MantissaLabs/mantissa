@@ -28,11 +28,11 @@ use aya::Pod;
 use aya::maps::{HashMap as BpfHashMap, Map, MapData, MapError};
 use common::convergence::wait_until;
 use common::privileged_networking::{
-    PrivilegedBpfArtifacts, PrivilegedTestGuard, add_interface_address, create_nodeport_network,
-    create_privileged_node, default_ipv4_route_iface, delete_interface_address,
-    delete_privileged_network, iface_has_usable_ipv6, privileged_artifact_dir,
-    privileged_headless_config, privileged_test_network, privileged_test_subnet,
-    privileged_test_subnet_v6,
+    PrivilegedBpfArtifacts, PrivilegedTestGuard, add_interface_address,
+    create_default_nodeport_network, create_nodeport_network, create_privileged_node,
+    default_ipv4_route_iface, delete_interface_address, delete_privileged_network,
+    iface_has_usable_ipv6, privileged_artifact_dir, privileged_headless_config,
+    privileged_test_network, privileged_test_subnet, privileged_test_subnet_v6,
 };
 use flow_keys::{FLOW_RETIRED, FlowRecord, TranslatedPort};
 use mantissa::config::NodePortSourceMode;
@@ -615,20 +615,10 @@ local_test!(nodeport_public_service_reaches_backend_and_cleans_up, {
         config.network.advertise_addr = Some("127.0.0.1:6578".to_string());
     });
     let node = create_privileged_node().await;
-    let subnet = privileged_test_subnet();
-    let network = create_nodeport_network(
-        &node,
-        privileged_test_network(
-            "nodeport-test",
-            "privileged nodeport integration test network",
-            &subnet,
-            1450,
-            Vec::new(),
-        ),
-        mantissa::network::types::NetworkStatus::Ready,
-    )
-    .await;
-    let network_id = network.id;
+    let name = format!("nodeport-{}", Uuid::new_v4());
+    let network_id = create_default_nodeport_network(&node, &name)
+        .await
+        .expect("create the service overlay with default addressing");
 
     let service_id = node
         .controllers
@@ -684,8 +674,12 @@ local_test!(nodeport_public_service_reaches_backend_and_cleans_up, {
             .get(service_id)
             .expect("read privileged NodePort service after readiness failure")
             .expect("privileged NodePort service should still exist after readiness failure");
+
+        remove_service_via_rpc(&node.clients.cluster.services, service_id).await;
+        delete_privileged_network(&node, network_id).await;
+
         panic!(
-            "NodePort manager should report one ready published port; status={status:?}; public_detail={:?}",
+            "NodePort should publish on the default overlay without a configured address block. The service reported {:?}. The NodePort manager reported {status:?}.",
             service.public_endpoint_detail()
         );
     }

@@ -803,8 +803,6 @@ pub struct NodePortConfig {
     pub flow_capacity: Option<usize>,
     #[serde(default = "default_snat_prefix_bits")]
     pub default_snat_prefix_bits: u8,
-    #[serde(default)]
-    pub snat_assignments: Vec<crate::network::snat::SnatAssignment>,
 }
 
 impl Default for NodePortConfig {
@@ -821,7 +819,6 @@ impl Default for NodePortConfig {
             host_capacity: None,
             flow_capacity: None,
             default_snat_prefix_bits: default_snat_prefix_bits(),
-            snat_assignments: Vec::new(),
         }
     }
 }
@@ -2313,8 +2310,6 @@ impl Config {
         if self.network.nodeport.default_snat_prefix_bits == 0 {
             anyhow::bail!("network.nodeport.default_snat_prefix_bits must be positive");
         }
-        crate::network::snat::validate_assignments(&self.network.nodeport.snat_assignments)
-            .context("validate network.nodeport.snat_assignments")?;
 
         if let Some(ref ip) = self.network.nodeport.ip
             && ip.parse::<IpAddr>().is_err()
@@ -2680,14 +2675,6 @@ fn start_config_watch_thread(path: PathBuf) -> std::io::Result<std::thread::Join
                 match load_config_with_source(Some(&path)) {
                     Ok((new_config, new_source)) => {
                         let previous = global_config();
-                        if let Err(err) = crate::network::snat::validate_assignment_reload(
-                            &previous.network.nodeport.snat_assignments,
-                            &new_config.network.nodeport.snat_assignments,
-                        ) {
-                            warn!(target: "config", "failed to reload SNAT assignments: {err:#}");
-                            continue;
-                        }
-
                         let restart_required = restart_required_changes(&previous, &new_config);
                         if !restart_required.is_empty() {
                             warn!(

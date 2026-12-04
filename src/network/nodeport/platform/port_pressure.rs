@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
@@ -62,7 +62,7 @@ impl PortPressure {
         &mut self,
         reply_hooks: &HashMap<Uuid, ReplyHook>,
         endpoints: &HashMap<Uuid, SourceEndpoint>,
-    ) -> Result<HashSet<Uuid>> {
+    ) -> Result<HashMap<Uuid, usize>> {
         let pending = self
             .pending
             .keys()
@@ -72,7 +72,7 @@ impl PortPressure {
         self.samples
             .retain(|_, sample| now.duration_since(sample.at) <= SAMPLE_LIFETIME);
 
-        let mut requests = HashSet::new();
+        let mut requests = HashMap::new();
         for destination in pending {
             // Clear the signal before reading its pages. Packets that arrive
             // during the measurement can then ask for another check.
@@ -103,7 +103,7 @@ impl PortPressure {
                 });
 
             if needs_address(remaining, depletion_rate, self.activation_time) {
-                requests.insert(*network);
+                requests.insert(*network, endpoint.addresses.len() + 1);
             }
         }
 

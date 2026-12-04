@@ -381,7 +381,18 @@ pub fn privileged_test_subnet_v6() -> String {
     format!("fd42:{segment_a:04x}:{segment_b:04x}::/64")
 }
 
-/// Set aside a private block and install this test node's assignment before the overlay starts.
+/// Create an overlay by name, as a service manifest does when it leaves addressing to Mantissa.
+pub async fn create_default_nodeport_network(node: &HeadlessNode, name: &str) -> Result<Uuid> {
+    let mut request = node.clients.cluster.networks.create_request();
+    request.get().init_spec().set_name(name);
+
+    let reply = request.send().promise.await?;
+    let network_id = Uuid::from_slice(reply.get()?.get_network_id()?)?;
+    register_privileged_network_cleanup(network_id);
+    Ok(network_id)
+}
+
+/// Reserve a small range so the fixture can exercise source address growth.
 pub async fn create_nodeport_network(
     node: &HeadlessNode,
     network: NetworkSpecValue,
@@ -409,27 +420,14 @@ pub async fn create_nodeport_network(
     create_nodeport_network_with_block(node, network, block, expected_status).await
 }
 
-/// Assign the whole reserved block to the test publisher before realizing the overlay.
+/// Create the overlay with the requested reservation and ordinary publisher allocation.
 pub async fn create_nodeport_network_with_block(
     node: &HeadlessNode,
     mut network: NetworkSpecValue,
     block: String,
     expected_status: NetworkStatus,
 ) -> NetworkSpecValue {
-    network.snat_source_cidrs = vec![block.clone()];
-
-    let mut config = global_config();
-    config
-        .network
-        .nodeport
-        .snat_assignments
-        .push(mantissa::network::snat::SnatAssignment {
-            network_id: network.id,
-            node_id: node.id,
-            revision: 1,
-            cidrs: vec![block],
-        });
-    set_global_config_with_source(config, global_config_source());
+    network.snat_source_cidrs = vec![block];
 
     create_privileged_network(node, network, expected_status).await
 }

@@ -377,9 +377,22 @@ impl NodePortManager {
         self.inner.lock().await.reap_flows()
     }
 
-    /// Find overlays with at least one backend running low on translated ports.
+    /// Tell network inspection whether this publisher is waiting for its first source address.
+    pub(crate) async fn awaiting_source(&self, network: Uuid) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.inner.lock().await.awaiting_source(network)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = network;
+            false
+        }
+    }
+
+    /// Find overlays waiting for their first source address or for more translated ports.
     #[cfg(target_os = "linux")]
-    pub(crate) async fn source_growth_requests(&self) -> Result<std::collections::HashSet<Uuid>> {
+    pub(crate) async fn source_growth_requests(&self) -> Result<HashMap<Uuid, usize>> {
         self.inner.lock().await.source_growth_requests()
     }
 

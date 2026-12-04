@@ -36,7 +36,10 @@ fn render_inspect(info: &NetworkInspect) {
             .as_ref()
             .filter(|cidrs| !cidrs.is_empty())
         {
-            output::emit_line(format!("  SNAT blocks for {node}: {}", cidrs.join(", ")));
+            output::emit_line(format!(
+                "  Assigned SNAT addresses for {node}: {}",
+                cidrs.join(", ")
+            ));
         }
         if let Some(addresses) = info
             .active_snat_addresses

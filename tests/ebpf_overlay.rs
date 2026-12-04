@@ -1308,15 +1308,23 @@ async fn install_privileged_remote_leave_state(
             peer.hostname,
         )
         .await;
+        let mut state = NetworkPeerStateValue::new(
+            scenario.network_id,
+            peer.id,
+            peer.hostname,
+            NetworkPeerState::Ready,
+            None,
+        );
+        let spec = node
+            .registries
+            .networks
+            .get_spec(scenario.network_id)
+            .expect("read the overlay")
+            .expect("overlay exists");
+        state.snat_domain = Some(mantissa::network::snat::ownership::domain(&spec));
         node.registries
             .networks
-            .upsert_peer_state(NetworkPeerStateValue::new(
-                scenario.network_id,
-                peer.id,
-                peer.hostname,
-                NetworkPeerState::Ready,
-                None,
-            ))
+            .upsert_peer_state(state)
             .await
             .expect("upsert synthetic peer network state");
         node.registries
@@ -1606,15 +1614,23 @@ local_test!(
             .upsert(&UuidKey::from(peer_id), peer)
             .await
             .expect("save remote WireGuard peer");
+        let mut state = NetworkPeerStateValue::new(
+            network.id,
+            peer_id,
+            "remote-wireguard-peer",
+            NetworkPeerState::Ready,
+            None,
+        );
+        let spec = node
+            .registries
+            .networks
+            .get_spec(network.id)
+            .expect("read the overlay")
+            .expect("overlay exists");
+        state.snat_domain = Some(mantissa::network::snat::ownership::domain(&spec));
         node.registries
             .networks
-            .upsert_peer_state(NetworkPeerStateValue::new(
-                network.id,
-                peer_id,
-                "remote-wireguard-peer",
-                NetworkPeerState::Ready,
-                None,
-            ))
+            .upsert_peer_state(state)
             .await
             .expect("mark the remote peer ready on the overlay");
         controller.schedule_spec_change(network.id).await;

@@ -1,9 +1,9 @@
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use mantissa::network::snat::{SnatInventory, migration::writer_digest, validate_reservation};
+use mantissa::network::snat::{migration::writer_digest, validate_reservation};
 use mantissa::network::types::NetworkDriver;
 use mantissa_client::config::ClientConfig;
 use mantissa_client::networks::{self, SnatReservationChange, SnatReservationWitness};
@@ -12,86 +12,23 @@ use uuid::Uuid;
 use crate::cli::NetworkProvisionCommand;
 use crate::output;
 
-/// Record provisioning changes before a deployment job renders the affected node's configuration.
+/// Extend the reserved address space on an existing overlay after its writers agree.
 pub async fn provision(cfg: &ClientConfig, command: NetworkProvisionCommand) -> Result<()> {
-    match command {
-        NetworkProvisionCommand::Init { inventory } => {
-            SnatInventory::initialize(&inventory)?;
-            output::emit_line(format!("Created SNAT inventory at {}", inventory.display()));
-        }
-        NetworkProvisionCommand::Migrate {
-            inventory,
-            network_id,
-            cidrs,
-            writers,
-        } => {
-            migrate(cfg, &inventory, network_id, &cidrs, &writers).await?;
-        }
-        NetworkProvisionCommand::Assign {
-            inventory,
-            request_id,
-            network_id,
-            node_id,
-            cidr,
-        } => {
-            let network = mantissa_client::networks::inspect_by_id(cfg, network_id).await?;
-            if matches!(
-                network.spec.status,
-                networks::NetworkStatus::Deleting | networks::NetworkStatus::Deleted
-            ) {
-                bail!("network {network_id} is being removed");
-            }
-            let assignment = SnatInventory::open(&inventory)?.assign(
-                request_id,
-                network_id,
-                node_id,
-                &cidr,
-                &network.spec.subnet_cidr,
-                &network.spec.snat_source_cidrs,
-            )?;
-            output::emit_line(format!(
-                "Recorded assignment revision {} for {node_id}",
-                assignment.revision
-            ));
-        }
-        NetworkProvisionCommand::Retire {
-            inventory,
-            request_id,
-            network_id,
-            node_id,
-            cidr,
-            fence_evidence,
-        } => {
-            let assignment = SnatInventory::open(&inventory)?.retire(
-                request_id,
-                network_id,
-                node_id,
-                &cidr,
-                &fence_evidence,
-            )?;
-            output::emit_line(format!(
-                "Recorded retirement in assignment revision {} for {node_id}",
-                assignment.revision
-            ));
-        }
-        NetworkProvisionCommand::Render { inventory, node_id } => {
-            output::emit_line(SnatInventory::open(&inventory)?.render(node_id)?);
-        }
-    }
-
-    Ok(())
+    let NetworkProvisionCommand::Migrate {
+        network_id,
+        cidrs,
+        writers,
+    } = command;
+    migrate(cfg, network_id, &cidrs, &writers).await
 }
 
-/// Preflight every writer before installing any exclusion. Hold the inventory
-/// while coordinating the migration so another provisioning job cannot race it.
+/// Check every address writer before installing exclusions and publishing the reservation.
 async fn migrate(
     cfg: &ClientConfig,
-    inventory: &Path,
     network_id: Uuid,
     cidrs: &[String],
     members: &[String],
 ) -> Result<()> {
-    let _inventory = SnatInventory::open(inventory)?;
     let observed = networks::inspect_by_id(cfg, network_id).await?;
     let local_id = observed
         .reporting_node_id

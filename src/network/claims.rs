@@ -70,15 +70,24 @@ pub struct AddressClaim {
     address: IpAddr,
 }
 
-impl AddressClaim {
-    /// Includes the owner and address in the row key so a merge preserves both sides of a conflict.
-    fn key(&self) -> Result<UuidKey> {
+/// The address domain replicates both overlay names and the grants used by NodePort publishers.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+pub enum NetworkAddressRecord {
+    Overlay(AddressClaim),
+    NodePort(super::snat::ownership::Grant),
+    Domain(super::snat::ownership::Domain),
+    Withdrawal(super::snat::ownership::Withdrawal),
+}
+
+impl NetworkAddressRecord {
+    /// Key immutable records by content so concurrent writers preserve every transfer.
+    pub(crate) fn key(&self) -> Result<UuidKey> {
         let digest = blake3::hash(&self.encode_store_value()?);
         Ok(UuidKey::from(Uuid::from_slice(&digest.as_bytes()[..16])?))
     }
 }
 
-impl StoreValueCodec for AddressClaim {
+impl StoreValueCodec for NetworkAddressRecord {
     /// Encodes the claim for Redb and MST replication.
     fn encode_store_value(&self) -> mantissa_store::Result<Vec<u8>> {
         serde_json::to_vec(self)
@@ -87,8 +96,14 @@ impl StoreValueCodec for AddressClaim {
 
     /// Reads the same claim from local storage or a peer's delta.
     fn decode_store_value(bytes: &[u8]) -> mantissa_store::Result<Self> {
-        serde_json::from_slice(bytes)
-            .map_err(|error| mantissa_store::error::Error::Other(error.to_string()).into())
+        let record: Self = serde_json::from_slice(bytes)
+            .map_err(|error| mantissa_store::error::Error::Other(error.to_string()))?;
+        if let Self::NodePort(grant) = &record {
+            grant
+                .validate()
+                .map_err(|error| mantissa_store::error::Error::Other(error.to_string()))?;
+        }
+        Ok(record)
     }
 }
 
@@ -249,7 +264,10 @@ impl AddressRegistry {
         let (rows, _) = self.store.load_all()?;
         cache.networks.clear();
         for (_, row) in rows {
-            for claim in row.as_slice() {
+            for record in row.as_slice() {
+                let NetworkAddressRecord::Overlay(claim) = record else {
+                    continue;
+                };
                 cache
                     .networks
                     .entry(claim.network)
@@ -280,7 +298,10 @@ impl AddressRegistry {
 
             let rows = claims
                 .iter()
-                .map(|claim| Ok((claim.key()?, claim.clone())))
+                .map(|claim| {
+                    let record = NetworkAddressRecord::Overlay(claim.clone());
+                    Ok((record.key()?, record))
+                })
                 .collect::<Result<Vec<_>>>()?;
             let generation = cache.generation;
             let saved = self

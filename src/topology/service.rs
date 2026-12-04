@@ -871,6 +871,10 @@ impl topology::Server for Topology {
             incarnation: leave_incarnation,
         };
 
+        self.return_snat_before_leave(&leave_peer_ids, leave_incarnation)
+            .await
+            .map_err(|error| capnp::Error::failed(format!("{error:#}")))?;
+
         let leave_report = self
             .broadcast_leave_event_to_scoped_peers(&leave_event, leave_peer_ids, cluster_view)
             .await;
@@ -938,6 +942,8 @@ impl topology::Server for Topology {
             let incarnation = membership.incarnation.checked_add(1).ok_or_else(|| {
                 capnp::Error::failed(format!("node '{node_id}' is already at max incarnation"))
             })?;
+            self.request_snat_before_eviction(node_id, incarnation)
+                .await;
             self.mark_peer_left(node_id, incarnation)
                 .await
                 .map_err(|e| capnp::Error::failed(format!("evict: mark-left failed: {e}")))?;

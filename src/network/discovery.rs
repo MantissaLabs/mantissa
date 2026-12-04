@@ -154,13 +154,20 @@ struct DiscoveryRuntime {
     health: Arc<AsyncMutex<BackendHealth>>,
     health_monitor: Arc<HealthMonitor>,
     backend_catalog: Arc<AsyncMutex<NetworkBackendCatalog>>,
-    publication_active: Arc<AsyncMutex<bool>>,
+    publication: Arc<AsyncMutex<PublicationState>>,
     published_vips: Arc<parking_lot::RwLock<HashSet<IpAddr>>>,
     bpf_lb: BpfLoadBalancer,
     nodeport: NodePortManager,
     missing_lb_maps: Arc<AsyncMutex<HashSet<Uuid>>>,
     public_endpoints: Arc<AsyncMutex<HashMap<PublicEndpointKey, PublicEndpointSnapshot>>>,
     host_vip_neighbors: Arc<AsyncMutex<HashSet<IpAddr>>>,
+}
+
+/// One lock orders refreshes and teardown. An active publisher remembers the last
+/// NodePort failure so retries keep reporting readiness without repeating the warning.
+enum PublicationState {
+    Active { last_nodeport_error: Option<String> },
+    Stopped,
 }
 
 /// Stable key for one node-local public endpoint publication row.
@@ -497,7 +504,9 @@ impl ServiceDiscovery {
             health: self.health.clone(),
             health_monitor: self.health_monitor.clone(),
             backend_catalog,
-            publication_active: Arc::new(AsyncMutex::new(true)),
+            publication: Arc::new(AsyncMutex::new(PublicationState::Active {
+                last_nodeport_error: None,
+            })),
             published_vips: Arc::default(),
             bpf_lb: self.bpf_lb.clone(),
             nodeport: self.nodeport.clone(),
@@ -564,11 +573,11 @@ impl ServiceDiscovery {
             let server = servers
                 .get(&network_id)
                 .context("missing discovery listener")?;
-            Arc::clone(&server.runtime.publication_active)
+            Arc::clone(&server.runtime.publication)
         };
 
         let guard = publication.lock_owned().await;
-        if !*guard {
+        if matches!(*guard, PublicationState::Stopped) {
             bail!("discovery has stopped publishing for network {network_id}");
         }
         Ok(guard)
@@ -657,7 +666,7 @@ impl ServiceDiscovery {
         let listener_result = if let Some(mut handle) = handle {
             // A refresh can already hold a clone of this runtime. Wait for
             // that refresh, then prevent further publication on the old handle.
-            *handle.runtime.publication_active.lock().await = false;
+            *handle.runtime.publication.lock().await = PublicationState::Stopped;
             if let Some(tx) = handle.shutdown.take() {
                 let _ = tx.send(true);
             }
@@ -743,13 +752,18 @@ impl ServiceBackendResolver<'_> {
         let local_only = network_spec
             .as_ref()
             .is_some_and(|spec| spec.driver.is_node_local());
+        let local_domain = self
+            .runtime
+            .registry
+            .snat
+            .binding(self.runtime.network_id)?;
         let ready_peers: HashSet<Uuid> = self
             .runtime
             .registry
             .list_peer_states(Some(self.runtime.network_id))?
             .into_iter()
             .filter(|state| {
-                state.is_ready()
+                state.is_ready() && state.snat_domain == local_domain
                     // Network peer-state can arrive before topology metadata during sync. Keep
                     // unknown peers eligible, but fence peers once topology explicitly says Left.
                     && self
@@ -1569,12 +1583,15 @@ fn health_status_discriminant(status: HealthStatus) -> u8 {
 /// Periodically refresh health and BPF state for all services attached to a specific network so
 /// dataplane programming keeps up with container restarts even when no DNS queries arrive.
 async fn refresh_network_services(runtime: &DiscoveryRuntime) -> Result<()> {
-    let active = runtime.publication_active.lock().await;
-    if !*active {
+    let mut publication = runtime.publication.lock().await;
+    let PublicationState::Active {
+        last_nodeport_error,
+    } = &mut *publication
+    else {
         return Ok(());
-    }
+    };
 
-    let Err(error) = publish_network_services(runtime).await else {
+    let Err(error) = publish_network_services(runtime, last_nodeport_error).await else {
         return Ok(());
     };
 
@@ -1605,7 +1622,10 @@ async fn refresh_network_services(runtime: &DiscoveryRuntime) -> Result<()> {
 }
 
 /// Publish healthy backends and their public sockets while the network's refresh lock is held.
-async fn publish_network_services(runtime: &DiscoveryRuntime) -> Result<()> {
+async fn publish_network_services(
+    runtime: &DiscoveryRuntime,
+    last_nodeport_error: &mut Option<String>,
+) -> Result<()> {
     let health_snapshot = runtime.health_monitor.snapshot();
     refresh_backend_catalog_if_needed(runtime, &health_snapshot).await?;
     let entries: Vec<ServiceBackendCatalogEntry> = {
@@ -1671,14 +1691,20 @@ async fn publish_network_services(runtime: &DiscoveryRuntime) -> Result<()> {
         .nodeport
         .sync_ports(runtime.network_id, &nodeport_entries, &runtime.services)
         .await
-        .map_err(|error| {
+        .map_err(|error| format!("{error:#}"));
+
+    match &publications {
+        Err(error) if last_nodeport_error.as_ref() != Some(error) => {
             warn!(
                 target: "network",
                 network = %runtime.network_id,
-                "failed to sync public nodeport mappings: {error:#}"
+                "failed to sync public nodeport mappings: {error}"
             );
-            format!("{error:#}")
-        });
+            *last_nodeport_error = Some(error.clone());
+        }
+        Ok(_) => *last_nodeport_error = None,
+        Err(_) => {}
+    }
 
     let mut snapshots = Vec::new();
     for observation in &public_endpoint_observations {

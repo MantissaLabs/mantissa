@@ -25,6 +25,7 @@ pub fn use_in_memory_runtime_backend_from_env() -> bool {
 
 #[derive(Default)]
 pub struct InMemoryRuntimeBackend {
+    attachment_pid: Option<i32>,
     instances: AsyncMutex<HashMap<String, InMemoryRuntimeEntry>>,
     names: AsyncMutex<HashMap<String, String>>,
     default_usage: AsyncMutex<InMemoryRuntimeUsage>,
@@ -49,6 +50,15 @@ struct InMemoryRuntimeUsage {
 }
 
 impl InMemoryRuntimeBackend {
+    /// Let a privileged networking fixture attach a real backend namespace while
+    /// retaining a separate workload inventory for each simulated node.
+    pub fn with_network_namespace(pid: i32) -> Self {
+        Self {
+            attachment_pid: Some(pid),
+            ..Default::default()
+        }
+    }
+
     /// Models durable VM ownership independently of task rows when testing scheduler recovery.
     #[cfg(test)]
     pub(crate) fn set_owned_slots(&self, slots: std::collections::BTreeMap<u64, uuid::Uuid>) {
@@ -178,7 +188,9 @@ impl RuntimeBackend for InMemoryRuntimeBackend {
 
         Ok(instance
             .prepared
-            .then_some(RuntimeAttachmentTarget::NetworkNamespacePid(1000)))
+            .then_some(RuntimeAttachmentTarget::NetworkNamespacePid(
+                self.attachment_pid.unwrap_or(1000),
+            )))
     }
 
     /// Accepts the already validated synthetic network configuration without touching the host.
@@ -342,7 +354,11 @@ impl RuntimeBackend for InMemoryRuntimeBackend {
                         "exited".to_string()
                     }),
                     running: Some(entry.running),
-                    pid: Some(if entry.prepared { 1000 } else { 0 }),
+                    pid: Some(if entry.prepared {
+                        i64::from(self.attachment_pid.unwrap_or(1000))
+                    } else {
+                        0
+                    }),
                     ..Default::default()
                 },
                 created: 0,
@@ -383,7 +399,11 @@ impl RuntimeBackend for InMemoryRuntimeBackend {
                     "exited".to_string()
                 }),
                 running: Some(entry.running),
-                pid: Some(if entry.prepared { 1000 } else { 0 }),
+                pid: Some(if entry.prepared {
+                    i64::from(self.attachment_pid.unwrap_or(1000))
+                } else {
+                    0
+                }),
                 ..Default::default()
             },
             created: 0,

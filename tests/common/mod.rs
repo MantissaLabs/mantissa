@@ -19,6 +19,7 @@ pub fn fixed_noise_keys(byte: u8) -> mantissa_net::noise::NoiseKeys {
 
 #[macro_use]
 pub mod macros;
+pub mod cluster_views;
 pub mod convergence;
 #[cfg(target_os = "linux")]
 pub mod privileged_networking;

@@ -516,6 +516,7 @@ pub(super) struct PlatformNodePortManager {
     attached_node_ip: Option<IpAddr>,
     attachment: Option<NodePortAttachment>,
     next_publication_id: u64,
+    pending_source_endpoints: HashSet<Uuid>,
     source_endpoints: HashMap<Uuid, SourceEndpoint>,
     flow_reclaimer: Option<FlowReclaimer>,
     ports_by_network: HashMap<Uuid, HashMap<NodePortSelector, NodePortPublishedMapping>>,
@@ -536,6 +537,7 @@ impl PlatformNodePortManager {
     /// Keep the controller's current private endpoint for the next publication refresh.
     pub(super) fn set_source_endpoint(&mut self, network: Uuid, endpoint: Option<SourceEndpoint>) {
         if let Some(endpoint) = endpoint {
+            self.pending_source_endpoints.remove(&network);
             self.source_endpoints.insert(network, endpoint);
         } else {
             self.source_endpoints.remove(&network);
@@ -551,15 +553,27 @@ impl PlatformNodePortManager {
         }
     }
 
-    /// Measure the busy destinations on currently published overlays.
-    pub(super) fn source_growth_requests(&mut self) -> Result<HashSet<Uuid>> {
-        let Some(attachment) = &mut self.attachment else {
-            return Ok(HashSet::new());
+    /// Explain an empty endpoint on inspection only when a public socket actually needs one.
+    pub(super) fn awaiting_source(&self, network: Uuid) -> bool {
+        self.pending_source_endpoints.contains(&network)
+    }
+
+    /// Return the number of source addresses each overlay needs. A new publication
+    /// needs one address. A busy backend may need one more than it already has.
+    pub(super) fn source_growth_requests(&mut self) -> Result<HashMap<Uuid, usize>> {
+        let mut requested = if let Some(attachment) = &mut self.attachment {
+            attachment
+                .port_pressure
+                .growth_requests(&attachment.reply_hooks, &self.source_endpoints)?
+        } else {
+            HashMap::new()
         };
 
-        attachment
-            .port_pressure
-            .growth_requests(&attachment.reply_hooks, &self.source_endpoints)
+        for &network in &self.pending_source_endpoints {
+            requested.entry(network).or_insert(1);
+        }
+
+        Ok(requested)
     }
 
     /// Replace the installed address list without changing selector IDs or
@@ -637,6 +651,7 @@ impl PlatformNodePortManager {
             attached_node_ip: None,
             attachment: None,
             next_publication_id: 1,
+            pending_source_endpoints: HashSet::new(),
             source_endpoints: HashMap::new(),
             flow_reclaimer: None,
             ports_by_network: HashMap::new(),
@@ -724,6 +739,7 @@ impl PlatformNodePortManager {
             return Err(anyhow!("{message}"));
         }
 
+        self.pending_source_endpoints.remove(&network_id);
         let mut publications = HashMap::with_capacity(entries.len());
         let mut requested = self.collect_desired_ports(network_id, entries, &mut publications);
         if let Err(error) = self
@@ -1014,8 +1030,9 @@ impl PlatformNodePortManager {
         }
 
         if !self.source_endpoints.contains_key(&network_id) {
+            self.pending_source_endpoints.insert(network_id);
             return Err(anyhow!(
-                "SNAT assignment or private source address unavailable for network {network_id}"
+                "waiting for a private NodePort source address on network {network_id}"
             ));
         }
         if let Err(err) = self.ensure_attached().await {

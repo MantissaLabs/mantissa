@@ -32,6 +32,89 @@ interface Networks {
   );
   # Verify the acknowledgement from each address writer before publishing the
   # reservation in the network spec.
+
+  grantSnat @8 (network :Data, domain :Data, holder :Data, ordinal :UInt64, incarnation :UInt64)
+      -> (grant :SnatGrant);
+  # Request space in one overlay. A repeated request returns the committed grant.
+
+  returnSnat @9 (successor :Data, incarnation :UInt64) -> (handoff :SnatHandoff);
+  # Ask the departing member to stop publication before returning its remaining ranges.
+
+  acceptSnat @10 (handoff :SnatHandoff);
+  # Save a departing member's transfers before it disconnects from its peers.
+}
+
+struct SnatHandoff {
+  grants @0 :List(SnatGrant);
+  # The departing member's outgoing transfers, including ranges already lent to other members.
+
+  withdrawals @1 :List(SnatWithdrawal);
+  # Issuers that no longer need to be contacted for their old membership.
+}
+
+struct SnatWithdrawal {
+  network @0 :Data;
+  # 16-byte overlay UUID.
+
+  domain @1 :Data;
+  # 16-byte UUID identifying the initial owners of the overlay.
+
+  node @2 :Data;
+  # 16-byte UUID of the member that stopped issuing from this domain.
+
+  through @3 :UInt64;
+  # Last membership incarnation covered by this departure.
+
+  recipients @4 :List(Recipient);
+  # Members that may still hold a transfer from the departing issuer.
+
+  waitNs @5 :UInt64;
+  # Longest remaining wait for backend replies after withdrawal.
+
+  struct Recipient {
+    node @0 :Data;
+    # 16-byte UUID of the member that received a transfer.
+
+    incarnation @1 :UInt64;
+    # Latest membership incarnation to which this issuer gave capacity.
+  }
+}
+
+struct SnatGrant {
+  network @0 :Data;
+  # 16-byte UUID of the overlay.
+
+  domain @1 :Data;
+  # 16-byte identifier of the overlay's initial division of addresses.
+
+  issuer @2 :Data;
+  # 16-byte UUID of the previous owner of the range.
+
+  holder @3 :Data;
+  # 16-byte UUID of the node that now owns the range.
+
+  first @4 :Text;
+  # First IPv4 or IPv6 address in the range, inclusive.
+
+  last @5 :Text;
+  # Last address in the same range, inclusive.
+
+  revision @6 :UInt64;
+  # Each transfer advances the revision of the addresses it transfers.
+
+  ordinal @7 :UInt64;
+  # A publisher numbers requests starting at one. Zero records a departure.
+
+  published @8 :Bool;
+  # The holder reserved this single address for its local NodePort endpoint.
+
+  waitNs @9 :UInt64;
+  # Time the receiver must wait after observing this return before using the
+  # address. Zero means the previous owner confirmed the address was idle.
+
+  incarnation @10 :UInt64;
+  # Membership incarnation of the requester. A rejoining node can start a
+  # new sequence of requests after returning its previous grants.
 }
 
 enum NetworkDriver {
@@ -209,6 +292,10 @@ struct NetworkSpec {
 
   snatSourceCidrs @13 :List(Text);
   # Overlay prefixes reserved for NodePort source translation.
+
+  snatOwners @14 :List(Data);
+  # Initial owners of the reservation, with the creator first. Each entry is
+  # a 16-byte node UUID. Later transfers are replicated in the address store.
 }
 
 struct SnatReservationChange {
@@ -294,6 +381,10 @@ struct NetworkPeerStatus {
 
   snatEndpointReady @5 :Bool;
   # The peer has a protected private endpoint ready to answer neighbor discovery.
+
+  snatDomain @6 :Data;
+  # The allocation history admitted on this peer's overlay. Remote forwarding
+  # opens only between peers that have admitted the same history.
 }
 
 struct NetworkInspect {
