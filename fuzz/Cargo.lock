@@ -2923,6 +2923,7 @@ dependencies = [
  "axum",
  "aya",
  "aya-build",
+ "aya-obj",
  "base64 0.22.1",
  "blake3",
  "bollard",
@@ -3193,8 +3194,8 @@ version = "0.6.0"
 dependencies = [
  "base64 0.22.1",
  "capnp",
- "capnpc",
  "crdts",
+ "mantissa-protocol",
  "merkle-search-tree",
  "parking_lot",
  "redb",

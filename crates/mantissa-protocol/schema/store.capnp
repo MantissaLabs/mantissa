@@ -1,17 +1,17 @@
 @0xd8f2cf443414f2a5;
 
-# Generic durable register row used by Mantissa's replicated CRDT store.
-#
-# Domain values are stored as opaque Cap'n Proto messages in `value` so the
-# store crate can own vector-clock/register encoding without depending on any
-# application domain schema.
+# The replicated store and its peers use the same row to exchange a multi-value register.
 struct MvRegRow {
   entries @0 :List(MvRegEntry);
+  # Concurrent versions of the value for one key.
 }
 
 struct MvRegEntry {
   clock @0 :List(ClockEntry);
+  # Writes observed by the node that produced this version, including its own write.
+
   value @1 :Data;
+  # Value encoded by the store for this domain. Service events carry an encoded ServiceSpec.
 }
 
 struct TombstoneRow {
@@ -30,4 +30,5 @@ struct ClockEntry {
   # Actor identifier bytes. Mantissa replicated stores use 16-byte UUIDs.
 
   counter @1 :UInt64;
+  # Number of writes by this actor observed for the key.
 }

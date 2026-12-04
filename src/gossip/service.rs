@@ -321,7 +321,7 @@ impl gossip::Server for Gossip {
                     Ok(event) => {
                         let message = Message::Service {
                             id,
-                            event: Box::new(event),
+                            event: event.into(),
                             view: message_view,
                         };
                         if should_relay_inbound_message(relay_inbound, &message) {

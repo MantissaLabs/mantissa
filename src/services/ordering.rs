@@ -6,10 +6,36 @@ use std::cmp::Ordering;
 
 /// Compares two service specs and returns which one should win CRDT selection.
 pub(super) fn compare_service_specs(left: &ServiceSpecValue, right: &ServiceSpecValue) -> Ordering {
-    if left.manifest_id == right.manifest_id {
-        if let Some(ordering) = compare_same_generation_terminal_preference(left, right) {
-            return ordering;
+    // Two versions in a register are concurrent. A deployment that observed a stop
+    // has already replaced it. A stop that is still present takes precedence.
+    match (left.status.is_stop(), right.status.is_stop()) {
+        (true, false) => return Ordering::Greater,
+        (false, true) => return Ordering::Less,
+        (true, true) => {
+            return left
+                .status
+                .precedence_rank()
+                .cmp(&right.status.precedence_rank())
+                .then_with(|| compare_causal_tuple(left, right))
+                .then_with(|| left.cmp(right));
         }
+        (false, false) => {}
+    }
+
+    // A delayed update can still describe a generation that already lost to a stop or rollback.
+    if left.supersedes_epoch(right.service_epoch) {
+        return Ordering::Greater;
+    }
+
+    if right.supersedes_epoch(left.service_epoch) {
+        return Ordering::Less;
+    }
+
+    if let Some(ordering) = compare_same_generation_terminal_preference(left, right) {
+        return ordering;
+    }
+
+    if left.manifest_id == right.manifest_id {
         return compare_causal_tuple(left, right).then_with(|| left.cmp(right));
     }
 
@@ -21,17 +47,32 @@ pub(super) fn should_accept_service_update(
     current: Option<&ServiceSpecValue>,
     incoming: &ServiceSpecValue,
 ) -> bool {
-    current
-        .map(|current| compare_service_specs(incoming, current).is_gt())
-        .unwrap_or(true)
+    if incoming.status.is_stop() {
+        return false;
+    }
+    let Some(current) = current else {
+        return true;
+    };
+
+    // Background work can finish after the operator stops the service. Only a new
+    // deployment submitted through the API can start it again.
+    if current.status.is_stop() {
+        return false;
+    }
+
+    // Work started on an older deployment can also finish after a successful restart.
+    if incoming.status.drains_tasks()
+        && incoming.latest_known_epoch() < current.service_epoch
+        && !rollback_candidate_matches_previous_generation(incoming, current)
+    {
+        return false;
+    }
+
+    compare_service_specs(incoming, current).is_gt()
 }
 
 /// Compares service specs that reference different deployment manifests.
 fn compare_manifest_mismatch(left: &ServiceSpecValue, right: &ServiceSpecValue) -> Ordering {
-    if let Some(ordering) = compare_stopping_preference(left, right) {
-        return ordering;
-    }
-
     if rollback_candidate_matches_previous_generation(left, right) {
         return Ordering::Greater;
     }
@@ -68,35 +109,10 @@ fn compare_same_generation_terminal_preference(
         return None;
     }
 
-    match (
-        status_is_same_generation_terminal(left.status),
-        status_is_same_generation_terminal(right.status),
-    ) {
-        (true, false) => Some(Ordering::Greater),
-        (false, true) => Some(Ordering::Less),
-        _ => None,
-    }
-}
-
-/// Gives stop propagation priority so new manifests cannot resurrect a stopping service.
-fn compare_stopping_preference(
-    left: &ServiceSpecValue,
-    right: &ServiceSpecValue,
-) -> Option<Ordering> {
-    match (left.status, right.status) {
-        (ServiceStatus::Stopping, ServiceStatus::Stopping) => None,
-        (ServiceStatus::Stopping, _) => Some(Ordering::Greater),
-        (_, ServiceStatus::Stopping) => Some(Ordering::Less),
-        _ => None,
-    }
-}
-
-/// Returns true when the status represents same-generation terminal intent.
-fn status_is_same_generation_terminal(status: ServiceStatus) -> bool {
-    matches!(
-        status,
-        ServiceStatus::Stopping | ServiceStatus::Stopped | ServiceStatus::Failed
-    )
+    let terminal_rank =
+        |status: ServiceStatus| status.drains_tasks().then(|| status.precedence_rank());
+    let ordering = terminal_rank(left.status).cmp(&terminal_rank(right.status));
+    (ordering != Ordering::Equal).then_some(ordering)
 }
 
 /// Detects the one cross-manifest case where a rollback candidate should win.
@@ -114,21 +130,28 @@ fn rollback_candidate_matches_previous_generation(
     candidate: &ServiceSpecValue,
     rolling_back_generation: &ServiceSpecValue,
 ) -> bool {
-    candidate.service_epoch.saturating_add(1) == rolling_back_generation.service_epoch
-        && rolling_back_generation.status == ServiceStatus::Deploying
-        && rolling_back_generation.rollout.phase == ServiceRolloutPhase::RollingBack
-        && matches!(
-            candidate.status,
-            ServiceStatus::Running
-                | ServiceStatus::Stopped
-                | ServiceStatus::Failed
-                | ServiceStatus::VolumeUnavailable
-        )
-        && carries_rollout_history(candidate)
-        && previous_generation_matches(
-            candidate,
-            rolling_back_generation.previous_generation.as_ref(),
-        )
+    if rolling_back_generation.status != ServiceStatus::Deploying
+        || rolling_back_generation.rollout.phase != ServiceRolloutPhase::RollingBack
+    {
+        return false;
+    }
+
+    let Some(previous) = rolling_back_generation.previous_generation.as_ref() else {
+        return false;
+    };
+    let last_epoch = previous.service_epoch.max(previous.superseded_epoch);
+    if rolling_back_generation.service_epoch != last_epoch.saturating_add(1) {
+        return false;
+    }
+
+    matches!(
+        candidate.status,
+        ServiceStatus::Running
+            | ServiceStatus::Stopped
+            | ServiceStatus::Failed
+            | ServiceStatus::VolumeUnavailable
+    ) && carries_rollout_history(candidate)
+        && previous_generation_matches(candidate, previous)
 }
 
 /// Checks whether a service row is exactly the generation selected for rollback.
@@ -138,16 +161,11 @@ fn rollback_candidate_matches_previous_generation(
 /// candidate when it has the same manifest identity, templates, replica layout, placement and
 /// admission policy, service epoch, and status as that snapshot.
 ///
-/// The exact comparison prevents stale rows from winning just because they are one epoch behind
-/// and contain rollout history from some earlier failure.
+/// This prevents an older rollout failure from restoring an unrelated deployment.
 fn previous_generation_matches(
     candidate: &ServiceSpecValue,
-    previous: Option<&ServicePreviousGeneration>,
+    previous: &ServicePreviousGeneration,
 ) -> bool {
-    let Some(previous) = previous else {
-        return false;
-    };
-
     previous.manifest_id == candidate.manifest_id
         && previous.manifest_name == candidate.manifest_name
         && previous.task_templates == candidate.task_templates
@@ -160,15 +178,13 @@ fn previous_generation_matches(
         && previous.status == candidate.status
 }
 
-/// Blocks cross-manifest reactivation from bypassing a stopped or failed terminal state.
+/// Keeps a failed deployment from being displaced by work already assigned on a competing manifest.
 fn blocks_cross_manifest_reactivation(
     current: &ServiceSpecValue,
     candidate: &ServiceSpecValue,
 ) -> bool {
-    matches!(
-        current.status,
-        ServiceStatus::Stopped | ServiceStatus::Failed
-    ) && candidate.service_epoch > current.service_epoch
+    current.status == ServiceStatus::Failed
+        && candidate.service_epoch > current.service_epoch
         && (candidate.status != ServiceStatus::Deploying || candidate.has_assigned_replicas())
 }
 
@@ -297,13 +313,41 @@ mod tests {
         assert!(compare_service_specs(&current, &incoming).is_gt());
     }
 
-    /// Ensures a newer deployment generation can still reactivate the same manifest after stop.
+    /// A concurrent bootstrap of the same manifest cannot bypass a stop.
     #[test]
-    fn newer_generation_can_reactivate_same_manifest_after_stop() {
+    fn concurrent_bootstrap_of_the_same_manifest_honors_stop() {
         let manifest_id = Uuid::new_v4();
         let current = build_service_spec(manifest_id, 2, 5, ServiceStatus::Stopped);
         let incoming = build_service_spec(manifest_id, 3, 0, ServiceStatus::Deploying);
 
-        assert!(compare_service_specs(&incoming, &current).is_gt());
+        assert!(compare_service_specs(&current, &incoming).is_gt());
+    }
+
+    /// Background progress cannot issue a second stop from a snapshot of a stopped service.
+    #[test]
+    fn workers_cannot_reissue_an_old_stop_after_restart() {
+        let mut stopped = build_service_spec(Uuid::new_v4(), 0, 3, ServiceStatus::Stopped);
+        stopped.record_superseded_epoch(1);
+        let running = build_service_spec(Uuid::new_v4(), 1, 2, ServiceStatus::Running);
+
+        assert!(!should_accept_service_update(Some(&running), &stopped));
+    }
+
+    /// Competing manifests at the same epoch cannot undo a stop with a later phase update.
+    #[test]
+    fn stopped_beats_late_same_epoch_updates_from_another_manifest() {
+        let stopped = build_service_spec(Uuid::new_v4(), 1, 2, ServiceStatus::Stopped);
+        for status in [
+            ServiceStatus::Running,
+            ServiceStatus::Stopping,
+            ServiceStatus::Failed,
+        ] {
+            let delayed = build_service_spec(Uuid::new_v4(), 1, 4, status);
+
+            assert!(
+                compare_service_specs(&stopped, &delayed).is_gt(),
+                "a delayed {status:?} should leave the service stopped"
+            );
+        }
     }
 }

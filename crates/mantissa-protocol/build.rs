@@ -17,6 +17,7 @@ fn main() {
         .file("schema/services.capnp")
         .file("schema/info.capnp")
         .file("schema/sync.capnp")
+        .file("schema/store.capnp")
         .file("schema/health.capnp")
         .file("schema/guest.capnp")
         .file("schema/secrets.capnp")

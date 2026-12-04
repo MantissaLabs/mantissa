@@ -10,7 +10,7 @@ use crate::runtime::types::RuntimeUsageSample;
 use crate::services::manager::ServiceController;
 use crate::services::ownership::select_autoscale_owner;
 use crate::services::types::{
-    ServiceEvent, ServicePreviousGeneration, ServiceSpecValue, ServiceStatus,
+    ServicePreviousGeneration, ServiceSpecValue, ServiceStatus,
     TaskTemplateAutoscaleMetricKindValue, TaskTemplateAutoscalePolicyValue,
 };
 use crate::workload::manager::{LocalServiceReplica, LocalServiceRuntimeUsageSample};
@@ -1327,9 +1327,9 @@ impl ServiceController {
         };
         let service_name = pending.service_name.clone();
         let service_epoch = pending.service_epoch;
-        self.apply_upsert(pending.clone()).await?;
-        self.broadcast(ServiceEvent::Upsert(pending.clone()))
-            .await?;
+        if !self.publish_progress(&pending).await? {
+            return Ok(false);
+        }
         self.maybe_spawn_generation_execution_for_service(pending.id)
             .await;
 

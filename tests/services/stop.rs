@@ -642,3 +642,265 @@ local_test!(services_stop_propagates_and_drains_three_nodes, {
         );
     }
 });
+
+struct RunningServicePair {
+    cluster: [TestNode; 2],
+    runtime: Arc<InMemoryRuntimeBackend>,
+    name: String,
+    backend: TaskTemplateSpecValue,
+    first_manifest: Uuid,
+    service_id: Uuid,
+}
+
+/// Deploys one backend and pauses anti-entropy after both nodes see it running.
+/// The tests can then control which service versions each node observes.
+async fn running_service_pair(prefix: &str) -> RunningServicePair {
+    let config = ClusterConfig {
+        sync_tick_ms: Some(100),
+        gossip_tick_ms: Some(3_600_000),
+        ..ClusterConfig::default()
+    };
+    let runtime = Arc::new(InMemoryRuntimeBackend::default());
+    let owner = {
+        let _guard = RuntimeBackendOverrideGuard::install(runtime.clone());
+        TestNode::new_inproc_with_config(config.clone()).await
+    };
+    let peer = TestNode::new_inproc_with_config(config).await;
+    peer.join(&owner).await.expect("join the deployment owner");
+    let cluster = [owner, peer];
+    let [owner, peer] = &cluster;
+    let timeout = Duration::from_secs(20);
+    TestNode::wait_cluster_ready_all(&cluster, 2, timeout)
+        .await
+        .expect("both nodes should be ready");
+
+    let name = service_name_owned_by(prefix, 1, owner.id(), &[owner.id(), peer.id()]);
+    let mut backend = demo_backend_task_template("backend", 1);
+    backend.execution.placement.constraints.push(
+        PlacementConstraint::eq(PlacementConstraintSelector::NodeId, owner.id().to_string())
+            .expect("pin the backend to the node whose runtime we inspect"),
+    );
+    let first_manifest = Uuid::new_v4();
+    let services = &owner.node.controllers.services;
+    let service_id = services
+        .submit_deployment(first_manifest, &name, &name, vec![backend.clone()])
+        .await
+        .expect("deploy the original service");
+    assert!(
+        wait_for_service_status_all(&cluster, service_id, ServiceStatus::Running, timeout).await,
+        "both nodes should see the original backend running"
+    );
+    for node in &cluster {
+        node.node.controllers.topology.stop_periodic_sync();
+    }
+
+    RunningServicePair {
+        cluster,
+        runtime,
+        name,
+        backend,
+        first_manifest,
+        service_id,
+    }
+}
+
+/// Checks the service decision on both nodes and the resources on the node running the backend.
+async fn assert_stop_converged(
+    cluster: &[TestNode; 2],
+    runtime: &InMemoryRuntimeBackend,
+    service_id: Uuid,
+    stopped_manifest: Uuid,
+    instance_id: &str,
+) {
+    for node in cluster {
+        node.node.controllers.topology.periodic_sync_tick().await;
+    }
+
+    let [owner, peer] = cluster;
+    assert_eq!(
+        owner
+            .node
+            .stores
+            .services
+            .root_hex()
+            .await
+            .expect("read the owner's service root"),
+        peer.node
+            .stores
+            .services
+            .root_hex()
+            .await
+            .expect("read the peer's service root"),
+        "the service registers should agree after anti-entropy"
+    );
+    for node in cluster {
+        let resolved = node
+            .node
+            .registries
+            .services
+            .get(service_id)
+            .expect("read the service after anti-entropy")
+            .expect("the stopped service should remain in the registry");
+        assert_eq!(
+            (resolved.manifest_id, resolved.status()),
+            (stopped_manifest, ServiceStatus::Stopped),
+            "node {} should honor the operator's stop",
+            node.id()
+        );
+    }
+
+    let timeout = Duration::from_secs(20);
+    assert!(
+        wait_until(timeout, Duration::from_millis(100), || async {
+            matches!(
+                runtime.inspect_instance(instance_id).await,
+                Err(RuntimeError::NotFound(_))
+            )
+        })
+        .await,
+        "the stopped backend should disappear from the runtime without another stop request"
+    );
+    assert!(
+        wait_for_reserved_slots(owner, 0, timeout).await,
+        "stopping the backend should release its reserved slots"
+    );
+}
+
+local_test!(services_winning_stop_drains_a_concurrent_restart, {
+    let RunningServicePair {
+        cluster,
+        runtime,
+        name,
+        backend,
+        first_manifest,
+        service_id,
+    } = running_service_pair("concurrent-stop").await;
+    let [owner, peer] = &cluster;
+    let services = &owner.node.controllers.services;
+
+    services
+        .submit_stop(service_id)
+        .await
+        .expect("stop the service on its owner");
+    assert!(wait_for_service_status(services, service_id, ServiceStatus::Stopped).await);
+    services
+        .submit_deployment(Uuid::new_v4(), &name, &name, vec![backend.clone()])
+        .await
+        .expect("restart on the owner while the peer still sees the first deployment");
+    assert!(wait_for_service_status(services, service_id, ServiceStatus::Running).await);
+    let restarted_task = derive_service_replica_id(service_id, 1, "backend", 1);
+    let instance = runtime
+        .inspect_instance(&format!("mantissa-{restarted_task}"))
+        .await
+        .expect("find the restarted backend on its owner");
+    assert_eq!(instance.state.running, Some(true));
+
+    let peer_services = &peer.node.controllers.services;
+    let original = peer_services
+        .registry()
+        .get(service_id)
+        .expect("read the service on the peer")
+        .expect("the peer should still have the original deployment");
+    assert_eq!(
+        (original.manifest_id, original.status()),
+        (first_manifest, ServiceStatus::Running)
+    );
+    peer_services
+        .submit_stop(service_id)
+        .await
+        .expect("stop the original deployment on the peer");
+    assert!(wait_for_service_status(peer_services, service_id, ServiceStatus::Stopped).await);
+
+    assert_stop_converged(&cluster, &runtime, service_id, first_manifest, &instance.id).await;
+
+    let timeout = Duration::from_secs(20);
+    for node in &cluster {
+        node.node.controllers.topology.ensure_periodic_sync();
+    }
+    services
+        .submit_deployment(Uuid::new_v4(), &name, &name, vec![backend])
+        .await
+        .expect("restart after both nodes have seen the winning stop");
+    assert!(
+        wait_for_service_status_all(&cluster, service_id, ServiceStatus::Running, timeout).await,
+        "an explicit restart should run on the converged cluster"
+    );
+    let fresh_task = derive_service_replica_id(service_id, 2, "backend", 1);
+    let fresh = runtime
+        .inspect_instance(&format!("mantissa-{fresh_task}"))
+        .await
+        .expect("find the fresh backend after convergence");
+    assert_eq!(fresh.state.running, Some(true));
+});
+
+local_test!(
+    services_operator_stop_survives_a_concurrent_automatic_rollback,
+    {
+        let RunningServicePair {
+            cluster,
+            runtime,
+            name,
+            mut backend,
+            first_manifest,
+            service_id,
+        } = running_service_pair("stop-during-rollback").await;
+        let [owner, peer] = &cluster;
+        let services = &owner.node.controllers.services;
+        let peer_services = &peer.node.controllers.services;
+
+        // Only the owner pulls the replacement. Its CPU request exceeds the available capacity,
+        // so the owner restores the original backend while the peer still sees a deployment.
+        let replacement = Uuid::new_v4();
+        backend.execution.cpu_millis = 500_000;
+        peer_services
+            .submit_deployment(replacement, &name, &name, vec![backend])
+            .await
+            .expect("submit the replacement on the peer");
+        owner.node.controllers.topology.periodic_sync_tick().await;
+
+        let timeout = Duration::from_secs(20);
+        assert!(
+            wait_until(timeout, Duration::from_millis(100), || async {
+                let spec = services
+                    .registry()
+                    .get(service_id)
+                    .expect("read the service during rollback")
+                    .expect("the original service should still exist");
+                spec.manifest_id == first_manifest
+                    && spec.status() == ServiceStatus::Running
+                    && spec.rollout.failed_steps > 0
+            })
+            .await,
+            "the owner should roll back to the original running backend"
+        );
+        let task_id = derive_service_replica_id(service_id, 0, "backend", 1);
+        let restored = runtime
+            .inspect_instance(&format!("mantissa-{task_id}"))
+            .await
+            .expect("find the restored backend in the runtime");
+        assert_eq!(restored.state.running, Some(true));
+
+        let proposal = peer_services
+            .registry()
+            .get(service_id)
+            .expect("read the deployment on the peer")
+            .expect("the peer should still have its submitted deployment");
+        assert_eq!(
+            (proposal.manifest_id, proposal.status()),
+            (replacement, ServiceStatus::Deploying)
+        );
+        remove_service_via_rpc(&peer.node.clients.cluster.services, service_id).await;
+        let stopped = peer_services
+            .registry()
+            .get(service_id)
+            .expect("read the acknowledged stop")
+            .expect("stopping retains the service row");
+        assert_eq!(
+            stopped.status(),
+            ServiceStatus::Stopped,
+            "the RPC must commit the stop before acknowledging it"
+        );
+
+        assert_stop_converged(&cluster, &runtime, service_id, replacement, &restored.id).await;
+    }
+);

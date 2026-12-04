@@ -137,6 +137,16 @@ pub(super) fn task_cutover_was_cancelled(err: &anyhow::Error) -> bool {
         .any(|cause| cause.is::<ReplacementCutoverCancelled>())
 }
 
+/// Identifies the deployment and stop decision from which a new generation was prepared.
+fn deployment_start_state(spec: &ServiceSpecValue) -> (Uuid, u64, u64, ServiceStatus) {
+    (
+        spec.manifest_id,
+        spec.service_epoch,
+        spec.latest_known_epoch(),
+        spec.status(),
+    )
+}
+
 impl ServiceController {
     /// Schedules an asynchronous deployment for the provided service manifest and returns
     /// the deterministic service identifier so the caller can track progress separately.
@@ -263,7 +273,8 @@ impl ServiceController {
             task_templates.as_slice(),
         )?;
 
-        if let Some(existing) = self.registry.get(service_id)? {
+        let existing = self.registry.get(service_id)?;
+        if let Some(existing) = &existing {
             match existing.status() {
                 ServiceStatus::Stopping => {
                     return Err(anyhow!(
@@ -281,7 +292,7 @@ impl ServiceController {
             }
 
             if is_running_deployment_noop(
-                &existing,
+                existing,
                 &manifest_name,
                 &service_name,
                 &task_templates,
@@ -299,88 +310,6 @@ impl ServiceController {
                     outcome: ServiceDeploymentOutcome::Unchanged,
                 });
             }
-
-            self.ensure_public_port_claims_available(
-                service_id,
-                &service_name,
-                desired_public_claims.as_slice(),
-            )?;
-
-            if matches!(
-                existing.status(),
-                ServiceStatus::Failed | ServiceStatus::Stopped
-            ) {
-                let previous_status = existing.status();
-                self.stop_tasks(&existing).await;
-
-                let mut pending_spec = existing;
-                pending_spec.manifest_id = manifest_id;
-                pending_spec.manifest_name = manifest_name.clone();
-                pending_spec.task_templates = task_templates.clone();
-                pending_spec.update_strategy = update_strategy.clone();
-                pending_spec.deployment_policy = deployment_policy.clone();
-                pending_spec.admission_policy = admission_policy;
-                pending_spec.start_new_generation();
-                pending_spec.clear_replica_assignments();
-                pending_spec.set_rollout(ServiceRolloutState::default());
-                pending_spec.previous_generation = None;
-                pending_spec.set_status(ServiceStatus::Deploying);
-
-                tracing::info!(
-                    target: "services",
-                    "starting deployment recovery for service '{}' from {:?} with manifest {}",
-                    service_name,
-                    previous_status,
-                    manifest_id
-                );
-
-                self.apply_upsert(pending_spec.clone()).await?;
-                drop(submission);
-
-                self.broadcast(ServiceEvent::Upsert(pending_spec)).await?;
-                self.maybe_spawn_generation_execution_for_service(service_id)
-                    .await;
-
-                return Ok(ServiceDeploymentSubmission {
-                    service_id,
-                    outcome: ServiceDeploymentOutcome::Accepted,
-                });
-            }
-
-            let current_spec = existing.clone();
-            let mut pending_spec = existing;
-            pending_spec.manifest_id = manifest_id;
-            pending_spec.manifest_name = manifest_name.clone();
-            pending_spec.task_templates = task_templates.clone();
-            pending_spec.update_strategy = update_strategy.clone();
-            pending_spec.deployment_policy = deployment_policy.clone();
-            pending_spec.admission_policy = admission_policy;
-            pending_spec.start_new_generation();
-            // A new deployment generation must start from an empty assignment set so peers can
-            // observe a clean Deploying bootstrap before task ids are repopulated.
-            pending_spec.clear_replica_assignments();
-            pending_spec.previous_generation =
-                Some(ServicePreviousGeneration::from_service(&current_spec));
-            pending_spec.set_status(ServiceStatus::Deploying);
-
-            tracing::info!(
-                target: "services",
-                "starting redeployment for '{}' with manifest {}",
-                service_name,
-                manifest_id
-            );
-
-            self.apply_upsert(pending_spec.clone()).await?;
-            drop(submission);
-
-            self.broadcast(ServiceEvent::Upsert(pending_spec)).await?;
-            self.maybe_spawn_generation_execution_for_service(service_id)
-                .await;
-
-            return Ok(ServiceDeploymentSubmission {
-                service_id,
-                outcome: ServiceDeploymentOutcome::Accepted,
-            });
         }
 
         self.ensure_public_port_claims_available(
@@ -389,22 +318,51 @@ impl ServiceController {
             desired_public_claims.as_slice(),
         )?;
 
-        let mut pending_spec = ServiceSpecValue::new(
-            manifest_id,
-            manifest_name.clone(),
-            service_name.clone(),
-            task_templates.clone(),
-            Vec::new(),
+        // Preparing a deployment can yield while old tasks drain. Check the observed
+        // generation and status again in the transaction before accepting this request.
+        let observed = existing.as_ref().map(deployment_start_state);
+        let mut pending = match existing {
+            Some(mut current) => {
+                if current.status().drains_tasks() {
+                    self.stop_tasks(&current).await;
+                    current.previous_generation = None;
+                    current.set_rollout(ServiceRolloutState::default());
+                } else {
+                    current.previous_generation =
+                        Some(ServicePreviousGeneration::from_service(&current));
+                }
+                current.start_new_generation();
+                current.clear_replica_assignments();
+                current.manifest_id = manifest_id;
+                current.manifest_name = manifest_name;
+                current.task_templates = task_templates;
+                current
+            }
+            None => ServiceSpecValue::new(
+                manifest_id,
+                manifest_name,
+                &service_name,
+                task_templates,
+                Vec::new(),
+            ),
+        };
+        pending.update_strategy = update_strategy;
+        pending.deployment_policy = deployment_policy;
+        pending.admission_policy = admission_policy;
+        pending.set_status(ServiceStatus::Deploying);
+
+        let saved = self
+            .save_service_if(&pending, |current| {
+                current.map(deployment_start_state) == observed
+            })
+            .await?;
+        anyhow::ensure!(
+            saved,
+            "service '{service_name}' changed while the deployment was being prepared"
         );
-        pending_spec.update_strategy = update_strategy.clone();
-        pending_spec.deployment_policy = deployment_policy.clone();
-        pending_spec.admission_policy = admission_policy;
-        pending_spec.previous_generation = None;
-        pending_spec.set_status(ServiceStatus::Deploying);
-        self.apply_upsert(pending_spec.clone()).await?;
         drop(submission);
 
-        self.broadcast(ServiceEvent::Upsert(pending_spec)).await?;
+        self.broadcast(service_id).await?;
         self.maybe_spawn_generation_execution_for_service(service_id)
             .await;
 
@@ -668,23 +626,13 @@ impl ServiceController {
         }
 
         current.set_status_detail(Some(detail));
-        if let Err(err) = self.apply_upsert(current.clone()).await {
+        if let Err(err) = self.publish_progress(&current).await {
             tracing::warn!(
                 target: "services",
                 service = %spec.service_name,
                 manifest = %spec.manifest_id,
                 epoch = spec.service_epoch,
                 "failed to persist generation execution error detail: {err:#}"
-            );
-            return;
-        }
-        if let Err(err) = self.broadcast(ServiceEvent::Upsert(current)).await {
-            tracing::warn!(
-                target: "services",
-                service = %spec.service_name,
-                manifest = %spec.manifest_id,
-                epoch = spec.service_epoch,
-                "failed to broadcast generation execution error detail: {err:#}"
             );
         }
     }
@@ -751,7 +699,7 @@ impl ServiceController {
                 local = %self.local_node_id,
                 "skipping deployment adoption because generation ownership moved before execution"
             );
-            self.wake_generation_owner(current).await;
+            self.wake_generation_owner(current.id).await;
             return Ok(());
         }
 
@@ -795,9 +743,8 @@ impl ServiceController {
     /// recheck once its view catches up. Re-broadcasting the unchanged service row is
     /// a cheap wake-up for the current owner; stale rows remain subject to normal
     /// service ordering and cannot overwrite a newer assigned or terminal phase.
-    async fn wake_generation_owner(&self, spec: ServiceSpecValue) {
-        let service_id = spec.id;
-        if let Err(err) = self.broadcast(ServiceEvent::Upsert(spec)).await {
+    async fn wake_generation_owner(&self, service_id: Uuid) {
+        if let Err(err) = self.broadcast(service_id).await {
             tracing::warn!(
                 target: "services",
                 service = %service_id,
@@ -867,8 +814,7 @@ impl ServiceController {
             spec.deployment_policy = deployment_policy;
             spec.admission_policy = admission_policy;
             spec.service_epoch = service_epoch;
-            self.apply_upsert(spec.clone()).await?;
-            self.broadcast(ServiceEvent::Upsert(spec)).await?;
+            self.publish_progress(&spec).await?;
             tracing::info!(
                 target: "services",
                 "registered service '{}' with no runnable tasks",
@@ -958,8 +904,9 @@ impl ServiceController {
         spec.previous_generation = None;
         spec.set_rollout(ServiceRolloutState::default());
         spec.set_status(ServiceStatus::Deploying);
-        self.apply_upsert(spec.clone()).await?;
-        self.broadcast(ServiceEvent::Upsert(spec.clone())).await?;
+        if !self.publish_progress(&spec).await? {
+            return Ok(());
+        }
 
         self.clone().await_service_readiness(spec).await;
 
@@ -1397,18 +1344,10 @@ impl ServiceController {
         }
 
         spec.set_status_detail(Some(detail));
-        if let Err(err) = self.apply_upsert(spec.clone()).await {
+        if let Err(err) = self.publish_progress(&spec).await {
             tracing::warn!(
                 target: "services",
                 "failed to persist deployment launch detail for '{}': {err}",
-                spec.service_name
-            );
-            return;
-        }
-        if let Err(err) = self.broadcast(ServiceEvent::Upsert(spec.clone())).await {
-            tracing::warn!(
-                target: "services",
-                "failed to broadcast deployment launch detail for '{}': {err}",
                 spec.service_name
             );
         }
@@ -1478,18 +1417,10 @@ impl ServiceController {
 
         let mut updated = current;
         updated.set_status_detail(detail);
-        if let Err(err) = self.apply_upsert(updated.clone()).await {
+        if let Err(err) = self.publish_progress(&updated).await {
             tracing::warn!(
                 target: "services",
                 "failed to persist status detail for service '{}': {err}",
-                updated.service_name
-            );
-            return;
-        }
-        if let Err(err) = self.broadcast(ServiceEvent::Upsert(updated.clone())).await {
-            tracing::warn!(
-                target: "services",
-                "failed to broadcast status detail for service '{}': {err}",
                 updated.service_name
             );
         }
@@ -1725,8 +1656,12 @@ impl ServiceController {
         spec.previous_generation = None;
         spec.set_rollout(ServiceRolloutState::default());
         spec.set_status(ServiceStatus::Deploying);
-        self.apply_upsert(spec.clone()).await?;
-        self.broadcast(ServiceEvent::Upsert(spec.clone())).await?;
+        anyhow::ensure!(
+            self.publish_progress(&spec).await?,
+            "service '{}' no longer accepts assignments for generation {}",
+            deployment.service_name,
+            deployment.service_epoch
+        );
         Ok(spec)
     }
 
@@ -1785,18 +1720,10 @@ impl ServiceController {
                 persisted_spec.previous_generation = None;
                 persisted_spec.set_rollout(ServiceRolloutState::default());
                 persisted_spec.set_status(ServiceStatus::VolumeUnavailable);
-                if let Err(upsert_err) = self.apply_upsert(persisted_spec.clone()).await {
+                if let Err(upsert_err) = self.publish_progress(&persisted_spec).await {
                     tracing::warn!(
                         target: "services",
                         "failed to persist volume-unavailable state for '{}': {upsert_err}",
-                        deployment.service_name
-                    );
-                } else if let Err(broadcast_err) =
-                    self.broadcast(ServiceEvent::Upsert(persisted_spec)).await
-                {
-                    tracing::warn!(
-                        target: "services",
-                        "failed to broadcast volume-unavailable state for '{}': {broadcast_err}",
                         deployment.service_name
                     );
                 }
@@ -1838,18 +1765,10 @@ impl ServiceController {
                 blocked_spec.previous_generation = None;
                 blocked_spec.set_rollout(ServiceRolloutState::default());
                 blocked_spec.set_status(ServiceStatus::VolumeUnavailable);
-                if let Err(upsert_err) = self.apply_upsert(blocked_spec.clone()).await {
+                if let Err(upsert_err) = self.publish_progress(&blocked_spec).await {
                     tracing::warn!(
                         target: "services",
                         "failed to persist fallback volume-unavailable state for '{}': {upsert_err}",
-                        deployment.service_name
-                    );
-                } else if let Err(broadcast_err) =
-                    self.broadcast(ServiceEvent::Upsert(blocked_spec)).await
-                {
-                    tracing::warn!(
-                        target: "services",
-                        "failed to broadcast fallback volume-unavailable state for '{}': {broadcast_err}",
                         deployment.service_name
                     );
                 }
@@ -1877,18 +1796,10 @@ impl ServiceController {
                 });
                 failed_spec.set_status(ServiceStatus::Failed);
                 failed_spec.set_status_detail(Some(detail));
-                if let Err(upsert_err) = self.apply_upsert(failed_spec.clone()).await {
+                if let Err(upsert_err) = self.publish_progress(&failed_spec).await {
                     tracing::warn!(
                         target: "services",
                         "failed to persist fallback failed state for '{}': {upsert_err}",
-                        deployment.service_name
-                    );
-                } else if let Err(broadcast_err) =
-                    self.broadcast(ServiceEvent::Upsert(failed_spec)).await
-                {
-                    tracing::warn!(
-                        target: "services",
-                        "failed to broadcast fallback failed state for '{}': {broadcast_err}",
                         deployment.service_name
                     );
                 }
@@ -1928,17 +1839,16 @@ impl ServiceController {
         reason: Option<String>,
     ) -> anyhow::Result<()> {
         let service_id = compute_service_id(deployment.service_name);
-        let mut failed_spec = match self.registry.get(service_id)? {
-            Some(current) if current.manifest_id == deployment.manifest_id => current,
-            Some(_) => return Ok(()),
-            None => ServiceSpecValue::new(
-                deployment.manifest_id,
-                deployment.manifest_name.to_string(),
-                deployment.service_name.to_string(),
-                deployment.task_templates.to_vec(),
-                Vec::new(),
-            ),
+        let Some(mut failed_spec) = self.registry.get(service_id)? else {
+            return Ok(());
         };
+        if failed_spec.manifest_id != deployment.manifest_id
+            || failed_spec.service_epoch != deployment.service_epoch
+            || failed_spec.status() != ServiceStatus::Deploying
+        {
+            return Ok(());
+        }
+
         failed_spec.manifest_name = deployment.manifest_name.to_string();
         failed_spec.service_name = deployment.service_name.to_string();
         failed_spec.task_templates = deployment.task_templates.to_vec();
@@ -1958,9 +1868,9 @@ impl ServiceController {
         failed_spec.clear_replica_assignments();
         failed_spec.set_status(ServiceStatus::Failed);
         failed_spec.set_status_detail(detail);
-        self.apply_upsert(failed_spec.clone()).await?;
-        self.broadcast(ServiceEvent::Upsert(failed_spec.clone()))
-            .await?;
+        if !self.publish_progress(&failed_spec).await? {
+            return Ok(());
+        }
         if !task_ids_to_stop.is_empty() {
             let mut stop_spec = failed_spec;
             stop_spec.set_replica_ids(task_ids_to_stop);
@@ -2366,7 +2276,7 @@ impl ServiceController {
                 "applied service slot cutover"
             );
             if let Err(error) = self
-                .broadcast_in_view(request.installation.view, ServiceEvent::Upsert(current))
+                .broadcast_in_view(request.installation.view, current.id)
                 .await
             {
                 tracing::debug!(target: "services", %error, "saved cutover will replicate through sync");
@@ -2389,7 +2299,7 @@ fn prepare_service_slot_cutover(
     if current.manifest_id != request.manifest_id {
         return (stale(ServiceSlotCutoverStaleReason::ManifestAdvanced), None);
     }
-    if !should_reconcile_status(current.status()) {
+    if current.status().drains_tasks() {
         return (stale(ServiceSlotCutoverStaleReason::ServiceInactive), None);
     }
 

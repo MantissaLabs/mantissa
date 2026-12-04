@@ -3,7 +3,7 @@ use uuid::Uuid;
 
 use crate::error::Error;
 use crate::mvreg::{MvReg, MvRegEntry, VectorClock};
-use crate::store_capnp;
+use mantissa_protocol::store_capnp;
 
 /// Durable tombstone metadata stored for one deleted CRDT-store key.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
@@ -156,6 +156,15 @@ where
     let row = reader
         .get_root::<store_capnp::mv_reg_row::Reader>()
         .map_err(capnp_store_error)?;
+    read_mvreg_row(row)
+}
+
+/// Reads the versions and their original clocks from either a stored row or a gossip message.
+pub fn read_mvreg_row<V, A>(row: store_capnp::mv_reg_row::Reader<'_>) -> crate::Result<MvReg<V, A>>
+where
+    V: StoreValueCodec,
+    A: StoreActorCodec,
+{
     let entries = row.get_entries().map_err(capnp_store_error)?;
     let mut decoded_entries = Vec::with_capacity(entries.len() as usize);
 
@@ -267,7 +276,8 @@ mod tests {
     fn capnp_mvreg_row_rejects_invalid_actor_bytes() {
         let mut message = capnp::message::Builder::new_default();
         {
-            let mut row = message.init_root::<crate::store_capnp::mv_reg_row::Builder>();
+            let mut row =
+                message.init_root::<mantissa_protocol::store_capnp::mv_reg_row::Builder>();
             let mut entries = row.reborrow().init_entries(1);
             let mut entry = entries.reborrow().get(0);
             entry.set_value(b"value");

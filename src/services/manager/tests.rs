@@ -79,6 +79,19 @@ async fn split_rejects_delayed_service_slot_cutover() {
                 previous_task_id: previous,
                 replacement_task_id: replacement,
             };
+            let mut delayed = service.clone();
+            delayed.set_replica_ids(vec![replacement]);
+            delayed.phase_version += 1;
+            let mut register = node
+                .stores
+                .services
+                .get_reg(&service.id.into())
+                .unwrap()
+                .unwrap();
+            register.write(Uuid::new_v4(), delayed);
+            let bytes = mantissa_store::codec::encode_mvreg_row(&register).unwrap();
+            let event = ServiceEvent::from_stored_register(service.id, &bytes).unwrap();
+
             let operation = Uuid::new_v4();
             node.stores
                 .cluster_view
@@ -107,11 +120,8 @@ async fn split_rejects_delayed_service_slot_cutover() {
                 .expect("check delayed cutover");
             assert_eq!(stale, ServiceSlotCutover::ViewChanged);
 
-            let mut delayed = service.clone();
-            delayed.set_replica_ids(vec![replacement]);
-            delayed.phase_version += 1;
             controller
-                .handle_event(parent, ServiceEvent::Upsert(delayed))
+                .handle_event(parent, &event)
                 .await
                 .expect("discard a queued parent service update");
 
@@ -1365,46 +1375,24 @@ fn eligible_nodes_exclude_down_peers() {
     assert_eq!(eligible, vec![local, healthy_peer]);
 }
 
-/// Ensures the final `Stopped` edge re-drives local task drain after `Stopping`.
+/// Every inactive service update requests local cleanup, including the final stop.
 #[test]
-fn should_stop_again_when_progressing_stopping_to_stopped() {
-    let manifest_id = Uuid::new_v4();
-    let tasks = vec![TaskTemplateSpecValue {
-        name: "api".into(),
-        execution_platform: Default::default(),
-        isolation_mode: Default::default(),
-        isolation_profile: None,
-        execution: empty_service_execution("ghcr.io/demo/api:latest"),
-        depends_on: Vec::new(),
-        replicas: 1,
-        readiness: None,
-        public_port: None,
-        public_protocol: None,
-        public_source_cidrs: Vec::new(),
-        public_ingress: Default::default(),
-        placement_preferences: Vec::new(),
-        autoscale: None,
-    }];
+fn inactive_service_states_drain_local_tasks() {
+    for status in [
+        ServiceStatus::Stopping,
+        ServiceStatus::Stopped,
+        ServiceStatus::Failed,
+    ] {
+        assert!(status.drains_tasks(), "{status:?} should drain local tasks");
+    }
 
-    let mut current = ServiceSpecValue::new(
-        manifest_id,
-        "manifest",
-        "demo-service",
-        tasks.clone(),
-        vec![Uuid::new_v4()],
-    );
-    current.set_status(ServiceStatus::Stopping);
-
-    let mut incoming = ServiceSpecValue::new(
-        manifest_id,
-        "manifest",
-        "demo-service",
-        tasks,
-        vec![Uuid::new_v4()],
-    );
-    incoming.set_status(ServiceStatus::Stopped);
-
-    assert!(should_stop_tasks(Some(&current), &incoming));
+    for status in [
+        ServiceStatus::Deploying,
+        ServiceStatus::Running,
+        ServiceStatus::VolumeUnavailable,
+    ] {
+        assert!(!status.drains_tasks(), "{status:?} should keep its tasks");
+    }
 }
 
 /// Builds a service spec with explicit status/timestamp for update-order tests.
@@ -1458,12 +1446,12 @@ fn stopped_rejects_manifest_mismatch_running_update() {
     );
     incoming.service_epoch = 6;
 
-    assert!(!should_accept_update(Some(&current), &incoming));
+    assert!(!should_accept_service_update(Some(&current), &incoming));
 }
 
-/// Ensures only fresh Deploying bootstrap updates can reactivate a stopped service.
+/// A deployment worker cannot submit a fresh deployment on behalf of the operator.
 #[test]
-fn stopped_accepts_manifest_mismatch_deploying_bootstrap() {
+fn stopped_rejects_a_bootstrap_from_a_worker() {
     let now = Utc::now();
     let mut current =
         build_service_spec_with_status(Uuid::new_v4(), ServiceStatus::Stopped, now, Vec::new());
@@ -1476,7 +1464,7 @@ fn stopped_accepts_manifest_mismatch_deploying_bootstrap() {
     );
     incoming.service_epoch = 8;
 
-    assert!(should_accept_update(Some(&current), &incoming));
+    assert!(!should_accept_service_update(Some(&current), &incoming));
 }
 
 /// Ensures stopped services reject manifest-mismatch deploy updates with prefilled task ids.
@@ -1494,7 +1482,7 @@ fn stopped_rejects_manifest_mismatch_deploying_with_task_ids() {
     );
     incoming.service_epoch = 10;
 
-    assert!(!should_accept_update(Some(&current), &incoming));
+    assert!(!should_accept_service_update(Some(&current), &incoming));
 }
 
 /// Ensures plain prior-generation running values do not override a fresh deploying update.
@@ -1517,7 +1505,7 @@ fn deploying_rejects_previous_generation_running_without_rollout_history() {
     );
     incoming.service_epoch = 10;
 
-    assert!(!should_accept_update(Some(&current), &incoming));
+    assert!(!should_accept_service_update(Some(&current), &incoming));
 }
 
 /// Ensures stale prior-generation failed values cannot block a fresh deploy bootstrap.
@@ -1548,7 +1536,7 @@ fn deploying_rejects_previous_generation_failed_rollout_history_when_stale() {
         ..ServiceRolloutState::default()
     };
 
-    assert!(!should_accept_update(Some(&current), &incoming));
+    assert!(!should_accept_service_update(Some(&current), &incoming));
 }
 
 /// Ensures explicit rollback completions accept immediate prior-generation updates.
@@ -1588,7 +1576,7 @@ fn deploying_accepts_previous_generation_running_rollback() {
         last_error: Some("redeploy failed".into()),
     };
 
-    assert!(should_accept_update(Some(&current), &incoming));
+    assert!(should_accept_service_update(Some(&current), &incoming));
 }
 
 /// Ensures pulling tasks are treated as in-flight deployment work.
@@ -1698,26 +1686,6 @@ async fn rollout_startup_timeout_allows_slow_start_with_larger_budget() {
         result.is_ok(),
         "startup should succeed within relaxed timeout budget: {result:?}"
     );
-}
-
-/// Ensures deploying services are included in slot reconciliation.
-#[test]
-fn reconcile_status_includes_deploying() {
-    assert!(should_reconcile_status(ServiceStatus::Deploying));
-    assert!(should_reconcile_status(ServiceStatus::Running));
-    assert!(!should_reconcile_status(ServiceStatus::Stopping));
-    assert!(!should_reconcile_status(ServiceStatus::Stopped));
-    assert!(!should_reconcile_status(ServiceStatus::Failed));
-}
-
-/// Ensures stop drain keeps running while a node still sees the intermediate `Stopping` state.
-#[test]
-fn drain_status_includes_stopping_and_terminal_states() {
-    assert!(should_drain_local_tasks(ServiceStatus::Stopping));
-    assert!(should_drain_local_tasks(ServiceStatus::Stopped));
-    assert!(should_drain_local_tasks(ServiceStatus::Failed));
-    assert!(!should_drain_local_tasks(ServiceStatus::Deploying));
-    assert!(!should_drain_local_tasks(ServiceStatus::Running));
 }
 
 /// Ensures deployment fast-tracks restarts for terminal task states.

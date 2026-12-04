@@ -554,8 +554,9 @@ impl ServiceController {
         updated.start_new_generation();
         updated.previous_generation = None;
         updated.set_status(previous_status);
-        self.apply_upsert(updated.clone()).await?;
-        self.broadcast(ServiceEvent::Upsert(updated)).await?;
+        if !self.publish_progress(&updated).await? {
+            return Ok(());
+        }
         tracing::info!(
             target: "services",
             "redeployment for '{}' detected no changes",
@@ -1258,7 +1259,7 @@ impl ServiceController {
         next_spec.manifest_name = target.manifest_name.to_string();
         next_spec.service_name = service_name.to_string();
         next_spec.task_templates = target.task_templates.to_vec();
-        next_spec.service_epoch = current_spec.service_epoch.saturating_add(1);
+        next_spec.service_epoch = current_spec.latest_known_epoch().saturating_add(1);
         next_spec.set_replica_ids_compact_when_derived(ordered_task_ids);
         next_spec.update_strategy = target.update_strategy.clone();
         next_spec.deployment_policy = target.deployment_policy.clone();
@@ -1266,9 +1267,9 @@ impl ServiceController {
         next_spec.previous_generation = None;
         next_spec.set_rollout(ServiceRolloutState::default());
         next_spec.set_status(ServiceStatus::Deploying);
-        self.apply_upsert(next_spec.clone()).await?;
-        self.broadcast(ServiceEvent::Upsert(next_spec.clone()))
-            .await?;
+        if !self.publish_progress(&next_spec).await? {
+            return Ok(());
+        }
 
         self.clone().await_service_readiness(next_spec).await;
 
@@ -1556,16 +1557,11 @@ impl ServiceController {
         match self.registry.get(service_id) {
             Ok(Some(mut spec)) if spec.manifest_id == manifest_id => {
                 spec.set_rollout(rollout);
-                if let Err(err) = self.apply_upsert(spec.clone()).await {
+                if let Err(err) = self.publish_progress(&spec).await {
                     tracing::warn!(
                         target: "services",
                         "failed to persist rollout state for '{}': {err}",
                         spec.service_name
-                    );
-                } else if let Err(err) = self.broadcast(ServiceEvent::Upsert(spec)).await {
-                    tracing::warn!(
-                        target: "services",
-                        "failed to broadcast rollout state for service {service_id}: {err}",
                     );
                 }
             }
@@ -1659,27 +1655,14 @@ impl ServiceController {
                         });
                         rollback_spec.set_status(previous_status);
 
-                        if let Err(err) = self.apply_upsert(rollback_spec.clone()).await {
-                            tracing::warn!(
-                                target: "services",
-                                "failed to persist rollback state for '{}': {err}",
-                                service_name
-                            );
-                        } else if let Err(err) =
-                            self.broadcast(ServiceEvent::Upsert(rollback_spec)).await
-                        {
-                            tracing::warn!(
-                                target: "services",
-                                "failed to broadcast rollback state for '{}': {err}",
-                                service_name
-                            );
-                        } else {
-                            tracing::info!(
-                                target: "services",
-                                "rolling redeployment for '{}' rolled back to manifest {}",
-                                service_name,
-                                current_spec.manifest_id
-                            );
+                        match self.publish_progress(&rollback_spec).await {
+                            Ok(true) => {
+                                tracing::info!(target: "services", "rolling redeployment for '{service_name}' rolled back to manifest {}", current_spec.manifest_id)
+                            }
+                            Ok(false) => {}
+                            Err(err) => {
+                                tracing::warn!(target: "services", "failed to save rollback for '{service_name}': {err}")
+                            }
                         }
                         return;
                     }
@@ -1695,7 +1678,12 @@ impl ServiceController {
         }
 
         match self.registry.get(current_spec.id) {
-            Ok(Some(mut failed_spec)) if failed_spec.manifest_id == manifest_id => {
+            Ok(Some(mut failed_spec))
+                if failed_spec.manifest_id == manifest_id
+                    && failed_spec.service_epoch
+                        == current_spec.latest_known_epoch().saturating_add(1)
+                    && failed_spec.status() == ServiceStatus::Deploying =>
+            {
                 failed_spec.previous_generation = None;
                 failed_spec.set_rollout(ServiceRolloutState {
                     phase: ServiceRolloutPhase::Failed,
@@ -1707,16 +1695,10 @@ impl ServiceController {
                 });
                 failed_spec.clear_replica_assignments();
                 failed_spec.set_status(ServiceStatus::Failed);
-                if let Err(err) = self.apply_upsert(failed_spec.clone()).await {
+                if let Err(err) = self.publish_progress(&failed_spec).await {
                     tracing::warn!(
                         target: "services",
                         "failed to persist failed rollout state for '{}': {err}",
-                        service_name
-                    );
-                } else if let Err(err) = self.broadcast(ServiceEvent::Upsert(failed_spec)).await {
-                    tracing::warn!(
-                        target: "services",
-                        "failed to broadcast failed rollout state for '{}': {err}",
                         service_name
                     );
                 }

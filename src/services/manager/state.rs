@@ -52,22 +52,6 @@ pub(super) fn node_is_down(node_id: Uuid, health_snapshot: &HashMap<Uuid, Health
     matches!(health_snapshot.get(&node_id), Some(HealthStatus::Down))
 }
 
-/// Returns true when the service status should participate in slot reconciliation.
-pub(super) fn should_reconcile_status(status: ServiceStatus) -> bool {
-    matches!(
-        status,
-        ServiceStatus::Running | ServiceStatus::Deploying | ServiceStatus::VolumeUnavailable
-    )
-}
-
-/// Returns true when local task drain should continue for the service status.
-pub(super) fn should_drain_local_tasks(status: ServiceStatus) -> bool {
-    matches!(
-        status,
-        ServiceStatus::Stopping | ServiceStatus::Stopped | ServiceStatus::Failed
-    )
-}
-
 /// Returns true when deployment should bypass missing-slot grace and restart immediately.
 ///
 /// We only fast-track restarts for terminal container states during deployment; unknown/missing
@@ -135,44 +119,4 @@ fn parse_timestamp(raw: &str) -> Option<DateTime<Utc>> {
     chrono::DateTime::parse_from_rfc3339(raw)
         .map(|dt| dt.with_timezone(&Utc))
         .ok()
-}
-
-pub(super) fn should_accept_update(
-    current: Option<&ServiceSpecValue>,
-    incoming: &ServiceSpecValue,
-) -> bool {
-    should_accept_service_update(current, incoming)
-}
-
-pub(super) fn should_stop_tasks(
-    current: Option<&ServiceSpecValue>,
-    incoming: &ServiceSpecValue,
-) -> bool {
-    use ServiceStatus::{Deploying, Running, Stopped, Stopping};
-
-    let Some(current_spec) = current else {
-        return matches!(
-            incoming.status(),
-            Stopping | Stopped | ServiceStatus::Failed
-        );
-    };
-
-    if current_spec.manifest_id != incoming.manifest_id {
-        return false;
-    }
-
-    // Trigger drain when terminal stop intent first appears and once more when the final
-    // `Stopped` state lands. The second edge is intentional: some nodes can observe
-    // `Stopping` before a complete task inventory snapshot or can lag that first drain wave.
-    matches!(
-        (current_spec.status(), incoming.status()),
-        (Running, Stopping)
-            | (Deploying, Stopping)
-            | (Stopping, Stopped)
-            | (Running, Stopped)
-            | (Deploying, Stopped)
-            | (Running, ServiceStatus::Failed)
-            | (Deploying, ServiceStatus::Failed)
-            | (Stopping, ServiceStatus::Failed)
-    )
 }

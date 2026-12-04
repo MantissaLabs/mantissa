@@ -36,7 +36,7 @@ pub enum Message {
     },
     Service {
         id: Uuid,
-        event: Box<ServiceEvent>,
+        event: std::sync::Arc<ServiceEvent>,
         /// The view that produced the update, even if the sender has since changed views.
         view: ClusterViewId,
     },

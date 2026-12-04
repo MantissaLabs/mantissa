@@ -1,4 +1,5 @@
 use chrono::Utc;
+use mantissa_protocol::store_capnp::mv_reg_row;
 use serde::{Deserialize, Serialize};
 use std::ops::Deref;
 use std::time::Duration;
@@ -45,6 +46,8 @@ pub struct ServiceSpecValue {
     pub admission_policy: WorkloadAdmissionPolicy,
     #[serde(default)]
     pub service_epoch: u64,
+    /// Highest later generation replaced by this row, or zero when there is none.
+    pub superseded_epoch: u64,
     #[serde(default)]
     pub phase_version: u64,
     #[serde(default)]
@@ -137,6 +140,7 @@ impl ServiceSpecValue {
             deployment_policy: ServiceDeploymentPolicy::default(),
             admission_policy: WorkloadAdmissionPolicy::default(),
             service_epoch: 0,
+            superseded_epoch: 0,
             phase_version: 0,
             rollout: ServiceRolloutState::default(),
             status: ServiceStatus::Running,
@@ -151,9 +155,27 @@ impl ServiceSpecValue {
         self.updated_at = current_timestamp();
     }
 
+    /// Includes generations whose tasks may still be present after conflict resolution.
+    pub(super) fn latest_known_epoch(&self) -> u64 {
+        self.service_epoch.max(self.superseded_epoch)
+    }
+
+    /// Returns whether reconciliation has already discarded this newer generation.
+    pub(super) fn supersedes_epoch(&self, epoch: u64) -> bool {
+        self.service_epoch < epoch && epoch <= self.superseded_epoch
+    }
+
+    /// Retains the losing generation when a stop or rollback restores an older service row.
+    pub(super) fn record_superseded_epoch(&mut self, epoch: u64) {
+        if epoch > self.latest_known_epoch() {
+            self.superseded_epoch = epoch;
+        }
+    }
+
     /// Starts one new deployment generation and resets per-generation phase ordering.
     pub fn start_new_generation(&mut self) {
-        self.service_epoch = self.service_epoch.saturating_add(1);
+        self.service_epoch = self.latest_known_epoch().saturating_add(1);
+        self.superseded_epoch = 0;
         self.phase_version = 0;
         self.touch();
     }
@@ -446,6 +468,8 @@ pub struct ServicePreviousGeneration {
     pub admission_policy: WorkloadAdmissionPolicy,
     #[serde(default)]
     pub service_epoch: u64,
+    /// Highest later generation replaced by this row, or zero when there is none.
+    pub superseded_epoch: u64,
     #[serde(default)]
     pub status: ServiceStatus,
 }
@@ -463,6 +487,7 @@ impl ServicePreviousGeneration {
             deployment_policy: spec.deployment_policy.clone(),
             admission_policy: spec.admission_policy,
             service_epoch: spec.service_epoch,
+            superseded_epoch: spec.superseded_epoch,
             status: spec.status,
         }
     }
@@ -486,6 +511,7 @@ impl ServicePreviousGeneration {
         spec.deployment_policy = self.deployment_policy.clone();
         spec.admission_policy = self.admission_policy;
         spec.service_epoch = self.service_epoch;
+        spec.superseded_epoch = self.superseded_epoch;
         spec.status = self.status;
         spec
     }
@@ -949,10 +975,31 @@ impl Deref for TaskTemplateSpecValue {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub enum ServiceEvent {
-    Upsert(ServiceSpecValue),
-    Remove(ServiceSpecValue),
+/// A committed register shared by the service controller and the gossip sender.
+pub struct ServiceEvent {
+    pub service_id: Uuid,
+    pub register: capnp::message::TypedBuilder<mv_reg_row::Owned>,
+}
+
+impl ServiceEvent {
+    /// Reads the stored message without decoding individual service specs for forwarding.
+    pub(super) fn from_stored_register(service_id: Uuid, mut bytes: &[u8]) -> capnp::Result<Self> {
+        let message = capnp::serialize::read_message(&mut bytes, Default::default())?;
+        Self::from_register(service_id, message.get_root()?)
+    }
+
+    /// Owns the register so gossip can forward it after the source message has been released.
+    pub(super) fn from_register(
+        service_id: Uuid,
+        row: mv_reg_row::Reader<'_>,
+    ) -> capnp::Result<Self> {
+        let mut register = capnp::message::TypedBuilder::new_default();
+        register.set_root(row)?;
+        Ok(Self {
+            service_id,
+            register,
+        })
+    }
 }
 
 #[derive(
@@ -979,6 +1026,19 @@ pub(crate) enum ServiceStatusRank {
 }
 
 impl ServiceStatus {
+    /// Identifies an operator stop in service versions written concurrently on different nodes.
+    pub(super) fn is_stop(self) -> bool {
+        matches!(self, Self::Stopping | Self::Stopped)
+    }
+
+    /// An inactive service drains locally owned tasks on each node that observes it.
+    pub(super) fn drains_tasks(self) -> bool {
+        match self {
+            Self::Stopping | Self::Stopped | Self::Failed => true,
+            Self::Deploying | Self::Running | Self::VolumeUnavailable => false,
+        }
+    }
+
     /// Returns the deterministic service precedence used by canonical replicated reads.
     pub(crate) fn precedence_rank(self) -> ServiceStatusRank {
         match self {

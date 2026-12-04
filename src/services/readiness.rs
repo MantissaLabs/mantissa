@@ -1,6 +1,7 @@
 use super::ServiceController;
+use super::ServiceGenerationExecutionKey;
 use crate::services::types::{
-    ServiceEvent, ServiceRolloutPhase, ServiceRolloutState, ServiceSpecValue, ServiceStatus,
+    ServiceRolloutPhase, ServiceRolloutState, ServiceSpecValue, ServiceStatus,
 };
 use crate::workload::model::{
     ServiceGenerationProgressCounts, ServiceGenerationProgressRecord, WorkloadPhase,
@@ -77,7 +78,7 @@ pub(super) async fn start_readiness_wait(
 ) {
     let service_name = initial_spec.service_name.clone();
     let service_id = initial_spec.id;
-    let manifest_id = initial_spec.manifest_id;
+    let generation = ServiceGenerationExecutionKey::from_spec(&initial_spec);
 
     let mut probes: u32 = 0;
     let mut success_since: Option<Instant> = None;
@@ -95,14 +96,8 @@ pub(super) async fn start_readiness_wait(
 
     loop {
         probes = probes.saturating_add(1);
-        let outcome = poll_service_attempt(
-            &controller,
-            service_id,
-            manifest_id,
-            &mut observations,
-            healthy_window,
-        )
-        .await;
+        let outcome =
+            poll_service_attempt(&controller, generation, &mut observations, healthy_window).await;
 
         if let Some((task_id, failures)) = record_terminal_task_failure(
             &observations.last_states,
@@ -113,7 +108,12 @@ pub(super) async fn start_readiness_wait(
             &mut task_failure_counts,
         ) {
             let snapshot = match controller.registry.get(service_id) {
-                Ok(Some(current)) if current.manifest_id == manifest_id => current,
+                Ok(Some(current))
+                    if ServiceGenerationExecutionKey::from_spec(&current) == generation
+                        && current.status() == ServiceStatus::Deploying =>
+                {
+                    current
+                }
                 Ok(Some(_)) | Ok(None) => break,
                 Err(err) => {
                     tracing::warn!(
@@ -177,24 +177,10 @@ pub(super) async fn start_readiness_wait(
                 running_spec.previous_generation = None;
                 running_spec.set_rollout(rollout_state_after_readiness_success(&snapshot.rollout));
                 running_spec.set_status(ServiceStatus::Running);
-                match controller.apply_upsert(running_spec.clone()).await {
-                    Ok(_) => {
-                        if let Err(err) = controller
-                            .broadcast(ServiceEvent::Upsert(running_spec.clone()))
-                            .await
-                        {
-                            tracing::warn!(
-                                target: "services",
-                                "failed to broadcast running status for '{}': {err}",
-                                service_name
-                            );
-                        } else {
-                            tracing::info!(
-                                target: "services",
-                                "service '{}' deployment acknowledged after {probes} readiness probe(s)",
-                                service_name
-                            );
-                        }
+                match controller.publish_progress(&running_spec).await {
+                    Ok(false) => break,
+                    Ok(true) => {
+                        tracing::info!(target: "services", "service '{service_name}' deployment acknowledged after {probes} readiness probe(s)");
 
                         for task_id in running_spec.assigned_replica_ids() {
                             controller
@@ -216,7 +202,12 @@ pub(super) async fn start_readiness_wait(
                 success_since = None;
                 if deployment_progress_timed_out(now, progress_deadline) {
                     let snapshot = match controller.registry.get(service_id) {
-                        Ok(Some(current)) if current.manifest_id == manifest_id => current,
+                        Ok(Some(current))
+                            if ServiceGenerationExecutionKey::from_spec(&current) == generation
+                                && current.status() == ServiceStatus::Deploying =>
+                        {
+                            current
+                        }
                         Ok(Some(_)) | Ok(None) => break,
                         Err(err) => {
                             tracing::warn!(
@@ -345,11 +336,11 @@ pub(super) fn classify_readiness_states(
 /// Observes deployment progress until it converges, requires a retry, or is externally aborted.
 async fn poll_service_attempt(
     controller: &ServiceController,
-    service_id: Uuid,
-    manifest_id: Uuid,
+    generation: ServiceGenerationExecutionKey,
     observations: &mut ReadinessObservationState,
     healthy_window: Duration,
 ) -> ReadinessOutcome {
+    let service_id = generation.service_id;
     let last_states = &mut observations.last_states;
     let last_phase_versions = &mut observations.last_phase_versions;
     let last_terminal_launches = &mut observations.last_terminal_launches;
@@ -371,10 +362,10 @@ async fn poll_service_attempt(
             }
         };
 
-        if current.manifest_id != manifest_id {
+        if ServiceGenerationExecutionKey::from_spec(&current) != generation {
             tracing::debug!(
                 target: "services",
-                "aborting readiness wait for '{}' after manifest change",
+                "aborting readiness wait for '{}' after the deployment generation changed",
                 current.service_name
             );
             return ReadinessOutcome::Abort;
@@ -729,25 +720,17 @@ async fn mark_service_failed_with_detail(
     );
 
     let mut failed_spec = match controller.registry.get(spec.id) {
-        Ok(Some(current)) if current.manifest_id == spec.manifest_id => current,
-        Ok(Some(current)) => {
-            tracing::debug!(
-                target: "services",
-                "skipping failed-state update for '{}' because manifest changed from {} to {}",
-                spec.service_name,
-                spec.manifest_id,
-                current.manifest_id
-            );
-            return;
+        Ok(Some(current))
+            if ServiceGenerationExecutionKey::from_spec(&current)
+                == ServiceGenerationExecutionKey::from_spec(&spec)
+                && current.status() == ServiceStatus::Deploying =>
+        {
+            current
         }
-        Ok(None) => spec.clone(),
+        Ok(_) => return,
         Err(err) => {
-            tracing::warn!(
-                target: "services",
-                "failed to load current service '{}' before marking failed: {err}",
-                spec.service_name
-            );
-            spec.clone()
+            tracing::warn!(target: "services", "failed to read service '{}' before marking it failed: {err}", spec.service_name);
+            return;
         }
     };
     failed_spec.previous_generation = None;
@@ -760,24 +743,13 @@ async fn mark_service_failed_with_detail(
     failed_spec.set_status(ServiceStatus::Failed);
     failed_spec.set_status_detail(Some(detail));
 
-    if let Err(err) = controller.apply_upsert(failed_spec.clone()).await {
-        tracing::warn!(
-            target: "services",
-            "failed to persist failure state for '{}': {err}",
-            failed_spec.service_name
-        );
-        return;
-    }
-
-    if let Err(err) = controller
-        .broadcast(ServiceEvent::Upsert(failed_spec.clone()))
-        .await
-    {
-        tracing::warn!(
-            target: "services",
-            "failed to broadcast failure state for '{}': {err}",
-            failed_spec.service_name
-        );
+    match controller.publish_progress(&failed_spec).await {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(err) => {
+            tracing::warn!(target: "services", "failed to save failure state for '{}': {err}", failed_spec.service_name);
+            return;
+        }
     }
 
     controller.stop_tasks(&failed_spec).await;

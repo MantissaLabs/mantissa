@@ -839,6 +839,9 @@ local_test!(services_crdt_split_merge_rollback_generation_converges, {
     TestNode::assert_cluster_size_all(&cluster, 2, "cluster should reconnect after rollback merge")
         .await;
 
+    // The restored manifest keeps its own task IDs. Both nodes must also remember
+    // the failed deployment so its generation cannot be assigned again.
+    rollback.superseded_epoch = deploying.service_epoch;
     let converged =
         wait_for_service_spec_all(&cluster, rollback.id, &rollback, Duration::from_secs(30)).await;
     let observed: Vec<String> = cluster

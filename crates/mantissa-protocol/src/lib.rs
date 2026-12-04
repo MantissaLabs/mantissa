@@ -11,6 +11,7 @@ capnp::generated_code!(pub mod firecracker_capnp);
 capnp::generated_code!(pub mod images_capnp);
 capnp::generated_code!(pub mod info_capnp);
 capnp::generated_code!(pub mod sync_capnp);
+capnp::generated_code!(pub mod store_capnp);
 capnp::generated_code!(pub mod health_capnp);
 capnp::generated_code!(pub mod guest_capnp);
 capnp::generated_code!(pub mod task_capnp);

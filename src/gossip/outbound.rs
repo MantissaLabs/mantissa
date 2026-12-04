@@ -584,7 +584,7 @@ where
             }
             Message::Service { event, .. } => {
                 let service_builder = builder.init_service();
-                write_service_event(service_builder, event.as_ref())?;
+                write_service_event(service_builder, event)?;
             }
             Message::Network { event, .. } => {
                 let network_builder = builder.init_network();

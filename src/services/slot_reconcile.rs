@@ -13,7 +13,7 @@ use super::state::{
 };
 use super::{
     SERVICE_DEPLOYING_SLOT_VISIBILITY_GRACE_SECS, SERVICE_SLOT_CUTOVER_TIMEOUT,
-    SERVICE_SLOT_MISSING_GRACE_SECS, ServiceController,
+    SERVICE_SLOT_MISSING_GRACE_SECS, ServiceController, ServiceGenerationExecutionKey,
 };
 use crate::cluster::view::ClusterViewInstallation;
 use crate::services::ownership::{
@@ -161,12 +161,12 @@ fn handoff_requires_slot_reconciliation(spec: &ServiceSpecValue, task: &Workload
     })
 }
 
-/// Returns true while handoff metadata is current or ahead of visible service state.
+/// The slot controller finishes handoffs for the generation whose assignments it can update.
 fn service_metadata_handoff_requires_slot_reconciliation(
     service_epoch: u64,
     metadata: &crate::workload::model::WorkloadServiceMetadata,
 ) -> bool {
-    metadata.handoff.is_some() && metadata.service_epoch >= service_epoch
+    metadata.handoff.is_some() && metadata.service_epoch == service_epoch
 }
 
 /// Chooses an observed handoff deterministically, preferring the current placement target.
@@ -445,6 +445,15 @@ impl ServiceController {
                 continue;
             }
 
+            // Workload and service updates can reach this node in either order. Wait for
+            // the service row before deciding whether a newer task has lost its assignment.
+            if task
+                .service_owner()
+                .is_some_and(|owner| owner.service_epoch > spec.latest_known_epoch())
+            {
+                continue;
+            }
+
             let task_is_terminal = matches!(
                 task.state,
                 WorkloadPhase::Stopped | WorkloadPhase::Failed | WorkloadPhase::Exited(_)
@@ -510,15 +519,6 @@ impl ServiceController {
             let retry_attachments_only = task_stopping_or_terminal && !can_retire_immediately;
             if retry_attachments_only {
                 if !runtime_owner_unavailable {
-                    continue;
-                }
-
-                // The service and workload domains can arrive in either order. Keep tasks
-                // from a newer service generation until its assignment becomes visible.
-                if task
-                    .service_owner()
-                    .is_some_and(|owner| owner.service_epoch > spec.service_epoch)
-                {
                     continue;
                 }
 
@@ -1275,16 +1275,16 @@ impl ServiceController {
         let Some(mut current) = self.registry.get(spec.id)? else {
             return Ok(());
         };
-        if current.manifest_id != spec.manifest_id {
+        if ServiceGenerationExecutionKey::from_spec(&current)
+            != ServiceGenerationExecutionKey::from_spec(spec)
+        {
             return Ok(());
         }
         if current.status() == ServiceStatus::VolumeUnavailable {
             return Ok(());
         }
         current.set_status(ServiceStatus::VolumeUnavailable);
-        self.apply_upsert(current.clone()).await?;
-        self.broadcast(crate::services::types::ServiceEvent::Upsert(current))
-            .await?;
+        self.publish_progress(&current).await?;
         Ok(())
     }
 
@@ -1296,16 +1296,16 @@ impl ServiceController {
         let Some(mut current) = self.registry.get(spec.id)? else {
             return Ok(());
         };
-        if current.manifest_id != spec.manifest_id {
+        if ServiceGenerationExecutionKey::from_spec(&current)
+            != ServiceGenerationExecutionKey::from_spec(spec)
+        {
             return Ok(());
         }
         if current.status() != ServiceStatus::VolumeUnavailable {
             return Ok(());
         }
         current.set_status(ServiceStatus::Running);
-        self.apply_upsert(current.clone()).await?;
-        self.broadcast(crate::services::types::ServiceEvent::Upsert(current))
-            .await?;
+        self.publish_progress(&current).await?;
         Ok(())
     }
 
@@ -1930,18 +1930,6 @@ mod tests {
     fn current_handoff_requires_slot_reconciliation() {
         let metadata = WorkloadServiceMetadata::new("demo", "api", 2)
             .with_service_epoch(7)
-            .with_handoff(Uuid::new_v4());
-
-        assert!(service_metadata_handoff_requires_slot_reconciliation(
-            7, &metadata
-        ));
-    }
-
-    /// A workload row may arrive before its newer service row and must not be cleaned early.
-    #[test]
-    fn future_handoff_waits_for_service_state() {
-        let metadata = WorkloadServiceMetadata::new("demo", "api", 2)
-            .with_service_epoch(8)
             .with_handoff(Uuid::new_v4());
 
         assert!(service_metadata_handoff_requires_slot_reconciliation(

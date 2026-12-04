@@ -2450,6 +2450,7 @@ pub(crate) fn service_spec_matches_expected(
         && actual.replica_assignment_segments == expected.replica_assignment_segments
         && actual.update_strategy == expected.update_strategy
         && actual.service_epoch == expected.service_epoch
+        && actual.superseded_epoch == expected.superseded_epoch
         && actual.phase_version == expected.phase_version
         && actual.rollout == expected.rollout
         && actual.status == expected.status

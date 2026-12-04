@@ -41,7 +41,6 @@ use mantissa_store::codec::StoreValueCodec;
 use std::collections::HashSet;
 use std::io::Cursor;
 use std::rc::Rc;
-use tracing::warn;
 use uuid::Uuid;
 
 pub struct ServicesRPC {
@@ -353,7 +352,7 @@ impl services::Server for ServicesRPC {
         Ok(())
     }
 
-    /// Starts asynchronous service deletion for each requested service id.
+    /// Acknowledges each stop after its service row is durable. Workers drain replicas asynchronously.
     async fn delete(
         self: Rc<Self>,
         params: services::DeleteParams,
@@ -362,18 +361,16 @@ impl services::Server for ServicesRPC {
         self.topology
             .ensure_no_active_cluster_operation("delete services")?;
 
-        let ids = params.get()?.get_ids()?;
-        for entry in ids.iter() {
-            let id = read_uuid(entry?)?;
-            let manager = self.manager.clone();
-            tokio::task::spawn_local(async move {
-                if let Err(err) = manager.submit_stop(id).await {
-                    warn!(
-                        target: "services",
-                        "failed to delete service {id}: {err}"
-                    );
-                }
-            });
+        let requested = params.get()?.get_ids()?;
+        let ids = requested
+            .iter()
+            .map(|entry| read_uuid(entry?))
+            .collect::<Result<Vec<_>, _>>()?;
+        for id in ids {
+            self.manager
+                .submit_stop(id)
+                .await
+                .map_err(|error| Error::failed(format!("could not stop service {id}: {error}")))?;
         }
         Ok(())
     }
@@ -452,6 +449,7 @@ fn write_service_spec_with_replica_id_mode(
     builder.set_status(service_status_to_proto(value.status));
     builder.set_updated_at(&value.updated_at);
     builder.set_service_epoch(value.service_epoch);
+    builder.set_superseded_epoch(value.superseded_epoch);
     builder.set_phase_version(value.phase_version);
     write_rollout_state(builder.reborrow().init_rollout(), &value.rollout);
     write_update_strategy(
@@ -543,38 +541,18 @@ fn service_store_codec_error<E: std::fmt::Display>(error: E) -> Box<mantissa_sto
     )))
 }
 
+/// Sends the same service register that a peer would receive through anti-entropy.
 pub(crate) fn write_service_event(
     mut builder: service_event::Builder<'_>,
     event: &ServiceEvent,
-) -> Result<(), Error> {
-    match event {
-        ServiceEvent::Upsert(spec) => {
-            builder.set_event(service_event::EventType::Upsert);
-            let mut spec_builder = builder.reborrow().init_spec();
-            write_compact_service_spec(&mut spec_builder, spec)?;
-        }
-        ServiceEvent::Remove(spec) => {
-            builder.set_event(service_event::EventType::Remove);
-            let mut spec_builder = builder.reborrow().init_spec();
-            write_compact_service_spec(&mut spec_builder, spec)?;
-        }
-    }
-    Ok(())
+) -> capnp::Result<()> {
+    builder.set_service_id(event.service_id.as_bytes());
+    builder.set_register(event.register.get_root_as_reader()?)
 }
 
+/// Reads a service register from gossip for a merge in the sender's cluster view.
 pub(crate) fn read_service_event(reader: service_event::Reader<'_>) -> Result<ServiceEvent, Error> {
-    let event = reader.get_event()?;
-    let spec_reader = reader.get_spec()?;
-
-    match event {
-        service_event::EventType::Upsert => {
-            let spec = read_service_spec(spec_reader)?;
-            Ok(ServiceEvent::Upsert(spec))
-        }
-        service_event::EventType::Remove => {
-            read_service_spec(spec_reader).map(ServiceEvent::Remove)
-        }
-    }
+    ServiceEvent::from_register(read_uuid(reader.get_service_id()?)?, reader.get_register()?)
 }
 
 fn read_service_spec(reader: service_spec::Reader<'_>) -> Result<ServiceSpecValue, Error> {
@@ -609,6 +587,7 @@ fn read_service_spec(reader: service_spec::Reader<'_>) -> Result<ServiceSpecValu
     value.replica_assignment_segments = replica_assignment_segments;
     value.updated_at = reader.get_updated_at()?.to_str()?.to_string();
     value.service_epoch = service_epoch;
+    value.superseded_epoch = reader.get_superseded_epoch();
     value.phase_version = reader.get_phase_version();
     value.rollout = if reader.has_rollout() {
         read_rollout_state(reader.get_rollout()?)?
@@ -905,6 +884,7 @@ fn write_previous_generation(
     builder.set_manifest_id(previous.manifest_id.as_bytes());
     builder.set_manifest_name(&previous.manifest_name);
     builder.set_service_epoch(previous.service_epoch);
+    builder.set_superseded_epoch(previous.superseded_epoch);
     builder.set_status(service_status_to_proto(previous.status));
     write_update_strategy(
         builder.reborrow().init_update_strategy(),
@@ -979,6 +959,7 @@ fn read_previous_generation(
         deployment_policy,
         admission_policy,
         service_epoch,
+        superseded_epoch: reader.get_superseded_epoch(),
         status: proto_to_service_status(reader.get_status()?),
     })
 }
@@ -2248,6 +2229,7 @@ mod tests {
             mode: WorkloadAdmissionMode::Incremental,
         };
         previous.service_epoch = 3;
+        previous.superseded_epoch = 4;
         previous.phase_version = 8;
         previous.updated_at = "2026-03-23T10:00:00Z".to_string();
         previous.status = ServiceStatus::Running;
@@ -2278,7 +2260,8 @@ mod tests {
         spec.admission_policy = WorkloadAdmissionPolicy {
             mode: WorkloadAdmissionMode::Gang,
         };
-        spec.service_epoch = 4;
+        spec.service_epoch = 5;
+        spec.superseded_epoch = 6;
         spec.phase_version = 11;
         spec.rollout = ServiceRolloutState {
             phase: ServiceRolloutPhase::RollingForward,

@@ -251,6 +251,16 @@ where
         }
     }
 
+    /// Reads the stored register bytes so gossip can forward a committed write with its clock.
+    pub fn get_register_bytes(&self, key: &C::Key) -> crate::Result<Option<Vec<u8>>> {
+        let tx = self.begin_read()?;
+        let values = tx.open_table(T::values()).map_err(into_store_error)?;
+        let row = values
+            .get(Self::encode_key(key).as_slice())
+            .map_err(into_store_error)?;
+        Ok(row.map(|row| row.value().to_vec()))
+    }
+
     /// Reads the current raw register for key `k`, if present.
     ///
     /// Peer metadata readers need this to inspect values omitted from the tree snapshot.

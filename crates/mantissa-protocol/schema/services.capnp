@@ -1,6 +1,7 @@
 @0xf934ee53cdab0910;
 
 using Workload = import "workload.capnp";
+using import "store.capnp".MvRegRow;
 
 interface Services {
   list @0 (includeStopped :Bool = false) -> (services :List(ServiceSpec));
@@ -657,6 +658,9 @@ struct PreviousGeneration {
 
   replicaAssignmentSegments @9 :List(ReplicaAssignmentSegment);
   # Compact prior replica id ranges derived from service id, epoch, template, and replica number.
+
+  supersededEpoch @10 :UInt64;
+  # Highest later generation the prior service row had replaced before this rollout.
 }
 
 struct ReplicaAssignmentSegment {
@@ -724,22 +728,18 @@ struct ServiceSpec {
 
   deploymentPolicy @17 :Workload.DeploymentPolicy;
   # Controller-owned deployment deadline policy selected by the manifest.
+
+  supersededEpoch @18 :UInt64;
+  # Highest later generation this service row has replaced, or zero when there is none.
+  # Workers can stop its tasks and the next deployment must allocate a later epoch.
 }
 
 struct ServiceEvent {
-  event @0 :EventType;
-  # Event type for the service lifecycle.
+  serviceId @0 :Data;
+  # UUID of the service whose state the sender committed.
 
-  spec @1 :ServiceSpec;
-  # Service spec payload.
-
-  enum EventType {
-    upsert @0;
-    # Service spec upsert.
-
-    remove @1;
-    # Service removal.
-  }
+  register @1 :MvRegRow;
+  # Each entry carries an encoded ServiceSpec and the vector clock of that version.
 }
 
 struct ServiceDeploySpec {

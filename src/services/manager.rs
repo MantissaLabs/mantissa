@@ -73,10 +73,7 @@ use inventory::TaskInventory;
 use placement::build_eligible_nodes;
 use readiness::start_readiness_wait;
 use slot_reconcile::SlotRebalancePlan;
-use state::{
-    node_is_down, should_accept_update, should_drain_local_tasks, should_reconcile_status,
-    should_stop_tasks,
-};
+use state::node_is_down;
 
 /// Interval used by the rescheduler loop to evaluate service replica health.
 const SERVICE_RESCHEDULE_TICK_SECS: u64 = 2;
@@ -653,7 +650,7 @@ impl ServiceController {
                 message = self.gossip_rx.recv() => {
                     let Ok(message) = message else { break; };
                     if let Message::Service { event, view, .. } = message
-                        && let Err(err) = self.handle_event(view, *event).await {
+                        && let Err(err) = self.handle_event(view, &event).await {
                             tracing::warn!(
                                 target: "services",
                                 "failed to apply service gossip event: {err}"
@@ -715,56 +712,28 @@ impl ServiceController {
         }
     }
 
-    /// Schedules an asynchronous stop for the provided service id. The caller receives an
-    /// acknowledgement once the stop request is queued; actual teardown proceeds in the
-    /// background so the CLI stays responsive.
+    /// Commits the operator's stop before acknowledging it. Each worker drains its local
+    /// replicas as soon as it observes the stopped service, including after a partition.
     pub async fn submit_stop(&self, id: Uuid) -> anyhow::Result<()> {
-        let mut spec = self
+        let view = self.cluster_registry.cluster_view().active_view();
+        let mut network_ids = Vec::new();
+        let saved = self
             .registry
-            .get(id)?
-            .ok_or_else(|| anyhow!("service '{}' not found", id))?;
+            .update_in_view(id, Some(view), |current| {
+                let mut spec = current?;
+                network_ids = Self::service_ingress_pool_network_ids(&spec);
 
-        match spec.status() {
-            ServiceStatus::Stopping => {
-                tracing::info!(
-                    target: "services",
-                    "service '{}' ({id}) already stopping",
-                    spec.service_name
-                );
-                return Ok(());
-            }
-            ServiceStatus::Stopped => {
-                tracing::info!(
-                    target: "services",
-                    "service '{}' ({id}) already stopped",
-                    spec.service_name
-                );
-                return Ok(());
-            }
-            _ => {}
-        }
+                // A second stop can race a restart on a disconnected peer. Give this request
+                // its own clock even when this node already sees the service as stopped.
+                spec.set_status(ServiceStatus::Stopped);
+                Some(spec)
+            })
+            .await?;
+        anyhow::ensure!(saved, "service '{id}' not found");
 
-        spec.set_status(ServiceStatus::Stopping);
-        self.apply_upsert(spec.clone()).await?;
-        self.broadcast(ServiceEvent::Upsert(spec.clone())).await?;
-
-        tracing::info!(
-            target: "services",
-            "queuing stop for service '{}' ({id})",
-            spec.service_name
-        );
-
-        let controller = self.clone();
-        tokio::task::spawn_local(async move {
-            if let Err(err) = controller.execute_stop(spec).await {
-                tracing::warn!(
-                    target: "services",
-                    "service stop failed: {err}"
-                );
-            }
-        });
-
-        Ok(())
+        self.reconcile_trigger.request_reconcile();
+        self.schedule_ingress_pool_networks(network_ids).await;
+        self.broadcast_in_view(view, id).await
     }
 
     pub fn list_services(&self) -> anyhow::Result<Vec<ServiceSpecValue>> {
@@ -882,43 +851,48 @@ impl ServiceController {
         Ok(rows)
     }
 
-    async fn handle_event(&self, view: ClusterViewId, event: ServiceEvent) -> anyhow::Result<()> {
+    /// Merges the sender's write before making scheduling decisions from the local service row.
+    async fn handle_event(&self, view: ClusterViewId, event: &ServiceEvent) -> anyhow::Result<()> {
         if self.cluster_registry.cluster_view().active_view() != view {
             return Ok(());
         }
 
-        match event {
-            ServiceEvent::Upsert(spec) => {
-                let service_id = spec.id;
-                self.apply_upsert_in_view(spec, Some(view)).await?;
-                self.maybe_spawn_generation_execution_for_service(service_id)
-                    .await;
-            }
-            ServiceEvent::Remove(mut spec) => {
-                spec.set_status(ServiceStatus::Stopped);
-                self.apply_upsert_in_view(spec, Some(view)).await?;
-            }
+        let id = event.service_id;
+        let previous = self.registry.get(id)?;
+        if !self.registry.merge_event(view, event).await? {
+            return Ok(());
         }
+        if let Some(current) = self.registry.get(id)?
+            && previous.as_ref() != Some(&current)
+        {
+            self.service_changed(previous.as_ref(), &current).await;
+        }
+
+        // An unchanged deployment can be a wake-up from a node that lost ownership.
+        self.maybe_spawn_generation_execution_for_service(id).await;
         Ok(())
     }
 
-    /// Queues the current service state for peers in the active view.
-    async fn broadcast(&self, event: ServiceEvent) -> anyhow::Result<()> {
+    /// Queues the committed service register for peers in the active view.
+    async fn broadcast(&self, service_id: Uuid) -> anyhow::Result<()> {
         let view = self.cluster_registry.cluster_view().active_view();
-        self.broadcast_in_view(view, event).await
+        self.broadcast_in_view(view, service_id).await
     }
 
-    /// Keeps the authorizing view attached to a service update until it is sent.
-    async fn broadcast_in_view(
-        &self,
-        view: ClusterViewId,
-        event: ServiceEvent,
-    ) -> anyhow::Result<()> {
+    /// Keeps the authorizing view attached to the committed register until it is sent.
+    async fn broadcast_in_view(&self, view: ClusterViewId, service_id: Uuid) -> anyhow::Result<()> {
+        if self.cluster_registry.cluster_view().active_view() != view {
+            return Ok(());
+        }
+        let Some(event) = self.registry.gossip_event(service_id)? else {
+            return Ok(());
+        };
+
         let id = Uuid::new_v4();
         self.gossip_tx
             .send(Message::Service {
                 id,
-                event: Box::new(event),
+                event: Arc::new(event),
                 view,
             })
             .await
@@ -960,21 +934,18 @@ impl ServiceController {
             self.maybe_spawn_generation_execution(spec.clone(), eligible_nodes.as_ref())
                 .await;
 
-            if should_reconcile_status(spec.status()) {
-                let Some(guard) = ServiceReconcileGuard::try_start(
-                    spec.id,
-                    &self.inflight_reconciles,
-                    &self.reconcile_trigger,
-                    reason,
-                ) else {
-                    continue;
-                };
-                active_specs.push((spec, guard));
+            if spec.status().drains_tasks() {
+                inactive_specs.push(spec);
                 continue;
             }
 
-            if should_drain_local_tasks(spec.status()) {
-                inactive_specs.push(spec);
+            if let Some(guard) = ServiceReconcileGuard::try_start(
+                spec.id,
+                &self.inflight_reconciles,
+                &self.reconcile_trigger,
+                reason,
+            ) {
+                active_specs.push((spec, guard));
             }
         }
 
@@ -1146,68 +1117,50 @@ impl ServiceController {
         start_readiness_wait(self, initial_spec).await;
     }
 
-    /// Runs the local stop workflow for a service that originated on this node.
-    async fn execute_stop(self, mut spec: ServiceSpecValue) -> anyhow::Result<()> {
-        let service_name = spec.service_name.clone();
-        spec.set_status(ServiceStatus::Stopped);
-        self.apply_upsert(spec.clone()).await?;
-        self.broadcast(ServiceEvent::Upsert(spec)).await?;
-        tracing::info!(
-            target: "services",
-            "service '{}' stop propagated",
-            service_name
-        );
-        Ok(())
+    /// Publishes worker progress only while the current service permits the transition.
+    /// Once the write commits, peers can also obtain it through anti-entropy.
+    async fn publish_progress(&self, spec: &ServiceSpecValue) -> anyhow::Result<bool> {
+        let saved = self
+            .save_service_if(spec, |current| should_accept_service_update(current, spec))
+            .await?;
+        if saved && let Err(error) = self.broadcast(spec.id).await {
+            tracing::warn!(target: "services", service = %spec.id, %error, "could not queue committed service progress for gossip");
+        }
+        Ok(saved)
     }
 
-    /// Applies a service change made by this controller.
-    async fn apply_upsert(&self, spec: ServiceSpecValue) -> anyhow::Result<()> {
-        self.apply_upsert_in_view(spec, None).await
-    }
-
-    /// Saves a service update against the latest row and checks the view of queued peer updates.
-    async fn apply_upsert_in_view(
+    /// Checks the transition against the durable row in the same transaction that replaces it.
+    async fn save_service_if(
         &self,
-        spec: ServiceSpecValue,
-        view: Option<ClusterViewId>,
-    ) -> anyhow::Result<()> {
+        spec: &ServiceSpecValue,
+        accepts: impl FnOnce(Option<&ServiceSpecValue>) -> bool,
+    ) -> anyhow::Result<bool> {
         let mut previous = None;
-        let write = self
+        let saved = self
             .registry
-            .update_in_view(spec.id, view, |current| {
-                if !should_accept_update(current.as_ref(), &spec) {
+            .update_in_view(spec.id, None, |current| {
+                if !accepts(current.as_ref()) {
                     return None;
                 }
 
                 previous = current;
                 Some(spec.clone())
             })
-            .await;
+            .await?;
 
-        match write {
-            Ok(false) => return Ok(()),
-            Ok(true) => {}
-            Err(error) => {
-                if matches!(&*error, mantissa_store::error::Error::Io(error)
-                    if error.kind() == std::io::ErrorKind::WouldBlock)
-                {
-                    return Ok(());
-                }
-                return Err(anyhow::Error::new(*error).context("save service update"));
-            }
+        if saved {
+            self.service_changed(previous.as_ref(), spec).await;
         }
+        Ok(saved)
+    }
 
-        self.schedule_ingress_pool_network_reconcile(previous.as_ref(), &spec)
-            .await;
-
-        if should_stop_tasks(previous.as_ref(), &spec) {
-            let controller = self.clone();
-            tokio::task::spawn_local(async move {
-                controller.stop_tasks(&spec).await;
-            });
+    /// Wakes the controllers responsible for resources affected by the new service state.
+    async fn service_changed(&self, previous: Option<&ServiceSpecValue>, spec: &ServiceSpecValue) {
+        if spec.status().drains_tasks() {
+            self.reconcile_trigger.request_reconcile();
         }
-
-        Ok(())
+        self.schedule_ingress_pool_network_reconcile(previous, spec)
+            .await;
     }
 
     /// Queue network reconciliation for ingress-pool public endpoints affected by a service row.
@@ -1216,15 +1169,20 @@ impl ServiceController {
         previous: Option<&ServiceSpecValue>,
         next: &ServiceSpecValue,
     ) {
+        let network_ids = previous
+            .into_iter()
+            .flat_map(Self::service_ingress_pool_network_ids)
+            .chain(Self::service_ingress_pool_network_ids(next))
+            .collect();
+        self.schedule_ingress_pool_networks(network_ids).await;
+    }
+
+    /// Refreshes each affected public ingress network once after a service write.
+    async fn schedule_ingress_pool_networks(&self, mut network_ids: Vec<Uuid>) {
         let Some(controller) = &self.network_controller else {
             return;
         };
 
-        let mut network_ids = previous
-            .into_iter()
-            .flat_map(Self::service_ingress_pool_network_ids)
-            .chain(Self::service_ingress_pool_network_ids(next))
-            .collect::<Vec<_>>();
         network_ids.sort_unstable();
         network_ids.dedup();
 
@@ -1266,17 +1224,13 @@ impl ServiceController {
         self.stop_local_service_tasks(spec, &inventory).await;
     }
 
-    /// Continuously drains local tasks for services that are stopping or already inactive.
-    ///
-    /// Nodes can briefly lag the final `Stopped` propagation and remain on `Stopping`, but they
-    /// must still keep draining local tasks during that window so stop progress does not depend on
-    /// one more gossip/sync round.
+    /// Repeats cleanup when service or workload state changes. A disconnected worker
+    /// can learn about a stop after its replicas have already started.
     async fn reconcile_inactive_service(&self, spec: ServiceSpecValue, inventory: &TaskInventory) {
         self.stop_local_service_tasks(&spec, inventory).await;
     }
 
-    /// Stops local tasks from this service generation and earlier ones, including tasks
-    /// the service no longer lists as assigned.
+    /// Stops locally owned tasks from every generation covered by the inactive service row.
     async fn stop_local_service_tasks(&self, spec: &ServiceSpecValue, inventory: &TaskInventory) {
         let spawn_stop_reconcile = |workload_manager: crate::workload::manager::WorkloadManager,
                                     service_name: String,
@@ -1301,11 +1255,11 @@ impl ServiceController {
                 continue;
             }
 
-            // A worker can receive the next generation's task before its service update.
-            // The previous generation's stop must leave that task running.
+            // An assignment can arrive before its service row. Leave that backend running
+            // until the service store tells us whether its generation survived reconciliation.
             if task
                 .service_owner()
-                .is_some_and(|owner| owner.service_epoch > spec.service_epoch)
+                .is_some_and(|owner| owner.service_epoch > spec.latest_known_epoch())
             {
                 continue;
             }

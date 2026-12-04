@@ -1,6 +1,6 @@
 use crate::cluster::ClusterViewId;
 use crate::services::ordering::compare_service_specs;
-use crate::services::types::{ServiceSpecValue, compute_service_id};
+use crate::services::types::{ServiceEvent, ServiceSpecValue, compute_service_id};
 use crate::store::replicated::cluster_views::ClusterViewStore;
 use crate::store::replicated::services::ServiceStore;
 use anyhow::{Result, anyhow};
@@ -23,15 +23,15 @@ impl ServiceRegistry {
         self.store.change_clock()
     }
 
+    /// Replaces the service row while retaining the generation history used for task cleanup.
     pub async fn upsert(&self, value: ServiceSpecValue) -> Result<()> {
-        self.store
-            .upsert(&UuidKey::from(value.id), value)
+        self.update_in_view(value.id, None, |_| Some(value))
             .await
             .map_err(|e| anyhow!("service upsert failed: {e}"))?;
         Ok(())
     }
 
-    /// Updates the latest service assignment only while its original view permits the write.
+    /// Updates the service row only while its original cluster view permits the write.
     pub(super) async fn update_in_view(
         &self,
         id: Uuid,
@@ -44,7 +44,15 @@ impl ServiceRegistry {
                 |snapshot| {
                     let current =
                         snapshot.and_then(|snapshot| select_best_service_spec(snapshot.as_slice()));
-                    update(current)
+                    let latest_epoch = current
+                        .as_ref()
+                        .map_or(0, ServiceSpecValue::latest_known_epoch);
+
+                    // The write replaces the register's observed versions with a single row.
+                    // Keep the epochs that workers may still have tasks for.
+                    let mut next = update(current)?;
+                    next.record_superseded_epoch(latest_epoch);
+                    Some(next)
                 },
                 |tx| {
                     view.map_or(Ok(()), |view| {
@@ -53,6 +61,48 @@ impl ServiceRegistry {
                 },
             )
             .await
+    }
+
+    /// Returns the committed register so a relayed stop retains its original vector clock.
+    pub(super) fn gossip_event(&self, id: Uuid) -> Result<Option<ServiceEvent>> {
+        let Some(bytes) = self.store.get_register_bytes(&id.into())? else {
+            return Ok(None);
+        };
+        Ok(Some(ServiceEvent::from_stored_register(id, &bytes)?))
+    }
+
+    /// Merges a peer's register under the same view and causal rules as anti-entropy.
+    pub(super) async fn merge_event(
+        &self,
+        view: ClusterViewId,
+        event: &ServiceEvent,
+    ) -> Result<bool> {
+        let register = mantissa_store::codec::read_mvreg_row::<ServiceSpecValue, Uuid>(
+            event.register.get_root_as_reader()?,
+        )?;
+        anyhow::ensure!(
+            !register.entries().is_empty()
+                && register
+                    .entries()
+                    .iter()
+                    .all(|entry| entry.value().id == event.service_id && !entry.clock().is_empty()),
+            "invalid register for service {}",
+            event.service_id
+        );
+
+        let result = self
+            .store
+            .apply_delta_chunk_checked(
+                vec![(event.service_id.into(), register)],
+                Vec::new(),
+                |tx| ClusterViewStore::require_write_view(tx, view),
+            )
+            .await;
+        match result {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(false),
+            Err(error) => Err(error.into()),
+        }
     }
 
     #[allow(dead_code)]
@@ -114,20 +164,42 @@ impl ServiceRegistry {
     }
 }
 
-/// Picks the canonical service spec from concurrent MVReg versions based on status and timestamp.
+/// Selects the winning manifest while retaining the epochs of concurrent deployments.
+/// A worker may already be running tasks from any of those deployments when the rows merge.
 fn select_best_service_spec(values: &[ServiceSpecValue]) -> Option<ServiceSpecValue> {
-    let mut best: Option<&ServiceSpecValue> = None;
-    for value in values {
-        match best {
-            None => best = Some(value),
-            Some(current) => {
-                if compare_service_specs(value, current).is_gt() {
-                    best = Some(value);
-                }
-            }
+    if let [value] = values {
+        return Some(value.clone());
+    }
+
+    // Resolve each generation before comparing it with the next. Otherwise a delayed
+    // bootstrap could revive a generation whose running row has already lost to a stop.
+    let mut ordered: Vec<_> = values.iter().collect();
+    ordered.sort_by_key(|value| value.service_epoch);
+    let mut winner = None;
+    let mut latest_epoch = 0;
+    for generation in ordered.chunk_by(|left, right| left.service_epoch == right.service_epoch) {
+        let candidate = generation
+            .iter()
+            .copied()
+            .max_by(|a, b| compare_service_specs(a, b))?;
+
+        // A rollback can retire a deployment's progress. An operator can still have
+        // stopped that deployment on a peer that had yet to see the rollback.
+        if winner.is_none_or(|current| {
+            (candidate.status.is_stop() || candidate.service_epoch > latest_epoch)
+                && compare_service_specs(candidate, current).is_gt()
+        }) {
+            winner = Some(candidate);
+        }
+
+        for value in generation {
+            latest_epoch = latest_epoch.max(value.latest_known_epoch());
         }
     }
-    best.cloned()
+
+    let mut resolved = winner?.clone();
+    resolved.record_superseded_epoch(latest_epoch);
+    Some(resolved)
 }
 
 #[cfg(test)]
@@ -350,9 +422,9 @@ mod tests {
         assert_eq!(compare_service_specs(&candidate, &current), Ordering::Less);
     }
 
-    /// Ensures stopped services only accept manifest-mismatch Deploying bootstrap candidates.
+    /// A concurrent deployment of another manifest must also honor the stop.
     #[test]
-    fn stopped_accepts_manifest_mismatch_deploying_bootstrap_candidate() {
+    fn stopped_beats_a_concurrent_bootstrap_from_another_manifest() {
         let now = Utc::now();
         let mut current =
             build_service_value(Uuid::new_v4(), ServiceStatus::Stopped, now, Vec::new());
@@ -365,10 +437,7 @@ mod tests {
         );
         candidate.service_epoch = 5;
 
-        assert_eq!(
-            compare_service_specs(&candidate, &current),
-            Ordering::Greater
-        );
+        assert_eq!(compare_service_specs(&candidate, &current), Ordering::Less);
     }
 
     /// Ensures stopped services reject manifest-mismatch Deploying candidates with task ids.
@@ -547,5 +616,201 @@ mod tests {
             compare_service_specs(&candidate, &current),
             Ordering::Greater
         );
+    }
+
+    /// All inactive states retain a cancelled restart after the register is written again.
+    #[tokio::test]
+    async fn inactive_services_remember_superseded_generations() {
+        use ServiceStatus::{Failed, Running, Stopped, Stopping};
+
+        let now = Utc::now();
+        for status in [Stopping, Stopped, Failed] {
+            let registry = ServiceRegistry::new(temp_store());
+            let inactive = build_service_value(Uuid::new_v4(), status, now, Vec::new());
+            let mut restart = build_service_value(Uuid::new_v4(), Running, now, Vec::new());
+            restart.start_new_generation();
+
+            let resolved = select_best_service_spec(&[inactive.clone(), restart.clone()]).unwrap();
+            assert_eq!(resolved.status(), status);
+            assert!(resolved.supersedes_epoch(restart.service_epoch));
+
+            registry
+                .upsert(resolved)
+                .await
+                .expect("save the resolved stop or failure");
+            registry
+                .upsert(inactive.clone())
+                .await
+                .expect("save an update from the original generation");
+            let mut saved = registry.get(inactive.id).unwrap().unwrap();
+            let mut delayed = restart.clone();
+            delayed.set_status(ServiceStatus::Deploying);
+            assert!(
+                compare_service_specs(&saved, &delayed).is_gt(),
+                "{status:?} should still reject the delayed bootstrap"
+            );
+
+            saved.start_new_generation();
+            assert_eq!(
+                saved.service_epoch, 2,
+                "recovery from {status:?} needs fresh task IDs"
+            );
+        }
+    }
+
+    /// Two concurrent versions and their original clocks must survive the gossip wire format.
+    #[tokio::test]
+    async fn service_gossip_transfers_the_complete_stored_register() {
+        use crate::services::service::{read_service_event, write_service_event};
+        use mantissa_protocol::services::service_event;
+        use mantissa_store::mvreg::MvReg;
+
+        let sender = ServiceRegistry::new(temp_store());
+        let receiver = ServiceRegistry::new(temp_store());
+        let running = build_service_value(
+            Uuid::new_v4(),
+            ServiceStatus::Running,
+            Utc::now(),
+            Vec::new(),
+        );
+        let id = running.id;
+        let mut stopped = running.clone();
+        stopped.set_status(ServiceStatus::Stopped);
+
+        let mut register = MvReg::new();
+        let mut concurrent_stop = MvReg::new();
+        register.write(Uuid::new_v4(), running);
+        concurrent_stop.write(Uuid::new_v4(), stopped);
+        register.merge(concurrent_stop);
+        sender
+            .store
+            .merge_register(&id.into(), &register)
+            .await
+            .expect("save both versions");
+
+        let outgoing = sender
+            .gossip_event(id)
+            .unwrap()
+            .expect("stored service register");
+        let incoming = {
+            let mut message = capnp::message::Builder::new_default();
+            write_service_event(message.init_root(), &outgoing).expect("write service gossip");
+            let wire = message
+                .get_root_as_reader::<service_event::Reader>()
+                .unwrap();
+            assert_eq!(wire.get_register().unwrap().get_entries().unwrap().len(), 2);
+            read_service_event(wire).expect("read both versions from gossip")
+        };
+        receiver
+            .merge_event(ClusterViewId::legacy_default(), &incoming)
+            .await
+            .unwrap();
+
+        let received = receiver
+            .store
+            .get_reg(&id.into())
+            .unwrap()
+            .expect("received register");
+        assert_eq!(
+            received, register,
+            "each value must retain its original clock"
+        );
+    }
+
+    /// Replaying a stopped register through a third node must preserve the order of the
+    /// original writes. A restart that observed that stop should still win on every node.
+    #[tokio::test]
+    async fn relayed_stop_cannot_cancel_a_restart_that_observed_it() {
+        let origin = ServiceRegistry::new(temp_store());
+        let peer = ServiceRegistry::new(temp_store());
+        let relay = ServiceRegistry::new(temp_store());
+        let view = ClusterViewId::legacy_default();
+        let mut service = build_service_value(
+            Uuid::new_v4(),
+            ServiceStatus::Stopped,
+            Utc::now(),
+            Vec::new(),
+        );
+        origin.upsert(service.clone()).await.unwrap();
+        let stop = origin.gossip_event(service.id).unwrap().unwrap();
+        peer.merge_event(view, &stop).await.unwrap();
+
+        service.start_new_generation();
+        service.set_status(ServiceStatus::Running);
+        peer.upsert(service.clone()).await.unwrap();
+        let restart = peer.gossip_event(service.id).unwrap().unwrap();
+
+        relay.merge_event(view, &stop).await.unwrap();
+        let relayed_stop = relay.gossip_event(service.id).unwrap().unwrap();
+        for recipient in [&origin, &peer, &relay] {
+            recipient.merge_event(view, &restart).await.unwrap();
+            recipient.merge_event(view, &relayed_stop).await.unwrap();
+            assert_eq!(
+                recipient.get(service.id).unwrap().unwrap(),
+                service,
+                "a delayed copy of the original stop should leave the restarted service running"
+            );
+        }
+    }
+
+    /// An operator stop takes precedence over every concurrent phase, even when both
+    /// deployments used the same manifest or one version already retired the other's epoch.
+    #[test]
+    fn concurrent_stop_wins_across_service_phases_and_generations() {
+        use ServiceStatus::{Deploying, Failed, Running, Stopped, Stopping, VolumeUnavailable};
+
+        for stop_status in [Stopping, Stopped] {
+            let mut stop = build_service_value(Uuid::new_v4(), stop_status, Utc::now(), Vec::new());
+            stop.service_epoch = 1;
+            for phase in [Deploying, Running, VolumeUnavailable, Failed] {
+                for epoch in [0, 1, 2] {
+                    let mut progress = stop.clone();
+                    progress.service_epoch = epoch;
+                    progress.record_superseded_epoch(2);
+                    progress.set_status(phase);
+
+                    for versions in [[stop.clone(), progress.clone()], [progress, stop.clone()]] {
+                        let winner = select_best_service_spec(&versions).unwrap();
+                        assert_eq!(
+                            winner.status(),
+                            stop_status,
+                            "concurrent {phase:?} at epoch {epoch} must honor {stop_status:?}"
+                        );
+                        assert_eq!(
+                            winner.latest_known_epoch(),
+                            2,
+                            "cleanup must cover both deployments"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A stop that wins over a rollback also covers the deployment that rollback discarded.
+    #[test]
+    fn merged_stop_preserves_retired_epochs_across_three_versions() {
+        let now = Utc::now();
+        let stop = build_service_value(Uuid::new_v4(), ServiceStatus::Stopped, now, Vec::new());
+        let mut rollback =
+            build_service_value(Uuid::new_v4(), ServiceStatus::Running, now, Vec::new());
+        rollback.service_epoch = 1;
+        rollback.record_superseded_epoch(2);
+        let mut delayed =
+            build_service_value(Uuid::new_v4(), ServiceStatus::Deploying, now, Vec::new());
+        delayed.service_epoch = 2;
+
+        for values in [
+            [stop.clone(), rollback.clone(), delayed.clone()],
+            [delayed.clone(), stop.clone(), rollback.clone()],
+            [rollback, delayed, stop.clone()],
+        ] {
+            let resolved = select_best_service_spec(&values).unwrap();
+            assert_eq!(resolved.manifest_id, stop.manifest_id);
+            assert!(
+                resolved.supersedes_epoch(2),
+                "the retired bootstrap must stay retired"
+            );
+        }
     }
 }
