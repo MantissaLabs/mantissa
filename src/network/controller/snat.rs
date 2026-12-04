@@ -6,6 +6,7 @@ use crate::network::types::{NetworkDriver, NetworkSpecValue};
 use anyhow::{Result, ensure};
 use std::collections::BTreeMap;
 use std::net::IpAddr;
+use std::time::Instant;
 use uuid::Uuid;
 
 impl NetworkController {
@@ -43,6 +44,16 @@ impl NetworkController {
     /// Close losing histories under the realization lock. A publisher that has
     /// already withdrawn may still be waiting for confirmations from other owners.
     pub(super) async fn reconcile_snat_domain(&self, spec: &NetworkSpecValue) -> Result<bool> {
+        self.reconcile_snat_domain_with_clock(spec, Instant::now)
+            .await
+    }
+
+    /// Read the admission clock after withdrawal has saved the last outstanding reply wait.
+    async fn reconcile_snat_domain_with_clock(
+        &self,
+        spec: &NetworkSpecValue,
+        now: impl FnOnce() -> Instant,
+    ) -> Result<bool> {
         if spec.driver != NetworkDriver::Vxlan || spec.snat_owners.is_empty() {
             return Ok(true);
         }
@@ -69,7 +80,7 @@ impl NetworkController {
             return Ok(false);
         }
 
-        match ownership.admit(spec).await? {
+        match ownership.admit(spec, now).await? {
             Admission::Ready => Ok(true),
             Admission::AwaitingWithdrawal => {
                 self.update_peer_state_error(
@@ -95,6 +106,24 @@ impl NetworkController {
                 Ok(false)
             }
         }
+    }
+
+    /// Run one ownership check under the normal realization lock and report the bound domain.
+    #[cfg(feature = "testkit")]
+    pub async fn reconcile_snat_domain_at_for_test(
+        &self,
+        network: Uuid,
+        now: Instant,
+    ) -> Result<Option<Uuid>> {
+        let lock = self.realization_lock(network).await;
+        let _guard = lock.lock().await;
+        let registry = &self.inner.registry;
+        let spec = registry
+            .get_spec(network)?
+            .ok_or_else(|| anyhow::anyhow!("unknown overlay {network}"))?;
+
+        self.reconcile_snat_domain_with_clock(&spec, || now).await?;
+        registry.snat.binding(network)
     }
 
     /// Idle initial owners must also acknowledge a losing domain. An overlay

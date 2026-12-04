@@ -80,7 +80,7 @@ impl Index {
 
     /// Follow outgoing transfers from the original owners. Unknown recipients,
     /// missing confirmations and outstanding reply waits all keep the histories apart.
-    fn drained(&self, network: Uuid, domain: Uuid) -> bool {
+    fn drained(&self, network: Uuid, domain: Uuid, now: Instant) -> bool {
         let Some(initial) = self
             .domains
             .get(&network)
@@ -104,7 +104,7 @@ impl Index {
             let deadline =
                 self.withdrawal_deadlines
                     .get(&(network, domain, node, withdrawal.through));
-            if deadline.is_some_and(|deadline| Instant::now() < *deadline) {
+            if deadline.is_some_and(|deadline| now < *deadline) {
                 return false;
             }
             pending.extend(withdrawal.recipients.iter().map(|(&id, &era)| (id, era)));
@@ -266,7 +266,11 @@ impl Ownership {
 
     /// Move to the selected history only after all holders of the previous history
     /// stopped and their last replies drained. Peers already in the selected history can continue.
-    pub(crate) async fn admit(&self, spec: &NetworkSpecValue) -> Result<Admission> {
+    pub(crate) async fn admit(
+        &self,
+        spec: &NetworkSpecValue,
+        now: impl FnOnce() -> Instant,
+    ) -> Result<Admission> {
         let mut index = self.index.lock().await;
         self.register_domain(&mut index, spec).await?;
         let winner = index
@@ -275,7 +279,7 @@ impl Ownership {
         let bound = self.binding(spec.id)?;
         if let Some(previous) = bound
             && previous != winner
-            && !index.drained(spec.id, previous)
+            && !index.drained(spec.id, previous, now())
         {
             return Ok(Admission::AwaitingWithdrawal);
         }
@@ -301,5 +305,23 @@ impl Ownership {
         let mut index = self.index.lock().await;
         self.refresh(&mut index)?;
         Ok(index.conflicts.iter().copied().collect())
+    }
+}
+
+#[cfg(feature = "testkit")]
+impl crate::network::registry::NetworkRegistry {
+    /// Read the deadline recorded when this publisher withdrew from its old overlay.
+    pub async fn local_snat_withdrawal_deadline_for_test(
+        &self,
+        network: Uuid,
+        domain: Uuid,
+    ) -> Result<Option<Instant>> {
+        let mut index = self.snat.index.lock().await;
+        self.snat.refresh(&mut index)?;
+        let local = *self.snat.store.local_actor();
+        Ok(index
+            .withdrawal_deadlines
+            .get(&(network, domain, local, u64::MAX))
+            .copied())
     }
 }

@@ -1,6 +1,7 @@
 //! Exercise two real publishers with independent kernel maps and the same overlay name.
 
 use super::*;
+use crate::common::privileged_networking::run_privileged_test_child;
 use anyhow::{Result, ensure};
 use mantissa::network::snat::ownership::domain;
 use mantissa::network::types::compute_network_id;
@@ -12,6 +13,9 @@ use mantissa_client::config::ClientConfig;
 use nlink::netlink::link::BridgeLink;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{UnixListener, UnixStream};
 use tokio::process::{Child, Command};
 
 const TEST: &str =
@@ -19,6 +23,7 @@ const TEST: &str =
 const WORKER: &str = "MANTISSA_NODEPORT_OWNER_DIRECTORY";
 const NETWORK: &str = "nodeport-ownership-merge";
 const CONTROL_PORT: u16 = 26578;
+const WITHDRAWAL_SOCKET: &str = "withdrawal.sock";
 
 struct Publisher {
     name: String,
@@ -52,6 +57,56 @@ fn start_backend(name: String) -> Result<i32> {
         Ok(())
     });
     Ok(pid.recv_timeout(Duration::from_secs(5))?)
+}
+
+/// Check admission on both sides of the deadline that the controller recorded for the real flow.
+async fn check_withdrawal(
+    node: &HeadlessNode,
+    network: Uuid,
+    previous: Uuid,
+    socket: &Path,
+) -> Result<()> {
+    let Some(deadline) = node
+        .registries
+        .networks
+        .local_snat_withdrawal_deadline_for_test(network, previous)
+        .await?
+    else {
+        // The source endpoint disappears before the controller saves its withdrawal.
+        // Leave the request pending until the next check can read the deadline.
+        return Ok(());
+    };
+
+    let mut reply = UnixStream::connect(socket).await?;
+    std::fs::remove_file(socket)?;
+
+    let controller = &node.controllers.networks;
+    let before = deadline - Duration::from_nanos(1);
+    let bound = controller
+        .reconcile_snat_domain_at_for_test(network, before)
+        .await?;
+    ensure!(
+        bound == Some(previous),
+        "the publisher changed domains before delayed replies had drained"
+    );
+
+    let bound = controller
+        .reconcile_snat_domain_at_for_test(network, deadline)
+        .await?;
+    ensure!(
+        bound.is_some_and(|winner| winner < previous),
+        "the publisher did not enter the selected domain at the deadline"
+    );
+
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let reuse_ns = crate::flow_keys::reuse_delay(libc::IPPROTO_TCP as u8);
+    let longest_wait = Duration::from_nanos(reuse_ns + crate::flow_keys::TCP_CLOSE_GRACE_NS);
+    ensure!(
+        !remaining.is_zero() && remaining <= longest_wait,
+        "expected a closed TCP flow with at most {longest_wait:?} left, found {remaining:?}"
+    );
+    reply.write_u64(remaining.as_nanos().try_into()?).await?;
+    Ok(())
 }
 
 /// Each daemon has its own Linux network namespace, mount namespace and BPF filesystem.
@@ -124,9 +179,14 @@ async fn start_worker() -> Result<()> {
         .context("missing overlay")?;
     std::fs::write(directory.join("token"), node.current_join_token().await?)?;
     std::fs::write(directory.join("id"), node.id.to_string())?;
-    std::fs::write(directory.join("domain"), domain(&spec).to_string())?;
+    let previous = domain(&spec);
+    std::fs::write(directory.join("domain"), previous.to_string())?;
 
+    let withdrawal_socket = directory.join(WITHDRAWAL_SOCKET);
     while !directory.join("stop").exists() {
+        if withdrawal_socket.exists() {
+            check_withdrawal(&node, network, previous, &withdrawal_socket).await?;
+        }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     if !directory.join("passed").exists() {
@@ -201,6 +261,18 @@ impl Publisher {
         Ok(network.active_snat_addresses.unwrap_or_default())
     }
 
+    /// Ask this publisher to check the admission deadline and report how much real time it skipped.
+    async fn check_withdrawal(&self) -> Result<Duration> {
+        let listener = UnixListener::bind(self.directory.join(WITHDRAWAL_SOCKET))?;
+        let remaining_ns = tokio::time::timeout(Duration::from_secs(30), async {
+            let (mut reply, _) = listener.accept().await?;
+            reply.read_u64().await
+        })
+        .await
+        .context("wait for the publisher to check its withdrawal deadline")??;
+        Ok(Duration::from_nanos(remaining_ns))
+    }
+
     /// Cut membership traffic while leaving the public HTTP path and local admin socket usable.
     async fn disconnect_control_plane(&self) -> Result<()> {
         let ns = Netns::open(&self.name)?;
@@ -269,7 +341,7 @@ async fn exercise_publishers() -> Result<()> {
         let winner = std::fs::read_to_string(a.directory.join("domain"))?
             < std::fs::read_to_string(b.directory.join("domain"))?;
         let (retained, migrating) = if winner { (&a, &b) } else { (&b, &a) };
-        let last_request = std::time::Instant::now();
+        let last_request = Instant::now();
         ensure!(
             migrating.serves(migrating).await,
             "establish a real TCP flow immediately before joining"
@@ -321,11 +393,18 @@ async fn exercise_publishers() -> Result<()> {
             "the selected overlay must not route to a backend still draining its old history"
         );
 
-        // The last real TCP connection closed before the join. Keep the kernel's
-        // close and reuse timers in this test so a premature handoff is observable.
+        let remaining = migrating.check_withdrawal().await?;
+        let elapsed = last_request.elapsed();
+        let reuse_delay =
+            Duration::from_nanos(crate::flow_keys::reuse_delay(libc::IPPROTO_TCP as u8));
+        ensure!(
+            elapsed + remaining >= reuse_delay,
+            "the last TCP request was {elapsed:?} ago, but only {remaining:?} remained of its {reuse_delay:?} reuse delay"
+        );
+
         ensure!(
             wait_until(
-                Duration::from_secs(330),
+                Duration::from_secs(90),
                 Duration::from_millis(250),
                 || async {
                     migrating
@@ -337,12 +416,6 @@ async fn exercise_publishers() -> Result<()> {
             )
             .await,
             "the migrated publisher must resume with a different address and its original payload"
-        );
-        let reuse_delay =
-            Duration::from_nanos(crate::flow_keys::reuse_delay(libc::IPPROTO_TCP as u8));
-        ensure!(
-            last_request.elapsed() >= reuse_delay,
-            "an old backend reply can still arrive during the TCP reuse delay"
         );
         ensure!(
             retained.serves(retained).await,
@@ -412,7 +485,9 @@ local_test!(
                 .await
                 .expect("exercise NodePort across independent allocation histories");
         } else {
-            run_isolated_privileged_test(TEST, TEST_CHILD);
+            // Both workers have private network namespaces, BPF mounts and in-memory
+            // workload runtimes. They can run alongside tests that share Docker.
+            run_privileged_test_child(TEST, TEST_CHILD);
         }
     }
 );

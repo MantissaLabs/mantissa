@@ -84,8 +84,16 @@ pub fn run_isolated_privileged_test(test_name: &str, child_flag: &str) {
     // The child has its own lock, but its workload inventory can still see the same Docker
     // containers. Hold the parent's lock until the child node and its reconciliation tasks exit.
     let _lock = privileged_test_lock().lock();
+    run_privileged_test_child(test_name, child_flag);
+}
+
+/// Run one test in a fresh process. Callers that share Docker or host kernel state
+/// with other tests must hold the privileged test lock until this child exits.
+pub fn run_privileged_test_child(test_name: &str, child_flag: &str) {
+    let state_dir = tempfile::tempdir().expect("create a state directory for the child test");
     let output = Command::new(std::env::current_exe().expect("find the privileged test binary"))
         .args(["--exact", test_name, "--nocapture"])
+        .env(STATE_DIR_ENV, state_dir.path())
         .env(child_flag, "1")
         .output()
         .expect("run the isolated privileged test");
