@@ -3093,10 +3093,20 @@ impl WorkloadManager {
         task_id: Uuid,
     ) -> Result<bool, anyhow::Error> {
         let spec = self.load_spec(task_id).await?;
+        self.ensure_service_traffic_ready_for(&spec).await
+    }
+
+    /// Checks the attachments declared by the observed workload. Dependency checks can use
+    /// the same workload row for its phase and its network requirements.
+    pub(crate) async fn ensure_service_traffic_ready_for(
+        &self,
+        spec: &WorkloadSpec,
+    ) -> Result<bool, anyhow::Error> {
         if spec.networks.is_empty() {
             return Ok(true);
         }
 
+        let task_id = spec.id;
         let expected = spec.networks.len();
         let attachments = self
             .networking

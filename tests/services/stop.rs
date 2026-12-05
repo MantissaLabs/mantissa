@@ -265,6 +265,10 @@ local_test!(
 local_test!(
     services_restart_converges_when_a_worker_misses_the_new_manifest,
     {
+        // The worker coordinates its own backend. Its launch reply can reach the owner
+        // before the workload store on the owner contains the backend row.
+        let _sharding = ConfigOverrideGuard::service_sharding(1, 1, 2, 2);
+
         // Keep service gossip queued so only anti-entropy can bring the new manifest to the worker.
         let config = ClusterConfig {
             gossip_tick_ms: Some(3_600_000),
@@ -326,9 +330,11 @@ local_test!(
             "both nodes should observe the stop before the restart"
         );
 
-        // Pause only the worker's periodic pulls. The owner can still send it a backend
-        // assignment directly and see that backend become ready before starting the frontend.
+        // Hold both pulls across the restart. The worker misses the new manifest and
+        // the owner misses the new backend row, while the launch RPC can still complete.
+        let owner_topology = &owner.node.controllers.topology;
         let worker_topology = &worker.node.controllers.topology;
+        owner_topology.stop_periodic_sync();
         worker_topology.stop_periodic_sync();
         let new_manifest = Uuid::new_v4();
         services
@@ -351,6 +357,39 @@ local_test!(
             .inspect_instance(&format!("mantissa-{backend_id}"))
             .await
             .expect("inspect the early backend on the worker");
+
+        assert!(
+            wait_for_service_status_detail_any(services, service_id, &["0/1 replicas running"])
+                .await,
+            "the owner should wait for the assigned backend to appear in its workload store"
+        );
+        assert!(
+            owner
+                .node
+                .stores
+                .workloads
+                .get_snapshot(&backend_id.into())
+                .expect("read the backend row on the owner")
+                .is_none(),
+            "the backend row must still be missing on the owner"
+        );
+
+        let frontend_id = derive_service_replica_id(service_id, restart_epoch, "frontend", 1);
+        for node in &cluster {
+            assert!(
+                node.node
+                    .stores
+                    .workloads
+                    .get_snapshot(&frontend_id.into())
+                    .expect("read the frontend row")
+                    .is_none(),
+                "the frontend must wait for the backend"
+            );
+        }
+
+        // Let the owner pull the running backend. The worker will receive the manifest
+        // separately, after the owner has launched the frontend.
+        owner_topology.ensure_periodic_sync();
         assert!(
             wait_for_service_status(services, service_id, ServiceStatus::Running).await,
             "the owner should bring up the dependent frontend while the worker still sees the stop"

@@ -1471,13 +1471,18 @@ impl ServiceController {
             let mut running_replicas = 0usize;
             let mut published_replicas = 0usize;
             for task_id in dependency_task_ids {
-                let spec = self.workload_manager.inspect_workload(*task_id).await?;
+                // A remote coordinator can acknowledge an assignment before its workload row
+                // reaches this node. Only count the replica once we can observe its state.
+                let Some(spec) = self.workload_manager.try_inspect_workload(*task_id).await? else {
+                    continue;
+                };
+
                 match spec.state {
                     WorkloadPhase::Running => {
                         running_replicas = running_replicas.saturating_add(1);
                         if self
                             .workload_manager
-                            .ensure_task_service_traffic_ready(*task_id)
+                            .ensure_service_traffic_ready_for(&spec)
                             .await?
                         {
                             published_replicas = published_replicas.saturating_add(1);

@@ -5,6 +5,9 @@ use super::rollout::wait_rollout_task_running_with_state_fetcher;
 use super::state::*;
 use super::*;
 use crate::network::types::{NetworkDriver, NetworkSpecDraft, NetworkSpecValue};
+use crate::runtime::set::RuntimeSet;
+use crate::runtime::testing::{IN_MEMORY_RUNTIME_BACKEND_KIND, new_in_memory_runtime_backend};
+use crate::server::headless::{HeadlessConfig, HeadlessNode};
 use crate::services::ownership::{
     DeploymentCoordinatorSelector, build_replica_slots, build_service_deployment_groups,
     compute_slot_targets, select_generation_owner, select_slot_owner, select_task_owner,
@@ -24,32 +27,35 @@ use crate::volumes::types::{
 };
 use crate::workload::model::{
     ExecutionPlatform, WorkloadAdmissionState, WorkloadOwner, WorkloadServiceMetadata,
+    spec_to_value,
 };
 use crate::workload::types::{ExecutionSpec, ResolvedExecutionSpec};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use tempfile::TempDir;
 
+/// Starts a service controller with local stores and an in-memory workload runtime.
+async fn service_test_node() -> Box<HeadlessNode> {
+    HeadlessNode::new_with_config(HeadlessConfig {
+        runtime_set: Some(RuntimeSet::singleton(
+            IN_MEMORY_RUNTIME_BACKEND_KIND,
+            new_in_memory_runtime_backend(),
+        )),
+        ..HeadlessConfig::default()
+    })
+    .await
+    .expect("start service controller")
+}
+
 /// A repair that waited for traffic readiness in the parent cannot claim a slot in the child.
 #[tokio::test]
 async fn split_rejects_delayed_service_slot_cutover() {
     use super::deployment::{ServiceSlotCutover, ServiceSlotCutoverRequest};
     use crate::cluster::{ClusterId, ClusterViewId};
-    use crate::runtime::set::RuntimeSet;
-    use crate::runtime::testing::{IN_MEMORY_RUNTIME_BACKEND_KIND, new_in_memory_runtime_backend};
-    use crate::server::headless::{HeadlessConfig, HeadlessNode};
 
     tokio::task::LocalSet::new()
         .run_until(Box::pin(async {
-            let node = HeadlessNode::new_with_config(HeadlessConfig {
-                runtime_set: Some(RuntimeSet::singleton(
-                    IN_MEMORY_RUNTIME_BACKEND_KIND,
-                    new_in_memory_runtime_backend(),
-                )),
-                ..HeadlessConfig::default()
-            })
-            .await
-            .expect("start service controller");
+            let node = service_test_node().await;
             let controller = &node.controllers.services;
             let parent_installation = controller.cluster_registry.cluster_view().installation();
             let parent = parent_installation.view;
@@ -779,6 +785,68 @@ fn make_task(
         launch_attempt: 0,
         last_terminal_observed_launch: None,
     }
+}
+
+/// A missing replica can wait for replication until the deadline. A confirmed failure
+/// from another replica of the same dependency must still stop the deployment.
+#[tokio::test]
+async fn missing_dependency_rows_respect_the_deadline_and_observed_failures() {
+    use super::deployment::DependencyGateContext;
+
+    tokio::task::LocalSet::new()
+        .run_until(Box::pin(async {
+            let node = service_test_node().await;
+            let service_name = "dependency-failure";
+            let missing_id = Uuid::new_v4();
+            let failed_id = Uuid::new_v4();
+            let assignments = HashMap::from([("backend".to_owned(), vec![missing_id, failed_id])]);
+            let gate = DependencyGateContext {
+                service_id: compute_service_id(service_name),
+                manifest_id: Uuid::new_v4(),
+                service_name,
+                template_name: "frontend",
+                depends_on: &["backend".to_owned()],
+                template_replica_counts: &HashMap::from([("backend".to_owned(), 2)]),
+                deployment_policy: &ServiceDeploymentPolicy {
+                    healthy_deadline_secs: 1,
+                    ..ServiceDeploymentPolicy::default()
+                },
+            };
+            let services = &node.controllers.services;
+            let wait = || services.wait_for_dependency_task_ids_ready(gate, &assignments);
+
+            let error = wait()
+                .await
+                .expect_err("missing rows must reach the health deadline");
+            assert!(
+                error
+                    .to_string()
+                    .contains("timed out waiting for dependencies"),
+                "expected the dependency health deadline, got {error:#}"
+            );
+
+            let failed = make_task(
+                failed_id,
+                Uuid::new_v4(),
+                service_name,
+                "backend",
+                WorkloadPhase::Failed,
+            );
+            node.stores
+                .workloads
+                .upsert(&failed_id.into(), spec_to_value(&failed).into())
+                .await
+                .expect("deliver the failed backend while its sibling is still missing");
+
+            let error = wait()
+                .await
+                .expect_err("a failed backend must stop the deployment");
+            assert!(
+                error.to_string().contains("entered terminal state Failed"),
+                "expected the backend failure, got {error:#}"
+            );
+        }))
+        .await;
 }
 
 /// Ensures service replica launch requests preserve graceful termination metadata.
