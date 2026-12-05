@@ -24,3 +24,19 @@ pub mod wireguard;
 /// UDP destination port for Mantissa VXLAN packets.
 #[cfg(target_os = "linux")]
 const VXLAN_PORT: u16 = 4789;
+
+/// Keeps tests that read or program kernel maps in the local privileged networking suite.
+#[cfg(all(target_os = "linux", any(test, feature = "testkit")))]
+pub fn privileged_networking_enabled(label: &str) -> bool {
+    const FLAG: &str = "MANTISSA_RUN_NETWORKING_TESTS";
+    if std::env::var_os(FLAG).is_none() {
+        eprintln!("Skipping {label}. Set {FLAG}=1 to run privileged networking tests.");
+        return false;
+    }
+
+    assert!(
+        nix::unistd::Uid::effective().is_root(),
+        "{FLAG} requires root privileges for {label}"
+    );
+    true
+}

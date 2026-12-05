@@ -36,16 +36,10 @@ const TCP_ACK: u8 = 0x10;
 
 /// Load isolated maps so the kernel tests cannot change live NodePort state.
 fn load_probe(client_capacity: u32, port_capacity: u32, page_capacity: u32) -> Option<Ebpf> {
-    if std::env::var_os("MANTISSA_RUN_NETWORKING_TESTS").is_none() {
-        eprintln!("set MANTISSA_RUN_NETWORKING_TESTS=1 to exercise NodePort flow maps");
+    if !crate::network::privileged_networking_enabled("NodePort flow maps") {
         return None;
     }
 
-    assert_eq!(
-        unsafe { libc::geteuid() },
-        0,
-        "loading the flow classifier requires root"
-    );
     let object = BpfObjectResolver::new(None).resolve(PROBE).unwrap();
     let BpfObject::Embedded { bytes, .. } = object else {
         panic!("expected the flow classifier built with this test binary");

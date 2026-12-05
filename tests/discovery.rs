@@ -124,7 +124,7 @@ async fn setup_discovery_harness_with_subnet(dns_port: u16, subnet_cidr: &str) -
         network_db,
     )
     .expect("restore local network state");
-    let discovery = ServiceDiscovery::new_with_dns_port(
+    let discovery = ServiceDiscovery::without_kernel_vips(
         ServiceDiscoveryInit {
             registry: registry.clone(),
             cluster_registry: test_cluster_registry(actor).await,

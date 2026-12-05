@@ -31,7 +31,7 @@ use std::time::Duration;
 use tempfile::TempDir;
 use uuid::Uuid;
 
-pub const NETWORKING_TESTS_ENV: &str = "MANTISSA_RUN_NETWORKING_TESTS";
+pub use mantissa::network::privileged_networking_enabled;
 
 /// Keeps one process-global environment override paired with its previous value.
 struct EnvOverrideGuard {
@@ -232,20 +232,6 @@ impl Drop for PrivilegedTestGuard {
         force_cleanup_privileged_nodeport_state_sync();
         set_global_config_with_source(self.previous.clone(), self.source.clone());
     }
-}
-
-/// Return whether the shared privileged networking suite is enabled for this process.
-pub fn privileged_networking_enabled(label: &str) -> bool {
-    if std::env::var_os(NETWORKING_TESTS_ENV).is_none() {
-        eprintln!("skipping privileged {label} tests; {NETWORKING_TESTS_ENV} is not set");
-        return false;
-    }
-
-    assert!(
-        unsafe { libc::geteuid() } == 0,
-        "{NETWORKING_TESTS_ENV} requires root privileges so kernel networking setup can run"
-    );
-    true
 }
 
 /// Carries the optional external BPF artifact override for privileged networking tests.

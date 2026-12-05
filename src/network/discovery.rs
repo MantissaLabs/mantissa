@@ -101,7 +101,7 @@ pub struct ServiceDiscovery {
     load_balancer: Arc<AsyncMutex<ServiceLoadBalancer>>,
     health: Arc<AsyncMutex<BackendHealth>>,
     dns_port: u16,
-    bpf_lb: BpfLoadBalancer,
+    bpf_lb: Option<BpfLoadBalancer>,
     nodeport: NodePortManager,
     missing_lb_maps: Arc<AsyncMutex<HashSet<Uuid>>>,
     public_endpoints: Arc<AsyncMutex<HashMap<PublicEndpointKey, PublicEndpointSnapshot>>>,
@@ -156,7 +156,7 @@ struct DiscoveryRuntime {
     backend_catalog: Arc<AsyncMutex<NetworkBackendCatalog>>,
     publication: Arc<AsyncMutex<PublicationState>>,
     published_vips: Arc<parking_lot::RwLock<HashSet<IpAddr>>>,
-    bpf_lb: BpfLoadBalancer,
+    bpf_lb: Option<BpfLoadBalancer>,
     nodeport: NodePortManager,
     missing_lb_maps: Arc<AsyncMutex<HashSet<Uuid>>>,
     public_endpoints: Arc<AsyncMutex<HashMap<PublicEndpointKey, PublicEndpointSnapshot>>>,
@@ -430,10 +430,24 @@ impl ServiceDiscovery {
         Self::new_with_dns_port(init, 53)
     }
 
-    /// Build service discovery with an explicit DNS bind port.
-    ///
-    /// Tests use this to run DNS flows unprivileged on high ports while production keeps 53.
+    /// Builds a resolver on the requested port with the node's overlay load balancer.
     pub fn new_with_dns_port(init: ServiceDiscoveryInit, dns_port: u16) -> Self {
+        let lb = BpfLoadBalancer::with_capacity(init.bpf.capacity().overlay);
+        Self::with_load_balancer(init, dns_port, Some(lb))
+    }
+
+    /// Runs DNS and backend health checks in tests that have no kernel VIP maps.
+    #[cfg(any(test, feature = "testkit"))]
+    pub fn without_kernel_vips(init: ServiceDiscoveryInit, dns_port: u16) -> Self {
+        Self::with_load_balancer(init, dns_port, None)
+    }
+
+    /// Shares the chosen VIP load balancer across all resolver runtimes on this node.
+    fn with_load_balancer(
+        init: ServiceDiscoveryInit,
+        dns_port: u16,
+        bpf_lb: Option<BpfLoadBalancer>,
+    ) -> Self {
         let ServiceDiscoveryInit {
             registry,
             cluster_registry,
@@ -458,7 +472,7 @@ impl ServiceDiscovery {
             load_balancer: Arc::new(AsyncMutex::new(ServiceLoadBalancer::default())),
             health: Arc::new(AsyncMutex::new(BackendHealth::default())),
             dns_port,
-            bpf_lb: BpfLoadBalancer::with_capacity(capacity.overlay),
+            bpf_lb,
             nodeport: NodePortManager::new(capacity.public),
             missing_lb_maps: Arc::new(AsyncMutex::new(HashSet::new())),
             public_endpoints: Arc::new(AsyncMutex::new(HashMap::new())),
@@ -472,7 +486,10 @@ impl ServiceDiscovery {
 
     /// Read the overlay capacity and occupancy from this node's load balancer.
     pub(super) fn load_balancer_status(&self) -> super::lb::LoadBalancerStatus {
-        self.bpf_lb.status()
+        self.bpf_lb
+            .as_ref()
+            .map(BpfLoadBalancer::status)
+            .unwrap_or_default()
     }
 
     /// Return the current node-local public endpoint snapshots sorted for stable diagnostics.
@@ -603,7 +620,10 @@ impl ServiceDiscovery {
 
     /// Read programmed VIPs while the caller has paused address writes for this network.
     pub(crate) async fn programmed_vips(&self, network_id: Uuid) -> Result<Vec<IpAddr>> {
-        let mut addresses = self.bpf_lb.programmed_vips(network_id)?;
+        let Some(lb) = &self.bpf_lb else {
+            return Ok(Vec::new());
+        };
+        let mut addresses = lb.programmed_vips(network_id)?;
         let neighbors = self
             .servers
             .lock()
@@ -1659,11 +1679,13 @@ async fn publish_network_services(
 
         // Pinned maps survive a daemon restart. Withdraw old addresses before publishing new
         // tables so a cached answer for a disputed VIP cannot select either service.
-        let assigned: HashSet<_> = assignments.values().map(|vip| vip.address).collect();
-        for vip in runtime.bpf_lb.programmed_vips(runtime.network_id)? {
-            if !assigned.contains(&vip) {
-                runtime.bpf_lb.withdraw_vip(runtime.network_id, vip)?;
-                runtime.host_vip_neighbors.lock().await.insert(vip);
+        if let Some(lb) = &runtime.bpf_lb {
+            let assigned: HashSet<_> = assignments.values().map(|vip| vip.address).collect();
+            for vip in lb.programmed_vips(runtime.network_id)? {
+                if !assigned.contains(&vip) {
+                    lb.withdraw_vip(runtime.network_id, vip)?;
+                    runtime.host_vip_neighbors.lock().await.insert(vip);
+                }
             }
         }
         assignments
@@ -1772,6 +1794,10 @@ async fn reconcile_managed_host_vip_neighbors(
     runtime: &DiscoveryRuntime,
     desired_vips: HashSet<IpAddr>,
 ) -> Result<()> {
+    if runtime.bpf_lb.is_none() {
+        return Ok(());
+    }
+
     let managed_vips = {
         let guard = runtime.host_vip_neighbors.lock().await;
         guard

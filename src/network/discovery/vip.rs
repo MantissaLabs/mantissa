@@ -90,10 +90,11 @@ async fn program_service_vip(
     backends: &[BackendAddress],
     expose_to_host: bool,
 ) -> bool {
-    match runtime
-        .bpf_lb
-        .sync_vip(runtime.network_id, vip, vip_mac, backends)
-    {
+    let Some(lb) = &runtime.bpf_lb else {
+        return false;
+    };
+
+    match lb.sync_vip(runtime.network_id, vip, vip_mac, backends) {
         Ok(()) => {
             if expose_to_host {
                 match ensure_managed_host_vip_neighbor(runtime, vip, vip_mac).await {
@@ -123,8 +124,7 @@ async fn program_service_vip(
             // Attempt to heal the maps by re-ensuring BPF programs, then retry once.
             let healed = heal_lb_maps(&runtime.bpf, &runtime.registry, runtime.network_id).await;
             if healed.is_ok()
-                && runtime
-                    .bpf_lb
+                && lb
                     .sync_vip(runtime.network_id, vip, vip_mac, backends)
                     .is_ok()
             {

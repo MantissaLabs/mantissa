@@ -16,17 +16,34 @@ fn single_address_assignment() -> SnatAssignment {
     }
 }
 
-/// A lost pin cannot prove a published address idle. Repeating withdrawal must
-/// preserve the first deadline so the single-address assignment can recover.
+/// Without an ownership map, withdrawal must hold the address for the full reuse delay.
+/// Repeating withdrawal must preserve the first deadline.
+#[tokio::test]
+async fn withdrawal_without_an_ownership_map_preserves_the_first_deadline() -> Result<()> {
+    assert_withdrawal_preserves_deadline(None).await
+}
+
+/// A lost pin must give the same bounded wait as a publisher with no recorded map.
 #[tokio::test]
 async fn withdrawal_keeps_one_bounded_wait_when_the_ownership_pin_is_missing() -> Result<()> {
+    if !crate::network::privileged_networking_enabled("SNAT withdrawal with a missing pin") {
+        return Ok(());
+    }
+
+    assert_withdrawal_preserves_deadline(Some(Uuid::new_v4())).await
+}
+
+/// Withdraws the only address twice to check that retrying cannot extend its reuse deadline.
+async fn assert_withdrawal_preserves_deadline(ownership_map: Option<Uuid>) -> Result<()> {
     let dir = tempdir()?;
     let database = Arc::new(Database::create(dir.path().join("state.redb"))?);
     let assignment = single_address_assignment();
     let publisher = Arc::new(PublisherAddresses::new(database, assignment.node_id));
     publisher.recover().await?;
     publisher.accept(&assignment)?;
-    publisher.record_ownership_map(Uuid::new_v4())?;
+    if let Some(map) = ownership_map {
+        publisher.record_ownership_map(map)?;
+    }
     publisher.publish(assignment.network_id, 17, &[FIRST])?;
 
     let before = RecoveryClock::now()?.now_ns;
@@ -73,6 +90,10 @@ async fn preparing_an_address_does_not_consume_it_across_restarts() -> Result<()
 /// Losing the old map must preserve its published addresses across every subsequent restart.
 #[tokio::test]
 async fn a_missing_ownership_map_only_blocks_addresses_that_could_have_served() -> Result<()> {
+    if !crate::network::privileged_networking_enabled("SNAT recovery from a missing map") {
+        return Ok(());
+    }
+
     let dir = tempdir()?;
     let database = Arc::new(Database::create(dir.path().join("state.redb"))?);
     let original = single_address_assignment();
@@ -83,9 +104,10 @@ async fn a_missing_ownership_map_only_blocks_addresses_that_could_have_served() 
     let publisher = Arc::new(PublisherAddresses::new(database.clone(), original.node_id));
     publisher.recover().await?;
     publisher.accept(&original)?;
+
+    // On restart the publisher will find the recorded map ID, but its pin is missing.
+    publisher.record_ownership_map(Uuid::new_v4())?;
     publisher.publish(original.network_id, 17, &[FIRST])?;
-    let missing_pin = dir.path().join("lost-kernel-map");
-    publisher.finish_ownership_map(&missing_pin)?;
     drop(publisher);
 
     let restarted = Arc::new(PublisherAddresses::new(database.clone(), original.node_id));

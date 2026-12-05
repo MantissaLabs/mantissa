@@ -717,7 +717,7 @@ async fn setup_catalog_harness_with_driver(driver: NetworkDriver) -> CatalogHarn
         .await
         .expect("upsert network spec");
 
-    let discovery = ServiceDiscovery::new_with_dns_port(
+    let discovery = ServiceDiscovery::without_kernel_vips(
         ServiceDiscoveryInit {
             registry: registry.clone(),
             cluster_registry: test_cluster_registry(actor).await,

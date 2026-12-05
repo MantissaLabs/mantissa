@@ -74,6 +74,12 @@ async fn commit(
 }
 
 local_test!(reservation_waits_for_every_writer_and_in_flight_task, {
+    // Each writer must check its pinned VIPs before it can approve a reservation.
+    #[cfg(target_os = "linux")]
+    if !common::privileged_networking::privileged_networking_enabled("SNAT reservation migration") {
+        return;
+    }
+
     let cluster = TestNode::new_cluster_inproc(2)
         .await
         .expect("start two writers");

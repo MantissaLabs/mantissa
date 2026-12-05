@@ -12,7 +12,7 @@ use std::sync::Arc;
 /// counts one policy drop, while an unowned reply counts only as a miss.
 #[tokio::test]
 async fn nodeport_reply_counts_one_drop_after_source_rule_is_removed() {
-    if std::env::var_os("MANTISSA_RUN_NETWORKING_TESTS").is_none() {
+    if !crate::network::privileged_networking_enabled("NodePort reply source policy") {
         return;
     }
 
