@@ -10,9 +10,10 @@ use crate::images::{ImageOwner, SnapshotSource};
 use crate::secrets::crypto::SecretKeyring;
 use crate::server::registry_cluster::{ImportedImage, RegistryCluster};
 
-/// Only local administration can turn a private save into registry content.
+/// The local admin capability authorizes publication and child submissions.
+/// Peers can inspect replicated agent records without this access.
 #[derive(Clone)]
-pub(crate) struct SnapshotPublisher {
+pub(crate) struct SnapshotAccess {
     pub registry: Option<RegistryCluster>,
     pub keyring: Arc<RwLock<SecretKeyring>>,
 }
@@ -22,7 +23,7 @@ impl AgentController {
     /// can recover a committed tag after close, but cannot export a new disk.
     pub(in crate::agents) async fn publish_snapshot(
         &self,
-        publisher: Option<&SnapshotPublisher>,
+        publisher: Option<&SnapshotAccess>,
         session_id: Uuid,
         saved_run_id: Uuid,
         name: &str,

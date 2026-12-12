@@ -1,7 +1,9 @@
 use uuid::Uuid;
 
 /// Workload revision and attempt which must never share a writable image with another launch.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, serde::Serialize)]
+#[derive(
+    Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct ImageOwner {
     pub workload_id: Uuid,
     pub task_epoch: u64,

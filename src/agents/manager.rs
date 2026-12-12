@@ -1,7 +1,7 @@
 mod reconcile;
 mod snapshot;
 
-pub(crate) use snapshot::SnapshotPublisher;
+pub(crate) use snapshot::SnapshotAccess;
 
 use crate::agents::policy::agent_sandbox_policy;
 use crate::agents::registry::AgentRegistry;
@@ -12,7 +12,8 @@ use crate::agents::types::{
 };
 use crate::cluster::ClusterViewId;
 use crate::gossip::Message;
-use crate::images::ImageService;
+use crate::images::reference::ManagedReference;
+use crate::images::{ImageService, ImageTarget};
 use crate::registry::Registry;
 use crate::topology::Topology;
 use crate::workload::manager::WorkloadManager;
@@ -179,6 +180,7 @@ impl AgentController {
         mut session: AgentSessionSpecValue,
         run_id: Option<Uuid>,
         keep_disk: bool,
+        snapshots: Option<&SnapshotAccess>,
         digest: blake3::Hash,
         required_networks: Vec<WorkloadNetworkRequirement>,
     ) -> Result<AgentSubmission> {
@@ -200,6 +202,15 @@ impl AgentController {
             "session and run IDs must differ"
         );
 
+        let snapshot = ManagedReference::parse(&session.execution.image)?
+            .is_some_and(ManagedReference::is_snapshot_repository);
+        if snapshot {
+            ensure!(
+                snapshots.is_some(),
+                "snapshot restore requires a local admin session"
+            );
+        }
+
         if let Some(existing) = self.registry.get_session(session_id)? {
             self.check_submission_retry(&existing, digest)?;
             return Ok(submission);
@@ -208,25 +219,28 @@ impl AgentController {
         let execution = &mut session.execution;
         validate_agent_execution(execution)?;
 
-        let mut run_mounts = execution.volumes.clone();
-        merge_mount(&mut run_mounts, session.workspace.mount.as_ref());
-        merge_mount(&mut run_mounts, session.checkpoint.mount.as_ref());
+        // Admission and each run must see the same effective mount targets.
+        merge_mount(&mut execution.volumes, session.workspace.mount.as_ref());
+        merge_mount(&mut execution.volumes, session.checkpoint.mount.as_ref());
 
-        if keep_disk {
+        if keep_disk || snapshot {
             ensure!(
                 session.execution_platform == ExecutionPlatform::MicroVm
                     && session.isolation_mode == IsolationMode::Sandboxed,
-                "session filesystem requires a sandboxed Firecracker microVM"
+                "session filesystems and snapshots require a sandboxed Firecracker microVM"
             );
             ensure!(
                 session
                     .isolation_profile
                     .as_deref()
                     .is_none_or(|profile| profile == "firecracker-nono"),
-                "session filesystem requires the firecracker-nono isolation profile"
+                "session filesystems and snapshots require the firecracker-nono isolation profile"
             );
+        }
+
+        if keep_disk {
             ensure!(
-                run_mounts.is_empty(),
+                execution.volumes.is_empty(),
                 "session filesystem does not yet support volume mounts"
             );
         }
@@ -235,7 +249,7 @@ impl AgentController {
             &session.tools,
             session.workspace.working_directory.as_deref(),
             &execution.secret_files,
-            &run_mounts,
+            &execution.volumes,
         );
         ensure!(
             execution
@@ -250,12 +264,28 @@ impl AgentController {
             .ensure_required_networks("agent session submission", &required_networks)
             .await?;
 
+        let target = if snapshot {
+            ImageTarget::SandboxedAgent
+        } else {
+            ImageTarget::Workload(session.execution_platform)
+        };
+
         let guard = self.workload_manager.begin_workload_submission()?;
         self.workload_manager
-            .resolve_execution(execution, session.execution_platform)
+            .resolve_execution(execution, target)
             .await?;
 
         session.bound_node_id = keep_disk.then_some(self.local_node_id);
+
+        // A session child cannot move after acceptance. Check this worker
+        // before committing the binding, even if the first input comes later.
+        if keep_disk && snapshot {
+            let request = reconcile::workload_request(&session, None);
+            self.workload_manager
+                .check_session_placement(request)
+                .await?;
+        }
+
         session.submission_digest = digest.as_bytes().to_vec();
 
         let run = run_id.map(|id| accept_run(&mut session, id));
@@ -769,8 +799,6 @@ fn build_agent_run_execution(
     if let Some(prompt) = normalize_optional_text(prompt) {
         append_literal_env(&mut execution.env, "MANTISSA_AGENT_INPUT", prompt);
     }
-    merge_mount(&mut execution.volumes, session.workspace.mount.as_ref());
-    merge_mount(&mut execution.volumes, session.checkpoint.mount.as_ref());
     execution
 }
 

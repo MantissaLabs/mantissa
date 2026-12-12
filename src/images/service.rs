@@ -4,12 +4,13 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use mantissa_store::database::Database;
-use tokio::sync::{OnceCell, Semaphore};
+use tokio::sync::{OnceCell, RwLock, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::MicrovmRuntimeConfig;
 use crate::runtime::records::PreparedImage;
 use crate::runtime::registry_auth::RegistryAuth;
+use crate::secrets::crypto::SecretKeyring;
 use crate::server::registry_cluster::RegistryCluster;
 use crate::store::replicated::registry_catalog::RegistryCatalog;
 use crate::workload::execution::{
@@ -25,11 +26,33 @@ use super::registry::{RegistrySession, RegistryUse};
 use super::signatures::BootTrust;
 use super::{ImageError, ImageOwner, ImageResult, SessionDisk};
 
+/// Only the agent controller can admit a published disk. Other callers
+/// resolve ordinary container images for their requested runtime.
+#[derive(Clone, Copy)]
+pub(crate) enum ImageTarget {
+    Workload(ExecutionPlatform),
+    SandboxedAgent,
+}
+
+impl From<ExecutionPlatform> for ImageTarget {
+    /// A runtime choice alone never grants access to published agent disks.
+    fn from(platform: ExecutionPlatform) -> Self {
+        Self::Workload(platform)
+    }
+}
+
+/// The image service can open encrypted snapshots only in its own cluster.
+/// The registry still handles ciphertext without receiving the keyring.
+struct ManagedRegistry {
+    registry: RegistryCluster,
+    keys: Arc<RwLock<SecretKeyring>>,
+}
+
 /// Shared image admission and preparation used by every controller on this node.
 pub struct ImageService {
     configuration: Arc<ImagesConfig>,
     runtime: MicrovmRuntimeConfig,
-    managed_registry: OnceLock<RegistryCluster>,
+    managed_registry: OnceLock<ManagedRegistry>,
     guest_approval_catalog: OnceLock<RegistryCatalog>,
     database: Option<Arc<Database>>,
     transfers: Arc<Semaphore>,
@@ -83,8 +106,14 @@ impl ImageService {
 
     /// Connects the image service to the registry during startup so it can
     /// send `cluster://` requests to image holders.
-    pub(crate) fn set_managed_registry(&self, registry: RegistryCluster) {
-        let _ = self.managed_registry.set(registry);
+    pub(crate) fn set_managed_registry(
+        &self,
+        registry: RegistryCluster,
+        keys: Arc<RwLock<SecretKeyring>>,
+    ) {
+        let _ = self
+            .managed_registry
+            .set(ManagedRegistry { registry, keys });
     }
 
     /// Lets Firecracker read saved approvals while reopening its boot cache
@@ -112,6 +141,7 @@ impl ImageService {
         }
         let registry = self
             .managed_registry()?
+            .registry
             .docker_registry_address()
             .map_err(|error| ImageError::Unsupported(error.to_string()))?;
 
@@ -129,6 +159,7 @@ impl ImageService {
         };
 
         self.managed_registry()?
+            .registry
             .issue_docker_pull_credentials(reference.repository)
             .map(Some)
             .map_err(|error| ImageError::Authorization(error.to_string()))
@@ -166,7 +197,7 @@ impl ImageService {
     pub(crate) async fn resolve_new<N>(
         &self,
         execution: &mut ExecutionSpec<N>,
-        platform: ExecutionPlatform,
+        target: impl Into<ImageTarget>,
         credentials: Option<RegistryAuth>,
     ) -> ImageResult<()> {
         execution.resolved_execution = None;
@@ -180,13 +211,25 @@ impl ImageService {
             .try_acquire_owned()
             .map_err(|_| ImageError::Capacity("image submission queue is full".into()))?;
 
+        let managed = managed_reference(&execution.image)?;
+        let target = target.into();
+        let snapshot_repository = managed.is_some_and(ManagedReference::is_snapshot_repository);
+        if snapshot_repository && !matches!(target, ImageTarget::SandboxedAgent) {
+            return Err(ImageError::Authorization(
+                "snapshots require a local admin submitting a sandboxed Firecracker agent".into(),
+            ));
+        }
+
+        let platform = match target {
+            ImageTarget::Workload(platform) => platform,
+            ImageTarget::SandboxedAgent => ExecutionPlatform::MicroVm,
+        };
         let boot_reference = if platform == ExecutionPlatform::MicroVm {
             Some(self.selected_guest_reference()?)
         } else {
             None
         };
 
-        let managed = managed_reference(&execution.image)?;
         let credentials = self.credentials(&execution.image, credentials).await?;
         let resolution = async {
             let mut attempts = 0u32;
@@ -229,33 +272,8 @@ impl ImageService {
         .map_err(|_| ImageError::Transport("image authorization deadline exceeded".into()))??;
 
         if platform == ExecutionPlatform::MicroVm {
-            #[derive(serde::Deserialize)]
-            struct Configuration {
-                config: Option<crate::images::preparation::ImageConfiguration>,
-            }
-
             for image in &images {
-                for layer in &image.manifest.layers {
-                    super::registry::canonical_layer_type(&layer.media_type)?;
-                }
-
-                let configuration: Configuration = serde_json::from_slice(&image.configuration)
-                    .map_err(|_| ImageError::Verification("image configuration encoding".into()))?;
-                let configuration = configuration.config.unwrap_or_default();
-                configuration.validate_microvm().map_err(|_| {
-                    ImageError::Unsupported("image process or health-check configuration".into())
-                })?;
-
-                if configuration.volumes.keys().any(|target| {
-                    !execution
-                        .volumes
-                        .iter()
-                        .any(|mount| mount.target == *target)
-                }) {
-                    return Err(ImageError::Unsupported(
-                        "image volume declarations require explicit workload volume mounts".into(),
-                    ));
-                }
+                image.validate_microvm(execution)?;
             }
         }
 
@@ -295,6 +313,13 @@ impl ImageService {
         resolved
             .validate(platform == ExecutionPlatform::MicroVm)
             .map_err(|_| ImageError::Verification("resolved execution identity".into()))?;
+
+        // Inspection and later turns must identify the accepted disk even
+        // after its tag is removed. Retries compare the original submission.
+        if snapshot_repository {
+            execution.image = resolved.source_reference.clone();
+        }
+
         execution.resolved_execution = Some(resolved);
 
         Ok(())
@@ -615,7 +640,15 @@ impl ImageService {
         usage: RegistryUse,
     ) -> ImageResult<RegistrySession> {
         if let Some(reference) = managed_reference(source)? {
-            return self.open_managed_registry_session(reference, usage);
+            let mut session = self.open_managed_registry_session(reference, usage)?;
+
+            // Only the reserved repository can carry an authenticated disk.
+            // Neither external registries nor ordinary OCI pushes get this key.
+            if reference.is_snapshot_repository() {
+                session.snapshot_keys = Some(self.managed_registry()?.keys.read().await.clone());
+            }
+
+            return Ok(session);
         }
 
         RegistrySession::open(
@@ -637,7 +670,7 @@ impl ImageService {
     ) -> ImageResult<RegistrySession> {
         Ok(RegistrySession::from_managed_registry(
             reference,
-            self.managed_registry()?.clone(),
+            self.managed_registry()?.registry.clone(),
             self.configuration.clone(),
             self.transfers.clone(),
             usage,
@@ -645,7 +678,7 @@ impl ImageService {
     }
 
     /// Returns the registry service required to resolve or pull a `cluster://` image.
-    fn managed_registry(&self) -> ImageResult<&RegistryCluster> {
+    fn managed_registry(&self) -> ImageResult<&ManagedRegistry> {
         self.managed_registry
             .get()
             .ok_or_else(|| ImageError::Transport("managed registry is unavailable".into()))

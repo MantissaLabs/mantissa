@@ -99,7 +99,30 @@ cannot be reassigned to another save.
 Publishing copies the entire private disk, including any credentials or
 deleted data it contains. Use a dedicated preparation session. Ordinary
 turns only save locally. Closing the session leaves published snapshots
-in the registry. Starting a new agent from a snapshot is still planned.
+in the registry.
+
+## Start an agent from a snapshot
+
+As an operator, pass the published snapshot to a new sandboxed Firecracker
+agent with `--image`. This example uses the tag from the previous command.
+
+```sh
+mantissa agents submit reviewer --image cluster://snapshots/review:dev-v1 --execution-platform microvm --input "Review the implementation"
+```
+
+Mantissa resolves the tag once. For several children, pass the immutable
+`cluster://snapshots/review@sha256:<digest>` printed by `mantissa agents snapshot`
+to each submission. This works even if the tag is removed between submissions.
+
+Each child gets a new session, a fresh process and its own writable copy of
+the files. Supply the child's permissions, credentials and any command override
+when submitting it. By default, every input starts from the published disk
+and can run on a different worker.
+
+To keep a child's changes between turns, add `--filesystem-lifetime session`
+on the worker that should keep its disk. Each successful turn replaces the
+child's local save. `mantissa agents inspect` shows the starting image and
+the child's `saved_run_id` separately.
 
 ## Registry credentials
 

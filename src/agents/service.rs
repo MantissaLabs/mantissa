@@ -1,4 +1,4 @@
-use crate::agents::manager::{AgentController, Shutdown, SnapshotPublisher};
+use crate::agents::manager::{AgentController, Shutdown, SnapshotAccess};
 use crate::agents::types::{
     AgentCheckpointPolicy, AgentDeploymentPolicy, AgentEventEntry, AgentEventKind,
     AgentRecordValue, AgentRunSpecValue, AgentRunStatus, AgentSessionSpecValue, AgentSessionStatus,
@@ -29,7 +29,7 @@ use uuid::Uuid;
 pub struct AgentsRpc {
     manager: AgentController,
     topology: Topology,
-    publisher: Option<SnapshotPublisher>,
+    snapshots: Option<SnapshotAccess>,
 }
 
 impl AgentsRpc {
@@ -38,13 +38,13 @@ impl AgentsRpc {
         Self {
             manager,
             topology,
-            publisher: None,
+            snapshots: None,
         }
     }
 
-    /// Grant registry publication only to callers on the local admin socket.
-    pub(crate) fn with_publisher(mut self, publisher: SnapshotPublisher) -> Self {
-        self.publisher = Some(publisher);
+    /// Only the local admin socket can publish a disk or use one to start a child.
+    pub(crate) fn with_snapshot_access(mut self, snapshots: SnapshotAccess) -> Self {
+        self.snapshots = Some(snapshots);
         self
     }
 }
@@ -73,7 +73,14 @@ impl agents::Server for AgentsRpc {
         let digest = blake3::hash(canonical.get_segments_for_output()[0]);
         let submission = self
             .manager
-            .submit(session, run_id, keep_disk, digest, required_networks)
+            .submit(
+                session,
+                run_id,
+                keep_disk,
+                self.snapshots.as_ref(),
+                digest,
+                required_networks,
+            )
             .await
             .map_err(|error| Error::failed(error.to_string()))?;
 
@@ -101,7 +108,7 @@ impl agents::Server for AgentsRpc {
         let name = request.get_name()?.to_str()?;
         let published = self
             .manager
-            .publish_snapshot(self.publisher.as_ref(), session_id, saved_run_id, name)
+            .publish_snapshot(self.snapshots.as_ref(), session_id, saved_run_id, name)
             .await
             .map_err(|error| Error::failed(error.to_string()))?;
 

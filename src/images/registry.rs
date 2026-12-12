@@ -12,13 +12,15 @@ use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Semaphore;
 
+use super::cache::{SnapshotConfig, SnapshotSource};
 use super::config::ImagesConfig;
 use super::transport::RegistryTransport;
 use super::{ImageError, ImageResult};
 use crate::runtime::registry_auth::RegistryAuth;
+use crate::secrets::crypto::SecretKeyring;
 
 const OCI_INDEX: &str = "application/vnd.oci.image.index.v1+json";
-const OCI_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
+pub(super) const OCI_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
 
 pub(super) const ACCEPTED_MANIFESTS: &[&str] = &[
     OCI_INDEX,
@@ -64,15 +66,75 @@ pub(super) struct Manifest {
     pub layers: Vec<Descriptor>,
     pub subject: Option<Descriptor>,
     pub artifact_type: Option<String>,
+    #[serde(default)]
+    pub annotations: BTreeMap<String, String>,
 }
 
 /// Source image metadata remains private to image preparation rather than entering gossip.
-#[derive(Clone)]
 pub(super) struct ImageManifest {
     pub digest: String,
     pub manifest: Manifest,
-    pub configuration: Vec<u8>,
+    pub content: ImageContent,
     pub architecture: String,
+}
+
+/// Container layers need an OCI layout. A snapshot already holds a complete
+/// filesystem and must never be unpacked as an archive.
+pub(super) enum ImageContent {
+    Container(Vec<u8>),
+    Snapshot(Box<SnapshotConfig>),
+}
+
+impl ImageManifest {
+    /// Check the process and required mount targets against the child's
+    /// request. The parent's mounts never travel with a published disk.
+    pub(super) fn validate_microvm<N>(
+        &self,
+        execution: &crate::workload::types::ExecutionSpec<N>,
+    ) -> ImageResult<()> {
+        #[derive(Deserialize)]
+        struct Configuration {
+            config: Option<crate::images::preparation::ImageConfiguration>,
+        }
+
+        let missing = |target: &String| {
+            !execution
+                .volumes
+                .iter()
+                .any(|mount| mount.target == *target)
+        };
+        let missing_mount = match &self.content {
+            ImageContent::Snapshot(config) => {
+                config.process.arguments(&execution.command).map_err(|_| {
+                    ImageError::Unsupported("snapshot has no process command".into())
+                })?;
+
+                config.process.declared_volumes.iter().any(missing)
+            }
+            ImageContent::Container(bytes) => {
+                for layer in &self.manifest.layers {
+                    canonical_layer_type(&layer.media_type)?;
+                }
+
+                let configuration: Configuration = serde_json::from_slice(bytes)
+                    .map_err(|_| ImageError::Verification("image configuration encoding".into()))?;
+                let configuration = configuration.config.unwrap_or_default();
+                configuration.validate_microvm().map_err(|_| {
+                    ImageError::Unsupported("image process or health-check configuration".into())
+                })?;
+
+                configuration.volumes.keys().any(missing)
+            }
+        };
+
+        if missing_mount {
+            return Err(ImageError::Unsupported(
+                "image volume declarations require explicit workload volume mounts".into(),
+            ));
+        }
+
+        Ok(())
+    }
 }
 
 /// A fresh session prevents one submission's cached login from authorizing another submission.
@@ -80,6 +142,7 @@ pub(crate) struct RegistrySession {
     pub reference: Reference,
     pub client: Client,
     auth: OciAuth,
+    pub(super) snapshot_keys: Option<SecretKeyring>,
     limits: Arc<ImagesConfig>,
     pub verification_limiter: Arc<Semaphore>,
 }
@@ -136,6 +199,7 @@ impl RegistrySession {
             auth: OciAuth::Anonymous,
             limits,
             verification_limiter: transfers,
+            snapshot_keys: None,
         }
     }
 
@@ -275,12 +339,17 @@ impl RegistrySession {
             auth,
             limits,
             verification_limiter: transfers,
+            snapshot_keys: None,
         })
     }
 
     /// Fetches even a cached digest from the registry so acceptance proves current repository access.
     pub(super) async fn resolve(&self) -> ImageResult<(String, Vec<ImageManifest>, Vec<u8>)> {
         let (root, digest, raw) = self.manifest(&self.reference, None).await?;
+        if root.config.is_none() && (root.artifact_type.is_some() || self.snapshot_keys.is_some()) {
+            return Err(ImageError::Unsupported("artifact index".into()));
+        }
+
         super::signatures::verify(self, &digest, &raw, &self.limits.signatures).await?;
 
         let mut images = BTreeMap::new();
@@ -401,6 +470,37 @@ impl RegistrySession {
             .as_ref()
             .ok_or_else(|| ImageError::Unsupported("nested image index".into()))?;
         validate_descriptor(descriptor, self.limits.max_config_bytes)?;
+
+        if manifest.artifact_type.is_some() {
+            let (source, layer) = SnapshotSource::from_manifest(&manifest)?;
+            let keys = self.snapshot_keys.as_ref().ok_or_else(|| {
+                ImageError::Authorization(
+                    "snapshot outside the cluster snapshot repositories".into(),
+                )
+            })?;
+            let bytes = self.blob(descriptor, self.limits.max_config_bytes).await?;
+            let config = source.open(keys, &bytes, layer, &self.limits)?;
+
+            if expected_architecture.is_some_and(|expected| expected != config.architecture) {
+                return Err(ImageError::Verification(
+                    "snapshot architecture differs from assignment".into(),
+                ));
+            }
+
+            return Ok(ImageManifest {
+                digest,
+                manifest,
+                architecture: config.architecture.clone(),
+                content: ImageContent::Snapshot(Box::new(config)),
+            });
+        }
+
+        if self.snapshot_keys.is_some() {
+            return Err(ImageError::Unsupported(
+                "snapshot repository contains an ordinary image".into(),
+            ));
+        }
+
         if ![
             "application/vnd.oci.image.config.v1+json",
             "application/vnd.docker.container.image.v1+json",
@@ -453,7 +553,7 @@ impl RegistrySession {
         Ok(ImageManifest {
             digest,
             manifest,
-            configuration,
+            content: ImageContent::Container(configuration),
             architecture: architecture.into(),
         })
     }

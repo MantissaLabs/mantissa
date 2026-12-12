@@ -1,4 +1,4 @@
-//! Export a single verified filesystem. The registry only sees encrypted
+//! Publish and restore a verified filesystem. The registry only sees encrypted
 //! bytes, including when a holder copies a snapshot during cluster repair.
 
 use std::fs::File;
@@ -10,6 +10,7 @@ use chacha20poly1305::{ChaCha20Poly1305, aead::stream::EncryptorBE32};
 use mantissa_registry::{Descriptor, Digest, ManifestMetadata};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
+use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use super::saved::VerifiedDisk;
@@ -24,6 +25,8 @@ const LAYER: &str = "application/vnd.mantissa.snapshot.ext4.v1+zstd+encrypted";
 const SOURCE: &str = "io.mantissa.snapshot.source";
 const CHUNK_BYTES: usize = 1024 * 1024;
 const TAG_BYTES: u64 = 16;
+
+mod restore;
 
 #[cfg(test)]
 mod tests;
@@ -131,15 +134,15 @@ impl PinnedSnapshot {
 
         let config = SnapshotConfig {
             owner: self.disk.owner,
-            architecture: &image.architecture,
+            architecture: image.architecture.clone(),
             preparation_format: PREPARATION_FORMAT,
-            image_digest: &image.manifest_digest,
-            process: &image.process,
-            filesystem_uuid: &image.filesystem_uuid,
+            image_digest: image.manifest_digest.parse()?,
+            process: (*image.process).clone(),
+            filesystem_uuid: Uuid::parse_str(&image.filesystem_uuid)?,
             disk_bytes: image.allocated_bytes,
-            disk_digest: &self.disk.digest,
-            layer: &layer,
-            key: &key,
+            disk_digest: self.disk.digest,
+            layer: layer.clone(),
+            key,
         };
         let plaintext = Zeroizing::new(serde_json::to_vec(&config)?);
         let encrypted = keyring.encrypt_payload(self.source.config_context(), &plaintext)?;
@@ -152,7 +155,7 @@ impl PinnedSnapshot {
 
         let manifest = serde_json::to_vec(&serde_json::json!({
             "schemaVersion": 2,
-            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "mediaType": crate::images::registry::OCI_MANIFEST,
             "artifactType": ARTIFACT,
             "annotations": {
                 (SOURCE): self.source
@@ -180,18 +183,20 @@ impl PinnedSnapshot {
     }
 }
 
-#[derive(Serialize)]
-struct SnapshotConfig<'a> {
+/// Only the image service opens this configuration. The disk key must
+/// never reach the prepared image, workload record or guest.
+#[derive(Serialize, Deserialize)]
+pub(in crate::images) struct SnapshotConfig {
     owner: ImageOwner,
-    architecture: &'a str,
+    pub(in crate::images) architecture: String,
     preparation_format: u32,
-    image_digest: &'a str,
-    process: &'a ImageProcess,
-    filesystem_uuid: &'a str,
-    disk_bytes: u64,
-    disk_digest: &'a str,
-    layer: &'a Descriptor,
-    key: &'a [u8; 32],
+    image_digest: Digest,
+    pub(in crate::images) process: ImageProcess,
+    filesystem_uuid: Uuid,
+    pub(super) disk_bytes: u64,
+    disk_digest: String,
+    pub(super) layer: Descriptor,
+    key: Zeroizing<[u8; 32]>,
 }
 
 /// Hash exactly the bytes consumed by Zstandard so the verification and

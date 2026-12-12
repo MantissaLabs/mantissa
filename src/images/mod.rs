@@ -26,6 +26,7 @@ pub use leases::{ImageOwner, SessionDisk};
 pub use preparation::{ImageProcess, run_worker_if_requested};
 pub(crate) use registry::RegistrySession;
 pub use service::ImageService;
+pub(crate) use service::ImageTarget;
 pub(crate) use signatures::BUNDLE_MEDIA_TYPE as SIGNATURE_BUNDLE_MEDIA_TYPE;
 
 #[cfg(test)]

@@ -9,8 +9,31 @@ use mantissa_registry::ContentStore;
 use tokio::task::LocalSet;
 
 mod publication;
+mod restore;
 
 const TURN_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// Run the same payload from a container or a published disk. The guest
+/// checks the files and agent identity it receives on each turn.
+fn agent_manifest(image: &str, lifetime: &str, input: &str) -> Result<agents::AgentManifest> {
+    Ok(serde_json::from_value(json!({
+        "name": "coding-agent",
+        "execution_platform": "microvm",
+        "filesystem_lifetime": lifetime,
+        "isolation_profile": "firecracker-nono",
+        "execution": {
+            "image": image,
+            "command": ["agent-turn"],
+            "resources": {
+                "cpu_millis": 500,
+                "memory_mb": 64
+            }
+        },
+        "workspace": { "working_directory": "/work" },
+        "tools": { "allow_write": true },
+        "pending_input": input
+    }))?)
+}
 
 /// Exercise the public client, durable controllers and real guest together.
 /// Restart the daemon against the same worker between the first two prompts.
@@ -28,24 +51,7 @@ async fn firecracker_agent_restores_successful_turns_after_restart() -> Result<(
             let database = Arc::new(Database::create(
                 fixture._directory.path().join("agents.redb"),
             )?);
-            let image = fixture._registry.image();
-            let manifest = serde_json::from_value(json!({
-                "name": "coding-agent",
-                "execution_platform": "microvm",
-                "filesystem_lifetime": "session",
-                "isolation_profile": "firecracker-nono",
-                "execution": {
-                    "image": image,
-                    "command": ["agent-turn"],
-                    "resources": {
-                        "cpu_millis": 500,
-                        "memory_mb": 64
-                    }
-                },
-                "workspace": { "working_directory": "/work" },
-                "tools": { "allow_write": true },
-                "pending_input": "write patch"
-            }))?;
+            let manifest = agent_manifest(&fixture._registry.image(), "session", "write patch")?;
 
             let store = ContentStore::open(
                 fixture._directory.path().join("registry"),
@@ -114,6 +120,7 @@ async fn firecracker_agent_restores_successful_turns_after_restart() -> Result<(
                 .await
                 .context("close did not release all session disks")??;
 
+                restore::start_remote_child(node, publication.reference()).await?;
                 publication.retry_after_close(client, session).await?;
 
                 Ok(())
@@ -132,9 +139,13 @@ async fn with_agent_node<T>(
     test: impl AsyncFnOnce(&HeadlessNode, &ClientConfig) -> Result<T>,
 ) -> Result<T> {
     let root = fixture._directory.path();
+
+    // Give each test worker distinct keys that survive its simulated restart.
+    let noise = blake3::derive_key("agent test noise identity", fixture.node_id.as_bytes());
+    let signing = blake3::derive_key("agent test signing identity", fixture.node_id.as_bytes());
     let keys = HeadlessKeys::new(
-        Arc::new(NoiseKeys::from_private_bytes([0x21; 32])),
-        ed25519_dalek::SigningKey::from_bytes(&[0x31; 32]),
+        Arc::new(NoiseKeys::from_private_bytes(noise)),
+        ed25519_dalek::SigningKey::from_bytes(&signing),
     );
     let config = HeadlessConfig {
         transport: HeadlessTransport::Tcp {

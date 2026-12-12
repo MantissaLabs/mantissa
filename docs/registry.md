@@ -36,6 +36,18 @@ Keep the cluster master keys that protect the configuration when backing
 up or moving registry data. Losing the key can make all copies of a
 snapshot unreadable.
 
+When an operator [starts a child](cli.md#start-an-agent-from-a-snapshot),
+Mantissa checks the manifest and encrypted configuration at submission.
+After reservation, the selected worker downloads the layer on a cache miss,
+decrypts it and verifies the disk before caching it read-only. Each launch
+gets a private copy. Protect the worker's storage because the cached disk
+and private copies contain plaintext.
+
+Removing the tag leaves accepted sessions pinned to the same digest.
+[Retiring the digest](#retiring-an-image-digest) blocks new sessions.
+Existing sessions and their retained run history keep the image in use
+until deletion.
+
 ## Repair and maintenance
 
 Image holders begin checking stored files at startup and repeat those checks

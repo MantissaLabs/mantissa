@@ -572,10 +572,28 @@ fn agent_turn() {
     let input = env::var("MANTISSA_AGENT_INPUT").expect("agent input");
     let restored = env::var("MANTISSA_AGENT_RESTORED_FROM_RUN").ok();
     let previous = fs::read_to_string("/work/run").ok();
-    assert_eq!(
-        restored, previous,
-        "restore source must match the saved files"
-    );
+    let run = env::var("MANTISSA_AGENT_RUN_ID").expect("agent run ID");
+    let session = env::var("MANTISSA_AGENT_SESSION_ID").expect("agent session ID");
+
+    if input.starts_with("child ") {
+        // A published disk contains the parent's files. Its run is never a
+        // previous turn of the child, even if the child requested local saves.
+        assert!(restored.is_none());
+        assert_ne!(previous.as_deref().expect("parent run"), run);
+        assert_ne!(
+            fs::read_to_string("/work/session").expect("parent session"),
+            session
+        );
+        assert_eq!(
+            fs::read_to_string("/work/fix.patch").expect("parent patch"),
+            "fix"
+        );
+    } else {
+        assert_eq!(
+            restored, previous,
+            "restore source must match the saved files"
+        );
+    }
 
     match input.as_str() {
         "write patch" => {
@@ -589,7 +607,16 @@ fn agent_turn() {
             );
             fs::write("/work/test", "test").expect("write test");
         }
-        "fail" => {
+        "child edit" => {
+            fs::write("/work/fix.patch", "changed").expect("edit child patch");
+        }
+        "check edit" => {
+            assert_eq!(
+                fs::read_to_string("/work/fix.patch").expect("child patch"),
+                "changed"
+            );
+        }
+        "child fail" | "fail" => {
             fs::write("/work/fix.patch", "bad change").expect("overwrite candidate");
             std::process::exit(7);
         }
@@ -606,6 +633,6 @@ fn agent_turn() {
         _ => panic!("unexpected agent input {input}"),
     }
 
-    let run = env::var("MANTISSA_AGENT_RUN_ID").expect("agent run ID");
+    fs::write("/work/session", session).expect("record the producing session");
     fs::write("/work/run", run).expect("record the producing run");
 }

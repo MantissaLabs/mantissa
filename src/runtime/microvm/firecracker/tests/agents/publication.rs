@@ -242,6 +242,11 @@ async fn read_blob(store: &ContentStore, descriptor: &Descriptor) -> Result<Vec<
 }
 
 impl Publication {
+    /// Give a new worker only the immutable image name returned to the parent.
+    pub(super) fn reference(&self) -> &str {
+        &self.saved.reference
+    }
+
     /// A later successful turn needs a new tag and cannot replace an existing setup.
     pub(super) async fn check_replacement(
         &self,

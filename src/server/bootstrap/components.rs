@@ -84,7 +84,9 @@ pub(super) async fn build_runtime_components(
     let registry_cluster = builder.build_registry_cluster(&cluster, &workloads);
     if let Some(registry) = &registry_cluster {
         cluster.topology.set_registry_cluster(registry.clone());
-        cluster.images.set_managed_registry(registry.clone());
+        cluster
+            .images
+            .set_managed_registry(registry.clone(), stores.secret_keyring.clone());
     }
     let clients = builder.build_rpc_clients(RpcBuildInputs {
         cluster: &cluster,

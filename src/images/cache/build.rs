@@ -11,7 +11,9 @@ use uuid::Uuid;
 use crate::images::preparation::{
     ImageConfiguration, Inspection, Layer, PREPARATION_FORMAT, Prepared, Request,
 };
-use crate::images::registry::{ImageManifest, RegistrySession, canonical_layer_type};
+use crate::images::registry::{
+    ImageContent, ImageManifest, Manifest, RegistrySession, canonical_layer_type,
+};
 use crate::images::{ImageError, ImageResult};
 use crate::runtime::records::PreparedImage;
 
@@ -52,16 +54,24 @@ impl DiskCache {
             .try_fold(16 * MIB, |total, layer| total.checked_add(layer.size))
             .ok_or_else(|| ImageError::Limit("image staging bytes".into()))?;
 
-        for layer in &image.manifest.layers {
-            canonical_layer_type(&layer.media_type)?;
+        if matches!(image.content, ImageContent::Container(_)) {
+            for layer in &image.manifest.layers {
+                canonical_layer_type(&layer.media_type)?;
+            }
         }
 
-        let reservation = self.reserve(compressed).await?;
+        // Snapshots declare the exact expanded size. Reject an oversized
+        // restore before downloading the layer or creating any staging files.
+        let mut reservations = vec![self.reserve(compressed).await?];
+        if let ImageContent::Snapshot(config) = &image.content {
+            reservations.push(self.reserve(config.disk_bytes).await?);
+        }
+
         let path = self.root.join("staging").join(Uuid::new_v4().to_string());
         tokio::fs::create_dir(&path).await.map_err(cache_io)?;
         let mut staging = Staging {
             path,
-            reservations: vec![reservation],
+            reservations,
             _evicted_image: None,
         };
 
@@ -110,60 +120,30 @@ impl DiskCache {
             }
         }
 
-        let mut request = self.layout(&input, &image).await?;
-        write_json(&input.join("request.json"), &request).await?;
-
-        progress.send_replace(PreparationPhase::Verifying);
-        let inspection: Inspection = self
-            .workers
-            .run("inspect", &input, &output, None, cancellation)
-            .await?;
-
-        let extraction = inspection
-            .file_bytes
-            .checked_add(inspection.archive_bytes)
-            .and_then(|bytes| bytes.checked_add(inspection.inodes.checked_mul(64 * 1024)?))
-            .ok_or_else(|| ImageError::Limit("extracted image allocation".into()))?;
-        let disk_bytes = inspection
-            .file_bytes
-            .checked_add(
-                inspection
-                    .inodes
-                    .checked_mul(4096)
-                    .ok_or_else(|| ImageError::Limit("image filesystem metadata".into()))?,
-            )
-            .and_then(|bytes| bytes.checked_add(self.configuration.disk_headroom_bytes))
-            .and_then(|bytes| bytes.div_ceil(MIB).checked_mul(MIB))
-            .filter(|bytes| *bytes <= self.configuration.max_disk_bytes)
-            .ok_or_else(|| ImageError::Limit("application disk capacity".into()))?;
-
-        staging.reservations.push(self.reserve(extraction).await?);
-        staging.reservations.push(self.reserve(disk_bytes).await?);
-
-        request.disk_bytes = disk_bytes;
-        request.disk_inodes = inspection
-            .inodes
-            .checked_add(inspection.inodes / 4)
-            .and_then(|inodes| inodes.checked_add(1024))
-            .ok_or_else(|| ImageError::Limit("application disk inodes".into()))?;
-        write_json(&input.join("request.json"), &request).await?;
-
-        progress.send_replace(PreparationPhase::Preparing);
-        let prepared: Prepared = self
-            .workers
-            .run("prepare", &input, &output, None, cancellation)
-            .await?;
-
-        if prepared.disk_bytes != disk_bytes || prepared.filesystem_uuid != request.filesystem_uuid
-        {
-            return Err(ImageError::Verification("prepared disk geometry".into()));
-        }
-
         let path = output.join("application.ext4");
-        let disk_digest = tokio::select! {
-            _ = cancellation.cancelled() => return Err(ImageError::Cancelled),
-            result = file_digest(&path, disk_bytes) => result?,
+        let (prepared, disk_digest) = match image.content {
+            ImageContent::Container(bytes) => {
+                self.prepare_container(&image.manifest, &bytes, staging, cancellation, progress)
+                    .await?
+            }
+            ImageContent::Snapshot(config) => {
+                progress.send_replace(PreparationPhase::Preparing);
+
+                let layer = input
+                    .join("blobs/sha256")
+                    .join(config.layer.digest.trim_start_matches("sha256:"));
+                let disk = path.clone();
+                let cancellation = cancellation.clone();
+
+                // Wait for the writer even after cancellation. Staging owns the
+                // reservation until the worker has closed the unfinished disk.
+                tokio::task::spawn_blocking(move || config.restore(&layer, &disk, &cancellation))
+                    .await
+                    .map_err(|_| ImageError::Preparation("snapshot restore task failed".into()))??
+            }
         };
+
+        let disk_bytes = prepared.disk_bytes;
         let metadata = Metadata {
             key: key.into(),
             manifest: image.digest.clone(),
@@ -174,13 +154,6 @@ impl DiskCache {
             filesystem_uuid: prepared.filesystem_uuid.clone(),
             process: prepared.process.clone(),
         };
-
-        tokio::fs::remove_dir_all(output.join("bundle"))
-            .await
-            .map_err(cache_io)?;
-        tokio::fs::remove_file(output.join("result.json"))
-            .await
-            .map_err(cache_io)?;
 
         #[cfg(unix)]
         {
@@ -242,8 +215,85 @@ impl DiskCache {
         Ok(result)
     }
 
+    /// Inspect container layers before reserving space for extraction and
+    /// ext4 construction. Snapshots already declare their exact disk size.
+    async fn prepare_container(
+        self: &Arc<Self>,
+        manifest: &Manifest,
+        bytes: &[u8],
+        staging: &mut Staging,
+        cancellation: &CancellationToken,
+        progress: &watch::Sender<PreparationPhase>,
+    ) -> ImageResult<(Prepared, String)> {
+        let input = staging.path.join("input");
+        let output = staging.path.join("output");
+        let mut request = self.layout(&input, manifest, bytes).await?;
+        write_json(&input.join("request.json"), &request).await?;
+
+        progress.send_replace(PreparationPhase::Verifying);
+        let inspection: Inspection = self
+            .workers
+            .run("inspect", &input, &output, None, cancellation)
+            .await?;
+
+        let extraction = inspection
+            .file_bytes
+            .checked_add(inspection.archive_bytes)
+            .and_then(|bytes| bytes.checked_add(inspection.inodes.checked_mul(64 * 1024)?))
+            .ok_or_else(|| ImageError::Limit("extracted image allocation".into()))?;
+        let disk_bytes = inspection
+            .file_bytes
+            .checked_add(
+                inspection
+                    .inodes
+                    .checked_mul(4096)
+                    .ok_or_else(|| ImageError::Limit("image filesystem metadata".into()))?,
+            )
+            .and_then(|bytes| bytes.checked_add(self.configuration.disk_headroom_bytes))
+            .and_then(|bytes| bytes.div_ceil(MIB).checked_mul(MIB))
+            .filter(|bytes| *bytes <= self.configuration.max_disk_bytes)
+            .ok_or_else(|| ImageError::Limit("application disk capacity".into()))?;
+
+        staging.reservations.push(self.reserve(extraction).await?);
+        staging.reservations.push(self.reserve(disk_bytes).await?);
+
+        request.disk_bytes = disk_bytes;
+        request.disk_inodes = inspection
+            .inodes
+            .checked_add(inspection.inodes / 4)
+            .and_then(|inodes| inodes.checked_add(1024))
+            .ok_or_else(|| ImageError::Limit("application disk inodes".into()))?;
+        write_json(&input.join("request.json"), &request).await?;
+
+        progress.send_replace(PreparationPhase::Preparing);
+        let prepared: Prepared = self
+            .workers
+            .run("prepare", &input, &output, None, cancellation)
+            .await?;
+
+        if prepared.disk_bytes != disk_bytes || prepared.filesystem_uuid != request.filesystem_uuid
+        {
+            return Err(ImageError::Verification("prepared disk geometry".into()));
+        }
+
+        let path = output.join("application.ext4");
+        let disk_digest = tokio::select! {
+            _ = cancellation.cancelled() => return Err(ImageError::Cancelled),
+            result = file_digest(&path, disk_bytes) => result?,
+        };
+
+        tokio::fs::remove_dir_all(output.join("bundle"))
+            .await
+            .map_err(cache_io)?;
+        tokio::fs::remove_file(output.join("result.json"))
+            .await
+            .map_err(cache_io)?;
+
+        Ok((prepared, disk_digest))
+    }
+
     /// Creates a local OCI layout for umoci while retaining the verified source digest separately.
-    async fn layout(&self, path: &Path, image: &ImageManifest) -> ImageResult<Request> {
+    async fn layout(&self, path: &Path, source: &Manifest, bytes: &[u8]) -> ImageResult<Request> {
         #[derive(Deserialize)]
         struct Configuration {
             rootfs: Rootfs,
@@ -253,35 +303,33 @@ impl DiskCache {
         struct Rootfs {
             diff_ids: Vec<String>,
         }
-        let config: Configuration = serde_json::from_slice(&image.configuration)
+        let config: Configuration = serde_json::from_slice(bytes)
             .map_err(|_| ImageError::Verification("image rootfs configuration".into()))?;
         config
             .config
             .unwrap_or_default()
             .validate_microvm()
             .map_err(|_| ImageError::Unsupported("image process configuration".into()))?;
-        if config.rootfs.diff_ids.len() != image.manifest.layers.len() {
+        if config.rootfs.diff_ids.len() != source.layers.len() {
             return Err(ImageError::Verification("image layer diff-id count".into()));
         }
 
-        let descriptor = image
-            .manifest
+        let descriptor = source
             .config
             .as_ref()
             .ok_or_else(|| ImageError::Verification("missing image configuration".into()))?;
         tokio::fs::write(
             path.join("blobs/sha256")
                 .join(descriptor.digest.trim_start_matches("sha256:")),
-            &image.configuration,
+            bytes,
         )
         .await
         .map_err(cache_io)?;
-        tokio::fs::write(path.join("config.json"), &image.configuration)
+        tokio::fs::write(path.join("config.json"), bytes)
             .await
             .map_err(cache_io)?;
 
-        let layers = image
-            .manifest
+        let layers = source
             .layers
             .iter()
             .map(|layer| {
@@ -335,8 +383,7 @@ impl DiskCache {
         )
         .await?;
 
-        let layers = image
-            .manifest
+        let layers = source
             .layers
             .iter()
             .zip(config.rootfs.diff_ids)

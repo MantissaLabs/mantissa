@@ -33,6 +33,11 @@ impl<'a> ManagedReference<'a> {
         }))
     }
 
+    /// Protect both tags and digests before using the daemon's registry access.
+    pub(crate) fn is_snapshot_repository(self) -> bool {
+        crate::server::registry_cluster::is_snapshot_repository(self.repository)
+    }
+
     /// Builds the digest reference a workload keeps after its image has been resolved.
     pub(crate) fn pin(self, digest: impl std::fmt::Display) -> String {
         format!("{CLUSTER_SCHEME}{}@{digest}", self.repository)

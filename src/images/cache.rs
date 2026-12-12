@@ -30,6 +30,7 @@ mod copies;
 mod saved;
 mod snapshot;
 
+pub(super) use snapshot::SnapshotConfig;
 pub(crate) use snapshot::{PinnedSnapshot, SnapshotSource, StagedSnapshot};
 
 const MIB: u64 = 1024 * 1024;

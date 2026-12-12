@@ -185,27 +185,7 @@ impl AgentController {
             )));
         }
 
-        let owner = WorkloadAgentRunMetadata {
-            session_id: session.id,
-            session_name: session.name.clone(),
-            run_id: run.id,
-            bound_node_id: run.bound_node_id,
-            restore_run_id: run.restore_run_id,
-        };
-        let request = WorkloadStartRequest {
-            name: build_agent_run_name(session, run.id),
-            execution: run.execution.clone(),
-            execution_platform: run.execution_platform,
-            isolation_mode: run.isolation_mode,
-            isolation_profile: run.isolation_profile.clone(),
-            gpu_device_ids: Vec::new(),
-            id: Some(run.id),
-            slot_ids: Vec::new(),
-            owner: Some(WorkloadOwner::AgentRun(owner)),
-            dependency_requirements: Vec::new(),
-            service_placement_preferences: Vec::new(),
-            target_node: run.bound_node_id,
-        };
+        let request = workload_request(session, Some(run));
         if let Some(detail) = self
             .network_prerequisites
             .admission_readiness_detail(std::slice::from_ref(&request))?
@@ -372,6 +352,41 @@ fn bound(spec: &WorkloadSpec) -> Progress {
 /// Avoid writing and gossiping the same placement diagnostic every tick.
 fn waiting(run: &AgentRunSpecValue, detail: String) -> Option<Progress> {
     (run.status_detail.as_deref() != Some(&detail)).then_some(Progress::Waiting(detail))
+}
+
+/// Placement can check the template before the session has its first input.
+/// Only an accepted run has a prompt, workload ID and disk owner.
+pub(super) fn workload_request(
+    session: &AgentSessionSpecValue,
+    run: Option<&AgentRunSpecValue>,
+) -> WorkloadStartRequest {
+    let owner = run.map(|run| {
+        WorkloadOwner::AgentRun(WorkloadAgentRunMetadata {
+            session_id: session.id,
+            session_name: session.name.clone(),
+            run_id: run.id,
+            bound_node_id: run.bound_node_id,
+            restore_run_id: run.restore_run_id,
+        })
+    });
+
+    WorkloadStartRequest {
+        name: run.map_or_else(
+            || session.name.clone(),
+            |run| build_agent_run_name(session, run.id),
+        ),
+        execution: run.map_or(&session.execution, |run| &run.execution).clone(),
+        execution_platform: session.execution_platform,
+        isolation_mode: session.isolation_mode,
+        isolation_profile: session.isolation_profile.clone(),
+        gpu_device_ids: Vec::new(),
+        id: run.map(|run| run.id),
+        slot_ids: Vec::new(),
+        owner,
+        dependency_requirements: Vec::new(),
+        service_placement_preferences: Vec::new(),
+        target_node: session.bound_node_id,
+    }
 }
 
 /// Never adopt another session's workload or change the launch being verified.

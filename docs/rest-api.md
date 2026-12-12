@@ -353,6 +353,17 @@ If the registry committed the tag, the reply can be recovered even after
 the session advances or closes. Keep the session record until the request
 is confirmed.
 
+To [start a child](cli.md#start-an-agent-from-a-snapshot), send the returned
+`reference` as `manifest.execution.image` in a new `POST /v1/agents/sessions`
+request with the REST operator token. Set `manifest.execution_platform` to
+`"microvm"` and keep the default sandboxed isolation. Supply the child's
+own input and permissions. A tag is also accepted and resolves to a digest
+at submission.
+
+For `"filesystem_lifetime": "session"`, submit to the worker that should
+keep the child's disk. If it rejects the binding, it may suggest another
+eligible node. After a timeout, retry on the original node with the same IDs.
+
 To retry a submission safely, supply a UUID in `session_id` alongside
 `manifest` and a distinct `run_id` if there is an initial input. For later
 inputs, send a new `run_id` and the idle session's `phase_version` as

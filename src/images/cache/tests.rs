@@ -1401,6 +1401,12 @@ async fn firecracker_session_rejects_unverified_foreign_and_damaged_disks() -> a
     assert!(matches!(full, Err(ImageError::Capacity(_))));
     drop(remaining);
 
+    let snapshot = cache
+        .pin_session_snapshot(session_id, first)?
+        .stage(keyring.clone())
+        .await?;
+    check_snapshot_downloads(snapshot, &keyring).await?;
+
     interrupt_restore(&cache, &base, second, restore, first).await?;
     tokio::task::LocalSet::new()
         .run_until(interrupt_publication(&cache, session_id, first, &keyring))
@@ -1444,6 +1450,71 @@ async fn firecracker_session_rejects_unverified_foreign_and_damaged_disks() -> a
     cache.discard(session_id, first).await?;
     assert!(!path.exists());
     assert_eq!(cache.budget.reserved_bytes(), 0);
+
+    Ok(())
+}
+
+/// Count requests at the registry so a cache hit cannot hide a duplicate
+/// download. Use a second cache with no access to the publisher's base.
+async fn check_snapshot_downloads(
+    mut snapshot: StagedSnapshot,
+    keyring: &crate::secrets::crypto::SecretKeyring,
+) -> anyhow::Result<()> {
+    use crate::images::fixtures::digest;
+    use std::io::Read;
+
+    let mut layer = Vec::new();
+    snapshot.disk.read_to_end(&mut layer)?;
+    let artifact = Artifact {
+        digest: digest(&snapshot.manifest),
+        manifest: snapshot.manifest,
+        blobs: BTreeMap::from([
+            (digest(&snapshot.config), snapshot.config),
+            (snapshot.layer.digest, layer),
+        ]),
+    };
+    let registry = Registry::start(&artifact).await;
+    let (_directory, config, runtime, database) = fixture(&registry);
+    let cache = DiskCache::open(config.clone(), &runtime, database).await?;
+    let requests = || registry.state.blob_requests.load(AtomicOrdering::Relaxed);
+
+    let external = session(&registry, &config).await;
+    assert!(
+        matches!(external.resolve().await, Err(ImageError::Authorization(_))),
+        "an external image used the snapshot preparation path"
+    );
+    assert_eq!(requests(), 0, "external image fetched the private config");
+
+    // Give only the simulated cluster reads the same keys as the publisher.
+    let prepare = async || {
+        let mut client = session(&registry, &config).await;
+        client.snapshot_keys = Some(keyring.clone());
+
+        cache
+            .prepare(
+                artifact.digest.clone(),
+                std::env::consts::ARCH.into(),
+                client,
+                None,
+            )
+            .await
+    };
+
+    // Leave room for the encrypted layer but too little for the expanded disk.
+    let occupied = cache
+        .reserve(runtime.storage_limit_bytes - 24 * MIB)
+        .await?;
+    assert!(matches!(prepare().await, Err(ImageError::Capacity(_))));
+    assert_eq!(requests(), 1, "only the configuration should be fetched");
+    drop(occupied);
+    assert_eq!(cache.budget.reserved_bytes(), 0);
+
+    let before = requests();
+    let (review, implementation, tests) = tokio::try_join!(prepare(), prepare(), prepare())?;
+    assert_eq!(requests() - before, 2, "expected one config and one layer");
+    assert_eq!(review.disk_path, implementation.disk_path);
+    assert_eq!(review.disk_path, tests.disk_path);
+    assert_eq!(cache.budget.reserved_bytes(), review.allocated_bytes);
 
     Ok(())
 }

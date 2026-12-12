@@ -187,7 +187,7 @@ impl ClusterSessionImpl {
         Ok(())
     }
 
-    /// Keep publication on the local admin socket for both ways of requesting Agents.
+    /// Keep snapshot publication and restore on the admin socket for both ways of requesting Agents.
     fn agents_capability(&self) -> agents::Client {
         if self.peer_scope.is_some() {
             return self.services.peer_agents.clone();

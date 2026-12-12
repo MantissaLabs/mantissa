@@ -101,7 +101,7 @@ struct RegistryClusterState {
 }
 
 /// Only the snapshot publisher can bind a tag to a verified disk.
-fn is_snapshot_repository(repository: &str) -> bool {
+pub(crate) fn is_snapshot_repository(repository: &str) -> bool {
     repository.starts_with("snapshots/")
 }
 

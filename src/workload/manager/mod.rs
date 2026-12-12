@@ -1134,7 +1134,7 @@ impl WorkloadManager {
     pub(crate) async fn resolve_execution<N>(
         &self,
         execution: &mut crate::workload::types::ExecutionSpec<N>,
-        platform: ExecutionPlatform,
+        target: impl Into<crate::images::ImageTarget>,
     ) -> anyhow::Result<()> {
         crate::workload::types::validate_execution_resource_request(
             "image submission",
@@ -1151,7 +1151,7 @@ impl WorkloadManager {
 
         self.runtime
             .images
-            .resolve_new(execution, platform, credentials)
+            .resolve_new(execution, target, credentials)
             .await?;
 
         Ok(())

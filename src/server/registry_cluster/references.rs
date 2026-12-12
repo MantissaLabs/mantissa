@@ -13,7 +13,7 @@ use crate::store::replicated::jobs::JobStore;
 use crate::store::replicated::services::ServiceStore;
 use crate::store::replicated::workloads::WorkloadStore;
 use crate::workload::execution::ResolvedExecution;
-use crate::workload::model::select_removed_task_epoch;
+use crate::workload::model::{WorkloadPhase, select_removed_task_epoch};
 use crate::workload::types::ExecutionSpec;
 
 /// Identifies a retirement even when several repositories share the same bytes.
@@ -50,6 +50,20 @@ impl RetirementReferences {
                 let removed_through = select_removed_task_epoch(values);
                 for workload in values.iter().filter_map(|value| value.workload()) {
                     if removed_through.is_some_and(|epoch| workload.task_epoch <= epoch) {
+                        continue;
+                    }
+
+                    // An agent cannot restart a finished workload. Its session
+                    // and run records below retain the image until deletion.
+                    if workload.agent_run_owner().is_some()
+                        && workload.restart_policy.is_none()
+                        && matches!(
+                            workload.state,
+                            WorkloadPhase::Stopped
+                                | WorkloadPhase::Failed
+                                | WorkloadPhase::Exited(_)
+                        )
+                    {
                         continue;
                     }
 

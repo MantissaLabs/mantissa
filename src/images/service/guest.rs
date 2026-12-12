@@ -97,6 +97,7 @@ impl ImageService {
         let digest = reference.digest().map_err(approval_error)?;
         let release = self
             .managed_registry()?
+            .registry
             .approved_guest(digest)
             .map_err(approval_error)?
             .ok_or_else(|| {

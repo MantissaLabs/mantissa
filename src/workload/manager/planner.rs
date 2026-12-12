@@ -1514,6 +1514,36 @@ impl WorkloadManager {
         Ok(build_public_host_ports(services.as_slice()))
     }
 
+    /// Check a proposed binding without reserving slots or pulling the disk.
+    /// If this worker cannot host the session, suggest an eligible alternative
+    /// before the caller commits its submission IDs to a particular worker.
+    pub(crate) async fn check_session_placement(
+        &self,
+        request: WorkloadStartRequest,
+    ) -> anyhow::Result<()> {
+        let has_volumes = !request.execution.volumes.is_empty();
+        let mut intents = Self::build_start_intents(vec![request])?;
+        if has_volumes {
+            self.apply_volume_locality_to_intents(&mut intents).await?;
+        }
+
+        let Err(error) = self.compute_assignment(&intents).await else {
+            return Ok(());
+        };
+
+        // The caller must submit directly to the chosen worker. Forwarding
+        // automatically could bind a retry to a different node after a timeout.
+        intents[0].target_node = None;
+        if let Ok(placement) = self.compute_assignment(&intents).await
+            && let Some(candidate) = placement.remote.first()
+        {
+            let node = candidate.peer_id;
+            return Err(error.context(format!("cannot bind session here, try node {node}")));
+        }
+
+        anyhow::bail!("cannot bind session to this node: {error}")
+    }
+
     /// Computes the full placement assignment for a batch of tasks across local and remote nodes.
     pub(super) async fn compute_assignment(
         &self,

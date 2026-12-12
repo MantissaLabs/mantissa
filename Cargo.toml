@@ -125,7 +125,7 @@ snow = { version = "0.10.1", default-features = false, features = ["ring-acceler
 chacha20poly1305 = { version = "0.10.1", features = ["stream"] }
 x25519-dalek = { version = "2.0.1", features = ["static_secrets"] }
 argon2 = { version = "0.5.3", features = ["std"] }
-zeroize = "1.9.1"
+zeroize = { version = "1.9.1", features = ["serde"] }
 ed25519-dalek = { version = "2", default-features = false, features = [
     "alloc",
 ] }

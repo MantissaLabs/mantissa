@@ -454,7 +454,10 @@ async fn registry_imports_a_private_upstream_and_resolves_a_managed_workload() -
                 MicrovmRuntimeConfig::default(),
                 None,
             );
-            images.set_managed_registry(worker_registry.clone());
+            images.set_managed_registry(
+                worker_registry.clone(),
+                worker.stores.secret_keyring.clone(),
+            );
             let mut request: ExecutionSpec<uuid::Uuid> = serde_json::from_value(json!({
                 "image": result.reference,
                 "cpu_millis": 100,
