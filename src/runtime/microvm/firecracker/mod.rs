@@ -462,6 +462,11 @@ impl FirecrackerRuntimeBackend {
             },
             created: state.created,
             config: RuntimeConfigInfo {
+                image_owner: Some(crate::images::ImageOwner {
+                    workload_id: record.workload_id,
+                    task_epoch: record.task_epoch,
+                    launch_attempt: state.attempt,
+                }),
                 tty: Some(state.tty),
             },
             block_volume_ids: state

@@ -126,7 +126,10 @@ pub(super) fn runtime_info_from_inspect(inspect: ContainerInspectResponse) -> Ru
         // generic runtime metadata keeps the sortable creation field in the
         // list and inventory path only.
         created: 0,
-        config: RuntimeConfigInfo { tty },
+        config: RuntimeConfigInfo {
+            tty,
+            image_owner: None,
+        },
         network_endpoints,
         mounts,
         block_volume_ids: Vec::new(),

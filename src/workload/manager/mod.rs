@@ -487,6 +487,8 @@ impl Default for WorkloadRuntimeConfig {
 
 #[derive(Clone)]
 struct WorkloadManagerCore {
+    // Recheck local session ownership and cancellation immediately before guest start.
+    agents: crate::agents::AgentRegistry,
     // Durable workload backing store used for upsert/remove/load operations.
     store: WorkloadStore,
     // Outbound gossip/event queue used to broadcast workload and volume changes.
@@ -756,6 +758,7 @@ impl Deref for WorkloadStartRequest {
 
 #[derive(Clone)]
 pub struct WorkloadManagerConfig {
+    pub agents: crate::agents::AgentRegistry,
     pub store: WorkloadStore,
     pub database: Arc<mantissa_store::database::Database>,
     pub tx: Sender<Message>,
@@ -784,6 +787,7 @@ impl WorkloadManager {
     /// Wires the scheduler and node-local runtime records into workload reconciliation.
     pub fn new(config: WorkloadManagerConfig) -> Self {
         let WorkloadManagerConfig {
+            agents,
             store,
             database,
             tx,
@@ -827,6 +831,7 @@ impl WorkloadManager {
             local_node_id,
             local_node_name,
             core: WorkloadManagerCore {
+                agents,
                 store,
                 tx,
                 rx,
@@ -2540,6 +2545,19 @@ impl WorkloadManager {
     /// reconcilers can reason about controller-to-workload relationships without mutating state.
     pub async fn inspect_workload(&self, id: Uuid) -> Result<WorkloadSpec, anyhow::Error> {
         self.load_spec(id).await
+    }
+
+    /// A removed workload proves the fixed agent run ID was already used.
+    /// Never restart that prompt just because inspection returns no active spec.
+    pub(crate) async fn agent_workload_removed(&self, id: Uuid) -> Result<bool, anyhow::Error> {
+        if self.should_ignore_removed_task(id, 0).await? {
+            return Ok(true);
+        }
+
+        self.core
+            .store
+            .has_tombstone(&UuidKey::from(id))
+            .map_err(|error| anyhow!("task tombstone lookup failed: {error}"))
     }
 
     /// Distinguishes missing tasks from storage failures before inspection or controller decisions.

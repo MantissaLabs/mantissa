@@ -24,10 +24,75 @@ use std::path::Path;
 
 pub type AgentDeploymentPolicySpec = DeploymentPolicySpec;
 
+/// How long a Firecracker agent keeps its private filesystem between inputs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub enum FilesystemLifetime {
+    #[default]
+    Run,
+    Session,
+}
+
+impl FilesystemLifetime {
+    /// Reject unsupported storage before manifest volumes can be provisioned.
+    pub(super) fn validate(
+        self,
+        platform: &str,
+        isolation: &str,
+        profile: Option<&str>,
+        has_volumes: bool,
+    ) -> Result<()> {
+        if self == Self::Run {
+            return Ok(());
+        }
+        if platform != "microvm" || isolation != "sandboxed" {
+            return Err(anyhow!(
+                "session filesystem requires a sandboxed Firecracker microVM"
+            ));
+        }
+        if profile.is_some_and(|profile| {
+            !profile.trim().is_empty() && profile.trim() != "firecracker-nono"
+        }) {
+            return Err(anyhow!(
+                "session filesystem requires the firecracker-nono isolation profile"
+            ));
+        }
+        if has_volumes {
+            return Err(anyhow!("session filesystem does not yet support volumes"));
+        }
+
+        Ok(())
+    }
+
+    /// Keep CLI output consistent with the manifest spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Run => "run",
+            Self::Session => "session",
+        }
+    }
+}
+
+impl std::str::FromStr for FilesystemLifetime {
+    type Err = anyhow::Error;
+
+    /// A misspelled lifetime must never silently start an agent with a fresh disk.
+    fn from_str(value: &str) -> Result<Self> {
+        match value {
+            "run" => Ok(Self::Run),
+            "session" => Ok(Self::Session),
+            _ => Err(anyhow!("filesystem lifetime must be run or session")),
+        }
+    }
+}
+
 /// File-based agent manifest describing one durable agent session submission.
 #[derive(Debug, Deserialize, Clone)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct AgentManifest {
+    #[serde(default)]
+    pub filesystem_lifetime: FilesystemLifetime,
     pub name: String,
     #[serde(default = "default_execution_platform")]
     pub execution_platform: String,
@@ -198,8 +263,18 @@ impl AgentManifest {
 
         validate_declared_networks(&self.networks, "agent manifest")?;
 
-        normalize_execution_platform(&self.execution_platform)?;
-        normalize_isolation_mode(&self.isolation_mode)?;
+        let platform = normalize_execution_platform(&self.execution_platform)?;
+        let isolation = normalize_isolation_mode(&self.isolation_mode)?;
+        let has_volumes = !self.volumes.is_empty()
+            || !self.execution.volumes.is_empty()
+            || self.workspace.mount.is_some()
+            || self.checkpoint.mount.is_some();
+        self.filesystem_lifetime.validate(
+            &platform,
+            &isolation,
+            self.isolation_profile.as_deref(),
+            has_volumes,
+        )?;
 
         let declared_volume_names = validate_declared_volumes(&self.volumes)?;
         validate_execution(&self.execution, &declared_volume_names)?;
@@ -758,9 +833,11 @@ mod tests {
     use crate::jobs::manifest::{LocalVolumeSource, LocalVolumeSpec};
     use crate::workload_submit::WorkloadAdmissionMode;
 
+    /// A regular session can use volumes without retaining a private disk.
     fn base_manifest() -> AgentManifest {
         AgentManifest {
             name: "codex-demo".to_string(),
+            filesystem_lifetime: FilesystemLifetime::Run,
             execution_platform: default_execution_platform(),
             isolation_mode: default_isolation_mode(),
             isolation_profile: Some("nono-default".to_string()),
@@ -1009,5 +1086,47 @@ mod tests {
             load_manifest_from_path(&path)
                 .unwrap_or_else(|error| panic!("failed to parse {}: {error:#}", path.display()));
         }
+    }
+
+    /// The public RON spelling defaults to a fresh disk and opts in explicitly.
+    #[test]
+    fn filesystem_lifetime_defaults_to_run() {
+        let session: FilesystemLifetime = ron::from_str("session").expect("parse session lifetime");
+        assert_eq!(session, FilesystemLifetime::Session);
+        assert_eq!(FilesystemLifetime::default(), FilesystemLifetime::Run);
+        assert!(ron::from_str::<FilesystemLifetime>("permanent").is_err());
+    }
+
+    /// Reject unsupported mounts before the submit path creates any volume.
+    #[test]
+    fn session_filesystem_requires_private_microvm_storage() {
+        let mut manifest = base_manifest();
+        manifest.filesystem_lifetime = FilesystemLifetime::Session;
+        assert!(
+            manifest
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("microVM")
+        );
+
+        manifest.execution_platform = "microvm".into();
+        let error = manifest
+            .validate()
+            .expect_err("incompatible isolation profile");
+        assert!(error.to_string().contains("firecracker-nono"));
+
+        manifest.isolation_profile = Some("firecracker-nono".into());
+        assert!(
+            manifest
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("volumes")
+        );
+
+        manifest.workspace.mount = None;
+        manifest.volumes.clear();
+        manifest.validate().expect("private session filesystem");
     }
 }

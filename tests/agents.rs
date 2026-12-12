@@ -51,6 +51,7 @@ local_test!(agents_reject_unknown_selectors_before_admission, {
         let mut request = node.node.clients.cluster.agents.submit_request();
         {
             let mut session = request.get().init_session();
+            session.set_id(Uuid::new_v4().as_bytes());
             session.set_name("invalid-agent");
             session.set_image("ghcr.io/mantissa/demo-agent:latest");
             session.set_cpu_millis(250);
@@ -375,6 +376,271 @@ local_test!(agents_submit_input_reuses_session_and_starts_new_run, {
     assert_ne!(second_run_id, first_run_id);
     assert_ne!(second_workload_id, first_workload_id);
 });
+
+local_test!(agents_retry_input_after_lost_reply, {
+    let runtime = Arc::new(RecordingRuntimeBackend::new());
+    let _guard = RuntimeBackendOverrideGuard::install(runtime.clone());
+    let node = TestNode::new().await;
+    let client = &node.node.clients.cluster.agents;
+    let session = submit_agent_session(client, "retry", None, None)
+        .await
+        .expect("submit idle session");
+    let version = current_session(client, session)
+        .await
+        .expect("inspect idle session")
+        .version;
+    let run = Uuid::new_v4();
+
+    let (first, retry) = tokio::join!(
+        submit_turn(client, session, run, version, "write patch"),
+        submit_turn(client, session, run, version, "write patch"),
+    );
+    first.expect("accept original input");
+    retry.expect("acknowledge identical retry");
+
+    let (active, workload) = wait_for_active_run(client, session).await;
+    assert_eq!(active, run);
+    assert_eq!(workload, run);
+    assert_eq!(runtime.create_requests.lock().await.len(), 1);
+    assert!(
+        runtime
+            .last_create_request()
+            .await
+            .expect("recorded runtime launch")
+            .session_disk
+            .is_none()
+    );
+
+    let conflict = submit_turn(client, session, run, version, "different prompt").await;
+    assert!(
+        conflict.is_err(),
+        "a retry cannot replace the original prompt"
+    );
+
+    mark_workload_exited(&node, workload, 0).await;
+    assert!(
+        wait_until(
+            Duration::from_secs(10),
+            Duration::from_millis(100),
+            || async {
+                current_session(client, session)
+                    .await
+                    .expect("inspect completed session")
+                    .active_run_id
+                    .is_none()
+            }
+        )
+        .await,
+        "run did not return to idle"
+    );
+
+    submit_turn(client, session, run, version, "write patch")
+        .await
+        .expect("late retry");
+    let stale = submit_turn(client, session, Uuid::new_v4(), version, "next prompt").await;
+    assert!(stale.is_err(), "stale session version accepted a new input");
+    assert_eq!(
+        list_runs(client, Some(session))
+            .await
+            .expect("list submitted runs")
+            .len(),
+        1
+    );
+    assert_eq!(runtime.create_requests.lock().await.len(), 1);
+});
+
+local_test!(agents_cancel_before_placement_never_starts_a_vm, {
+    let runtime = Arc::new(RecordingRuntimeBackend::new());
+    let _guard = RuntimeBackendOverrideGuard::install(runtime.clone());
+    let node = TestNode::new().await;
+    let client = &node.node.clients.cluster.agents;
+    let session = submit_agent_session_with_options(
+        client,
+        "blocked",
+        AgentSessionSubmitOptions {
+            initial_input: Some("do not run"),
+            cpu_millis: Some(OVERCOMMITTED_CPU_MILLIS),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("submit blocked turn");
+
+    cancel_agent_session(client, session)
+        .await
+        .expect("cancel blocked turn");
+
+    assert!(
+        wait_until(
+            Duration::from_secs(10),
+            Duration::from_millis(100),
+            || async {
+                let runs = list_runs(client, Some(session))
+                    .await
+                    .expect("list cancelled runs");
+                runs.len() == 1 && runs[0].status == ProtoAgentRunStatus::Cancelled
+            }
+        )
+        .await,
+        "cancelled input remained active"
+    );
+    assert!(runtime.last_create_request().await.is_none());
+});
+
+local_test!(agents_shutdown_during_admission_waits_for_stop, {
+    let runtime = Arc::new(RecordingRuntimeBackend {
+        resume_create: Some(tokio::sync::Notify::new()),
+        ..Default::default()
+    });
+    let _guard = RuntimeBackendOverrideGuard::install(runtime.clone());
+    let node = TestNode::new().await;
+    let client = &node.node.clients.cluster.agents;
+
+    for (name, terminal) in [
+        ("cancel", ProtoAgentSessionStatus::WaitingInput),
+        ("close", ProtoAgentSessionStatus::Closed),
+    ] {
+        runtime.create_requests.lock().await.clear();
+        let session = submit_agent_session(client, name, Some("race launch"), None)
+            .await
+            .expect("submit turn");
+        wait_for_runtime_create_request(&runtime).await;
+
+        if terminal == ProtoAgentSessionStatus::Closed {
+            close_agent_session(client, session)
+                .await
+                .expect("request close");
+        } else {
+            cancel_agent_session(client, session)
+                .await
+                .expect("request cancellation");
+        }
+
+        let active = current_session(client, session)
+            .await
+            .expect("inspect active session")
+            .active_run_id;
+        assert!(
+            active.is_some(),
+            "{name} acknowledged before launch finished"
+        );
+        runtime
+            .resume_create
+            .as_ref()
+            .expect("launch barrier")
+            .notify_one();
+
+        assert!(
+            wait_until(
+                Duration::from_secs(12),
+                Duration::from_millis(100),
+                || async {
+                    list_sessions(client)
+                        .await
+                        .expect("inspect session after shutdown")
+                        .iter()
+                        .any(|current| current.id == session && current.status == terminal)
+                }
+            )
+            .await,
+            "{name} did not finish after workload stop"
+        );
+        let runs = list_runs(client, Some(session))
+            .await
+            .expect("read cancelled run");
+        assert_eq!(runs[0].status, ProtoAgentRunStatus::Cancelled);
+        assert_eq!(runtime.create_requests.lock().await.len(), 1);
+    }
+});
+
+local_test!(
+    agents_sync_session_metadata_and_deletions_without_transferring_ownership,
+    {
+        let _guard = RuntimeBackendOverrideGuard::install_default();
+        let nodes = TestNode::new_cluster_inproc(2).await.expect("create peers");
+        let bound_node = &nodes[0].node;
+        let peer = &nodes[1].node;
+        let client = &bound_node.clients.cluster.agents;
+        let session = Uuid::new_v4();
+
+        // The session binds to the accepting node before its first disk exists.
+        let mut request = client.submit_request();
+        {
+            let mut builder = request.get().init_session();
+            builder.set_id(session.as_bytes());
+            builder.set_name("sync");
+            builder.set_image("ghcr.io/mantissa/demo-agent:latest");
+            builder.set_cpu_millis(250);
+            builder.set_memory_bytes(128 << 20);
+            builder.set_execution_platform("microvm");
+            builder.set_isolation_mode("sandboxed");
+            builder.set_filesystem_lifetime(mantissa_protocol::agents::FilesystemLifetime::Session);
+        }
+        request.send().promise.await.expect("submit idle session");
+
+        let converged = async || {
+            wait_until(
+                Duration::from_secs(15),
+                Duration::from_millis(100),
+                || async {
+                    bound_node
+                        .stores
+                        .agents
+                        .root_digest()
+                        .await
+                        .expect("read Agents root on the bound node")
+                        == peer
+                            .stores
+                            .agents
+                            .root_digest()
+                            .await
+                            .expect("read peer Agents root")
+                },
+            )
+            .await
+        };
+        assert!(
+            converged().await,
+            "Agents roots did not converge after submission"
+        );
+
+        let replica = &peer.clients.cluster.agents;
+        let observed = current_session(replica, session)
+            .await
+            .expect("read replicated session");
+        assert_eq!(observed.bound_node_id, Some(bound_node.id));
+
+        let error = submit_agent_input(replica, session, "run on the wrong worker")
+            .await
+            .expect_err("peer must refuse input for a private disk");
+        assert!(
+            error.to_string().contains(&bound_node.id.to_string()),
+            "missing bound node ID in {error}"
+        );
+        assert!(
+            close_agent_session(replica, session).await.is_err(),
+            "peer closed a session it does not own"
+        );
+
+        close_agent_session(client, session)
+            .await
+            .expect("close session");
+        delete_agent_session(client, session)
+            .await
+            .expect("delete session");
+
+        assert!(
+            converged().await,
+            "Agents roots did not converge after deletion"
+        );
+        assert!(
+            peer.stores
+                .agents
+                .has_tombstone(&UuidKey::from(session))
+                .expect("read peer tombstone")
+        );
+    }
+);
 
 local_test!(agents_submit_nono_run_projects_runtime_sandbox_policy, {
     let runtime_backend = Arc::new(RecordingRuntimeBackend::new());
@@ -711,6 +977,8 @@ struct AgentSessionSubmitOptions<'a> {
 #[derive(Clone)]
 struct AgentSessionSnapshot {
     id: Uuid,
+    bound_node_id: Option<Uuid>,
+    version: u64,
     status: ProtoAgentSessionStatus,
     status_detail: Option<String>,
     active_run_id: Option<Uuid>,
@@ -730,15 +998,13 @@ struct AgentRunSnapshot {
 struct RecordingRuntimeBackend {
     inner: Arc<InMemoryRuntimeBackend>,
     create_requests: Arc<AsyncMutex<Vec<RuntimeCreateRequest>>>,
+    resume_create: Option<tokio::sync::Notify>,
 }
 
 impl RecordingRuntimeBackend {
     /// Builds one recording wrapper around the shared in-memory runtime backend.
     fn new() -> Self {
-        Self {
-            inner: Arc::new(InMemoryRuntimeBackend::default()),
-            create_requests: Arc::new(AsyncMutex::new(Vec::new())),
-        }
+        Self::default()
     }
 
     /// Returns the most recent runtime create request captured by the backend.
@@ -752,10 +1018,13 @@ impl RuntimeBackend for RecordingRuntimeBackend {
     /// Captures one runtime create request before forwarding it to the in-memory backend.
     async fn create_instance(&self, request: RuntimeCreateRequest) -> RuntimeResult<String> {
         self.create_requests.lock().await.push(request.clone());
+        if let Some(resume) = &self.resume_create {
+            resume.notified().await;
+        }
+
         self.inner.create_instance(request).await
     }
 
-    /// Starts one in-memory runtime instance through the wrapped backend.
     /// Prepares this test runtime before the manager provisions workload attachments.
     async fn prepare_instance(&self, runtime_id: &str) -> RuntimeResult<()> {
         self.inner.prepare_instance(runtime_id).await
@@ -969,8 +1238,13 @@ async fn submit_agent_session_with_options(
     options: AgentSessionSubmitOptions<'_>,
 ) -> Result<Uuid, capnp::Error> {
     let mut request = client.submit_request();
+    if options.initial_input.is_some() {
+        request.get().set_run_id(Uuid::new_v4().as_bytes());
+    }
+
     {
         let mut builder = request.get().init_session();
+        builder.set_id(Uuid::new_v4().as_bytes());
         builder.set_name(name);
         builder.set_image("ghcr.io/mantissa/demo-agent:latest");
         builder.set_tty(false);
@@ -1050,10 +1324,37 @@ async fn wait_for_runtime_create_request(
     }
 }
 
+/// Observe the intended turn before attempting a mutation that could race another client.
+async fn current_session(
+    client: &agents::Client,
+    session_id: Uuid,
+) -> Result<AgentSessionSnapshot, capnp::Error> {
+    let mut request = client.inspect_request();
+    request.get().set_session_id(session_id.as_bytes());
+    request
+        .get()
+        .set_inspection(mantissa_protocol::agents::AgentInspection::Current);
+    let response = request.send().promise.await?;
+
+    session_snapshot(response.get()?.get_session()?)
+}
+
 /// Queues one operator input on an existing agent session.
 async fn submit_agent_input(
     client: &agents::Client,
     session_id: Uuid,
+    input: &str,
+) -> Result<(), capnp::Error> {
+    let version = current_session(client, session_id).await?.version;
+    submit_turn(client, session_id, Uuid::new_v4(), version, input).await
+}
+
+/// Keep the caller's identifiers and version unchanged when simulating a lost reply.
+async fn submit_turn(
+    client: &agents::Client,
+    session_id: Uuid,
+    run_id: Uuid,
+    version: u64,
     input: &str,
 ) -> Result<(), capnp::Error> {
     let mut request = client.submit_input_request();
@@ -1061,8 +1362,12 @@ async fn submit_agent_input(
         let mut builder = request.get();
         builder.set_session_id(session_id.as_bytes());
         builder.set_input(input);
+        builder.set_run_id(run_id.as_bytes());
+        builder.set_expected_version(version);
     }
-    request.send().promise.await?;
+
+    let response = request.send().promise.await?;
+    assert_eq!(read_uuid(response.get()?.get_run_id()?)?, run_id);
     Ok(())
 }
 
@@ -1072,6 +1377,10 @@ async fn cancel_agent_session(
     session_id: Uuid,
 ) -> Result<(), capnp::Error> {
     let mut request = client.cancel_request();
+    if let Some(id) = current_session(client, session_id).await?.active_run_id {
+        request.get().set_expected_run_id(id.as_bytes());
+    }
+
     request.get().set_session_id(session_id.as_bytes());
     request.send().promise.await?;
     Ok(())
@@ -1083,6 +1392,10 @@ async fn close_agent_session(
     session_id: Uuid,
 ) -> Result<(), capnp::Error> {
     let mut request = client.close_request();
+    if let Some(id) = current_session(client, session_id).await?.active_run_id {
+        request.get().set_expected_run_id(id.as_bytes());
+    }
+
     request.get().set_session_id(session_id.as_bytes());
     request.send().promise.await?;
     Ok(())
@@ -1103,17 +1416,22 @@ async fn delete_agent_session(
 async fn list_sessions(client: &agents::Client) -> Result<Vec<AgentSessionSnapshot>, capnp::Error> {
     let response = client.list_sessions_request().send().promise.await?;
     let sessions = response.get()?.get_sessions()?;
-    let mut snapshots = Vec::with_capacity(sessions.len() as usize);
-    for reader in sessions.iter() {
-        snapshots.push(AgentSessionSnapshot {
-            id: read_uuid(reader.get_id()?)?,
-            status: reader.get_status()?,
-            status_detail: read_optional_text(reader.get_status_detail()?.to_str()?),
-            active_run_id: read_optional_uuid(reader.get_active_run_id()?),
-            last_run_id: read_optional_uuid(reader.get_last_run_id()?),
-        });
-    }
-    Ok(snapshots)
+    sessions.iter().map(session_snapshot).collect()
+}
+
+/// Read the same fields for single-session and cluster-wide assertions.
+fn session_snapshot(
+    reader: mantissa_protocol::agents::agent_session_spec::Reader<'_>,
+) -> Result<AgentSessionSnapshot, capnp::Error> {
+    Ok(AgentSessionSnapshot {
+        id: read_uuid(reader.get_id()?)?,
+        version: reader.get_phase_version(),
+        bound_node_id: read_optional_uuid(reader.get_bound_node_id()?),
+        status: reader.get_status()?,
+        status_detail: read_optional_text(reader.get_status_detail()?.to_str()?),
+        active_run_id: read_optional_uuid(reader.get_active_run_id()?),
+        last_run_id: read_optional_uuid(reader.get_last_run_id()?),
+    })
 }
 
 /// Lists the current replicated agent runs, optionally filtered by one owning session.

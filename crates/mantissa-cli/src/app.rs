@@ -484,7 +484,12 @@ pub async fn run_cli_with_args(args: MantissaCli) -> Result<()> {
             }
             AgentsCommand::Wait(args) => {
                 local
-                    .run_until(crate::agents::wait(&cfg, &args.id, args.timeout))
+                    .run_until(crate::agents::wait(
+                        &cfg,
+                        &args.id,
+                        args.run_id,
+                        args.timeout,
+                    ))
                     .await?;
             }
             AgentsCommand::Logs(args) => {
@@ -507,6 +512,10 @@ pub async fn run_cli_with_args(args: MantissaCli) -> Result<()> {
                     .run_until(crate::agents::run(
                         &cfg,
                         &crate::agents::AgentRunOptions {
+                            ids: mantissa_client::agents::AgentSubmissionIds {
+                                session_id: args.session_id,
+                                run_id: args.run_id,
+                            },
                             manifest_path: &args.manifest,
                         },
                     ))
@@ -517,6 +526,11 @@ pub async fn run_cli_with_args(args: MantissaCli) -> Result<()> {
                     .run_until(crate::agents::submit(
                         &cfg,
                         &crate::agents::AgentSubmitOptions {
+                            ids: mantissa_client::agents::AgentSubmissionIds {
+                                session_id: args.session_id,
+                                run_id: args.run_id,
+                            },
+                            filesystem_lifetime: args.filesystem_lifetime,
                             name: &args.name,
                             image: &args.image,
                             registry_auth: args.registry_auth.map(|name| SecretReference {
@@ -563,6 +577,8 @@ pub async fn run_cli_with_args(args: MantissaCli) -> Result<()> {
                         &cfg,
                         args.session_id,
                         &args.input,
+                        args.run_id,
+                        args.expected_version,
                     ))
                     .await?;
             }

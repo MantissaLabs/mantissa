@@ -1,7 +1,6 @@
 use super::dedupe::GossipDedupeState;
 use super::plane::{gossip_plane_for_wire_message, should_relay_inbound_message};
 use super::{DedupeStateHandle, Message};
-use crate::agents::service::read_agent_event;
 use crate::cluster::{ClusterViewId, ClusterViewState};
 use crate::jobs::service::read_job_event;
 use crate::network::service::read_network_event;
@@ -296,11 +295,12 @@ impl gossip::Server for Gossip {
                 Job(Err(e)) => {
                     eprintln!("Error reading job: {e}");
                 }
-                Agent(Ok(reader)) => match read_agent_event(reader) {
-                    Ok(event) => {
+                Agent(Ok(reader)) => match Uuid::from_slice(reader.get_changed()?) {
+                    Ok(origin) => {
                         let message = Message::Agent {
                             id,
-                            event: Box::new(event),
+                            origin,
+                            view: message_view,
                         };
                         if should_relay_inbound_message(relay_inbound, &message) {
                             forward_inbound_message(
@@ -312,7 +312,7 @@ impl gossip::Server for Gossip {
                             capnp::Error::failed(format!("Couldn't send event to agents: {e}"))
                         })?;
                     }
-                    Err(e) => eprintln!("Failed to convert agent event: {e}"),
+                    Err(e) => tracing::warn!("invalid agent change origin: {e}"),
                 },
                 Agent(Err(e)) => {
                     eprintln!("Error reading agent: {e}");

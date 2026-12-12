@@ -1619,10 +1619,17 @@ async fn submit_agent_session(
     config: &ClientConfig,
     request: AgentSubmitRequest,
 ) -> Result<AgentSubmitResponse, ClientWorkerError> {
-    agents::run_manifest(config, &request.manifest)
-        .await
-        .map(AgentSubmitResponse::from)
-        .map_err(invalid_request_error)
+    agents::run_manifest(
+        config,
+        &request.manifest,
+        agents::AgentSubmissionIds {
+            session_id: request.session_id,
+            run_id: request.run_id,
+        },
+    )
+    .await
+    .map(AgentSubmitResponse::from)
+    .map_err(invalid_request_error)
 }
 
 /// Fetches one agent session detail through the reusable Mantissa client API.
@@ -1637,13 +1644,24 @@ async fn get_agent_session(
         .map_err(not_found_error)
 }
 
+/// Preserve the HTTP missing-session response without loading run history.
+/// The observed version and active run also guard the subsequent mutation.
+async fn current_agent_session(
+    config: &ClientConfig,
+    session_id: Uuid,
+) -> Result<agents::snapshot::AgentSessionSnapshotView, ClientWorkerError> {
+    agents::snapshot::current_session_snapshot(config, session_id)
+        .await
+        .map_err(not_found_error)
+}
+
 /// Lists one agent session's durable runs through the reusable client API.
 async fn list_agent_runs(
     config: &ClientConfig,
     session_id: &str,
 ) -> Result<Vec<AgentRunSummary>, ClientWorkerError> {
     let session_id = parse_uuid("agent session id", session_id)?;
-    get_agent_session(config, &session_id.to_string()).await?;
+    current_agent_session(config, session_id).await?;
     agents::list_runs(config, Some(session_id))
         .await
         .map(|runs| runs.into_iter().map(AgentRunSummary::from).collect())
@@ -1658,13 +1676,21 @@ async fn submit_agent_input(
 ) -> Result<AgentInputResponse, ClientWorkerError> {
     let parsed_session_id = parse_uuid("agent session id", session_id)?;
     let input = clean_required_name("agent input", &request.input)?;
-    agents::inspect(config, session_id)
-        .await
-        .map_err(not_found_error)?;
-    agents::submit_input(config, parsed_session_id, input)
-        .await
-        .map(|()| AgentInputResponse::accepted())
-        .map_err(conflict_error)
+    let current = current_agent_session(config, parsed_session_id).await?;
+
+    agents::submit_input(
+        config,
+        parsed_session_id,
+        input,
+        request.run_id,
+        Some(request.expected_version.unwrap_or(current.phase_version)),
+    )
+    .await
+    .map(|run_id| AgentInputResponse {
+        accepted: true,
+        run_id,
+    })
+    .map_err(conflict_error)
 }
 
 /// Cancels one agent session through the reusable client API.
@@ -1672,11 +1698,10 @@ async fn cancel_agent_session(
     config: &ClientConfig,
     session_id: &str,
 ) -> Result<AgentSession, ClientWorkerError> {
-    parse_uuid("agent session id", session_id)?;
-    agents::inspect(config, session_id)
-        .await
-        .map_err(not_found_error)?;
-    agents::cancel(config, session_id)
+    let id = parse_uuid("agent session id", session_id)?;
+    let current = current_agent_session(config, id).await?;
+
+    agents::snapshot::cancel_session_snapshot(config, &current)
         .await
         .map(AgentSession::from)
         .map_err(conflict_error)
@@ -1687,11 +1712,10 @@ async fn close_agent_session(
     config: &ClientConfig,
     session_id: &str,
 ) -> Result<AgentSession, ClientWorkerError> {
-    parse_uuid("agent session id", session_id)?;
-    agents::inspect(config, session_id)
-        .await
-        .map_err(not_found_error)?;
-    agents::close(config, session_id)
+    let id = parse_uuid("agent session id", session_id)?;
+    let current = current_agent_session(config, id).await?;
+
+    agents::snapshot::close_session_snapshot(config, &current)
         .await
         .map(AgentSession::from)
         .map_err(conflict_error)
@@ -1702,11 +1726,10 @@ async fn delete_agent_session(
     config: &ClientConfig,
     session_id: &str,
 ) -> Result<AgentSession, ClientWorkerError> {
-    parse_uuid("agent session id", session_id)?;
-    agents::inspect(config, session_id)
-        .await
-        .map_err(not_found_error)?;
-    agents::delete(config, session_id)
+    let id = parse_uuid("agent session id", session_id)?;
+    let current = current_agent_session(config, id).await?;
+
+    agents::snapshot::delete_session_snapshot(config, current.id)
         .await
         .map(AgentSession::from)
         .map_err(conflict_error)

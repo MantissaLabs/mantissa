@@ -4,9 +4,8 @@ use mantissa_store::uuid_key::UuidKey;
 use uuid::Uuid;
 
 use crate::store::local::runtime::WorkloadRestart;
-use crate::workload::model::{
-    WorkloadPhase, WorkloadSpec, WorkloadStoreValue, select_best_workload_value,
-};
+use crate::store::replicated::cluster_views::ClusterViewStore;
+use crate::workload::model::{WorkloadSpec, WorkloadStoreValue, select_best_workload_value};
 use crate::workload::types::WorkloadRestartPolicyKind;
 
 use super::{WorkloadManager, spec_to_value, unix_ms};
@@ -78,26 +77,38 @@ impl WorkloadManager {
     }
 
     /// Records an observation or a retry only while the inspected launch still owns the workload.
-    pub(super) async fn persist_running_update(
+    pub(super) async fn persist_launch_update(
         &self,
         current: &WorkloadSpec,
         next: &WorkloadSpec,
     ) -> Result<bool> {
         let value = WorkloadStoreValue::from(spec_to_value(next));
+        let view = self.core.registry.cluster_view().active_view();
 
         self.core
             .store
-            .update_value(&UuidKey::from(current.id), |snapshot| {
-                let latest =
-                    snapshot.and_then(|rows| select_best_workload_value(rows.as_slice()))?;
-                let same_launch = latest.task_epoch == current.task_epoch
-                    && latest.node_id == current.node_id
-                    && latest.launch_attempt == current.launch_attempt
-                    && latest.phase_version == current.phase_version
-                    && latest.state == WorkloadPhase::Running;
+            .update_value_checked(
+                &UuidKey::from(current.id),
+                |snapshot| {
+                    let latest =
+                        snapshot.and_then(|rows| select_best_workload_value(rows.as_slice()))?;
+                    let same_launch = latest.task_epoch == current.task_epoch
+                        && latest.node_id == current.node_id
+                        && latest.launch_attempt == current.launch_attempt
+                        && latest.phase_version == current.phase_version
+                        && latest.state == current.state
+                        && latest.owner == current.owner;
 
-                same_launch.then(|| value.clone())
-            })
+                    same_launch.then_some(value)
+                },
+                |tx| {
+                    if current.session_agent().is_some() {
+                        return ClusterViewStore::require_write_view(tx, view);
+                    }
+
+                    Ok(())
+                },
+            )
             .await
             .map_err(anyhow::Error::from)
             .context("persist inspected workload state")

@@ -1,16 +1,13 @@
-use crate::agents::types::{
-    AgentRecordValue, AgentRunSpecValue, AgentRunStatusRank, AgentSessionSpecValue,
-    AgentSessionStatusRank, parse_timestamp,
-};
+use crate::agents::registry::compare_agent_records;
+use crate::agents::types::AgentRecordValue;
 use crate::store::replicated::open::open_arc_store;
-use chrono::{DateTime, Utc};
 use mantissa_store::adapter::{CompactingStoreMvRegAdapterSorted, MvRegCompactionRanker};
 use mantissa_store::hash::XXHash128;
 use mantissa_store::mst_store::CrdtMstStore;
 use mantissa_store::mvreg::MvRegEntry;
 use mantissa_store::table_set::TableSet;
 use mantissa_store::uuid_key::UuidKey;
-use std::cmp::Reverse;
+use std::cmp::Ordering;
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -24,65 +21,33 @@ impl TableSet for AgentTables {
     const META: &'static str = "agent_meta";
 }
 
-/// Total rank used to compact agent session and run MVRegs.
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
-pub enum AgentRecordCompactionRank {
-    /// Rank for durable session control-plane records.
-    Session(AgentSessionCompactionRankValue),
-    /// Rank for durable run records launched from agent sessions.
-    Run(AgentRunCompactionRankValue),
+/// Compaction must keep the same complete record that the controller would read.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AgentRecordCompactionRank(AgentRecordValue);
+
+impl Ord for AgentRecordCompactionRank {
+    /// Share the lifecycle ordering and full record tie break with registry reads.
+    fn cmp(&self, other: &Self) -> Ordering {
+        compare_agent_records(&self.0, &other.0)
+    }
 }
 
-/// Ordering fields for replicated agent session rows.
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
-pub struct AgentSessionCompactionRankValue {
-    event_sequence: u64,
-    phase_version: u64,
-    status: AgentSessionStatusRank,
-    updated_at: Option<DateTime<Utc>>,
-    id: Uuid,
-    tie_breaker: Box<Reverse<AgentSessionSpecValue>>,
+impl PartialOrd for AgentRecordCompactionRank {
+    /// Every pair of concurrent records has a deterministic winner.
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
-/// Ordering fields for replicated agent run rows.
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
-pub struct AgentRunCompactionRankValue {
-    phase_version: u64,
-    status: AgentRunStatusRank,
-    updated_at: Option<DateTime<Utc>>,
-    id: Uuid,
-    tie_breaker: Box<Reverse<AgentRunSpecValue>>,
-}
-
-/// Agent compaction ranker used by the generic MVReg adapter.
+/// Supplies the agent ordering to the shared MVReg adapter.
 pub struct AgentCompactionRank;
 
 impl MvRegCompactionRanker<AgentRecordValue, Uuid> for AgentCompactionRank {
     type Rank = AgentRecordCompactionRank;
 
-    /// Ranks one agent record using the same lifecycle fields as the registry selector.
+    /// Retain the full value so equal versions are resolved independently of arrival order.
     fn rank(entry: &MvRegEntry<AgentRecordValue, Uuid>) -> Self::Rank {
-        match entry.value() {
-            AgentRecordValue::Session(value) => {
-                AgentRecordCompactionRank::Session(AgentSessionCompactionRankValue {
-                    event_sequence: value.event_sequence,
-                    phase_version: value.phase_version,
-                    status: value.status.precedence_rank(),
-                    updated_at: parse_timestamp(&value.updated_at),
-                    id: value.id,
-                    tie_breaker: Box::new(Reverse(value.as_ref().clone())),
-                })
-            }
-            AgentRecordValue::Run(value) => {
-                AgentRecordCompactionRank::Run(AgentRunCompactionRankValue {
-                    phase_version: value.phase_version,
-                    status: value.status.precedence_rank(),
-                    updated_at: parse_timestamp(&value.updated_at),
-                    id: value.id,
-                    tie_breaker: Box::new(Reverse(value.as_ref().clone())),
-                })
-            }
-        }
+        AgentRecordCompactionRank(entry.value().clone())
     }
 }
 
@@ -99,5 +64,9 @@ pub fn open_agent_store(
     db: Arc<mantissa_store::database::Database>,
     actor: Uuid,
 ) -> std::io::Result<AgentStore> {
-    open_arc_store(db, actor, AgentStoreInner::open)
+    open_arc_store(db, actor, |db, actor| {
+        AgentStoreInner::builder(db, actor)
+            .with_preserve_local_tombs(true)
+            .build()
+    })
 }

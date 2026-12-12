@@ -319,7 +319,27 @@ services. The list and delete routes return the compact `ServiceSummary`.
 
 ## Agents
 
-Submit and inspect durable agent sessions:
+By default each input starts with a fresh private filesystem. To continue
+from the last successful turn, set `"execution_platform": "microvm"`,
+`"isolation_mode": "sandboxed"` and `"filesystem_lifetime": "session"`
+inside `manifest`. This requires Firecracker and private storage without
+volume mounts. The node that accepts the session runs every turn and
+keeps the saved disk. Send subsequent inputs, cancellation, close and
+deletion requests to the node identified by `bound_node_id`. This field
+is null for the default `run` lifetime.
+
+Each turn starts a new process. Wait for the accepted `run_id` to succeed
+before submitting more input. During `saving`, the worker verifies the
+disk. Inspection exposes `saved_run_id` separately from `last_run_id`.
+A failure or cancellation keeps the previous saved disk. Closing the
+session releases it.
+
+To retry a submission safely, supply a UUID in `session_id` alongside
+`manifest` and a distinct `run_id` if there is an initial input. For later
+inputs, send a new `run_id` and the idle session's `phase_version` as
+`expected_version`. Reuse these values and the same input on retry.
+
+The following commands submit and inspect a session with the default lifetime.
 
 ```bash
 curl -sS "${AUTH[@]}" \

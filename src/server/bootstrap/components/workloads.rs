@@ -45,7 +45,9 @@ impl RuntimeBuilder<'_> {
             replicated_volumes,
         } = inputs;
 
+        let agents = AgentRegistry::new(self.stores.agents.clone(), self.ctx.self_id);
         let workload_manager = WorkloadManager::new(WorkloadManagerConfig {
+            agents: agents.clone(),
             store: self.stores.workloads.clone(),
             database: self.ctx.db.clone(),
             tx: self.gossip_sender.clone(),
@@ -89,7 +91,9 @@ impl RuntimeBuilder<'_> {
         });
 
         let agent_controller = AgentController::new(AgentControllerConfig {
-            registry: AgentRegistry::new(self.stores.agents.clone()),
+            registry: agents,
+            topology: cluster.topology.clone(),
+            images: cluster.images.clone(),
             workload_manager: workload_manager.clone(),
             network_prerequisites: network_prerequisites.clone(),
             cluster_registry: cluster.registries.peers.clone(),

@@ -56,6 +56,7 @@ impl AgentRunRow {
             status: match reader.get_status()? {
                 ProtoAgentRunStatus::Pending => "pending",
                 ProtoAgentRunStatus::Running => "running",
+                ProtoAgentRunStatus::Saving => "saving",
                 ProtoAgentRunStatus::Succeeded => "succeeded",
                 ProtoAgentRunStatus::Failed => "failed",
                 ProtoAgentRunStatus::Cancelled => "cancelled",

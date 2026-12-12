@@ -1,6 +1,5 @@
 use super::plane::{GossipPlane, gossip_plane_for_message};
 use super::{DedupeStateHandle, GossipContext, Message};
-use crate::agents::service::write_agent_event;
 use crate::cluster::ClusterViewId;
 use crate::jobs::service::write_job_event;
 use crate::network::service::write_network_event;
@@ -578,9 +577,8 @@ where
                 let job_builder = builder.init_job();
                 write_job_event(job_builder, event.as_ref())?;
             }
-            Message::Agent { event, .. } => {
-                let agent_builder = builder.init_agent();
-                write_agent_event(agent_builder, event.as_ref())?;
+            Message::Agent { origin, .. } => {
+                builder.init_agent().set_changed(origin.as_bytes());
             }
             Message::Service { event, .. } => {
                 let service_builder = builder.init_service();

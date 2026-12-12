@@ -1,3 +1,4 @@
+use super::FilesystemLifetime;
 use crate::agents::manifest::AgentDeploymentPolicySpec;
 use crate::config::ClientConfig;
 use crate::connection;
@@ -5,7 +6,6 @@ use crate::jobs::manifest::{EnvironmentVariable, LivenessProbe, SecretFileProjec
 use crate::runtime_contract::{
     normalize_execution_platform, normalize_isolation_mode, normalize_isolation_profile,
 };
-use crate::tasks::uuid_to_string;
 use crate::volumes;
 use crate::workload_submit::{PlacementSpec, RequestedNetworkSpec, WorkloadAdmissionPolicy};
 use crate::workload_wire::{
@@ -13,12 +13,22 @@ use crate::workload_wire::{
     write_deployment_policy, write_env_vars, write_liveness_probe, write_network_requirements,
     write_optional_volume_mount, write_placement_policy, write_secret_files, write_volume_mounts,
 };
+use anyhow::Context;
 use anyhow::{Result, anyhow};
 use mantissa_protocol::agents::agent_session_spec;
 use uuid::Uuid;
 
+/// Callers can supply the same IDs after losing a submission reply.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AgentSubmissionIds {
+    pub session_id: Option<Uuid>,
+    pub run_id: Option<Uuid>,
+}
+
 /// Options accepted by `mantissa agents submit`.
 pub struct AgentSubmitOptions<'a> {
+    pub ids: AgentSubmissionIds,
+    pub filesystem_lifetime: FilesystemLifetime,
     pub name: &'a str,
     pub image: &'a str,
     pub registry_auth: Option<crate::jobs::manifest::SecretReference>,
@@ -51,6 +61,8 @@ pub struct AgentSubmitOptions<'a> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentSubmitResult {
     pub session_id: String,
+    pub run_id: Option<Uuid>,
+    pub filesystem_lifetime: FilesystemLifetime,
     pub name: String,
     pub image: String,
     pub cpu_millis: u64,
@@ -63,6 +75,7 @@ pub struct AgentSubmitResult {
 
 /// One prepared agent submission after CLI and manifest normalization.
 pub(crate) struct PreparedAgentSessionSpec {
+    pub filesystem_lifetime: FilesystemLifetime,
     pub name: String,
     pub execution: PreparedAgentExecution,
     pub execution_platform: String,
@@ -132,7 +145,7 @@ pub async fn submit(
     options: &AgentSubmitOptions<'_>,
 ) -> Result<AgentSubmitResult> {
     let prepared = prepare_raw_submit_spec(cfg, options).await?;
-    submit_prepared_session(cfg, &prepared).await
+    submit_prepared_session(cfg, &prepared, options.ids).await
 }
 
 /// Normalizes one raw-flag agent submission into the public agents submit contract.
@@ -155,6 +168,18 @@ async fn prepare_raw_submit_spec(
     {
         anyhow::bail!("registry_auth secret name must not be empty");
     }
+
+    let execution_platform = normalize_execution_platform(options.execution_platform)?;
+    let isolation_mode = normalize_isolation_mode(options.isolation_mode)?;
+    let has_volumes = !options.volumes.is_empty()
+        || options.workspace_mount.is_some()
+        || options.checkpoint_mount.is_some();
+    options.filesystem_lifetime.validate(
+        &execution_platform,
+        &isolation_mode,
+        options.isolation_profile,
+        has_volumes,
+    )?;
 
     let resolved_volumes = volumes::resolve_cli_volume_mounts(cfg, options.volumes).await?;
     let workspace_mount = resolve_optional_mount(cfg, options.workspace_mount).await?;
@@ -182,8 +207,9 @@ async fn prepare_raw_submit_spec(
             liveness: None,
             placement: PlacementSpec::default(),
         },
-        execution_platform: normalize_execution_platform(options.execution_platform)?,
-        isolation_mode: normalize_isolation_mode(options.isolation_mode)?,
+        execution_platform,
+        isolation_mode,
+        filesystem_lifetime: options.filesystem_lifetime,
         isolation_profile: normalize_isolation_profile(options.isolation_profile),
         workspace: PreparedAgentWorkspacePolicy {
             mount: workspace_mount.map(|mount| prepared_volume_mount_from_resolved(&mount)),
@@ -217,19 +243,47 @@ async fn prepare_raw_submit_spec(
 pub(crate) async fn submit_prepared_session(
     cfg: &ClientConfig,
     spec: &PreparedAgentSessionSpec,
+    ids: AgentSubmissionIds,
 ) -> Result<AgentSubmitResult> {
+    let session_id = ids.session_id.unwrap_or_else(Uuid::new_v4);
+    let run_id = match (&spec.pending_input, ids.run_id) {
+        (None, Some(_)) => anyhow::bail!("a run ID requires an initial input"),
+        (None, None) => None,
+        (Some(_), id) => Some(id.unwrap_or_else(Uuid::new_v4)),
+    };
+
     let session = connection::get_local_session(cfg).await?;
     let request = session.get_agents_request();
     let agents = request.send().pipeline.get_agents();
     let mut request = agents.submit_request();
-    write_agent_session_spec(request.get().init_session(), spec)?;
+    if let Some(id) = run_id {
+        request.get().set_run_id(id.as_bytes());
+    }
 
-    let response = request.send().promise.await?;
+    let mut builder = request.get().init_session();
+    builder.set_id(session_id.as_bytes());
+    write_agent_session_spec(builder, spec)?;
+
+    let response = request.send().promise.await.with_context(|| match run_id {
+        Some(id) => format!("submit agent session {session_id} with run {id}"),
+        None => format!("submit agent session {session_id}"),
+    })?;
     let reader = response.get()?;
-    let session_id = uuid_to_string(reader.get_session_id()?)?;
+    anyhow::ensure!(
+        reader.get_session_id()? == session_id.as_bytes(),
+        "unexpected agent session ID"
+    );
+    if let Some(id) = run_id {
+        anyhow::ensure!(
+            reader.get_run_id()? == id.as_bytes(),
+            "unexpected agent run ID"
+        );
+    }
 
     Ok(AgentSubmitResult {
-        session_id,
+        session_id: session_id.to_string(),
+        run_id,
+        filesystem_lifetime: spec.filesystem_lifetime,
         name: spec.name.clone(),
         image: spec.execution.image.clone(),
         cpu_millis: spec.execution.cpu_millis,
@@ -247,6 +301,10 @@ pub(crate) fn write_agent_session_spec(
     spec: &PreparedAgentSessionSpec,
 ) -> Result<()> {
     builder.set_name(&spec.name);
+    builder.set_filesystem_lifetime(match spec.filesystem_lifetime {
+        FilesystemLifetime::Run => mantissa_protocol::agents::FilesystemLifetime::Run,
+        FilesystemLifetime::Session => mantissa_protocol::agents::FilesystemLifetime::Session,
+    });
     builder.set_execution_platform(&spec.execution_platform);
     builder.set_isolation_mode(&spec.isolation_mode);
     builder.set_isolation_profile(spec.isolation_profile.as_deref().unwrap_or(""));

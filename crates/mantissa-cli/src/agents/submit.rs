@@ -22,13 +22,18 @@ pub(super) fn render_submit(result: &AgentSubmitResult) -> Result<String> {
     let mut tw = tabwriter::TabWriter::new(Vec::new());
     writeln!(
         &mut tw,
-        "SESSION ID\tNAME\tIMAGE\tCPU\tMEMORY\tGPU\tPLATFORM\tMODE\tPROFILE"
+        "SESSION ID\tRUN ID\tFILESYSTEM\tNAME\tIMAGE\tCPU\tMEMORY\tGPU\tPLATFORM\tMODE\tPROFILE"
     )?;
 
     writeln!(
         &mut tw,
-        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
         result.session_id,
+        result
+            .run_id
+            .map(|id| id.to_string())
+            .unwrap_or_else(|| "-".into()),
+        result.filesystem_lifetime.as_str(),
         result.name,
         result.image,
         format_cpu(result.cpu_millis),

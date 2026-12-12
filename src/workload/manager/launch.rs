@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use tracing::{debug, warn};
 use uuid::Uuid;
 
+use crate::images::ImageOwner;
 use crate::runtime::types::{
     ResourceLimits, RuntimeCreateRequest, RuntimeError, RuntimeInstanceRef, RuntimeNetworkConfig,
     RuntimePortBinding, RuntimePortProtocol, RuntimeSandboxPolicy, RuntimeSupportContract,
@@ -142,6 +143,31 @@ impl WorkloadManager {
         networks: Vec<RuntimeNetworkConfig>,
         selected_runtime: &crate::runtime::set::RuntimeSelection,
     ) -> Result<RuntimeInstanceRef, anyhow::Error> {
+        let launch = ImageOwner {
+            workload_id: request.task_id,
+            task_epoch: request.task_epoch,
+            launch_attempt: request.launch_attempt,
+        };
+        let agent = request.owner.and_then(WorkloadOwner::as_agent_run);
+        let session_disk = match agent {
+            Some(owner) if owner.bound_node_id.is_some() => {
+                anyhow::ensure!(
+                    request.execution_platform == ExecutionPlatform::MicroVm
+                        && request.isolation_mode == IsolationMode::Sandboxed,
+                    "session filesystem requires a sandboxed microVM"
+                );
+                anyhow::ensure!(
+                    request.volume_mounts.is_empty(),
+                    "session filesystem does not yet support mounts"
+                );
+                Some(self.core.agents.session_disk(owner, launch)?)
+            }
+            Some(owner) if owner.restore_run_id.is_some() => {
+                return Err(anyhow!("restoring an agent disk requires a bound node"));
+            }
+            _ => None,
+        };
+
         let resource_limits =
             ResourceLimits::from_requests(request.cpu_millis, request.memory_bytes);
 
@@ -249,7 +275,7 @@ impl WorkloadManager {
             None
         };
         let create_request = RuntimeCreateRequest {
-            session_disk: None,
+            session_disk,
             boot: request.boot.cloned(),
             startup_deadline: request.deadline,
             launch: Some(crate::runtime::records::RuntimeLaunchIdentity {
@@ -360,6 +386,13 @@ impl WorkloadManager {
 
             self.apply_runtime_networks(request.task_id, &instance_id, &networks, request.deadline)
                 .await?;
+
+            // Copying a disk can take long enough for an operator to cancel.
+            // Recheck before the entrypoint gets the prompt.
+            if let Some(owner) = agent.filter(|owner| owner.bound_node_id.is_some()) {
+                self.core.agents.session_disk(owner, launch)?;
+            }
+
             self.runtime
                 .runtime_set
                 .start_instance(&instance_id)

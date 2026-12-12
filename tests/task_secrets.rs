@@ -444,7 +444,10 @@ async fn setup_workload_manager() -> TestHarness {
     let (tx, rx) = async_channel::bounded(128);
     let local_volume_root = tempdir().expect("local volume root");
 
+    let agent_store = mantissa::store::replicated::agents::open_agent_store(task_db.clone(), actor)
+        .expect("open agent store");
     let manager = WorkloadManager::new(WorkloadManagerConfig {
+        agents: mantissa::agents::AgentRegistry::new(agent_store, actor),
         database: task_db,
         images: Some(mantissa::images::ImageService::test_images()),
         store: workload_store,

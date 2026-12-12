@@ -3,8 +3,9 @@
 using Workload = import "workload.capnp";
 
 interface Agents {
-  submit @0 (session :AgentSessionSpec) -> (sessionId :Data);
-  # Submit one new durable agent session and return its generated identifier.
+  submit @0 (session :AgentSessionSpec, runId :Data) -> (sessionId :Data, runId :Data);
+  # Create a session. If pendingInput is set, supply a distinct runId for
+  # the first run. Otherwise leave runId empty. Retry with the same IDs.
 
   listSessions @1 () -> (sessions :List(AgentSessionSpec));
   # List all first-class agent sessions with their current replicated state.
@@ -12,25 +13,52 @@ interface Agents {
   listRuns @2 (sessionId :Data) -> (runs :List(AgentRunSpec));
   # List all durable runs, optionally filtered by one owning session UUID.
 
-  submitInput @3 (sessionId :Data, input :Text);
-  # Queue one structured user input on a session that currently has no active run.
+  submitInput @3 (sessionId :Data, input :Text, runId :Data, expectedVersion :UInt64) -> (runId :Data);
+  # Pass the idle session's phaseVersion as expectedVersion. Reuse runId and
+  # input on retry so the controller can recognize an already accepted run.
 
-  inspect @4 (sessionId :Data) -> (session :AgentSessionSpec, runs :List(AgentRunSpec));
-  # Inspect one durable agent session together with its known run history.
+  inspect @4 (sessionId :Data, inspection :AgentInspection, runId :Data) -> (session :AgentSessionSpec, runs :List(AgentRunSpec));
+  # Read the session and select how much run history to return with it.
 
-  cancel @5 (sessionId :Data) -> (session :AgentSessionSpec);
-  # Request cancellation for one active or queued durable agent session run.
+  cancel @5 (sessionId :Data, expectedRunId :Data) -> (session :AgentSessionSpec);
+  # Cancel only if expectedRunId is still active. A delayed request must
+  # never cancel the next run.
 
-  close @6 (sessionId :Data) -> (session :AgentSessionSpec);
-  # Close one durable agent session and reject future input, cancelling any active run.
+  close @6 (sessionId :Data, expectedRunId :Data) -> (session :AgentSessionSpec);
+  # Stop accepting input and cancel the observed active run. Leave expectedRunId
+  # empty to close only if the session is still idle.
 
   delete @7 (sessionId :Data) -> (session :AgentSessionSpec);
   # Delete one previously closed durable agent session and its retained run history.
 }
 
+# Select which run records accompany the session in an inspect reply.
+enum AgentInspection {
+  history @0;
+  # Return all known runs for an explicit inspection.
+
+  current @1;
+  # Return the session without run records. Clients read phaseVersion or
+  # activeRunId here before requesting a change.
+
+  wait @2;
+  # Return the requested run. If runId is empty, prefer the active run,
+  # then the last run. Query the bound node when the session keeps its disk.
+}
+
+# Controls the private filesystem across runs. Each run starts a new process.
+enum FilesystemLifetime {
+  run @0;
+  # Start each run from the session image and discard its private changes.
+
+  session @1;
+  # Keep the last successful run's verified disk on the bound node.
+  # Failed and cancelled runs leave the previous save intact.
+}
+
 struct AgentSessionSpec {
   id @0 :Data;
-  # Session UUID as 16-byte binary data. Empty on submit means "generate one".
+  # Session UUID as 16-byte binary data. The client chooses it before submission.
 
   name @1 :Text;
   # Human-facing session name.
@@ -84,7 +112,8 @@ struct AgentSessionSpec {
   # Last replicated update timestamp.
 
   phaseVersion @18 :UInt64;
-  # Monotonic causal version for lifecycle mutations.
+  # Advances on every session change, including cleanup without a new event.
+  # A new input must match the version the caller observed while idle.
 
   status @19 :AgentSessionStatus;
   # Current coarse lifecycle status.
@@ -93,13 +122,15 @@ struct AgentSessionSpec {
   # Optional human-facing detail for the current status.
 
   activeRunId @21 :Data;
-  # Currently active run identifier, empty when idle.
+  # UUID of the accepted run until it finishes, including time spent saving.
+  # Empty when the session has no active run.
 
   lastRunId @22 :Data;
-  # Most recent run identifier issued for this session.
+  # Most recently accepted run, even if it failed or was cancelled.
+  # Use savedRunId to find the disk for the next run.
 
   pendingInput @23 :Text;
-  # Queued user input waiting to start the next run, empty when none is pending.
+  # Optional first input on submit. Acceptance moves it to the run's prompt.
 
   workspace @24 :AgentWorkspacePolicy;
   # Durable workspace policy owned by the session.
@@ -143,6 +174,33 @@ struct AgentSessionSpec {
 
   executionMetadata @37 :Workload.ExecutionMetadata;
   # Saved image choices and sandbox restrictions inherited by controller attempts.
+
+  filesystemLifetime @38 :FilesystemLifetime;
+  # Chosen at submission and fixed for all runs in this session.
+
+  boundNodeId @39 :Data;
+  # When filesystemLifetime is session, the accepting node records its UUID
+  # before the first run. Only that node can update the session or run its
+  # workloads. Empty when filesystemLifetime is run.
+
+  savedRunId @40 :Data;
+  # UUID of the run whose verified disk the next input will use.
+  # Empty until the first successful save and cleared on close.
+
+  eventSequence @41 :UInt64;
+  # Last sequence number issued. Keep counting when old events leave the list.
+
+  submissionDigest @42 :Data;
+  # BLAKE3 digest of the canonical submit request. The controller checks
+  # retries against it even after the first input leaves the event history.
+
+  discardRunIds @43 :List(Data);
+  # Runs whose private disks need cleanup. Keep each UUID until removal
+  # succeeds so the controller can retry after a restart.
+
+  deleteRequested @44 :Bool;
+  # Set before deleting run history. If deletion stops partway through,
+  # the controller removes the remaining runs before deleting the session.
 }
 
 struct AgentRunSpec {
@@ -213,7 +271,8 @@ struct AgentRunSpec {
   # Optional human-facing detail for the current status.
 
   workloadId @22 :Data;
-  # Bound workload identifier, empty until scheduling succeeds.
+  # The controller reuses the run UUID for the workload. This field stays
+  # empty until the controller records the admitted launch.
 
   prompt @23 :Text;
   # Structured user input that triggered this run, empty when none was queued.
@@ -254,6 +313,26 @@ struct AgentRunSpec {
 
   executionMetadata @35 :Workload.ExecutionMetadata;
   # Saved image choices and sandbox restrictions inherited by controller attempts.
+
+  boundNodeId @36 :Data;
+  # Copied from the session when input is accepted. A nonempty UUID restricts
+  # placement to that node, even on the first run before a saved disk exists.
+
+  restoreRunId @37 :Data;
+  # The session's savedRunId at acceptance. Copy that run's disk for this
+  # launch or start from the session image when empty.
+
+  cancelRequested @38 :Bool;
+  # Cancel and close set this before stopping the workload. If disk
+  # verification is already in progress, the controller discards its result.
+
+  taskEpoch @39 :UInt64;
+  # Assignment generation recorded at admission. A different generation
+  # of the same workload cannot supply this run's disk.
+
+  launchAttempt @40 :UInt64;
+  # Identifies the launch within taskEpoch. Saving and cleanup must act
+  # only on the private disk created by that attempt.
 }
 
 struct AgentWorkspacePolicy {
@@ -323,54 +402,104 @@ struct AgentEventEntry {
   # Optional tool identifier for tool-related events.
 }
 
+# The session decides whether the next input can start a run.
 enum AgentSessionStatus {
   waitingInput @0;
+  # The session can accept input. No workload is reserved while it waits.
+
   queued @1;
+  # The controller accepted an input and has yet to observe the run start.
+
   running @2;
+  # The controller observed the workload start. Check the run status to
+  # see whether it is still executing or saving its disk.
+
   failed @3;
+  # The last run failed. A new input can still use the previous save.
+
   closing @4;
+  # The session rejects new input while the controller stops the active run.
+
   closed @5;
+  # No further runs can start. Disk cleanup may still delay deletion.
 }
 
+# A run stays active through disk verification, even after the workload exits.
 enum AgentRunStatus {
   pending @0;
+  # The run has an ID and a prompt, even if placement has yet to finish.
+
   running @1;
+  # The controller observed the workload running or paused.
+
   succeeded @2;
+  # The workload exited successfully and any required disk save completed.
+
   failed @3;
+  # Launch, execution or disk verification failed. Check statusDetail even
+  # when exitCode is zero.
+
   cancelled @4;
+  # The controller finished cancelling the run without replacing the saved disk.
+
+  saving @5;
+  # The VM has exited and its slots are free. The image service must
+  # verify the disk before the controller can report success.
 }
 
+# Entries in the session's recent history. A run can produce several entries.
 enum AgentEventKind {
   userInput @0;
+  # The session received input. The message holds the prompt.
+
   needInput @1;
+  # The next run requires another explicit input.
+
   runQueued @2;
+  # The controller accepted the input under the caller's runId.
+
   runStarted @3;
+  # The controller first observed the run's workload executing.
+
   runCompleted @4;
+  # The run succeeded and the session can accept more input.
+
   runFailed @5;
+  # The run failed. The message records the reason when available.
+
   toolCall @6;
+  # The agent requested the tool named by toolName.
+
   toolResult @7;
+  # The named tool returned a result to the agent.
+
   checkpointSaved @8;
+  # The controller selected this run's verified disk for the next input.
+
   sessionOpened @9;
+  # The first event in a new session, before any initial input.
+
   sessionClosed @10;
+  # The session stopped accepting input and released its claim on the saved disk.
+
   runCancelled @11;
+  # Cancellation finished. The session either waits for input or closes.
 }
 
+# Gossip tells peers where to request MST sync. Only sync transfers records
+# and their causal clocks, so a delayed message cannot overwrite a newer run.
 struct AgentEvent {
-  event @0 :EventType;
-  # Replicated lifecycle event discriminator.
-
-  session @1 :AgentSessionSpec;
-  # Present for session upsert events.
-
-  run @2 :AgentRunSpec;
-  # Present for run upsert events.
-
-  id @3 :Data;
-  # Present for remove events as a 16-byte UUID.
+  changed @0 :Data;
+  # UUID of the node that committed the update in the enclosing gossip view.
 }
 
-enum EventType {
-  upsertSession @0;
-  upsertRun @1;
-  remove @2;
+# Sessions and runs share the Agents tree. Each UUID identifies one record.
+struct AgentRecord {
+  union {
+    session @0 :AgentSessionSpec;
+    # Session state and recent events stored under the session UUID.
+
+    run @1 :AgentRunSpec;
+    # One accepted input and its execution state stored under the run UUID.
+  }
 }

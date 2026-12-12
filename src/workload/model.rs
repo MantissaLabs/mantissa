@@ -519,6 +519,8 @@ pub struct WorkloadAgentRunMetadata {
     pub session_id: Uuid,
     pub session_name: String,
     pub run_id: Uuid,
+    pub bound_node_id: Option<Uuid>,
+    pub restore_run_id: Option<Uuid>,
 }
 
 impl WorkloadAgentRunMetadata {
@@ -528,6 +530,8 @@ impl WorkloadAgentRunMetadata {
             session_id,
             session_name: session_name.into(),
             run_id,
+            bound_node_id: None,
+            restore_run_id: None,
         }
     }
 }
@@ -728,6 +732,12 @@ impl WorkloadSpec {
     /// Returns job-attempt ownership metadata when this workload belongs to a job.
     pub fn job_owner(&self) -> Option<&WorkloadJobMetadata> {
         self.owner.as_ref().and_then(WorkloadOwner::as_job_attempt)
+    }
+
+    /// Session filesystems require local teardown and must never replay a prompt.
+    pub(crate) fn session_agent(&self) -> Option<&WorkloadAgentRunMetadata> {
+        self.agent_run_owner()
+            .filter(|owner| owner.bound_node_id.is_some())
     }
 
     /// Returns agent-run ownership metadata when this workload belongs to an agent run.

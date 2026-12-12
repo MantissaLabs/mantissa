@@ -255,7 +255,8 @@ impl Topology {
             if out_of_view_node_ids.contains(&entry.peer_id) {
                 continue;
             }
-            self.sync_workloads_with_peer(entry, cluster_view).await;
+            self.sync_domain_with_peer(entry, cluster_view, Domain::Workloads)
+                .await;
         }
     }
 
@@ -485,18 +486,45 @@ impl Topology {
         }
     }
 
-    /// Executes one targeted workload-only repair exchange against a selected peer.
-    ///
-    /// This supplements the full random all-domain sync pass with one deterministic task-domain
-    /// repair so tail task divergence is repaired without broadening the all-domain sync hot path.
-    async fn sync_workloads_with_peer(&self, entry: &PeerCacheEntry, cluster_view: ClusterViewId) {
+    /// Pull agent changes from the worker that sent the hint, even after forwarding.
+    /// Periodic sync will cover an unavailable peer or a dropped hint.
+    pub(crate) async fn sync_agents_from(&self, origin: Uuid, view: ClusterViewId) {
+        if !self.local_allows_outbound_cluster_traffic() || origin == self.local.node.id {
+            return;
+        }
+
+        let Some(snapshot) = self.peer_snapshot().await else {
+            return;
+        };
+        if view != self.active_cluster_view() || !self.includes_in_active_view(&origin) {
+            return;
+        }
+
+        if let Some(entry) = peer_entry_by_id(&snapshot.entries, origin) {
+            self.sync_domain_with_peer(entry, view, Domain::Agents)
+                .await;
+        }
+    }
+
+    /// Use the same view and schema checks for workload repair and agent change hints.
+    async fn sync_domain_with_peer(
+        &self,
+        entry: &PeerCacheEntry,
+        cluster_view: ClusterViewId,
+        domain: Domain,
+    ) {
+        let (label, reason) = if domain == Domain::Agents {
+            ("agents", "agent-change")
+        } else {
+            ("workload", "periodic-task-repair")
+        };
         let peer_id = entry.peer_id;
         let value = entry.value.as_ref();
         let Some(root_schema_version) =
             negotiated_sync_root_schema_version(self.root_schema_info(), value.root_schema)
         else {
             crate::observability::metrics::record_sync_attempt(
-                "workload",
+                label,
                 "failure",
                 "no_common_schema",
             );
@@ -512,24 +540,20 @@ impl Topology {
             Ok(Some(cap)) => cap,
             Ok(None) => {
                 crate::observability::metrics::record_sync_attempt(
-                    "workload",
+                    label,
                     "failure",
                     "cap_unavailable",
                 );
                 return;
             }
             Err(e) => {
-                crate::observability::metrics::record_sync_attempt(
-                    "workload",
-                    "failure",
-                    "cap_error",
-                );
+                crate::observability::metrics::record_sync_attempt(label, "failure", "cap_error");
                 error!(target: "sync", "get_sync failed for {}: {e}", value.address);
                 return;
             }
         };
 
-        let trace = SyncTraceContext::peer(peer_id, value.address.clone(), "periodic-task-repair");
+        let trace = SyncTraceContext::peer(peer_id, value.address.clone(), reason);
         let synced = self
             .deps
             .sync
@@ -537,18 +561,14 @@ impl Topology {
                 sync_cap,
                 cluster_view,
                 root_schema_version,
-                &WORKLOAD_REPAIR_SYNC_DOMAINS,
+                &[domain],
                 Some(trace),
             )
             .await;
         if synced {
-            crate::observability::metrics::record_sync_attempt("workload", "success", "ok");
+            crate::observability::metrics::record_sync_attempt(label, "success", "ok");
         } else {
-            crate::observability::metrics::record_sync_attempt(
-                "workload",
-                "failure",
-                "sync_failed",
-            );
+            crate::observability::metrics::record_sync_attempt(label, "failure", "sync_failed");
         }
     }
 

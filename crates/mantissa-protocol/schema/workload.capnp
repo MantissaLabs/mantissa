@@ -164,6 +164,15 @@ struct AgentRunMetadata {
 
   runId @2 :Data;
   # UUID of the owning agent run record.
+
+  boundNodeId @3 :Data;
+  # Copied from the agent run. Only this node can launch the workload
+  # when the session keeps its private disk. Empty for the run lifetime.
+
+  restoreRunId @4 :Data;
+  # Run UUID of the saved disk to copy, or empty to start from the image.
+  # The bound node checks this against the session before launch so a
+  # delayed workload cannot restore a superseded disk.
 }
 
 struct WorkloadOwner {

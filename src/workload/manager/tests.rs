@@ -1352,7 +1352,10 @@ async fn setup_manager_with_workload_database(
         std::env::temp_dir().join(format!("mantissa-task-manager-volumes-{actor}"));
     std::fs::create_dir_all(&local_volume_root).expect("create local volume root");
 
+    let agent_store = crate::store::replicated::agents::open_agent_store(task_db.clone(), actor)
+        .expect("open agent store");
     let manager = WorkloadManager::new(WorkloadManagerConfig {
+        agents: crate::agents::AgentRegistry::new(agent_store, actor),
         images: Some(crate::images::ImageService::test_images()),
         store: workload_store,
         database: task_db,
@@ -7397,7 +7400,10 @@ async fn attach_local_task_forwards_input_output_and_options() {
                 pid: Some(1000),
                 ..Default::default()
             },
-            config: RuntimeConfigInfo { tty: Some(false) },
+            config: RuntimeConfigInfo {
+                tty: Some(false),
+                ..Default::default()
+            },
             ..Default::default()
         },
     );
@@ -7524,7 +7530,10 @@ async fn attach_local_task_uses_runtime_tty_when_persisted_spec_is_stale() {
                 pid: Some(1000),
                 ..Default::default()
             },
-            config: RuntimeConfigInfo { tty: Some(true) },
+            config: RuntimeConfigInfo {
+                tty: Some(true),
+                ..Default::default()
+            },
             ..Default::default()
         },
     );

@@ -1,4 +1,3 @@
-use crate::agents::types::AgentEvent;
 use crate::cluster::ClusterViewId;
 use crate::jobs::types::JobEvent;
 use crate::network::types::NetworkEvent;
@@ -32,7 +31,8 @@ pub enum Message {
     },
     Agent {
         id: Uuid,
-        event: Box<AgentEvent>,
+        origin: Uuid,
+        view: ClusterViewId,
     },
     Service {
         id: Uuid,
@@ -74,6 +74,7 @@ impl Message {
             Message::Workload {
                 view: Some(view), ..
             }
+            | Message::Agent { view, .. }
             | Message::Service { view, .. }
             | Message::Network { view, .. } => *view,
             _ => active_view,

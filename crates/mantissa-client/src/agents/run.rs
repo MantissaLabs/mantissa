@@ -1,6 +1,6 @@
 use crate::agents::manifest::{AgentManifest, load_manifest_from_path};
 use crate::agents::submit::{
-    AgentSubmitResult, PreparedAgentCheckpointPolicy, PreparedAgentExecution,
+    AgentSubmissionIds, AgentSubmitResult, PreparedAgentCheckpointPolicy, PreparedAgentExecution,
     PreparedAgentInteractionPolicy, PreparedAgentSessionSpec, PreparedAgentToolPolicy,
     PreparedAgentWorkspacePolicy, submit_prepared_session,
 };
@@ -16,22 +16,24 @@ use std::path::Path;
 
 /// Options accepted by `mantissa agents run`.
 pub struct AgentRunOptions<'a> {
+    pub ids: AgentSubmissionIds,
     pub manifest_path: &'a Path,
 }
 
 /// Submits one manifest-backed durable agent session.
 pub async fn run(cfg: &ClientConfig, options: &AgentRunOptions<'_>) -> Result<AgentSubmitResult> {
     let prepared = prepare_manifest_submit_spec(cfg, options.manifest_path).await?;
-    submit_prepared_session(cfg, &prepared).await
+    submit_prepared_session(cfg, &prepared, options.ids).await
 }
 
 /// Submits one already parsed agent manifest through the agents capability.
 pub async fn run_manifest(
     cfg: &ClientConfig,
     manifest: &AgentManifest,
+    ids: AgentSubmissionIds,
 ) -> Result<AgentSubmitResult> {
     let prepared = prepare_manifest_submit_spec_from_manifest(cfg, manifest).await?;
-    submit_prepared_session(cfg, &prepared).await
+    submit_prepared_session(cfg, &prepared, ids).await
 }
 
 /// Normalizes one manifest-backed agent submission into the public agents submit contract.
@@ -59,6 +61,7 @@ async fn prepare_manifest_submit_spec_from_manifest(
     let resolved_volumes = ensure_declared_volumes(cfg, &manifest.declared_volume_specs()).await?;
 
     Ok(PreparedAgentSessionSpec {
+        filesystem_lifetime: manifest.filesystem_lifetime,
         name: manifest.name.clone(),
         execution: prepared_execution_from_manifest(&manifest, &resolved_volumes)?,
         execution_platform: manifest.execution_platform.clone(),

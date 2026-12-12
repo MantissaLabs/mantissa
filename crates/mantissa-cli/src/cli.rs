@@ -1038,6 +1038,14 @@ pub struct JobsDeleteArgs {
 
 #[derive(Args, Debug)]
 pub struct AgentsRunArgs {
+    /// Session ID to reuse if the submission reply is lost
+    #[arg(long)]
+    pub session_id: Option<Uuid>,
+
+    /// Identify the same run across retries and waits
+    #[arg(long)]
+    pub run_id: Option<Uuid>,
+
     /// Path to one agent manifest in RON format
     #[arg(short = 'f', long = "file", value_name = "PATH")]
     pub manifest: PathBuf,
@@ -1052,6 +1060,10 @@ pub struct AgentsInspectArgs {
 
 #[derive(Args, Debug)]
 pub struct AgentsWaitArgs {
+    /// Identify the same run across retries and waits
+    #[arg(long)]
+    pub run_id: Option<Uuid>,
+
     /// Durable UUID of the agent session to wait for
     #[arg(index = 1, value_name = "SESSION_ID")]
     pub id: String,
@@ -1100,6 +1112,18 @@ pub struct AgentsLogsArgs {
 
 #[derive(Args, Debug)]
 pub struct AgentsSubmitArgs {
+    /// Session ID to reuse if the submission reply is lost
+    #[arg(long)]
+    pub session_id: Option<Uuid>,
+
+    /// Identify the same run across retries and waits
+    #[arg(long)]
+    pub run_id: Option<Uuid>,
+
+    /// Keep a private filesystem for one run or the entire Firecracker session
+    #[arg(long, default_value = "run")]
+    pub filesystem_lifetime: mantissa_client::agents::FilesystemLifetime,
+
     /// Friendly name for the agent session
     #[arg(index = 1, value_name = "NAME")]
     pub name: String,
@@ -1231,6 +1255,14 @@ pub struct AgentsRunsArgs {
 
 #[derive(Args, Debug)]
 pub struct AgentsInputArgs {
+    /// Identify the same run across retries and waits
+    #[arg(long)]
+    pub run_id: Option<Uuid>,
+
+    /// Accept input only at this idle session version
+    #[arg(long)]
+    pub expected_version: Option<u64>,
+
     /// Identifier of the session to receive this input
     #[arg(index = 1, value_name = "SESSION-ID")]
     pub session_id: Uuid,

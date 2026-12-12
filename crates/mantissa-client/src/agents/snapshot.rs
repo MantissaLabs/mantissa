@@ -4,7 +4,7 @@ use crate::tasks::uuid_to_string;
 use anyhow::Result;
 use capnp::Error as CapnpError;
 use mantissa_protocol::agents::{
-    AgentEventKind as ProtoAgentEventKind, AgentRunStatus as ProtoAgentRunStatus,
+    AgentEventKind as ProtoAgentEventKind, AgentInspection, AgentRunStatus as ProtoAgentRunStatus,
     AgentSessionStatus as ProtoAgentSessionStatus, agent_event_entry, agent_run_spec,
     agent_session_spec,
 };
@@ -51,6 +51,7 @@ impl AgentSessionStatusView {
 pub enum AgentRunStatusView {
     Pending,
     Running,
+    Saving,
     Succeeded,
     Failed,
     Cancelled,
@@ -62,6 +63,7 @@ impl AgentRunStatusView {
         match self {
             Self::Pending => "pending",
             Self::Running => "running",
+            Self::Saving => "saving",
             Self::Succeeded => "succeeded",
             Self::Failed => "failed",
             Self::Cancelled => "cancelled",
@@ -118,6 +120,10 @@ pub struct AgentSessionSnapshotView {
     pub status_detail: Option<String>,
     pub active_run_id: Option<Uuid>,
     pub last_run_id: Option<Uuid>,
+    pub phase_version: u64,
+    pub filesystem_lifetime: super::FilesystemLifetime,
+    pub bound_node_id: Option<Uuid>,
+    pub saved_run_id: Option<Uuid>,
     pub pending_input: Option<String>,
     pub execution_platform: String,
     pub isolation_mode: String,
@@ -181,6 +187,17 @@ impl AgentSessionSnapshotView {
             status_detail: read_optional_text(reader.get_status_detail()?),
             active_run_id: read_optional_uuid(reader.get_active_run_id()?)?,
             last_run_id: read_optional_uuid(reader.get_last_run_id()?)?,
+            phase_version: reader.get_phase_version(),
+            filesystem_lifetime: match reader.get_filesystem_lifetime()? {
+                mantissa_protocol::agents::FilesystemLifetime::Run => {
+                    super::FilesystemLifetime::Run
+                }
+                mantissa_protocol::agents::FilesystemLifetime::Session => {
+                    super::FilesystemLifetime::Session
+                }
+            },
+            bound_node_id: read_optional_uuid(reader.get_bound_node_id()?)?,
+            saved_run_id: read_optional_uuid(reader.get_saved_run_id()?)?,
             pending_input: read_optional_text(reader.get_pending_input()?),
             execution_platform: reader.get_execution_platform()?.to_str()?.to_string(),
             isolation_mode: reader.get_isolation_mode()?.to_str()?.to_string(),
@@ -247,6 +264,7 @@ impl AgentRunView {
             session_id: read_uuid(reader.get_session_id()?)?,
             status: match reader.get_status()? {
                 ProtoAgentRunStatus::Pending => AgentRunStatusView::Pending,
+                ProtoAgentRunStatus::Saving => AgentRunStatusView::Saving,
                 ProtoAgentRunStatus::Running => AgentRunStatusView::Running,
                 ProtoAgentRunStatus::Succeeded => AgentRunStatusView::Succeeded,
                 ProtoAgentRunStatus::Failed => AgentRunStatusView::Failed,
@@ -308,11 +326,38 @@ pub async fn inspect_session_detail(
     cfg: &ClientConfig,
     session_id: Uuid,
 ) -> Result<AgentSessionDetailView> {
+    read_session(cfg, session_id, AgentInspection::History, None).await
+}
+
+/// Read just the session before a mutation. The worker checks the observed
+/// version or active run again when it commits the requested change.
+pub async fn current_session_snapshot(
+    cfg: &ClientConfig,
+    session_id: Uuid,
+) -> Result<AgentSessionSnapshotView> {
+    let detail = read_session(cfg, session_id, AgentInspection::Current, None).await?;
+
+    Ok(detail.snapshot)
+}
+
+/// Waits fetch a single turn. Only an explicit inspection needs the full history.
+pub(super) async fn read_session(
+    cfg: &ClientConfig,
+    session_id: Uuid,
+    inspection: AgentInspection,
+    run_id: Option<Uuid>,
+) -> Result<AgentSessionDetailView> {
     let session = connection::get_local_session(cfg).await?;
     let request = session.get_agents_request();
     let agents = request.send().pipeline.get_agents();
     let mut request = agents.inspect_request();
-    request.get().set_session_id(session_id.as_bytes());
+    let mut builder = request.get();
+    builder.set_session_id(session_id.as_bytes());
+    builder.set_inspection(inspection);
+    if let Some(id) = run_id {
+        builder.set_run_id(id.as_bytes());
+    }
+
     let response = request.send().promise.await?;
     let reader = response.get()?;
 
@@ -332,30 +377,40 @@ pub async fn inspect_session_detail(
     Ok(AgentSessionDetailView { snapshot, runs })
 }
 
-/// Requests cancellation for one agent session and returns the updated public snapshot.
+/// Cancel the observed run only. A delayed request must never cancel a newer turn.
 pub async fn cancel_session_snapshot(
     cfg: &ClientConfig,
-    session_id: Uuid,
+    current: &AgentSessionSnapshotView,
 ) -> Result<AgentSessionSnapshotView> {
     let session = connection::get_local_session(cfg).await?;
     let request = session.get_agents_request();
     let agents = request.send().pipeline.get_agents();
+
     let mut request = agents.cancel_request();
-    request.get().set_session_id(session_id.as_bytes());
+    if let Some(id) = current.active_run_id {
+        request.get().set_expected_run_id(id.as_bytes());
+    }
+    request.get().set_session_id(current.id.as_bytes());
+
     let response = request.send().promise.await?;
     AgentSessionSnapshotView::from_reader(response.get()?.get_session()?).map_err(Into::into)
 }
 
-/// Requests session closure and returns the updated public snapshot.
+/// Close only if the session still has the same active run or is still idle.
 pub async fn close_session_snapshot(
     cfg: &ClientConfig,
-    session_id: Uuid,
+    current: &AgentSessionSnapshotView,
 ) -> Result<AgentSessionSnapshotView> {
     let session = connection::get_local_session(cfg).await?;
     let request = session.get_agents_request();
     let agents = request.send().pipeline.get_agents();
+
     let mut request = agents.close_request();
-    request.get().set_session_id(session_id.as_bytes());
+    if let Some(id) = current.active_run_id {
+        request.get().set_expected_run_id(id.as_bytes());
+    }
+    request.get().set_session_id(current.id.as_bytes());
+
     let response = request.send().promise.await?;
     AgentSessionSnapshotView::from_reader(response.get()?.get_session()?).map_err(Into::into)
 }
@@ -482,6 +537,10 @@ mod tests {
             status_detail: None,
             active_run_id: None,
             last_run_id: None,
+            phase_version: 0,
+            filesystem_lifetime: Default::default(),
+            bound_node_id: None,
+            saved_run_id: None,
             pending_input: None,
             execution_platform: "oci".to_string(),
             isolation_mode: "sandboxed".to_string(),

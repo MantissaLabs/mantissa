@@ -368,6 +368,8 @@ impl std::fmt::Debug for RuntimeCreateRequest {
 /// Runtime configuration bits surfaced through inspect responses.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RuntimeConfigInfo {
+    /// Match a recovered VM to the exact workload attempt before adopting its result.
+    pub image_owner: Option<crate::images::ImageOwner>,
     pub tty: Option<bool>,
 }
 

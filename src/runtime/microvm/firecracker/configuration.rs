@@ -516,7 +516,22 @@ fn guest_configuration(
 ) -> Result<Configuration> {
     let process = &image.process;
     let command = process.arguments(request.command.as_deref().unwrap_or_default())?;
-    let environment = process
+
+    // A sandboxed agent can select a workspace different from the image default.
+    // The guest validates that the process and sandbox use the same directory.
+    let directory = match request
+        .sandbox_policy
+        .as_ref()
+        .and_then(|policy| policy.working_directory.as_deref())
+    {
+        Some(path) => path
+            .to_str()
+            .context("sandbox working directory must be UTF-8")?
+            .to_owned(),
+        None => process.working_directory.clone(),
+    };
+
+    let mut environment = process
         .environment(
             request
                 .env_vars
@@ -532,6 +547,17 @@ fn guest_configuration(
             Ok((name.to_owned(), value.to_owned()))
         })
         .collect::<Result<Vec<_>>>()?;
+
+    // An image may set environment defaults. Only the verified restore source
+    // can tell a session entrypoint which run's files it is opening.
+    if let Some(session) = request.session_disk {
+        const RESTORED_FROM: &str = "MANTISSA_AGENT_RESTORED_FROM_RUN";
+        environment.retain(|(name, _)| name != RESTORED_FROM);
+        if let Some(run) = session.restore_run_id {
+            environment.push((RESTORED_FROM.into(), run.to_string()));
+        }
+    }
+
     let file = File::open(&image.disk_path)?;
     let networks = request
         .networks
@@ -573,7 +599,7 @@ fn guest_configuration(
     Ok(Configuration {
         command,
         environment,
-        directory: process.working_directory.clone(),
+        directory,
         uid: process.uid,
         gid: process.gid,
         groups: process.supplementary_gids.clone(),

@@ -450,3 +450,21 @@ fn coalesce_pending_messages_collapses_many_task_phase_updates() {
     assert_eq!(newest_task.phase_version, 16);
     assert_eq!(newest_task.state, WorkloadPhase::Running);
 }
+
+/// A queued agent hint must not be sent as a change in a newly installed view.
+#[test]
+fn agent_hint_preserves_origin_and_view_after_forwarding() {
+    let parent = ClusterViewId::legacy_default();
+    let child = ClusterViewId::new(ClusterId::from_uuid(Uuid::new_v4()), 1);
+    let origin = Uuid::new_v4();
+    let message = Message::Agent {
+        id: Uuid::new_v4(),
+        origin,
+        view: parent,
+    };
+
+    let forwarded = message_for_forwarding(&message).expect("forwarded agent change");
+
+    assert_eq!(forwarded.view_for_send(child), parent);
+    assert!(matches!(forwarded, Message::Agent { origin: peer, .. } if peer == origin));
+}

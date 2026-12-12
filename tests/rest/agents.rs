@@ -65,6 +65,9 @@ local_test!(rest_agents_submit_list_and_inspect_session, {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(value["session"]["id"], session_id);
     assert_eq!(value["session"]["name"], "rest-agent-read");
+    assert_eq!(value["session"]["filesystem_lifetime"], "run");
+    assert_eq!(value["session"].get("bound_node_id"), Some(&Value::Null));
+    assert!(value["session"]["saved_run_id"].is_null());
 });
 
 local_test!(rest_agents_accept_input_for_waiting_session, {
@@ -81,6 +84,72 @@ local_test!(rest_agents_accept_input_for_waiting_session, {
         .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(value["accepted"], true);
+    let id = value["run_id"].as_str().expect("accepted run ID");
+    assert!(uuid::Uuid::parse_str(id).is_ok(), "invalid run ID {id}");
+});
+
+local_test!(rest_agent_input_distinguishes_missing_and_stale_sessions, {
+    let harness = RestTestHarness::new().await;
+    let (session, _) = submit_agent_session(&harness, "rest-agent-version").await;
+    let missing = uuid::Uuid::new_v4().to_string();
+
+    for (id, expected) in [
+        (missing, StatusCode::NOT_FOUND),
+        (session, StatusCode::CONFLICT),
+    ] {
+        let request = json!({
+            "input": "continue",
+            "expected_version": 100,
+            "run_id": uuid::Uuid::new_v4()
+        });
+        let (status, response) = harness
+            .json_request(
+                Method::POST,
+                &format!("/v1/agents/sessions/{id}/input"),
+                true,
+                Some(request),
+            )
+            .await;
+
+        assert_eq!(
+            status, expected,
+            "input for session {id} returned {response}"
+        );
+    }
+});
+
+local_test!(rest_agents_retry_submission_reuses_the_original_ids, {
+    let harness = RestTestHarness::new().await;
+    let session_id = uuid::Uuid::new_v4().to_string();
+    let run_id = uuid::Uuid::new_v4().to_string();
+    let mut request = agent_manifest("retry-submission");
+    request["session_id"] = json!(session_id);
+    request["run_id"] = json!(run_id);
+    request["manifest"]["pending_input"] = json!("write the patch");
+
+    for attempt in ["first submission", "retry after lost response"] {
+        let (status, response) = harness
+            .json_request(
+                Method::POST,
+                "/v1/agents/sessions",
+                true,
+                Some(request.clone()),
+            )
+            .await;
+
+        assert_eq!(status, StatusCode::OK, "{attempt}: {response}");
+        assert_eq!(response["session_id"], session_id, "{attempt}");
+        assert_eq!(response["run_id"], run_id, "{attempt}");
+    }
+
+    request["manifest"]["pending_input"] = json!("replace the original prompt");
+    let (status, _) = harness
+        .json_request(Method::POST, "/v1/agents/sessions", true, Some(request))
+        .await;
+    assert!(
+        status.is_client_error(),
+        "accepted conflicting reuse of the session ID"
+    );
 });
 
 local_test!(rest_agents_list_runs_for_session, {

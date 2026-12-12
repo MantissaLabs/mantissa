@@ -111,8 +111,6 @@ const DEFAULT_WORKLOAD_REPAIR_HINT_MAX: usize = 256;
 const DEFAULT_CLUSTER_METADATA_SYNC_HINT_MAX: usize = 64;
 /// Regular sync intervals between deterministic workload-repair safety sweeps.
 const WORKLOAD_REPAIR_SWEEP_INTERVAL_MULTIPLIER: u32 = 6;
-/// Selected domains synchronized by the targeted workload-only repair path.
-const WORKLOAD_REPAIR_SYNC_DOMAINS: [Domain; 1] = [Domain::Workloads];
 
 /// Reads the optional per-tick sync parallelism override from the environment.
 fn sync_parallelism_from_env(default: usize) -> usize {

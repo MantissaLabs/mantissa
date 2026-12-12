@@ -1,7 +1,7 @@
 //! REST-facing agent types.
 
 use mantissa_client::agents::{
-    AgentManifest, AgentSubmitResult,
+    AgentManifest, AgentSubmitResult, FilesystemLifetime,
     list::AgentSessionRow,
     runs::AgentRunRow,
     snapshot::{
@@ -17,12 +17,17 @@ use utoipa::ToSchema;
 #[serde(deny_unknown_fields)]
 pub struct AgentSubmitRequest {
     pub manifest: AgentManifest,
+    /// Reuse these IDs when retrying a submission after a lost response.
+    pub session_id: Option<uuid::Uuid>,
+    pub run_id: Option<uuid::Uuid>,
 }
 
 /// REST response returned after submitting one durable agent session.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, ToSchema)]
 pub struct AgentSubmitResponse {
     pub session_id: String,
+    pub run_id: Option<uuid::Uuid>,
+    pub filesystem_lifetime: FilesystemLifetime,
     pub name: String,
     pub image: String,
     pub cpu_millis: u64,
@@ -38,6 +43,8 @@ impl From<AgentSubmitResult> for AgentSubmitResponse {
     fn from(value: AgentSubmitResult) -> Self {
         Self {
             session_id: value.session_id,
+            run_id: value.run_id,
+            filesystem_lifetime: value.filesystem_lifetime,
             name: value.name,
             image: value.image,
             cpu_millis: value.cpu_millis,
@@ -159,6 +166,11 @@ impl From<AgentEventView> for AgentEvent {
 /// REST-facing detailed durable agent session snapshot.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, ToSchema)]
 pub struct AgentSession {
+    pub phase_version: u64,
+    pub filesystem_lifetime: FilesystemLifetime,
+    /// Node that runs every turn and keeps the session's private disk. Null for the run lifetime.
+    pub bound_node_id: Option<uuid::Uuid>,
+    pub saved_run_id: Option<uuid::Uuid>,
     pub id: String,
     pub name: String,
     pub image: String,
@@ -200,6 +212,10 @@ impl From<AgentSessionSnapshotView> for AgentSession {
     fn from(value: AgentSessionSnapshotView) -> Self {
         Self {
             id: value.id.to_string(),
+            phase_version: value.phase_version,
+            filesystem_lifetime: value.filesystem_lifetime,
+            bound_node_id: value.bound_node_id,
+            saved_run_id: value.saved_run_id,
             name: value.name,
             image: value.image,
             command: value.command,
@@ -294,17 +310,14 @@ impl From<AgentSessionDetailView> for AgentSessionDetail {
 #[serde(deny_unknown_fields)]
 pub struct AgentInputRequest {
     pub input: String,
+    /// Reuse the same ID to retry an input without starting a second run.
+    pub run_id: Option<uuid::Uuid>,
+    pub expected_version: Option<u64>,
 }
 
 /// REST response returned after queuing input on an agent session.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, ToSchema)]
 pub struct AgentInputResponse {
     pub accepted: bool,
-}
-
-impl AgentInputResponse {
-    /// Builds the standard accepted response for a queued agent input.
-    pub fn accepted() -> Self {
-        Self { accepted: true }
-    }
+    pub run_id: uuid::Uuid,
 }

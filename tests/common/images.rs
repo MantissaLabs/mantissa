@@ -243,7 +243,8 @@ pub fn simple_layer(files: &[(&str, &[u8])]) -> Vec<u8> {
 pub fn filesystem_layers(payload: &[u8]) -> Vec<Vec<u8>> {
     let mut base = tar::Builder::new(Vec::new());
 
-    for directory in ["etc", "work", "opaque"] {
+    // Writable agents receive sandbox grants for the workspace and both temporary directories.
+    for directory in ["etc", "work", "opaque", "var", "var/tmp"] {
         append(
             &mut base,
             directory,

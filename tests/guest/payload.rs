@@ -24,6 +24,10 @@ fn main() {
             commit_volume_probe();
             return;
         }
+        Some("agent-turn") => {
+            agent_turn();
+            return;
+        }
         Some("write-session-file") => {
             // Leave durability to the guest supervisor when the application exits.
             fs::write("/session-file", b"first run").expect("write the session file");
@@ -561,4 +565,47 @@ fn check_pty() {
         .write(true)
         .open(name)
         .unwrap();
+}
+
+/// Make each input depend on files and the run ID from the last successful turn.
+fn agent_turn() {
+    let input = env::var("MANTISSA_AGENT_INPUT").expect("agent input");
+    let restored = env::var("MANTISSA_AGENT_RESTORED_FROM_RUN").ok();
+    let previous = fs::read_to_string("/work/run").ok();
+    assert_eq!(
+        restored, previous,
+        "restore source must match the saved files"
+    );
+
+    match input.as_str() {
+        "write patch" => {
+            assert!(previous.is_none());
+            fs::write("/work/fix.patch", "fix").expect("write patch");
+        }
+        "add test" => {
+            assert_eq!(
+                fs::read_to_string("/work/fix.patch").expect("read saved patch"),
+                "fix"
+            );
+            fs::write("/work/test", "test").expect("write test");
+        }
+        "fail" => {
+            fs::write("/work/fix.patch", "bad change").expect("overwrite candidate");
+            std::process::exit(7);
+        }
+        "check files" => {
+            assert_eq!(
+                fs::read_to_string("/work/fix.patch").expect("read saved patch"),
+                "fix"
+            );
+            assert_eq!(
+                fs::read_to_string("/work/test").expect("read saved test"),
+                "test"
+            );
+        }
+        _ => panic!("unexpected agent input {input}"),
+    }
+
+    let run = env::var("MANTISSA_AGENT_RUN_ID").expect("agent run ID");
+    fs::write("/work/run", run).expect("record the producing run");
 }

@@ -151,6 +151,7 @@ pub enum AgentRunStatus {
     #[default]
     Pending,
     Running,
+    Saving,
     Succeeded,
     Failed,
     Cancelled,
@@ -161,6 +162,7 @@ pub enum AgentRunStatus {
 pub(crate) enum AgentRunStatusRank {
     Pending,
     Running,
+    Saving,
     Cancelled,
     Failed,
     Succeeded,
@@ -172,6 +174,7 @@ impl AgentRunStatus {
         match self {
             Self::Pending => AgentRunStatusRank::Pending,
             Self::Running => AgentRunStatusRank::Running,
+            Self::Saving => AgentRunStatusRank::Saving,
             Self::Cancelled => AgentRunStatusRank::Cancelled,
             Self::Failed => AgentRunStatusRank::Failed,
             Self::Succeeded => AgentRunStatusRank::Succeeded,
@@ -186,6 +189,14 @@ impl AgentRunStatus {
 /// schedulable runtime capacity until it launches an `AgentRunSpecValue`.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct AgentSessionSpecValue {
+    /// A session that keeps its private disk must run on the node that accepted it.
+    pub bound_node_id: Option<Uuid>,
+    pub saved_run_id: Option<Uuid>,
+    /// Identifies a retry even after the first input leaves the event history.
+    pub submission_digest: Vec<u8>,
+    /// Only a committed transition can authorize removal of a private disk.
+    pub discard_run_ids: Vec<Uuid>,
+    pub delete_requested: bool,
     pub id: Uuid,
     pub name: String,
     /// Default execution template copied into new runs created from this session.
@@ -264,6 +275,11 @@ impl AgentSessionSpecValue {
             interaction,
             deployment_policy: AgentDeploymentPolicy::default(),
             admission_policy: WorkloadAdmissionPolicy::default(),
+            bound_node_id: None,
+            saved_run_id: None,
+            submission_digest: Vec::new(),
+            discard_run_ids: Vec::new(),
+            delete_requested: false,
             active_run_id: None,
             last_run_id: None,
             pending_input: None,
@@ -290,6 +306,12 @@ impl AgentSessionSpecValue {
     /// Refreshes the logical update timestamp after one in-memory mutation.
     pub fn touch(&mut self) {
         self.updated_at = current_timestamp();
+    }
+
+    /// Advance the checked version for changes that do not add a user-visible event.
+    pub(super) fn advance_version(&mut self) {
+        self.phase_version = self.phase_version.saturating_add(1);
+        self.touch();
     }
 
     /// Returns whether the session reached a terminal operator-controlled state.
@@ -415,43 +437,16 @@ impl AgentSessionSpecValue {
         self.touch();
     }
 
-    /// Cancels one run while closing the session so future input is rejected.
+    /// Record cancellation before closing so both shutdown paths retire the saved disk.
     pub fn mark_cancelled_closed(&mut self, run_id: Uuid, detail: Option<String>) {
-        self.phase_version = self.phase_version.saturating_add(1);
-        self.status = AgentSessionStatus::Closed;
-        self.status_detail = normalize_optional_text(detail);
-        self.active_run_id = None;
         self.last_run_id = Some(run_id);
-        self.pending_input = None;
         self.push_event(
             AgentEventKind::RunCancelled,
             Some(run_id),
-            self.status_detail.clone(),
+            detail.clone(),
             None,
         );
-        self.push_event(
-            AgentEventKind::SessionClosed,
-            None,
-            self.status_detail.clone(),
-            None,
-        );
-        self.touch();
-    }
-
-    /// Cancels one queued input before it ever launches a run and returns the session to idle.
-    pub fn cancel_pending_input(&mut self, detail: Option<String>) {
-        self.phase_version = self.phase_version.saturating_add(1);
-        self.status = AgentSessionStatus::WaitingInput;
-        self.status_detail = normalize_optional_text(detail);
-        self.active_run_id = None;
-        self.pending_input = None;
-        self.push_event(
-            AgentEventKind::NeedInput,
-            None,
-            Some("agent session is waiting for more input".to_string()),
-            None,
-        );
-        self.touch();
+        self.close(detail);
     }
 
     /// Marks the session as closing while any active run is being stopped.
@@ -467,6 +462,9 @@ impl AgentSessionSpecValue {
     pub fn close(&mut self, detail: Option<String>) {
         self.phase_version = self.phase_version.saturating_add(1);
         self.status = AgentSessionStatus::Closed;
+        if let Some(saved) = self.saved_run_id.take() {
+            self.discard_run_ids.push(saved);
+        }
         self.status_detail = normalize_optional_text(detail);
         self.active_run_id = None;
         self.pending_input = None;
@@ -510,6 +508,12 @@ impl AgentSessionSpecValue {
 /// durable without pinning compute resources.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct AgentRunSpecValue {
+    pub bound_node_id: Option<Uuid>,
+    pub restore_run_id: Option<Uuid>,
+    pub cancel_requested: bool,
+    /// The exact launch that must own the disk before it can be saved or discarded.
+    pub task_epoch: u64,
+    pub launch_attempt: u64,
     pub id: Uuid,
     /// Owning durable agent session.
     pub session_id: Uuid,
@@ -577,6 +581,11 @@ impl AgentRunSpecValue {
             status_detail: Some("sandbox run pending".to_string()),
             deployment_policy: AgentDeploymentPolicy::default(),
             admission_policy: WorkloadAdmissionPolicy::default(),
+            bound_node_id: None,
+            restore_run_id: None,
+            cancel_requested: false,
+            task_epoch: 0,
+            launch_attempt: 0,
             workload_id: None,
             prompt: normalize_optional_text(prompt),
             exit_code: None,
@@ -620,6 +629,14 @@ impl AgentRunSpecValue {
         self.touch();
     }
 
+    /// Keep the run active after VM removal until the image service verifies the disk.
+    pub(super) fn mark_saving(&mut self) {
+        self.phase_version = self.phase_version.saturating_add(1);
+        self.status = AgentRunStatus::Saving;
+        self.status_detail = Some("saving agent filesystem".into());
+        self.touch();
+    }
+
     /// Marks the run as succeeded and records the observed exit code when known.
     pub fn mark_succeeded(&mut self, exit_code: Option<i32>, detail: Option<String>) {
         self.phase_version = self.phase_version.saturating_add(1);
@@ -642,6 +659,7 @@ impl AgentRunSpecValue {
 
     /// Records one cancellation request without yet marking the run terminal.
     pub fn request_cancel(&mut self, detail: Option<String>) {
+        self.cancel_requested = true;
         self.phase_version = self.phase_version.saturating_add(1);
         self.status_detail = normalize_optional_text(detail);
         self.touch();
@@ -671,14 +689,6 @@ impl AgentRunSpecValue {
 pub enum AgentRecordValue {
     Session(Box<AgentSessionSpecValue>),
     Run(Box<AgentRunSpecValue>),
-}
-
-/// Gossip event propagated for durable agent session and run records.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub enum AgentEvent {
-    UpsertSession(Box<AgentSessionSpecValue>),
-    UpsertRun(Box<AgentRunSpecValue>),
-    Remove { id: Uuid },
 }
 
 /// Returns the current RFC3339 timestamp used for replicated agent updates.

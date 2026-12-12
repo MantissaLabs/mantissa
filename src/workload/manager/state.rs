@@ -1,3 +1,5 @@
+mod session;
+
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -371,7 +373,7 @@ impl WorkloadManager {
                 next.phase_progress = None;
                 next.updated_at = Utc::now().to_rfc3339();
 
-                if !self.persist_running_update(working, &next).await? {
+                if !self.persist_launch_update(working, &next).await? {
                     if self
                         .try_load_spec(working.id)
                         .await?
@@ -1382,7 +1384,7 @@ impl WorkloadManager {
         next.phase_reason = reason.filter(|value| !value.trim().is_empty());
         next.phase_progress = None;
         next.updated_at = Utc::now().to_rfc3339();
-        if !self.persist_running_update(&spec, &next).await? {
+        if !self.persist_launch_update(&spec, &next).await? {
             return self.load_spec(task_id).await;
         }
 
@@ -2359,7 +2361,11 @@ impl WorkloadManager {
         updated.phase_reason = None;
         updated.phase_progress = None;
         updated.updated_at = Utc::now().to_rfc3339();
-        if !spec.slot_ids.is_empty() {
+        if spec.session_agent().is_some() {
+            self.release_session_slots(&spec).await?;
+            updated.slot_ids.clear();
+            updated.slot_id = None;
+        } else if !spec.slot_ids.is_empty() {
             for slot_id in &spec.slot_ids {
                 self.release_slot(*slot_id)
                     .await
@@ -2444,6 +2450,7 @@ impl WorkloadManager {
                     .await
                 {
                     Ok(runtime) => runtime,
+                    Err(err) if spec.session_agent().is_some() => return Err(err.into()),
                     Err(err) => {
                         warn!(
                             target: "task",
@@ -2520,6 +2527,10 @@ impl WorkloadManager {
             .teardown_runtime_attachments(id, HashSet::new(), true)
             .await
         {
+            if spec.session_agent().is_some() {
+                return Err(err);
+            }
+
             warn!(
                 target: "task",
                 "failed to teardown network attachments for task {}: {err}",
@@ -2634,6 +2645,14 @@ impl WorkloadManager {
         mut spec: WorkloadSpec,
         error: anyhow::Error,
     ) -> anyhow::Error {
+        if spec.session_agent().is_some() {
+            let result = RuntimeTerminal::Failed(format!("{error:#}"));
+            if let Err(cleanup) = self.finish_session_vm(&spec, result).await {
+                return cleanup.context(error);
+            }
+            return error;
+        }
+
         let task_id = spec.id;
         warn!(
             target: "task",
@@ -3122,6 +3141,15 @@ impl WorkloadManager {
         if working.node_id != self.local_node_id || !accepts_runtime_reconcile(&working.state) {
             return Ok(());
         }
+        if working.session_agent().is_some()
+            && matches!(
+                working.state,
+                WorkloadPhase::Creating | WorkloadPhase::Running
+            )
+        {
+            return self.reconcile_session_vm(&mut working).await;
+        }
+
         if working.state != WorkloadPhase::Running
             && self
                 .restart_for_launch(working.id, working.task_epoch, working.launch_attempt)?
@@ -3467,12 +3495,17 @@ impl WorkloadManager {
         &self,
         spec: WorkloadSpec,
     ) -> Result<(), anyhow::Error> {
-        let mut has_instance = {
-            let guard = self.local_state.local_instances.lock().await;
-            guard.contains_key(&spec.id)
-        };
+        // Session teardown must inspect and remove the VM even after restart.
+        // An empty instance map cannot prove that the jail and disk are released.
+        let mut needs_runtime_stop = spec.session_agent().is_some()
+            || self
+                .local_state
+                .local_instances
+                .lock()
+                .await
+                .contains_key(&spec.id);
 
-        if !has_instance {
+        if !needs_runtime_stop {
             // After a daemon restart the in-memory cache is empty, so inspect by name
             // before declaring the task instance-less.
             let instance_name = format!("mantissa-{}", spec.id);
@@ -3491,7 +3524,7 @@ impl WorkloadManager {
                     if running {
                         let mut guard = self.local_state.local_instances.lock().await;
                         guard.insert(spec.id, canonicalize_runtime_ref(&runtime, &info));
-                        has_instance = true;
+                        needs_runtime_stop = true;
                     }
                 }
                 Ok(None) => {}
@@ -3505,7 +3538,7 @@ impl WorkloadManager {
             }
         }
 
-        if !has_instance {
+        if !needs_runtime_stop {
             let mut slot_ids = spec.slot_ids.clone();
             if slot_ids.is_empty()
                 && let Some(slot_id) = spec.slot_id

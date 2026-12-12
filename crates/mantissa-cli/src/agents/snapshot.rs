@@ -119,6 +119,22 @@ pub fn render_agent_snapshot(snapshot: &AgentSessionSnapshotView) -> Result<Stri
         "last run id\t{}",
         format_optional_uuid(snapshot.last_run_id)
     )?;
+    writeln!(&mut tw, "version\t{}", snapshot.phase_version)?;
+    writeln!(
+        &mut tw,
+        "filesystem lifetime\t{}",
+        snapshot.filesystem_lifetime.as_str()
+    )?;
+    writeln!(
+        &mut tw,
+        "bound node id\t{}",
+        format_optional_uuid(snapshot.bound_node_id)
+    )?;
+    writeln!(
+        &mut tw,
+        "saved run id\t{}",
+        format_optional_uuid(snapshot.saved_run_id)
+    )?;
     writeln!(
         &mut tw,
         "pending input\t{}",

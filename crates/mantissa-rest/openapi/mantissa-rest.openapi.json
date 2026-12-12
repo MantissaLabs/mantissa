@@ -186,8 +186,24 @@
         "additionalProperties": false,
         "description": "REST request body for queuing input on an agent session.",
         "properties": {
+          "expected_version": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "input": {
             "type": "string"
+          },
+          "run_id": {
+            "description": "Reuse the same ID to retry an input without starting a second run.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -200,10 +216,15 @@
         "properties": {
           "accepted": {
             "type": "boolean"
+          },
+          "run_id": {
+            "format": "uuid",
+            "type": "string"
           }
         },
         "required": [
-          "accepted"
+          "accepted",
+          "run_id"
         ],
         "type": "object"
       },
@@ -246,6 +267,9 @@
           },
           "execution_platform": {
             "type": "string"
+          },
+          "filesystem_lifetime": {
+            "$ref": "#/components/schemas/FilesystemLifetime"
           },
           "interaction": {
             "$ref": "#/components/schemas/AgentInteractionSpec"
@@ -433,6 +457,14 @@
             },
             "type": "array"
           },
+          "bound_node_id": {
+            "description": "Node that runs every turn and keeps the session's private disk. Null for the run lifetime.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "checkpoint_enabled": {
             "type": "boolean"
           },
@@ -476,6 +508,9 @@
           },
           "execution_platform": {
             "type": "string"
+          },
+          "filesystem_lifetime": {
+            "$ref": "#/components/schemas/FilesystemLifetime"
           },
           "gpu_count": {
             "format": "int32",
@@ -536,6 +571,11 @@
               "null"
             ]
           },
+          "phase_version": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "pre_stop_command": {
             "items": {
               "type": "string"
@@ -547,6 +587,13 @@
           },
           "require_user_input_between_runs": {
             "type": "boolean"
+          },
+          "saved_run_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "status": {
             "type": "string"
@@ -589,6 +636,8 @@
           }
         },
         "required": [
+          "phase_version",
+          "filesystem_lifetime",
           "id",
           "name",
           "image",
@@ -688,6 +737,21 @@
         "properties": {
           "manifest": {
             "$ref": "#/components/schemas/AgentManifest"
+          },
+          "run_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "session_id": {
+            "description": "Reuse these IDs when retrying a submission after a lost response.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -705,6 +769,9 @@
           },
           "execution_platform": {
             "type": "string"
+          },
+          "filesystem_lifetime": {
+            "$ref": "#/components/schemas/FilesystemLifetime"
           },
           "gpu_count": {
             "format": "int32",
@@ -731,12 +798,20 @@
           "name": {
             "type": "string"
           },
+          "run_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "session_id": {
             "type": "string"
           }
         },
         "required": [
           "session_id",
+          "filesystem_lifetime",
           "name",
           "image",
           "cpu_millis",
@@ -1105,6 +1180,14 @@
           "handle"
         ],
         "type": "object"
+      },
+      "FilesystemLifetime": {
+        "description": "How long a Firecracker agent keeps its private filesystem between inputs.",
+        "enum": [
+          "run",
+          "session"
+        ],
+        "type": "string"
       },
       "FilesystemOwnership": {
         "description": "REST-facing ownership policy for one managed filesystem.",

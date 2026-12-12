@@ -1,19 +1,21 @@
 use crate::agents::inspect::parse_session_id;
 use crate::agents::snapshot::{
-    AgentSessionDetailView, AgentSessionStatusView, inspect_session_detail,
+    AgentRunStatusView, AgentSessionDetailView, AgentSessionStatusView, read_session,
 };
 use crate::config::ClientConfig;
 use anyhow::{Result, anyhow};
+use mantissa_protocol::agents::AgentInspection;
 use std::time::Duration;
 use tokio::time::sleep;
 
 /// Default polling interval used by `mantissa agents wait`.
 const AGENT_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
-/// Waits until one agent session reaches a stable non-executing state.
+/// Wait for the accepted run to finish, including disk verification on the bound node.
 pub async fn wait(
     cfg: &ClientConfig,
     id: &str,
+    mut run_id: Option<uuid::Uuid>,
     timeout: Option<Duration>,
 ) -> Result<AgentSessionDetailView> {
     let session_id = parse_session_id(id)?;
@@ -21,20 +23,46 @@ pub async fn wait(
     let mut last_detail = None;
 
     loop {
-        let detail = inspect_session_detail(cfg, session_id).await?;
-        match detail.snapshot.status {
-            AgentSessionStatusView::WaitingInput | AgentSessionStatusView::Closed => {
-                return Ok(detail);
+        let detail = read_session(cfg, session_id, AgentInspection::Wait, run_id).await?;
+        run_id = run_id.or(detail.snapshot.active_run_id);
+
+        // A later input may already be running. Do not report its outcome
+        // for the turn the caller originally observed.
+        if let Some(id) = run_id {
+            let run = detail.runs.iter().find(|run| run.id == id).ok_or_else(|| {
+                anyhow!("agent run {id} is not available in session {session_id}")
+            })?;
+            match run.status {
+                AgentRunStatusView::Succeeded | AgentRunStatusView::Cancelled => return Ok(detail),
+                AgentRunStatusView::Failed => {
+                    let reason = run
+                        .status_detail
+                        .as_deref()
+                        .or(last_detail.as_deref())
+                        .unwrap_or("unknown failure");
+                    return Err(anyhow!(
+                        "agent session {session_id} failed on run {id}: {reason}"
+                    ));
+                }
+                AgentRunStatusView::Pending
+                | AgentRunStatusView::Running
+                | AgentRunStatusView::Saving => {}
             }
-            AgentSessionStatusView::Failed => {
-                return Err(anyhow!(wait_failure_message(
-                    &detail,
-                    last_detail.as_deref()
-                )));
+        } else {
+            match detail.snapshot.status {
+                AgentSessionStatusView::WaitingInput | AgentSessionStatusView::Closed => {
+                    return Ok(detail);
+                }
+                AgentSessionStatusView::Failed => {
+                    return Err(anyhow!(wait_failure_message(
+                        &detail,
+                        last_detail.as_deref()
+                    )));
+                }
+                AgentSessionStatusView::Queued
+                | AgentSessionStatusView::Running
+                | AgentSessionStatusView::Closing => {}
             }
-            AgentSessionStatusView::Queued
-            | AgentSessionStatusView::Running
-            | AgentSessionStatusView::Closing => {}
         }
 
         if let Some(observed_detail) = agent_failure_detail(&detail) {
@@ -45,7 +73,7 @@ pub async fn wait(
             && started.elapsed() >= timeout
         {
             return Err(anyhow!(
-                "timed out waiting for agent session {session_id} to become idle; last observed status: {}",
+                "timed out waiting for agent session {session_id} (last status {})",
                 detail.snapshot.status.as_str(),
             ));
         }
@@ -117,6 +145,10 @@ mod tests {
                 status_detail: session_detail.map(str::to_string),
                 active_run_id: None,
                 last_run_id: Some(run_id),
+                phase_version: 0,
+                filesystem_lifetime: Default::default(),
+                bound_node_id: None,
+                saved_run_id: None,
                 pending_input: None,
                 execution_platform: "oci".to_string(),
                 isolation_mode: "sandboxed".to_string(),

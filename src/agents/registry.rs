@@ -1,23 +1,33 @@
 use crate::agents::types::{
-    AgentRecordValue, AgentRunSpecValue, AgentSessionSpecValue, parse_timestamp,
+    AgentRecordValue, AgentRunSpecValue, AgentRunStatus, AgentSessionSpecValue, AgentSessionStatus,
+    parse_timestamp,
 };
-use crate::store::replicated::agents::AgentStore;
-use anyhow::{Result, anyhow};
+use crate::cluster::ClusterViewId;
+use crate::images::{ImageOwner, SessionDisk};
+use crate::store::replicated::agents::{AgentStore, AgentTables};
+use crate::store::replicated::cluster_views::ClusterViewStore;
+use crate::workload::model::WorkloadAgentRunMetadata;
+use anyhow::{Result, anyhow, ensure};
+use mantissa_store::table_set::TableSet;
 use mantissa_store::uuid_key::UuidKey;
+use redb::ReadableTable;
 use std::cmp::Ordering;
-use std::collections::HashSet;
 use uuid::Uuid;
 
 /// Thin accessor over the replicated agent store.
 #[derive(Clone)]
 pub struct AgentRegistry {
     store: AgentStore,
+    local_node_id: Uuid,
 }
 
 impl AgentRegistry {
     /// Builds one registry backed by the durable CRDT agent store.
-    pub fn new(store: AgentStore) -> Self {
-        Self { store }
+    pub fn new(store: AgentStore, local_node_id: Uuid) -> Self {
+        Self {
+            store,
+            local_node_id,
+        }
     }
 
     /// Returns the underlying store change clock so callers can invalidate cached projections.
@@ -25,36 +35,226 @@ impl AgentRegistry {
         self.store.change_clock()
     }
 
-    /// Upserts one durable agent session into the shared store.
-    pub async fn upsert_session(&self, value: AgentSessionSpecValue) -> Result<()> {
-        self.store
-            .upsert(
-                &UuidKey::from(value.id),
-                AgentRecordValue::Session(Box::new(value)),
-            )
-            .await
-            .map_err(|error| anyhow!("agent session upsert failed: {error}"))?;
+    /// A session that keeps its disk binds to one node before the first run.
+    /// Only that node can update the session, even while the disk is still being created.
+    pub(super) fn check_node_binding(&self, session: &AgentSessionSpecValue) -> Result<()> {
+        if let Some(bound_node_id) = session.bound_node_id {
+            ensure!(
+                bound_node_id == self.local_node_id,
+                "agent session is bound to node {bound_node_id}"
+            );
+        }
+
         Ok(())
     }
 
-    /// Upserts one durable agent run into the shared store.
-    pub async fn upsert_run(&self, value: AgentRunSpecValue) -> Result<()> {
-        self.store
-            .upsert(
-                &UuidKey::from(value.id),
-                AgentRecordValue::Run(Box::new(value)),
-            )
-            .await
-            .map_err(|error| anyhow!("agent run upsert failed: {error}"))?;
-        Ok(())
+    /// Only a locally accepted, pending input can start a VM that reads a private disk.
+    /// A delayed workload definition must not launch after cancellation or publication.
+    pub(crate) fn session_disk(
+        &self,
+        owner: &WorkloadAgentRunMetadata,
+        launch: ImageOwner,
+    ) -> Result<SessionDisk> {
+        ensure!(
+            owner.run_id == launch.workload_id,
+            "agent workload ID mismatch"
+        );
+
+        let session = self
+            .get_session(owner.session_id)?
+            .ok_or_else(|| anyhow!("agent session unavailable"))?;
+        ensure!(
+            session.bound_node_id == Some(self.local_node_id)
+                && session.bound_node_id == owner.bound_node_id,
+            "agent workload must run on the node bound to its session"
+        );
+        ensure!(
+            session.active_run_id == Some(owner.run_id)
+                && session.saved_run_id == owner.restore_run_id,
+            "agent session no longer authorizes this launch"
+        );
+
+        let run = self
+            .get_run(owner.run_id)?
+            .ok_or_else(|| anyhow!("agent run unavailable"))?;
+        ensure!(
+            run.session_id == session.id
+                && run.bound_node_id == owner.bound_node_id
+                && run.restore_run_id == owner.restore_run_id,
+            "agent workload owner mismatch"
+        );
+        ensure!(
+            !run.cancel_requested && run.status == AgentRunStatus::Pending,
+            "agent run is no longer pending"
+        );
+
+        // Admission can start the VM before returning its launch identity.
+        // Once the run is bound, a different attempt must never replay its input.
+        if run.workload_id.is_some() {
+            ensure!(
+                run.workload_id == Some(launch.workload_id)
+                    && run.task_epoch == launch.task_epoch
+                    && run.launch_attempt == launch.launch_attempt,
+                "agent workload launch changed"
+            );
+        }
+
+        Ok(SessionDisk {
+            session_id: session.id,
+            restore_run_id: run.restore_run_id,
+        })
     }
 
-    /// Removes one agent record, whether it is a session or a run.
-    pub async fn remove_by_id(&self, id: Uuid) -> Result<()> {
-        self.store
-            .remove(&UuidKey::from(id))
+    /// Compare both records inside the write transaction. A concurrent cancellation,
+    /// deletion or view change must invalidate work done while the controller awaited I/O.
+    pub(super) async fn commit(
+        &self,
+        view: ClusterViewId,
+        previous_session: Option<&AgentSessionSpecValue>,
+        session: AgentSessionSpecValue,
+        previous_run: Option<&AgentRunSpecValue>,
+        run: Option<AgentRunSpecValue>,
+    ) -> Result<bool> {
+        self.check_node_binding(&session)?;
+        if let Some(previous) = previous_session {
+            ensure!(
+                previous.id == session.id && previous.bound_node_id == session.bound_node_id,
+                "cannot change agent session identity"
+            );
+            ensure!(
+                session.phase_version > previous.phase_version,
+                "stale agent session version"
+            );
+        }
+
+        let session_id = session.id;
+        let run_id = run.as_ref().map(|run| run.id);
+        let mut entries = Vec::with_capacity(2);
+        if let Some(run) = run {
+            ensure!(
+                run.id != session_id && run.session_id == session_id,
+                "invalid agent run identity"
+            );
+            ensure!(
+                run.bound_node_id == session.bound_node_id,
+                "agent run and session have different node bindings"
+            );
+
+            if let Some(previous) = previous_run {
+                ensure!(
+                    previous.id == run.id && previous.restore_run_id == run.restore_run_id,
+                    "cannot change agent run identity or restore source"
+                );
+                ensure!(
+                    previous_session.and_then(|s| s.active_run_id) == Some(run.id)
+                        && !previous.is_terminal()
+                        && run.phase_version > previous.phase_version,
+                    "stale agent run transition"
+                );
+
+                if run.status == AgentRunStatus::Succeeded && run.bound_node_id.is_some() {
+                    ensure!(
+                        previous.status == AgentRunStatus::Saving && !previous.cancel_requested,
+                        "agent disk verification was superseded"
+                    );
+                    ensure!(
+                        session.saved_run_id == Some(run.id) && session.active_run_id.is_none(),
+                        "verified disk must be published with its completed run"
+                    );
+                }
+            } else {
+                ensure!(
+                    previous_session.is_none_or(|s| matches!(
+                        s.status,
+                        AgentSessionStatus::WaitingInput | AgentSessionStatus::Failed
+                    ) && s.active_run_id.is_none())
+                        && run.status == AgentRunStatus::Pending
+                        && session.active_run_id == Some(run.id)
+                        && run.restore_run_id == session.saved_run_id,
+                    "cannot accept this agent run"
+                );
+            }
+
+            entries.push((UuidKey::from(run.id), AgentRecordValue::Run(Box::new(run))));
+        }
+        entries.push((
+            UuidKey::from(session_id),
+            AgentRecordValue::Session(Box::new(session)),
+        ));
+
+        let written = self
+            .store
+            .upsert_many_if_checked(
+                entries,
+                |key, current, _| {
+                    let current = current.and_then(|values| best_record(values.as_slice()));
+                    match current {
+                        Some(AgentRecordValue::Session(value)) => {
+                            previous_session == Some(value.as_ref())
+                        }
+                        Some(AgentRecordValue::Run(value)) => previous_run == Some(value.as_ref()),
+                        None if key.to_uuid() == session_id => previous_session.is_none(),
+                        None => previous_run.is_none(),
+                    }
+                },
+                |tx| {
+                    ClusterViewStore::require_write_view(tx, view)?;
+
+                    // A missing value can also mean the key was deleted. An ordinary
+                    // upsert would silently clear that tombstone and revive the record.
+                    let tombs = tx
+                        .open_table(AgentTables::tombs())
+                        .map_err(std::io::Error::other)?;
+                    for id in [Some(session_id), run_id].into_iter().flatten() {
+                        if tombs
+                            .get(id.as_bytes().as_slice())
+                            .map_err(std::io::Error::other)?
+                            .is_some()
+                        {
+                            return Err(std::io::Error::other(format!(
+                                "agent record {id} was deleted"
+                            )));
+                        }
+                    }
+
+                    Ok(())
+                },
+            )
             .await
-            .map_err(|error| anyhow!("agent record remove failed: {error}"))?;
+            .map_err(|error| anyhow!("agent transition failed: {error}"))?;
+
+        Ok(written)
+    }
+
+    /// Keep the deletion request until every run is gone so a restart can resume the work.
+    pub(super) async fn delete(
+        &self,
+        view: ClusterViewId,
+        session: &AgentSessionSpecValue,
+    ) -> Result<()> {
+        self.check_node_binding(session)?;
+        ensure!(
+            session.is_terminal()
+                && session.delete_requested
+                && session.discard_run_ids.is_empty()
+                && session.saved_run_id.is_none()
+                && session.active_run_id.is_none(),
+            "agent session cleanup is incomplete"
+        );
+
+        let run_ids = self.collect_records(|record| match record {
+            AgentRecordValue::Run(run) if run.session_id == session.id => Some(run.id),
+            _ => None,
+        })?;
+        for id in run_ids.into_iter().chain([session.id]) {
+            self.store
+                .remove_checked(&UuidKey::from(id), |tx| {
+                    ClusterViewStore::require_write_view(tx, view)
+                })
+                .await
+                .map_err(|error| anyhow!("agent removal failed: {error}"))?;
+        }
+
         Ok(())
     }
 
@@ -82,28 +282,24 @@ impl AgentRegistry {
 
     /// Lists every canonical agent session sorted by operator-facing name and identifier.
     pub fn list_sessions(&self) -> Result<Vec<AgentSessionSpecValue>> {
-        let values = self.list_records()?;
-        let mut sessions = Vec::new();
-        for value in values {
-            if let AgentRecordValue::Session(value) = value {
-                sessions.push(*value);
-            }
-        }
+        let mut sessions = self.collect_records(|record| match record {
+            AgentRecordValue::Session(session) => Some(session.as_ref().clone()),
+            AgentRecordValue::Run(_) => None,
+        })?;
+
         sessions.sort_by(|left, right| left.name.cmp(&right.name).then(left.id.cmp(&right.id)));
         Ok(sessions)
     }
 
     /// Lists every canonical run, optionally restricted to one owning session.
     pub fn list_runs(&self, session_id: Option<Uuid>) -> Result<Vec<AgentRunSpecValue>> {
-        let values = self.list_records()?;
-        let mut runs = Vec::new();
-        for value in values {
-            if let AgentRecordValue::Run(value) = value
-                && session_id.is_none_or(|expected| value.session_id == expected)
-            {
-                runs.push(*value);
+        let mut runs = self.collect_records(|record| match record {
+            AgentRecordValue::Run(run) if session_id.is_none_or(|id| id == run.session_id) => {
+                Some(run.as_ref().clone())
             }
-        }
+            _ => None,
+        })?;
+
         runs.sort_by(|left, right| {
             left.session_name
                 .cmp(&right.session_name)
@@ -123,41 +319,35 @@ impl AgentRegistry {
         Ok(snapshot.and_then(|snap| select_best_agent_record(snap.as_slice())))
     }
 
-    /// Lists the canonical current value currently selected for every stored identifier.
-    fn list_records(&self) -> Result<Vec<AgentRecordValue>> {
-        let (entries, _) = self
-            .store
-            .load_all()
-            .map_err(|error| anyhow!("agent store load_all failed: {error}"))?;
+    /// Each Redb row has one key and may contain competing values. Keep only
+    /// what the caller needs from the winner so a scan never copies all history.
+    pub(super) fn collect_records<T>(
+        &self,
+        select: impl Fn(&AgentRecordValue) -> Option<T>,
+    ) -> Result<Vec<T>> {
+        let mut records = Vec::new();
+        self.store
+            .for_each_snapshot(|_, snapshot| {
+                if let Some(record) = best_record(snapshot.as_slice()).and_then(&select) {
+                    records.push(record);
+                }
+            })
+            .map_err(|error| anyhow!("agent store scan failed: {error}"))?;
 
-        let mut seen = HashSet::new();
-        let mut values = Vec::with_capacity(entries.len());
-        for (key, snapshot) in entries {
-            let id = key.to_uuid();
-            if let Some(value) = select_best_agent_record(snapshot.as_slice())
-                && seen.insert(id)
-            {
-                values.push(value);
-            }
-        }
-        Ok(values)
+        Ok(records)
     }
 }
 
 /// Picks the canonical replicated agent record from one concurrent MVReg snapshot.
 pub fn select_best_agent_record(values: &[AgentRecordValue]) -> Option<AgentRecordValue> {
-    let mut best: Option<&AgentRecordValue> = None;
-    for value in values {
-        match best {
-            None => best = Some(value),
-            Some(current) => {
-                if compare_agent_records(value, current).is_gt() {
-                    best = Some(value);
-                }
-            }
-        }
-    }
-    best.cloned()
+    best_record(values).cloned()
+}
+
+/// Compare the winning record without cloning its execution template during a checked write.
+fn best_record(values: &[AgentRecordValue]) -> Option<&AgentRecordValue> {
+    values
+        .iter()
+        .max_by(|left, right| compare_agent_records(left, right))
 }
 
 /// Orders concurrent agent records so later phases dominate stale values deterministically.
@@ -169,12 +359,8 @@ pub fn compare_agent_records(left: &AgentRecordValue, right: &AgentRecordValue) 
         (AgentRecordValue::Run(left), AgentRecordValue::Run(right)) => {
             compare_agent_runs(left, right)
         }
-        (AgentRecordValue::Session(left), AgentRecordValue::Run(right)) => {
-            left.updated_at.cmp(&right.updated_at)
-        }
-        (AgentRecordValue::Run(left), AgentRecordValue::Session(right)) => {
-            left.updated_at.cmp(&right.updated_at)
-        }
+        (AgentRecordValue::Session(_), AgentRecordValue::Run(_)) => Ordering::Less,
+        (AgentRecordValue::Run(_), AgentRecordValue::Session(_)) => Ordering::Greater,
     }
 }
 
@@ -197,6 +383,7 @@ pub fn compare_agent_sessions(
             left_time.cmp(&right_time)
         })
         .then_with(|| left.id.cmp(&right.id))
+        .then_with(|| right.cmp(left))
 }
 
 /// Orders concurrent run records so later lifecycle transitions dominate stale values.
@@ -214,4 +401,5 @@ pub fn compare_agent_runs(left: &AgentRunSpecValue, right: &AgentRunSpecValue) -
             left_time.cmp(&right_time)
         })
         .then_with(|| left.id.cmp(&right.id))
+        .then_with(|| right.cmp(left))
 }

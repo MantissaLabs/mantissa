@@ -17,6 +17,18 @@ pub(super) enum SavedImage {
 }
 
 impl DiskCache {
+    /// Recover a clean exit after VM removal but before the workload released its slots.
+    /// Only a flushed, stopped launch can have transferred its disk to this index.
+    pub(in crate::images) fn retained(&self, session_id: Uuid, owner: ImageOwner) -> bool {
+        self.saved
+            .lock()
+            .get(&owner.workload_id)
+            .is_some_and(|(record, _)| {
+                check_owner(record, session_id, owner).is_ok()
+                    && matches!(record.state, LeaseState::Retained | LeaseState::Verified(_))
+            })
+    }
+
     /// Index saved disks by producing run so startup cleanup only sees VM leases.
     pub(super) fn restore_saved(&self, record: LeaseRecord, image: SavedImage) -> ImageResult<()> {
         if record.session.is_none() {

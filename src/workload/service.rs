@@ -1345,6 +1345,13 @@ fn write_agent_run_metadata(
     builder.set_session_id(metadata.session_id.as_bytes());
     builder.set_session_name(&metadata.session_name);
     builder.set_run_id(metadata.run_id.as_bytes());
+
+    if let Some(bound_node_id) = metadata.bound_node_id {
+        builder.set_bound_node_id(bound_node_id.as_bytes());
+    }
+    if let Some(source) = metadata.restore_run_id {
+        builder.set_restore_run_id(source.as_bytes());
+    }
 }
 
 /// Decodes agent-run ownership metadata from a workload wire payload.
@@ -1374,11 +1381,15 @@ fn read_agent_run_metadata(
         }
     };
 
-    Ok(WorkloadAgentRunMetadata::new(
-        session_id,
-        session_name,
-        run_id,
-    ))
+    let mut metadata = WorkloadAgentRunMetadata::new(session_id, session_name, run_id);
+    if reader.has_bound_node_id() {
+        metadata.bound_node_id = Some(read_id_from_data(reader.get_bound_node_id()?)?);
+    }
+    if reader.has_restore_run_id() {
+        metadata.restore_run_id = Some(read_id_from_data(reader.get_restore_run_id()?)?);
+    }
+
+    Ok(metadata)
 }
 
 /// Converts one internal workload state into its wire label.

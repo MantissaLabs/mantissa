@@ -399,6 +399,15 @@ impl ImageService {
         self.disk_cache().await?.retain(id, owner).await
     }
 
+    /// Confirm a clean exit when recovery finds the retained disk but no VM.
+    pub(crate) async fn retained_session_disk(
+        &self,
+        session_id: uuid::Uuid,
+        owner: ImageOwner,
+    ) -> ImageResult<bool> {
+        Ok(self.disk_cache().await?.retained(session_id, owner))
+    }
+
     /// Verify a retained disk after the run has released its compute resources.
     pub async fn verify_session_disk(
         &self,

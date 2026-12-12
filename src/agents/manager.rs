@@ -1,28 +1,29 @@
+mod reconcile;
+
 use crate::agents::policy::agent_sandbox_policy;
 use crate::agents::registry::AgentRegistry;
 use crate::agents::types::{
     AGENT_ALLOW_NETWORK_ENV_VAR, AGENT_ALLOW_WRITE_ENV_VAR, AGENT_WORKDIR_ENV_VAR,
-    AgentCheckpointPolicy, AgentDeploymentPolicy, AgentEvent, AgentRunSpecValue, AgentRunStatus,
-    AgentSessionSpecValue, AgentSessionStatus, AgentToolPolicy, AgentWorkspacePolicy,
-    normalize_optional_text, parse_timestamp,
+    AgentDeploymentPolicy, AgentRecordValue, AgentRunSpecValue, AgentSessionSpecValue,
+    AgentSessionStatus, normalize_optional_text, parse_timestamp,
 };
+use crate::cluster::ClusterViewId;
 use crate::gossip::Message;
+use crate::images::ImageService;
 use crate::registry::Registry;
-use crate::workload::manager::workload_start_error_is_retryable;
-use crate::workload::manager::{WorkloadManager, WorkloadStartRequest};
-use crate::workload::model::WorkloadPhase;
+use crate::topology::Topology;
+use crate::workload::manager::WorkloadManager;
 use crate::workload::model::{
-    WorkloadAgentRunMetadata, WorkloadEnvironmentVariable, WorkloadOwner, WorkloadVolumeMount,
+    ExecutionPlatform, IsolationMode, WorkloadEnvironmentVariable, WorkloadVolumeMount,
 };
 use crate::workload::network_prerequisites::{
     WorkloadNetworkPrerequisites, WorkloadNetworkRequirement,
 };
-use crate::workload::types::{
-    ResolvedExecutionSpec, WorkloadAdmissionPolicy, validate_execution_resource_request,
-};
-use anyhow::{Result, anyhow};
+use crate::workload::types::{ResolvedExecutionSpec, validate_execution_resource_request};
+use anyhow::{Result, anyhow, ensure};
 use async_channel::{Receiver, Sender};
 use mantissa_health::{HealthMonitor, Status as HealthStatus};
+use mantissa_protocol::agents::AgentInspection;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -33,6 +34,8 @@ use uuid::Uuid;
 
 /// Periodic reconciliation cadence for the first-class agent controller.
 const AGENT_RECONCILE_TICK_SECS: u64 = 2;
+/// Periodic sync covers additional peers without growing a queue of pending hints.
+const MAX_AGENT_SYNC_PEERS: usize = 256;
 /// Stable detail recorded when one active agent run is being cancelled by the operator.
 const AGENT_RUN_CANCEL_REQUESTED_DETAIL: &str = "sandbox run cancellation requested";
 /// Stable detail recorded when one active agent session is being closed by the operator.
@@ -46,11 +49,29 @@ const AGENT_SESSION_CLOSED_DETAIL: &str = "agent session closed";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentSubmission {
     pub session_id: Uuid,
+    pub run_id: Option<Uuid>,
+}
+
+/// A close also prevents further turns and retires the last successful disk.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Shutdown {
+    Cancel,
+    Close,
+}
+
+/// Reuse the list between Agents writes. Workloads and node health can
+/// change independently, so each tick still checks all sessions on this list.
+#[derive(Default)]
+struct ActiveSessions {
+    clock: Option<u64>,
+    sessions: Vec<(Uuid, Option<Uuid>)>,
 }
 
 /// Dependencies used to construct one agent controller.
 pub struct AgentControllerConfig {
     pub registry: AgentRegistry,
+    pub topology: Topology,
+    pub images: Arc<ImageService>,
     pub workload_manager: WorkloadManager,
     pub network_prerequisites: WorkloadNetworkPrerequisites,
     pub cluster_registry: Registry,
@@ -64,6 +85,8 @@ pub struct AgentControllerConfig {
 #[derive(Clone)]
 pub struct AgentController {
     registry: AgentRegistry,
+    topology: Topology,
+    images: Arc<ImageService>,
     workload_manager: WorkloadManager,
     network_prerequisites: WorkloadNetworkPrerequisites,
     cluster_registry: Registry,
@@ -79,6 +102,8 @@ impl AgentController {
     pub fn new(config: AgentControllerConfig) -> Self {
         let AgentControllerConfig {
             registry,
+            topology,
+            images,
             workload_manager,
             network_prerequisites,
             cluster_registry,
@@ -89,6 +114,8 @@ impl AgentController {
         } = config;
         Self {
             registry,
+            topology,
+            images,
             workload_manager,
             network_prerequisites,
             cluster_registry,
@@ -103,56 +130,111 @@ impl AgentController {
     /// Runs the agent controller loop, handling gossip events and periodic convergence.
     pub async fn run(&mut self) {
         let mut reconcile_tick = interval(Duration::from_secs(AGENT_RECONCILE_TICK_SECS));
+        let mut active = ActiveSessions::default();
 
+        // Coalesce duplicate hints and keep at most one sync running. Periodic
+        // repair covers hints dropped when a worker falls behind.
+        let mut origins = HashSet::new();
+        let mut sync: Option<tokio::task::JoinHandle<()>> = None;
         loop {
             tokio::select! {
                 _ = reconcile_tick.tick() => {
-                    if let Err(error) = self.reconcile_sessions().await {
+                    if !origins.is_empty() && sync.as_ref().is_none_or(|task| task.is_finished()) {
+                        let topology = self.topology.clone();
+                        let view = topology.active_cluster_view();
+                        let pending = std::mem::take(&mut origins);
+                        sync = Some(tokio::task::spawn_local(async move {
+                            for (origin, origin_view) in pending {
+                                if origin_view == view {
+                                    topology.sync_agents_from(origin, view).await;
+                                }
+                            }
+                        }));
+                    }
+
+                    if let Err(error) = self.reconcile_sessions(&mut active).await {
                         warn!(target: "agents", "failed to reconcile agent sessions: {error:#}");
                     }
                 }
                 message = self.gossip_rx.recv() => {
                     let Ok(message) = message else { break; };
-                    if let Message::Agent { event, .. } = message
-                        && let Err(error) = self.handle_event(*event).await
+                    if let Message::Agent { origin, view, .. } = message
+                        && view == self.topology.active_cluster_view()
+                        && origins.len() < MAX_AGENT_SYNC_PEERS
                     {
-                        warn!(target: "agents", "failed to apply agent gossip event: {error:#}");
+                        origins.insert((origin, view));
                     }
                 }
             }
         }
     }
 
-    /// Submits one durable agent session and optionally queues its first user input.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn submit(
+    /// Persist the template and optional first run together. Retry detection comes
+    /// before image and network access so a lost reply needs no new provisioning.
+    pub(super) async fn submit(
         &self,
-        name: impl Into<String>,
-        mut execution: ResolvedExecutionSpec,
-        execution_platform: crate::workload::model::ExecutionPlatform,
-        isolation_mode: crate::workload::model::IsolationMode,
-        isolation_profile: Option<String>,
-        workspace: AgentWorkspacePolicy,
-        tools: AgentToolPolicy,
-        checkpoint: AgentCheckpointPolicy,
-        interaction: crate::agents::types::AgentInteractionPolicy,
-        initial_input: Option<String>,
-        deployment_policy: AgentDeploymentPolicy,
-        admission_policy: WorkloadAdmissionPolicy,
+        mut session: AgentSessionSpecValue,
+        run_id: Option<Uuid>,
+        keep_disk: bool,
+        digest: blake3::Hash,
         required_networks: Vec<WorkloadNetworkRequirement>,
     ) -> Result<AgentSubmission> {
-        validate_agent_execution(&execution)?;
+        let view = self.topology.active_cluster_view();
+        let session_id = session.id;
+        let submission = AgentSubmission { session_id, run_id };
+
+        ensure!(!session_id.is_nil(), "agent session ID cannot be nil");
+        ensure!(
+            run_id.is_none_or(|id| !id.is_nil()),
+            "agent run ID cannot be nil"
+        );
+        ensure!(
+            session.pending_input.is_some() == run_id.is_some(),
+            "each input requires one run ID"
+        );
+        ensure!(
+            run_id != Some(session_id),
+            "session and run IDs must differ"
+        );
+
+        if let Some(existing) = self.registry.get_session(session_id)? {
+            self.check_submission_retry(&existing, digest)?;
+            return Ok(submission);
+        }
+
+        let execution = &mut session.execution;
+        validate_agent_execution(execution)?;
+
         let mut run_mounts = execution.volumes.clone();
-        merge_mount(&mut run_mounts, workspace.mount.as_ref());
-        merge_mount(&mut run_mounts, checkpoint.mount.as_ref());
+        merge_mount(&mut run_mounts, session.workspace.mount.as_ref());
+        merge_mount(&mut run_mounts, session.checkpoint.mount.as_ref());
+
+        if keep_disk {
+            ensure!(
+                session.execution_platform == ExecutionPlatform::MicroVm
+                    && session.isolation_mode == IsolationMode::Sandboxed,
+                "session filesystem requires a sandboxed Firecracker microVM"
+            );
+            ensure!(
+                session
+                    .isolation_profile
+                    .as_deref()
+                    .is_none_or(|profile| profile == "firecracker-nono"),
+                "session filesystem requires the firecracker-nono isolation profile"
+            );
+            ensure!(
+                run_mounts.is_empty(),
+                "session filesystem does not yet support volume mounts"
+            );
+        }
 
         let policy = agent_sandbox_policy(
-            &tools,
-            workspace.working_directory.as_deref(),
+            &session.tools,
+            session.workspace.working_directory.as_deref(),
             &execution.secret_files,
             &run_mounts,
         );
-        anyhow::ensure!(
+        ensure!(
             execution
                 .sandbox_policy
                 .as_ref()
@@ -165,149 +247,199 @@ impl AgentController {
             .ensure_required_networks("agent session submission", &required_networks)
             .await?;
 
-        let submission = self.workload_manager.begin_workload_submission()?;
+        let guard = self.workload_manager.begin_workload_submission()?;
         self.workload_manager
-            .resolve_execution(&mut execution, execution_platform)
+            .resolve_execution(execution, session.execution_platform)
             .await?;
 
-        let mut session = AgentSessionSpecValue::new(
-            Uuid::new_v4(),
-            name,
-            execution,
-            execution_platform,
-            isolation_mode,
-            isolation_profile,
-            workspace,
-            tools,
-            checkpoint,
-            interaction,
-            initial_input,
-        );
-        session.deployment_policy = deployment_policy;
-        session.admission_policy = admission_policy;
-        self.apply_session(session.clone()).await?;
-        drop(submission);
+        session.bound_node_id = keep_disk.then_some(self.local_node_id);
+        session.submission_digest = digest.as_bytes().to_vec();
 
-        self.broadcast(AgentEvent::UpsertSession(Box::new(session.clone())))
-            .await?;
-        self.maybe_spawn_reconcile_for_session(session.id).await;
-        Ok(AgentSubmission {
-            session_id: session.id,
-        })
+        let run = run_id.map(|id| accept_run(&mut session, id));
+        let written = self.registry.commit(view, None, session, None, run).await?;
+        drop(guard);
+
+        if written {
+            self.changed(view);
+            self.maybe_spawn_reconcile_for_session(session_id).await;
+        } else {
+            let existing = self.local_session(session_id)?;
+            self.check_submission_retry(&existing, digest)?;
+        }
+
+        Ok(submission)
     }
 
-    /// Queues one structured user input on a durable session when no run is currently active.
-    pub async fn submit_input(&self, session_id: Uuid, input: impl Into<String>) -> Result<()> {
-        let input = normalize_optional_text(Some(input.into()))
-            .ok_or_else(|| anyhow!("agent input cannot be empty"))?;
-        let mut session = self
-            .registry
-            .get_session(session_id)?
-            .ok_or_else(|| anyhow!("agent session {session_id} not found"))?;
-        if session.is_terminal() {
-            return Err(anyhow!("agent session {session_id} is closed"));
-        }
-        if session.active_run_id.is_some()
-            || matches!(
-                session.status,
-                AgentSessionStatus::Queued | AgentSessionStatus::Running
-            )
-        {
-            return Err(anyhow!(
-                "agent session {session_id} already has an active run; live input streaming is not supported yet"
-            ));
-        }
-
-        session.queue_input(input);
-        self.apply_session(session.clone()).await?;
-        self.broadcast(AgentEvent::UpsertSession(Box::new(session.clone())))
-            .await?;
-        self.maybe_spawn_reconcile_for_session(session.id).await;
+    /// An existing session ID can acknowledge only the exact original submission.
+    fn check_submission_retry(
+        &self,
+        session: &AgentSessionSpecValue,
+        digest: blake3::Hash,
+    ) -> Result<()> {
+        self.registry.check_node_binding(session)?;
+        ensure!(
+            session.submission_digest == digest.as_bytes(),
+            "agent session ID already in use"
+        );
         Ok(())
     }
 
-    /// Requests cancellation for one active or queued agent session run and keeps the session reusable.
-    pub async fn cancel_session(&self, session_id: Uuid) -> Result<AgentSessionSpecValue> {
+    /// Load the current session on the worker allowed to change it.
+    fn local_session(&self, id: Uuid) -> Result<AgentSessionSpecValue> {
         let session = self
             .registry
-            .get_session(session_id)?
-            .ok_or_else(|| anyhow!("agent session {session_id} not found"))?;
-        if session.is_terminal() {
-            return Err(anyhow!("agent session {session_id} is closed"));
-        }
-        if session.status == AgentSessionStatus::Closing {
-            return Err(anyhow!("agent session {session_id} is closing"));
+            .get_session(id)?
+            .ok_or_else(|| anyhow!("agent session {id} not found"))?;
+        self.registry.check_node_binding(&session)?;
+
+        Ok(session)
+    }
+
+    /// Accept a specific input once. A retry can arrive after this or even a
+    /// later run has finished, so check the run before the idle version.
+    pub async fn submit_input(
+        &self,
+        session_id: Uuid,
+        run_id: Uuid,
+        expected_version: u64,
+        input: String,
+    ) -> Result<()> {
+        let view = self.topology.active_cluster_view();
+        let input = normalize_optional_text(Some(input))
+            .ok_or_else(|| anyhow!("agent input cannot be empty"))?;
+        ensure!(!run_id.is_nil(), "agent run ID cannot be nil");
+        ensure!(session_id != run_id, "session and run IDs must differ");
+
+        let previous = self.local_session(session_id)?;
+        if let Some(run) = self.registry.get_run(run_id)? {
+            return check_input_retry(&run, session_id, &input);
         }
 
-        if let Some(run_id) = session.active_run_id {
+        ensure!(
+            matches!(
+                previous.status,
+                AgentSessionStatus::WaitingInput | AgentSessionStatus::Failed
+            ) && previous.active_run_id.is_none(),
+            "agent session is not idle"
+        );
+        ensure!(
+            previous.phase_version == expected_version,
+            "agent session version changed"
+        );
+
+        let mut session = previous.clone();
+        session.queue_input(input.clone());
+        let run = accept_run(&mut session, run_id);
+        if !self
+            .registry
+            .commit(view, Some(&previous), session, None, Some(run))
+            .await?
+        {
             let run = self
                 .registry
                 .get_run(run_id)?
-                .ok_or_else(|| anyhow!("agent run {run_id} for session {session_id} not found"))?;
-            return self.cancel_session_run(session, run).await;
+                .ok_or_else(|| anyhow!("agent session changed or run ID already in use"))?;
+            return check_input_retry(&run, session_id, &input);
         }
 
-        if session.pending_input.is_some() {
-            let mut idle = session.clone();
-            idle.cancel_pending_input(Some("queued input cancelled".to_string()));
-            self.apply_session(idle.clone()).await?;
-            self.broadcast(AgentEvent::UpsertSession(Box::new(idle.clone())))
-                .await?;
-            return Ok(idle);
-        }
-
-        Err(anyhow!(
-            "agent session {session_id} has no active or queued run to cancel"
-        ))
+        self.changed(view);
+        self.maybe_spawn_reconcile_for_session(session_id).await;
+        Ok(())
     }
 
-    /// Closes one durable agent session, cancelling any active run before terminalizing it.
-    pub async fn close_session(&self, session_id: Uuid) -> Result<AgentSessionSpecValue> {
-        let session = self
-            .registry
-            .get_session(session_id)?
-            .ok_or_else(|| anyhow!("agent session {session_id} not found"))?;
-        if session.is_terminal() {
-            return Ok(session);
-        }
+    /// Record intent against the observed run. Its reconciler owns stopping
+    /// the workload, including one whose admission reply is still in flight.
+    pub(super) async fn request_shutdown(
+        &self,
+        id: Uuid,
+        expected_run_id: Option<Uuid>,
+        intent: Shutdown,
+    ) -> Result<AgentSessionSpecValue> {
+        let view = self.topology.active_cluster_view();
+        loop {
+            let previous = self.local_session(id)?;
+            ensure!(
+                previous.active_run_id == expected_run_id,
+                "active agent run changed"
+            );
+            if previous.is_terminal() || previous.status == AgentSessionStatus::Closing {
+                ensure!(
+                    intent == Shutdown::Close,
+                    "agent session is closing or closed"
+                );
+                return Ok(previous);
+            }
 
-        if let Some(run_id) = session.active_run_id {
-            let run = self
+            let mut session = previous.clone();
+            let run = match expected_run_id {
+                Some(run_id) => Some(
+                    self.registry
+                        .get_run(run_id)?
+                        .ok_or_else(|| anyhow!("agent run {run_id} has not arrived yet"))?,
+                ),
+                None => None,
+            };
+            let mut updated = run.clone();
+            if let Some(run) = &mut updated {
+                let detail = match intent {
+                    Shutdown::Close => AGENT_SESSION_CLOSE_REQUESTED_DETAIL,
+                    Shutdown::Cancel => AGENT_RUN_CANCEL_REQUESTED_DETAIL,
+                };
+                run.request_cancel(Some(detail.into()));
+                if intent == Shutdown::Close {
+                    session.request_close(Some(detail.into()));
+                } else {
+                    session.mark_cancel_requested(run.id, Some(detail.into()));
+                }
+            } else {
+                ensure!(
+                    intent == Shutdown::Close,
+                    "agent session has no active run to cancel"
+                );
+                session.close(Some(AGENT_SESSION_CLOSED_DETAIL.into()));
+            }
+
+            if self
                 .registry
-                .get_run(run_id)?
-                .ok_or_else(|| anyhow!("agent run {run_id} for session {session_id} not found"))?;
-            return self.close_session_run(session, run).await;
+                .commit(
+                    view,
+                    Some(&previous),
+                    session.clone(),
+                    run.as_ref(),
+                    updated,
+                )
+                .await?
+            {
+                self.changed(view);
+                self.maybe_spawn_reconcile_for_session(id).await;
+                return Ok(session);
+            }
         }
-
-        let mut closed = session.clone();
-        closed.close(Some(AGENT_SESSION_CLOSED_DETAIL.to_string()));
-        self.apply_session(closed.clone()).await?;
-        self.broadcast(AgentEvent::UpsertSession(Box::new(closed.clone())))
-            .await?;
-        Ok(closed)
     }
 
-    /// Deletes one previously closed session together with its retained run history.
-    pub async fn delete_session(&self, session_id: Uuid) -> Result<AgentSessionSpecValue> {
-        let session = self
-            .registry
-            .get_session(session_id)?
-            .ok_or_else(|| anyhow!("agent session {session_id} not found"))?;
-        if !session.is_terminal() {
-            return Err(anyhow!(
-                "agent session {} ({session_id}) is not closed; close it and wait for the current run to finish before deleting",
-                session.name
-            ));
-        }
+    /// Record deletion before removing history. The controller finishes an
+    /// interrupted delete on the next pass, even after a daemon restart.
+    pub async fn delete_session(&self, id: Uuid) -> Result<AgentSessionSpecValue> {
+        let view = self.topology.active_cluster_view();
+        let previous = self.local_session(id)?;
+        ensure!(previous.is_terminal(), "agent session {id} is not closed");
+        ensure!(
+            previous.discard_run_ids.is_empty(),
+            "agent disk cleanup is still pending"
+        );
 
-        let runs = self.registry.list_runs(Some(session_id))?;
-        for run in runs {
-            self.apply_remove(run.id).await?;
-            self.broadcast(AgentEvent::Remove { id: run.id }).await?;
-        }
-        self.apply_remove(session_id).await?;
-        self.broadcast(AgentEvent::Remove { id: session_id })
-            .await?;
+        let mut session = previous.clone();
+        session.delete_requested = true;
+        session.advance_version();
+        ensure!(
+            self.registry
+                .commit(view, Some(&previous), session.clone(), None, None)
+                .await?,
+            "agent session changed during deletion"
+        );
+
+        self.registry.delete(view, &session).await?;
+        self.changed(view);
         Ok(session)
     }
 
@@ -321,604 +453,110 @@ impl AgentController {
         self.registry.list_runs(session_id)
     }
 
-    /// Loads one durable agent session together with every run owned by it.
-    pub fn inspect_session(
+    /// Peers can show replicated metadata. For a session with a private disk,
+    /// read the requested run on the bound node so a stale replica cannot end a wait.
+    pub(super) fn inspect_session(
         &self,
         session_id: Uuid,
+        inspection: AgentInspection,
+        run_id: Option<Uuid>,
     ) -> Result<(AgentSessionSpecValue, Vec<AgentRunSpecValue>)> {
         let session = self
             .registry
             .get_session(session_id)?
             .ok_or_else(|| anyhow!("agent session {session_id} not found"))?;
-        let runs = self.registry.list_runs(Some(session_id))?;
+
+        if inspection == AgentInspection::History {
+            let runs = self.registry.list_runs(Some(session_id))?;
+            return Ok((session, runs));
+        }
+
+        if inspection == AgentInspection::Current {
+            return Ok((session, Vec::new()));
+        }
+
+        self.registry.check_node_binding(&session)?;
+        let mut runs = Vec::new();
+        if let Some(id) = run_id.or(session.active_run_id).or(session.last_run_id)
+            && let Some(run) = self.registry.get_run(id)?
+            && run.session_id == session_id
+        {
+            runs.push(run);
+        }
+
         Ok((session, runs))
     }
 
-    /// Applies one inbound agent gossip event to the durable registry.
-    async fn handle_event(&self, event: AgentEvent) -> Result<()> {
-        match event {
-            AgentEvent::UpsertSession(session) => {
-                let session_id = session.id;
-                self.apply_session(*session).await?;
-                self.maybe_spawn_reconcile_for_session(session_id).await;
-            }
-            AgentEvent::UpsertRun(run) => {
-                let session_id = run.session_id;
-                self.apply_run(*run).await?;
-                self.maybe_spawn_reconcile_for_session(session_id).await;
-            }
-            AgentEvent::Remove { id } => {
-                self.apply_remove(id).await?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Removes one agent session or run record from the durable registry.
-    async fn apply_remove(&self, id: Uuid) -> Result<()> {
-        self.registry.remove_by_id(id).await
-    }
-
-    /// Persists one session update into the durable registry.
-    async fn apply_session(&self, session: AgentSessionSpecValue) -> Result<()> {
-        self.registry.upsert_session(session).await
-    }
-
-    /// Persists one run update into the durable registry.
-    async fn apply_run(&self, run: AgentRunSpecValue) -> Result<()> {
-        self.registry.upsert_run(run).await
-    }
-
-    /// Broadcasts one agent lifecycle event onto the shared gossip backbone.
-    async fn broadcast(&self, event: AgentEvent) -> Result<()> {
-        self.gossip_tx
-            .send(Message::Agent {
-                id: Uuid::new_v4(),
-                event: Box::new(event),
-            })
-            .await
-            .map_err(|error| anyhow!("agent gossip send failed: {error}"))?;
-        Ok(())
-    }
-
-    /// Reconciles every locally visible non-terminal or runnable agent session.
-    async fn reconcile_sessions(&self) -> Result<()> {
-        let sessions = self.registry.list_sessions()?;
-        let health_snapshot = self.health_monitor.snapshot();
-        let eligible_nodes = self.collect_eligible_nodes_from_snapshot(&health_snapshot);
-        for session in sessions {
-            self.maybe_spawn_reconcile(session, &eligible_nodes).await;
-        }
-        Ok(())
-    }
-
-    /// Loads one session by identifier and spawns reconciliation if this node currently owns it.
-    async fn maybe_spawn_reconcile_for_session(&self, session_id: Uuid) {
-        let session = match self.registry.get_session(session_id) {
-            Ok(Some(session)) => session,
-            Ok(None) => return,
-            Err(error) => {
-                warn!(
-                    target: "agents",
-                    "failed to load session {session_id} while checking ownership: {error:#}"
-                );
-                return;
-            }
-        };
-        let health_snapshot = self.health_monitor.snapshot();
-        let eligible_nodes = self.collect_eligible_nodes_from_snapshot(&health_snapshot);
-        self.maybe_spawn_reconcile(session, &eligible_nodes).await;
-    }
-
-    /// Starts one local reconciliation worker when replicated ownership selects this node.
-    async fn maybe_spawn_reconcile(&self, session: AgentSessionSpecValue, eligible_nodes: &[Uuid]) {
-        if !session_needs_reconcile(&session) || eligible_nodes.is_empty() {
-            return;
-        }
-
-        let Some(owner_id) = select_agent_owner(session.id, eligible_nodes) else {
-            return;
-        };
-        if owner_id != self.local_node_id {
-            return;
-        }
-
-        let mut inflight = self.inflight_sessions.lock().await;
-        if !inflight.insert(session.id) {
-            return;
-        }
-        drop(inflight);
-
-        let controller = self.clone();
-        tokio::task::spawn_local(async move {
-            let result = controller.reconcile_session(session.id).await;
-            if let Err(error) = result {
-                warn!(
-                    target: "agents",
-                    "failed to reconcile agent session {}: {error:#}",
-                    session.id
-                );
-            }
-            controller
-                .inflight_sessions
-                .lock()
-                .await
-                .remove(&session.id);
+    /// A dropped hint is harmless because periodic sync compares the durable roots.
+    fn changed(&self, view: ClusterViewId) {
+        let _ = self.gossip_tx.try_send(Message::Agent {
+            id: Uuid::new_v4(),
+            origin: self.local_node_id,
+            view,
         });
     }
 
-    /// Reconciles one owned agent session against its active run and sandbox-backed task state.
-    async fn reconcile_session(&self, session_id: Uuid) -> Result<()> {
-        let Some(session) = self.registry.get_session(session_id)? else {
-            return Ok(());
-        };
-
-        if let Some(run_id) = session.active_run_id {
-            let Some(run) = self.registry.get_run(run_id)? else {
-                let updated_session = finalize_missing_run_session_state(session.clone(), run_id);
-                self.apply_session(updated_session.clone()).await?;
-                self.broadcast(AgentEvent::UpsertSession(Box::new(updated_session)))
-                    .await?;
-                return Ok(());
-            };
-            return self.reconcile_run(session, run).await;
+    /// Read the clock before scanning so a concurrent write always causes a
+    /// fresh scan on the next tick. Keep only identifiers between passes.
+    async fn reconcile_sessions(&self, active: &mut ActiveSessions) -> Result<()> {
+        let clock = self.registry.change_clock();
+        if active.clock != Some(clock) {
+            active.sessions = self.registry.collect_records(|record| match record {
+                AgentRecordValue::Session(session) if session_needs_reconcile(session) => {
+                    Some((session.id, session.bound_node_id))
+                }
+                _ => None,
+            })?;
+            active.clock = Some(clock);
         }
 
-        if session.pending_input.is_some() && !session.is_terminal() {
-            return self.create_run_for_session(session).await;
-        }
+        self.spawn_owned_sessions(&active.sessions).await;
 
         Ok(())
     }
 
-    /// Reconciles one durable run by either launching it or observing its bound task lifecycle.
-    async fn reconcile_run(
-        &self,
-        session: AgentSessionSpecValue,
-        run: AgentRunSpecValue,
-    ) -> Result<()> {
-        if run.is_terminal() {
-            return Ok(());
-        }
-
-        if run.workload_id.is_none() {
-            return self.ensure_run_started(session, run).await;
-        }
-
-        let Some(workload_id) = run.workload_id else {
-            return self.ensure_run_started(session, run).await;
-        };
-        let spec = match self
-            .workload_manager
-            .try_inspect_workload(workload_id)
-            .await?
-        {
-            Some(spec) => spec,
-            None => {
-                let error = format!("workload {workload_id} is missing");
-                let mut failed_run = run.clone();
-                failed_run.mark_failed(
-                    None,
-                    Some(format!("sandbox workload lookup failed: {error}")),
-                );
-                let mut failed_session = session.clone();
-                failed_session.mark_failed(
-                    run.id,
-                    Some(format!("sandbox workload lookup failed: {error}")),
-                );
-                self.persist_run_and_session(&failed_run, &failed_session)
-                    .await?;
-                return Ok(());
+    /// Start work immediately after a local submission or shutdown request.
+    async fn maybe_spawn_reconcile_for_session(&self, session_id: Uuid) {
+        match self.registry.get_session(session_id) {
+            Ok(Some(session)) if session_needs_reconcile(&session) => {
+                self.spawn_owned_sessions(&[(session.id, session.bound_node_id)])
+                    .await;
             }
-        };
-        let shutdown_intent = run_shutdown_intent(&session, &run);
-
-        match spec.state {
-            WorkloadPhase::Pending
-            | WorkloadPhase::Pulling
-            | WorkloadPhase::Creating
-            | WorkloadPhase::VolumeUnavailable => {
-                if agent_workload_health_deadline_expired(&spec, &run.deployment_policy) {
-                    let mut failed_run = run.clone();
-                    failed_run.mark_failed(
-                        None,
-                        Some(format!(
-                            "sandbox workload exceeded {}s healthy deadline while in {:?}",
-                            run.deployment_policy.healthy_deadline_secs(),
-                            spec.state
-                        )),
-                    );
-                    let mut failed_session = session.clone();
-                    failed_session.mark_failed(
-                        run.id,
-                        Some(format!(
-                            "sandbox workload exceeded {}s healthy deadline while in {:?}",
-                            run.deployment_policy.healthy_deadline_secs(),
-                            spec.state
-                        )),
-                    );
-                    self.persist_run_and_session(&failed_run, &failed_session)
-                        .await?;
-                }
-                Ok(())
-            }
-            WorkloadPhase::Running | WorkloadPhase::Paused => {
-                if !matches!(shutdown_intent, RunShutdownIntent::None) {
-                    return Ok(());
-                }
-                if run.status != AgentRunStatus::Running
-                    || session.status != AgentSessionStatus::Running
-                {
-                    let mut running_run = run.clone();
-                    running_run.mark_running(
-                        workload_id,
-                        Some(format!("sandbox workload {workload_id} running")),
-                    );
-                    let mut running_session = session.clone();
-                    running_session.mark_run_running(
-                        run.id,
-                        Some(format!("sandbox workload {workload_id} running")),
-                    );
-                    self.persist_run_and_session(&running_run, &running_session)
-                        .await?;
-                }
-                Ok(())
-            }
-            WorkloadPhase::Exited(exit_code) => {
-                match shutdown_intent {
-                    RunShutdownIntent::Close => {
-                        let mut cancelled_run = run.clone();
-                        cancelled_run.mark_cancelled(
-                            Some(exit_code),
-                            Some(AGENT_SESSION_CLOSED_DETAIL.to_string()),
-                        );
-                        let mut closed_session = session.clone();
-                        closed_session.mark_cancelled_closed(
-                            run.id,
-                            Some(AGENT_SESSION_CLOSED_DETAIL.to_string()),
-                        );
-                        self.persist_run_and_session(&cancelled_run, &closed_session)
-                            .await?;
-                    }
-                    RunShutdownIntent::Cancel => {
-                        let mut cancelled_run = run.clone();
-                        cancelled_run.mark_cancelled(
-                            Some(exit_code),
-                            Some(AGENT_RUN_CANCELLED_DETAIL.to_string()),
-                        );
-                        let mut waiting_session = session.clone();
-                        waiting_session.mark_cancelled_waiting_input(
-                            run.id,
-                            Some(AGENT_RUN_CANCELLED_DETAIL.to_string()),
-                        );
-                        self.persist_run_and_session(&cancelled_run, &waiting_session)
-                            .await?;
-                    }
-                    RunShutdownIntent::None if exit_code == 0 => {
-                        let mut finished_run = run.clone();
-                        finished_run.mark_succeeded(
-                            Some(exit_code),
-                            Some("sandbox run completed successfully".to_string()),
-                        );
-                        let mut waiting_session = session.clone();
-                        waiting_session.mark_waiting_input(
-                            run.id,
-                            Some("sandbox run completed successfully".to_string()),
-                        );
-                        self.persist_run_and_session(&finished_run, &waiting_session)
-                            .await?;
-                    }
-                    RunShutdownIntent::None => {
-                        let mut failed_run = run.clone();
-                        failed_run.mark_failed(
-                            Some(exit_code),
-                            Some(format!("sandbox task exited with status code {exit_code}")),
-                        );
-                        let mut failed_session = session.clone();
-                        failed_session.mark_failed(
-                            run.id,
-                            Some(format!("sandbox task exited with status code {exit_code}")),
-                        );
-                        self.persist_run_and_session(&failed_run, &failed_session)
-                            .await?;
-                    }
-                }
-                Ok(())
-            }
-            WorkloadPhase::Stopping => Ok(()),
-            WorkloadPhase::Stopped => {
-                match shutdown_intent {
-                    RunShutdownIntent::Close => {
-                        let mut cancelled_run = run.clone();
-                        cancelled_run
-                            .mark_cancelled(None, Some(AGENT_SESSION_CLOSED_DETAIL.to_string()));
-                        let mut closed_session = session.clone();
-                        closed_session.mark_cancelled_closed(
-                            run.id,
-                            Some(AGENT_SESSION_CLOSED_DETAIL.to_string()),
-                        );
-                        self.persist_run_and_session(&cancelled_run, &closed_session)
-                            .await?;
-                    }
-                    RunShutdownIntent::Cancel => {
-                        let mut cancelled_run = run.clone();
-                        cancelled_run
-                            .mark_cancelled(None, Some(AGENT_RUN_CANCELLED_DETAIL.to_string()));
-                        let mut waiting_session = session.clone();
-                        waiting_session.mark_cancelled_waiting_input(
-                            run.id,
-                            Some(AGENT_RUN_CANCELLED_DETAIL.to_string()),
-                        );
-                        self.persist_run_and_session(&cancelled_run, &waiting_session)
-                            .await?;
-                    }
-                    RunShutdownIntent::None => {
-                        let mut failed_run = run.clone();
-                        failed_run.mark_failed(
-                            None,
-                            Some("sandbox task stopped unexpectedly".to_string()),
-                        );
-                        let mut failed_session = session.clone();
-                        failed_session.mark_failed(
-                            run.id,
-                            Some("sandbox task stopped unexpectedly".to_string()),
-                        );
-                        self.persist_run_and_session(&failed_run, &failed_session)
-                            .await?;
-                    }
-                }
-                Ok(())
-            }
-            WorkloadPhase::Failed | WorkloadPhase::Unknown => {
-                let mut failed_run = run.clone();
-                failed_run
-                    .mark_failed(None, Some(format!("sandbox task entered {:?}", spec.state)));
-                let mut failed_session = session.clone();
-                failed_session.mark_failed(
-                    run.id,
-                    Some(format!("sandbox task entered {:?}", spec.state)),
-                );
-                self.persist_run_and_session(&failed_run, &failed_session)
-                    .await?;
-                Ok(())
-            }
-        }
-    }
-
-    /// Creates one pending run record from a queued session input and schedules it for launch.
-    async fn create_run_for_session(&self, session: AgentSessionSpecValue) -> Result<()> {
-        let prompt = session.pending_input.clone();
-        let run_id = Uuid::new_v4();
-        let run = AgentRunSpecValue::new(
-            run_id,
-            session.id,
-            session.name.clone(),
-            build_agent_run_execution(&session, run_id, prompt.clone()),
-            session.execution_platform,
-            session.isolation_mode,
-            session.isolation_profile.clone(),
-            prompt,
-        );
-        let mut run = run;
-        run.admission_policy = session.admission_policy;
-        run.deployment_policy = session.deployment_policy.clone();
-        let mut updated_session = session.clone();
-        updated_session.mark_run_queued(run_id);
-        self.apply_run(run.clone()).await?;
-        self.broadcast(AgentEvent::UpsertRun(Box::new(run.clone())))
-            .await?;
-        self.apply_session(updated_session.clone()).await?;
-        self.broadcast(AgentEvent::UpsertSession(Box::new(updated_session.clone())))
-            .await?;
-        self.ensure_run_started(updated_session, run).await
-    }
-
-    /// Starts the sandbox-backed workload for one durable agent run when it is still unscheduled.
-    async fn ensure_run_started(
-        &self,
-        session: AgentSessionSpecValue,
-        run: AgentRunSpecValue,
-    ) -> Result<()> {
-        if run.workload_id.is_some() {
-            return Ok(());
-        }
-
-        if agent_run_progress_deadline_expired(&run) {
-            let mut failed_run = run.clone();
-            failed_run.mark_failed(
-                None,
-                Some(format!(
-                    "sandbox run exceeded {}s deployment progress deadline before workload start",
-                    run.deployment_policy.progress_deadline_secs()
-                )),
-            );
-            let mut failed_session = session.clone();
-            failed_session.mark_failed(
-                run.id,
-                Some(format!(
-                    "sandbox run exceeded {}s deployment progress deadline before workload start",
-                    run.deployment_policy.progress_deadline_secs()
-                )),
-            );
-            self.persist_run_and_session(&failed_run, &failed_session)
-                .await?;
-            return Ok(());
-        }
-
-        let desired_workload_id = Uuid::new_v4();
-        let request = WorkloadStartRequest {
-            name: build_agent_run_name(&session, run.id),
-            execution: run.execution.clone(),
-            execution_platform: run.execution_platform,
-            isolation_mode: run.isolation_mode,
-            isolation_profile: run.isolation_profile.clone(),
-            gpu_device_ids: Vec::new(),
-            id: Some(desired_workload_id),
-            slot_ids: Vec::new(),
-            owner: Some(WorkloadOwner::AgentRun(WorkloadAgentRunMetadata::new(
-                session.id,
-                session.name.clone(),
-                run.id,
-            ))),
-            dependency_requirements: Vec::new(),
-            service_placement_preferences: Vec::new(),
-            target_node: None,
-        };
-
-        if let Some(detail) = self
-            .network_prerequisites
-            .admission_readiness_detail(std::slice::from_ref(&request))?
-        {
-            let mut pending = run.clone();
-            if pending.status_detail.as_deref() != Some(detail.as_str()) {
-                pending.mark_pending_detail(Some(detail));
-                self.apply_run(pending.clone()).await?;
-                self.broadcast(AgentEvent::UpsertRun(Box::new(pending)))
-                    .await?;
-            }
-            return Ok(());
-        }
-
-        let group_id = compute_agent_run_admission_group_id(session.id, run.id);
-
-        match self
-            .workload_manager
-            .start_accepted_workloads_with_admission_policy(
-                run.admission_policy,
-                group_id,
-                vec![request],
-            )
-            .await
-        {
-            Ok(mut started) => {
-                let spec = started
-                    .pop()
-                    .ok_or_else(|| anyhow!("agent run start returned no workload spec"))?;
-                let mut bound_run = run.clone();
-                bound_run.bind_workload(
-                    spec.id,
-                    Some(format!("sandbox workload {} scheduled", spec.id)),
-                );
-                self.apply_run(bound_run.clone()).await?;
-                self.broadcast(AgentEvent::UpsertRun(Box::new(bound_run)))
-                    .await?;
-                Ok(())
-            }
-            Err(error) if workload_start_error_is_retryable(&error) => {
-                let mut pending = run.clone();
-                pending.status_detail = Some(format!("waiting for sandbox placement: {error}"));
-                pending.touch();
-                self.apply_run(pending.clone()).await?;
-                self.broadcast(AgentEvent::UpsertRun(Box::new(pending)))
-                    .await?;
-                Ok(())
-            }
+            Ok(_) => {}
             Err(error) => {
-                let mut failed_run = run.clone();
-                failed_run.mark_failed(None, Some(format!("sandbox launch failed: {error}")));
-                let mut failed_session = session.clone();
-                failed_session.mark_failed(run.id, Some(format!("sandbox launch failed: {error}")));
-                self.persist_run_and_session(&failed_run, &failed_session)
-                    .await?;
-                Ok(())
+                warn!(target: "agents", "failed to load session {session_id}: {error:#}");
             }
         }
     }
 
-    /// Cancels one concrete agent run and requests workload shutdown when it already launched.
-    async fn cancel_session_run(
-        &self,
-        session: AgentSessionSpecValue,
-        run: AgentRunSpecValue,
-    ) -> Result<AgentSessionSpecValue> {
-        if let Some(workload_id) = run.workload_id {
-            let mut requested_run = run.clone();
-            requested_run.request_cancel(Some(AGENT_RUN_CANCEL_REQUESTED_DETAIL.to_string()));
-            let mut requested_session = session.clone();
-            requested_session
-                .mark_cancel_requested(run.id, Some(AGENT_RUN_CANCEL_REQUESTED_DETAIL.to_string()));
-            self.persist_run_and_session(&requested_run, &requested_session)
-                .await?;
-            self.request_run_stop(requested_session.id, workload_id)
-                .await;
-            Ok(requested_session)
-        } else {
-            let mut cancelled_run = run.clone();
-            cancelled_run.mark_cancelled(
-                None,
-                Some("sandbox run cancelled before workload start".to_string()),
-            );
-            let mut waiting_session = session.clone();
-            waiting_session.mark_cancelled_waiting_input(
-                run.id,
-                Some("sandbox run cancelled before workload start".to_string()),
-            );
-            self.persist_run_and_session(&cancelled_run, &waiting_session)
-                .await?;
-            Ok(waiting_session)
-        }
-    }
+    /// A private disk fixes ownership. Only ordinary runs need the cluster
+    /// health snapshot, which is shared by all such sessions on this pass.
+    async fn spawn_owned_sessions(&self, sessions: &[(Uuid, Option<Uuid>)]) {
+        let mut eligible_nodes = None;
+        for &(id, bound_node_id) in sessions {
+            let owner = bound_node_id.or_else(|| {
+                let nodes = eligible_nodes.get_or_insert_with(|| {
+                    self.collect_eligible_nodes_from_snapshot(&self.health_monitor.snapshot())
+                });
+                select_agent_owner(id, nodes)
+            });
+            if owner != Some(self.local_node_id) {
+                continue;
+            }
 
-    /// Closes one concrete agent run and requests workload shutdown when it already launched.
-    async fn close_session_run(
-        &self,
-        session: AgentSessionSpecValue,
-        run: AgentRunSpecValue,
-    ) -> Result<AgentSessionSpecValue> {
-        if let Some(workload_id) = run.workload_id {
-            let mut requested_run = run.clone();
-            requested_run.request_cancel(Some(AGENT_SESSION_CLOSE_REQUESTED_DETAIL.to_string()));
-            let mut closing_session = session.clone();
-            closing_session.request_close(Some(AGENT_SESSION_CLOSE_REQUESTED_DETAIL.to_string()));
-            self.persist_run_and_session(&requested_run, &closing_session)
-                .await?;
-            self.request_run_stop(closing_session.id, workload_id).await;
-            Ok(closing_session)
-        } else {
-            let mut cancelled_run = run.clone();
-            cancelled_run.mark_cancelled(
-                None,
-                Some("agent session closed before sandbox workload start".to_string()),
-            );
-            let mut closed_session = session.clone();
-            closed_session
-                .mark_cancelled_closed(run.id, Some(AGENT_SESSION_CLOSED_DETAIL.to_string()));
-            self.persist_run_and_session(&cancelled_run, &closed_session)
-                .await?;
-            Ok(closed_session)
-        }
-    }
+            if !self.inflight_sessions.lock().await.insert(id) {
+                continue;
+            }
 
-    /// Requests runtime shutdown for one launched agent workload and schedules follow-up reconciliation.
-    async fn request_run_stop(&self, session_id: Uuid, workload_id: Uuid) {
-        if let Err(error) = self
-            .workload_manager
-            .request_workload_stop(workload_id)
-            .await
-        {
-            warn!(
-                target: "agents",
-                session_id = %session_id,
-                workload_id = %workload_id,
-                "failed to request workload stop while updating agent session: {error:#}",
-            );
-        }
-        self.maybe_spawn_reconcile_for_session(session_id).await;
-    }
+            let controller = self.clone();
+            tokio::task::spawn_local(async move {
+                if let Err(error) = controller.reconcile_session(id).await {
+                    warn!(target: "agents", "failed to reconcile agent session {id}: {error:#}");
+                }
 
-    /// Persists and broadcasts one run/session pair after one lifecycle transition.
-    async fn persist_run_and_session(
-        &self,
-        run: &AgentRunSpecValue,
-        session: &AgentSessionSpecValue,
-    ) -> Result<()> {
-        self.apply_run(run.clone()).await?;
-        self.broadcast(AgentEvent::UpsertRun(Box::new(run.clone())))
-            .await?;
-        self.apply_session(session.clone()).await?;
-        self.broadcast(AgentEvent::UpsertSession(Box::new(session.clone())))
-            .await?;
-        Ok(())
+                controller.inflight_sessions.lock().await.remove(&id);
+            });
+        }
     }
 
     /// Builds the deterministic set of nodes eligible to own one session reconciliation loop.
@@ -956,7 +594,7 @@ fn validate_agent_execution(execution: &ResolvedExecutionSpec) -> Result<()> {
     )?;
     if execution.restart_policy.is_some() {
         return Err(anyhow!(
-            "agent sessions do not support workload restart_policy; create a new run from the session instead"
+            "agent sessions do not support workload restart_policy. Submit a new input to start another run"
         ));
     }
     if execution.image.trim().is_empty() {
@@ -965,14 +603,42 @@ fn validate_agent_execution(execution: &ResolvedExecutionSpec) -> Result<()> {
     Ok(())
 }
 
-/// Returns whether a session still needs controller reconciliation work.
+/// Keep cleanup and deletion recoverable even for an idle or closed session.
 fn session_needs_reconcile(session: &AgentSessionSpecValue) -> bool {
     session.active_run_id.is_some()
-        || session.pending_input.is_some()
-        || matches!(
-            session.status,
-            AgentSessionStatus::Queued | AgentSessionStatus::Running | AgentSessionStatus::Closing
-        )
+        || !session.discard_run_ids.is_empty()
+        || session.delete_requested
+}
+
+/// Bind the accepted input to its restore source before either record becomes visible.
+fn accept_run(session: &mut AgentSessionSpecValue, run_id: Uuid) -> AgentRunSpecValue {
+    let prompt = session.pending_input.take();
+    let mut run = AgentRunSpecValue::new(
+        run_id,
+        session.id,
+        session.name.clone(),
+        build_agent_run_execution(session, run_id, prompt.clone()),
+        session.execution_platform,
+        session.isolation_mode,
+        session.isolation_profile.clone(),
+        prompt,
+    );
+    run.admission_policy = session.admission_policy;
+    run.deployment_policy = session.deployment_policy.clone();
+    run.bound_node_id = session.bound_node_id;
+    run.restore_run_id = session.saved_run_id;
+    session.mark_run_queued(run_id);
+
+    run
+}
+
+/// A reused ID must never deliver a different prompt or attach it to another session.
+fn check_input_retry(run: &AgentRunSpecValue, session_id: Uuid, input: &str) -> Result<()> {
+    ensure!(
+        run.session_id == session_id && run.prompt.as_deref() == Some(input),
+        "agent run ID already in use"
+    );
+    Ok(())
 }
 
 /// Returns true if the node health snapshot marks the node as down.
@@ -1035,6 +701,12 @@ fn build_agent_run_execution(
     prompt: Option<String>,
 ) -> ResolvedExecutionSpec {
     let mut execution = session.execution.clone();
+
+    // Firecracker supplies this value after it has verified the restore source.
+    execution
+        .env
+        .retain(|entry| entry.name != "MANTISSA_AGENT_RESTORED_FROM_RUN");
+
     append_literal_env(
         &mut execution.env,
         "MANTISSA_AGENT_SESSION_ID",
@@ -1142,50 +814,6 @@ fn merge_mount(targets: &mut Vec<WorkloadVolumeMount>, mount: Option<&WorkloadVo
 /// Normalizes one boolean into the environment-variable values used by agent sandboxes.
 fn bool_to_env(value: bool) -> &'static str {
     if value { "true" } else { "false" }
-}
-
-/// Run-shutdown intent tracked on the durable session while a workload is being stopped.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RunShutdownIntent {
-    None,
-    Cancel,
-    Close,
-}
-
-/// Returns the requested shutdown intent for one active run based on the durable session state.
-fn run_shutdown_intent(
-    session: &AgentSessionSpecValue,
-    run: &AgentRunSpecValue,
-) -> RunShutdownIntent {
-    if session.status == AgentSessionStatus::Closing && session.active_run_id == Some(run.id) {
-        return RunShutdownIntent::Close;
-    }
-    if session.status_detail.as_deref() == Some(AGENT_RUN_CANCEL_REQUESTED_DETAIL)
-        && session.active_run_id == Some(run.id)
-    {
-        return RunShutdownIntent::Cancel;
-    }
-    RunShutdownIntent::None
-}
-
-/// Repairs one session whose active run record disappeared before the controller could finish it.
-fn finalize_missing_run_session_state(
-    mut session: AgentSessionSpecValue,
-    run_id: Uuid,
-) -> AgentSessionSpecValue {
-    match session.status {
-        AgentSessionStatus::Closing => {
-            session.mark_cancelled_closed(run_id, Some(AGENT_SESSION_CLOSED_DETAIL.to_string()));
-        }
-        _ if session.status_detail.as_deref() == Some(AGENT_RUN_CANCEL_REQUESTED_DETAIL) => {
-            session
-                .mark_cancelled_waiting_input(run_id, Some(AGENT_RUN_CANCELLED_DETAIL.to_string()));
-        }
-        _ => {
-            session.mark_failed(run_id, Some("active run metadata disappeared".to_string()));
-        }
-    }
-    session
 }
 
 /// Builds the deterministic workload name used for one sandbox-backed agent run.
