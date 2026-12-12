@@ -66,6 +66,10 @@ pub(super) enum PeerOperation {
     Import {
         placement: RepositoryPlacement,
     },
+    ConfirmSnapshot {
+        placement: RepositoryPlacement,
+        source: crate::images::SnapshotSource,
+    },
     ConfirmGuest {
         digest: Digest,
         selected: bool,
@@ -320,6 +324,10 @@ impl RegistryCluster {
                 )
                 .await
             }
+            PeerOperation::ConfirmSnapshot { placement, source } => {
+                self.confirm_snapshot(view, placement, source, request)
+                    .await
+            }
             PeerOperation::ConfirmGuest { digest, selected } => {
                 self.confirm_guest(view, digest, selected)
             }
@@ -518,6 +526,7 @@ impl PeerOperation {
         match self {
             Self::Coordinate { .. }
             | Self::Import { .. }
+            | Self::ConfirmSnapshot { .. }
             | Self::Commit { .. }
             | Self::Install { .. }
             | Self::Activate { .. }

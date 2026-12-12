@@ -48,7 +48,7 @@ use crate::workload::manager::WorkloadSubmissions;
 
 use self::transport::{PeerOperation, ReadAccess};
 pub(super) use guest::GuestInstallSource;
-pub(super) use import::ImportedImage;
+pub(crate) use import::ImportedImage;
 pub(crate) use merge::RegistryMergeMember;
 pub(super) use references::{RetiredImage, RetirementReferences};
 pub(super) use retirement_check::MAX_RETIREMENT_CHECK_IMAGES;
@@ -98,6 +98,11 @@ struct RegistryClusterState {
     cache: cache::LayerCache,
     #[cfg(feature = "testkit")]
     holder_blob_reads: std::sync::atomic::AtomicUsize,
+}
+
+/// Only the snapshot publisher can bind a tag to a verified disk.
+fn is_snapshot_repository(repository: &str) -> bool {
+    repository.starts_with("snapshots/")
 }
 
 impl RegistryCluster {
@@ -186,6 +191,20 @@ impl RegistryCluster {
         }
     }
 
+    /// Reject ordinary pushes before allocating a repository and again on
+    /// the owner. Only the trusted publishers can bind these tags to content.
+    fn check_external_write(repository: &str, method: &Method) -> mantissa_registry::Result<()> {
+        use crate::store::replicated::registry_catalog::MANAGED_GUEST_REPOSITORY;
+
+        if method != Method::DELETE
+            && (is_snapshot_repository(repository) || repository == MANAGED_GUEST_REPOSITORY)
+        {
+            return Err(Error::Denied);
+        }
+
+        Ok(())
+    }
+
     /// Routes writes through the recorded owner and tries surviving holders for reads.
     async fn ingress(
         &self,
@@ -220,6 +239,8 @@ impl RegistryCluster {
             };
             return self.read(view, &repository, access, request).await;
         }
+
+        Self::check_external_write(&repository, &method)?;
 
         let ticket = match &operation {
             Operation::Upload { id, .. } => Some(self.open_upload_ticket(id, view, &repository)?),

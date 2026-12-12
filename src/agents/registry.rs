@@ -1,6 +1,5 @@
 use crate::agents::types::{
-    AgentRecordValue, AgentRunSpecValue, AgentRunStatus, AgentSessionSpecValue, AgentSessionStatus,
-    parse_timestamp,
+    AgentRecordValue, AgentRunSpecValue, AgentRunStatus, AgentSessionSpecValue, parse_timestamp,
 };
 use crate::cluster::ClusterViewId;
 use crate::images::{ImageOwner, SessionDisk};
@@ -92,9 +91,7 @@ impl AgentRegistry {
         // Once the run is bound, a different attempt must never replay its input.
         if run.workload_id.is_some() {
             ensure!(
-                run.workload_id == Some(launch.workload_id)
-                    && run.task_epoch == launch.task_epoch
-                    && run.launch_attempt == launch.launch_attempt,
+                run.workload_id == Some(launch.workload_id) && run.image_owner() == launch,
                 "agent workload launch changed"
             );
         }
@@ -164,10 +161,7 @@ impl AgentRegistry {
                 }
             } else {
                 ensure!(
-                    previous_session.is_none_or(|s| matches!(
-                        s.status,
-                        AgentSessionStatus::WaitingInput | AgentSessionStatus::Failed
-                    ) && s.active_run_id.is_none())
+                    previous_session.is_none_or(AgentSessionSpecValue::is_idle)
                         && run.status == AgentRunStatus::Pending
                         && session.active_run_id == Some(run.id)
                         && run.restore_run_id == session.saved_run_id,

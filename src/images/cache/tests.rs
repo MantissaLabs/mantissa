@@ -1246,6 +1246,9 @@ async fn image_cache_cancelled_delivery_cannot_delete_a_retried_launch_disk() {
 /// Failed restores must leave the saved disk charged and available for a later input.
 #[tokio::test]
 async fn firecracker_session_rejects_unverified_foreign_and_damaged_disks() -> anyhow::Result<()> {
+    use crate::secrets::crypto::SecretKeyring;
+    use crate::secrets::master_key::envelope::PassphraseProvider;
+    use crate::store::local::SecretMasterStore;
     use std::os::unix::fs::FileExt;
 
     if !enabled() {
@@ -1320,11 +1323,19 @@ async fn firecracker_session_rejects_unverified_foreign_and_damaged_disks() -> a
         .await;
     assert!(matches!(unverified, Err(ImageError::Verification(_))));
 
+    assert!(
+        cache.pin_session_snapshot(session_id, first).is_err(),
+        "unverified save was exportable"
+    );
+
     drop(base);
     wait_for_cache_release(cache).await;
 
     // Reopen the database with a retained disk and no runtime records.
     let database = Arc::new(Database::open(directory.path().join("state.redb"))?);
+    let provider = Arc::new(PassphraseProvider::for_test()?);
+    let keys = SecretMasterStore::new(database.clone(), provider)?;
+    let keyring = SecretKeyring::new(keys.clone(), keys.ensure_current()?);
     let cache = DiskCache::open(config.clone(), &runtime, database).await?;
     cache.release_orphans(&Default::default()).await?;
     cache.verify(session_id, first).await?;
@@ -1348,7 +1359,42 @@ async fn firecracker_session_rejects_unverified_foreign_and_damaged_disks() -> a
     assert!(matches!(wrong_session, Err(ImageError::Verification(_))));
     assert!(cache.discard(session_id, stale).await.is_err());
 
+    assert!(
+        cache
+            .pin_session_snapshot(foreign.session_id, first)
+            .is_err(),
+        "another session could export the disk"
+    );
+
+    assert!(
+        cache.pin_session_snapshot(session_id, stale).is_err(),
+        "a different launch attempt could export the disk"
+    );
+
+    let other_epoch = ImageOwner {
+        task_epoch: first.task_epoch + 1,
+        ..first
+    };
+    assert!(
+        cache.pin_session_snapshot(session_id, other_epoch).is_err(),
+        "a different task epoch could export the disk"
+    );
+
+    // A close or a successful replacement must wait for the export reader.
+    let pinned = cache.pin_session_snapshot(session_id, first)?;
+    let discard = cache.discard(session_id, first).await;
+    assert!(matches!(discard, Err(ImageError::Capacity(_))));
+    assert!(path.exists());
+    drop(pinned);
+
     let remaining = cache.reserve(runtime.storage_limit_bytes - charged).await?;
+    let export = cache
+        .pin_session_snapshot(session_id, first)?
+        .stage(keyring.clone())
+        .await;
+    assert!(export.is_err(), "snapshot bypassed the storage budget");
+    drop(export);
+
     let full = cache
         .private_copy(second, &base, Some(restore), &cancellation)
         .await;
@@ -1356,6 +1402,9 @@ async fn firecracker_session_rejects_unverified_foreign_and_damaged_disks() -> a
     drop(remaining);
 
     interrupt_restore(&cache, &base, second, restore, first).await?;
+    tokio::task::LocalSet::new()
+        .run_until(interrupt_publication(&cache, session_id, first, &keyring))
+        .await?;
     assert_eq!(cache.budget.reserved_bytes(), charged);
 
     // Change the contents without changing the length. Only the digest can detect this.
@@ -1368,7 +1417,18 @@ async fn firecracker_session_rejects_unverified_foreign_and_damaged_disks() -> a
         .await;
     assert!(matches!(corrupt, Err(ImageError::Verification(_))));
     assert_eq!(cache.budget.reserved_bytes(), charged);
+
+    let export = cache
+        .pin_session_snapshot(session_id, first)?
+        .stage(keyring)
+        .await;
+    let error = export.err().expect("modified disk was exportable");
+    assert!(error.to_string().contains("digest changed"));
+    assert_eq!(cache.budget.reserved_bytes(), charged);
+    assert_eq!(std::fs::read_dir(cache.root.join("staging"))?.count(), 0);
     assert_eq!(cache.store.list()?.len(), 1);
+
+    drop(keys);
 
     // Loss of the base must leave the session's disk accounted for and removable.
     let bytes = base.allocated_bytes;
@@ -1385,6 +1445,94 @@ async fn firecracker_session_rejects_unverified_foreign_and_damaged_disks() -> a
     assert!(!path.exists());
     assert_eq!(cache.budget.reserved_bytes(), 0);
 
+    Ok(())
+}
+
+/// Interrupt a real upload after the configuration blob. The tag must remain
+/// free for a retry, and changing views during staging must stop that retry.
+async fn interrupt_publication(
+    cache: &Arc<DiskCache>,
+    session_id: Uuid,
+    owner: ImageOwner,
+    keyring: &crate::secrets::crypto::SecretKeyring,
+) -> anyhow::Result<()> {
+    use crate::cluster::ClusterViewId;
+    use crate::server::headless::HeadlessNode;
+    use crate::store::replicated::registry_catalog::RepositoryPlacement;
+
+    let source = SnapshotSource::for_session(session_id, owner);
+    let (node, registry) = HeadlessNode::registry_fixture(57)
+        .await
+        .map_err(|error| anyhow::anyhow!("start snapshot registry: {error}"))?;
+    let topology = &node.controllers.topology;
+    let view = topology.active_cluster_view();
+    let catalog = topology.registry_catalog();
+    let repository = "snapshots/setup";
+    let name = "snapshots/setup:v1";
+    let placement = RepositoryPlacement {
+        revision: 0,
+        owner: node.id,
+        required_replicas: catalog.replica_target(),
+        holders: [node.id].into(),
+    };
+    catalog
+        .install_placement(view, repository, placement)
+        .await?;
+
+    // A caller cannot use a disk pinned for one session to satisfy another
+    // session's publication, even if the launch IDs are identical.
+    let other_source = SnapshotSource::for_session(Uuid::new_v4(), owner);
+    let pinned = cache.pin_session_snapshot(session_id, owner)?;
+    let mismatch = registry
+        .publish_snapshot(view, name, other_source, pinned.stage(keyring.clone()))
+        .await;
+    assert!(
+        mismatch.is_err(),
+        "published a disk under another session's identity"
+    );
+    assert!(catalog.resolve_tag(view, repository, "v1")?.is_none());
+
+    let stage = async {
+        let snapshot = cache
+            .pin_session_snapshot(session_id, owner)?
+            .stage(keyring.clone())
+            .await?;
+        assert_eq!(std::fs::read_dir(cache.root.join("staging"))?.count(), 0);
+        snapshot.disk.set_len(snapshot.layer.size - 1)?;
+
+        Ok(snapshot)
+    };
+    let failed = registry.publish_snapshot(view, name, source, stage).await;
+    assert!(failed.is_err(), "published a truncated layer");
+    assert!(catalog.resolve_tag(view, repository, "v1")?.is_none());
+
+    let next = ClusterViewId::new(view.cluster_id, view.epoch + 1);
+    let change_view = async {
+        let snapshot = cache
+            .pin_session_snapshot(session_id, owner)?
+            .stage(keyring.clone())
+            .await?;
+        topology.install_cluster_view(next, Default::default());
+
+        Ok(snapshot)
+    };
+    let stale = registry
+        .publish_snapshot(view, name, source, change_view)
+        .await;
+    assert_eq!(
+        topology.active_cluster_view(),
+        next,
+        "retry never reached staging"
+    );
+    assert!(stale.is_err(), "published across a view change");
+    assert!(catalog.resolve_tag(next, repository, "v1")?.is_none());
+
+    // The catalog only allows reads in the active view. Switch back to
+    // verify the interrupted publication left no tag in the original view.
+    topology.install_cluster_view(view, Default::default());
+    assert!(catalog.resolve_tag(view, repository, "v1")?.is_none());
+
+    node.shutdown().await?;
     Ok(())
 }
 

@@ -126,15 +126,9 @@ async fn submit_cli_job(
     let policy_path = state.join("job-policy.ron");
     std::fs::write(&policy_path, policy.encode_env_value()?)?;
 
-    let executable = std::env::current_exe()?;
-    let test_directory = executable.parent().context("Cargo test directory")?;
-    let build_directory = test_directory.parent().context("Cargo build directory")?;
-    let binary = build_directory.join("mantissa");
     let name = "cli-sandboxed-job";
-    let mut command = tokio::process::Command::new(binary);
+    let mut command = cli_command(state)?;
     command
-        .env(mantissa_net::paths::STATE_DIR_ENV, state)
-        .kill_on_drop(true)
         .args([
             "jobs",
             "run",

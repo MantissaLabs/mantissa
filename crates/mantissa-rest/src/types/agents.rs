@@ -305,6 +305,15 @@ impl From<AgentSessionDetailView> for AgentSessionDetail {
     }
 }
 
+/// Require an exact run so retries cannot publish a later save.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AgentSnapshotRequest {
+    pub saved_run_id: uuid::Uuid,
+    /// Repository and tag. Omit to use snapshots/agents:<saved_run_id>.
+    pub name: Option<String>,
+}
+
 /// REST request body for queuing input on an agent session.
 #[derive(Clone, Debug, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]

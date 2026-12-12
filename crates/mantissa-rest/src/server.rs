@@ -86,6 +86,7 @@ fn documented_router() -> OpenApiRouter<AppState> {
         ))
         .routes(openapi_routes!(routes::agents::list_runs))
         .routes(openapi_routes!(routes::agents::submit_input))
+        .routes(openapi_routes!(routes::agents::publish_snapshot))
         .routes(openapi_routes!(routes::agents::cancel_session))
         .routes(openapi_routes!(routes::agents::close_session))
         .routes(openapi_routes!(routes::jobs::list, routes::jobs::submit))

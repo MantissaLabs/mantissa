@@ -77,6 +77,30 @@ are rounded to one decimal place when needed.
 `services inspect`. It requests an asynchronous stop; use `services inspect`
 to follow progress. Unknown services fail before a stop request is sent.
 
+## Publish an agent snapshot
+
+Use a sandboxed Firecracker agent with `--filesystem-lifetime session`.
+After a successful turn, run this command on the session's bound node.
+The [cluster registry](registry.md) must be available.
+
+```sh
+mantissa agents snapshot "$session" --run-id "$saved_run" --name snapshots/review:dev-v1
+```
+
+The CLI prints the published image's immutable `cluster://` reference to
+stdout. It prints the saved run ID and durable copy count to stderr.
+
+Omitting `--run-id` selects the current `saved_run_id`, which can differ
+from the last attempted run.
+Omitting `--name` selects `snapshots/agents:<saved-run-uuid>`. If a reply
+is lost, retry with the original `--run-id` and name. An existing tag
+cannot be reassigned to another save.
+
+Publishing copies the entire private disk, including any credentials or
+deleted data it contains. Use a dedicated preparation session. Ordinary
+turns only save locally. Closing the session leaves published snapshots
+in the registry. Starting a new agent from a snapshot is still planned.
+
 ## Registry credentials
 
 After enabling the [OCI registry](configuration.md#oci-registry), an operator can issue a

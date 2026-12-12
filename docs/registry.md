@@ -19,6 +19,23 @@ When an image holder goes offline, clients can still pull from a surviving
 image holder. A push can return `503 Service Unavailable` until the required
 copies can be stored again.
 
+## Agent snapshots
+
+Repositories under `snapshots/` are reserved for [agent snapshots](cli.md#publish-an-agent-snapshot).
+Only an operator on the bound node can publish a saved disk. Standard image
+imports and OCI pushes cannot write to those repositories. OCI pulls and
+deletions still require the corresponding repository grant.
+
+Each snapshot contains an encrypted configuration and one encrypted,
+compressed filesystem layer. The configuration identifies the workload,
+task epoch and launch attempt that produced the disk. The manifest
+contains a digest that lets the registry confirm retries without reading
+the configuration. The default tag includes the saved run ID.
+
+Keep the cluster master keys that protect the configuration when backing
+up or moving registry data. Losing the key can make all copies of a
+snapshot unreadable.
+
 ## Repair and maintenance
 
 Image holders begin checking stored files at startup and repeat those checks

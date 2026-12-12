@@ -582,6 +582,22 @@ pub async fn run_cli_with_args(args: MantissaCli) -> Result<()> {
                     ))
                     .await?;
             }
+            AgentsCommand::Snapshot(args) => {
+                let snapshot = local
+                    .run_until(mantissa_client::agents::publish_snapshot(
+                        &cfg,
+                        args.session_id,
+                        args.run_id,
+                        args.name.as_deref(),
+                    ))
+                    .await?;
+
+                // Scripts pass stdout directly to --image.
+                let run_id = snapshot.saved_run_id;
+                let copies = snapshot.copies;
+                eprintln!("Published saved run {run_id}, durable copies {copies}");
+                crate::output::emit_line(snapshot.reference);
+            }
             AgentsCommand::Cancel(args) => {
                 local
                     .run_until(crate::agents::cancel(&cfg, &args.id))

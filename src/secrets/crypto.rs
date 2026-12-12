@@ -139,14 +139,19 @@ impl SecretKeyring {
         version_id: Uuid,
         plaintext: &[u8],
     ) -> io::Result<SecretCiphertext> {
+        self.encrypt_payload(secret_context(secret_id, version_id), plaintext)
+    }
+
+    /// Bind an encrypted payload to its purpose as well as its IDs. Snapshot
+    /// configuration must never be readable through the ordinary secrets API.
+    pub(crate) fn encrypt_payload(
+        &self,
+        context: Vec<u8>,
+        plaintext: &[u8],
+    ) -> io::Result<SecretCiphertext> {
         let nonce = Self::random_nonce()?;
         let descriptor = self.inner.current_descriptor.read().clone();
-        let aad = Self::aad(
-            secret_id,
-            version_id,
-            descriptor.key_id,
-            descriptor.generation,
-        );
+        let aad = Self::aad(context, descriptor.key_id, descriptor.generation);
 
         let ciphertext = self.with_master_key(descriptor.key_id, |master_key| {
             let aead = ChaCha20Poly1305::new(Key::from_slice(master_key));
@@ -176,9 +181,17 @@ impl SecretKeyring {
         version_id: Uuid,
         envelope: &SecretCiphertext,
     ) -> io::Result<Vec<u8>> {
+        self.decrypt_payload(secret_context(secret_id, version_id), envelope)
+    }
+
+    /// Check the expected purpose before exposing payload bytes to the caller.
+    pub(crate) fn decrypt_payload(
+        &self,
+        context: Vec<u8>,
+        envelope: &SecretCiphertext,
+    ) -> io::Result<Vec<u8>> {
         let aad = Self::aad(
-            secret_id,
-            version_id,
+            context,
             envelope.master_key_id,
             envelope.master_key_generation,
         );
@@ -203,21 +216,22 @@ impl SecretKeyring {
         Ok(nonce)
     }
 
-    /// Builds authenticated metadata so ciphertext cannot be moved to another secret, version, or key.
-    fn aad(
-        secret_id: Uuid,
-        version_id: Uuid,
-        master_key_id: Uuid,
-        master_key_generation: u64,
-    ) -> Vec<u8> {
-        let mut aad = Vec::with_capacity(AAD_PREFIX.len() + 56);
-        aad.extend_from_slice(AAD_PREFIX);
-        aad.extend_from_slice(secret_id.as_bytes());
-        aad.extend_from_slice(version_id.as_bytes());
-        aad.extend_from_slice(master_key_id.as_bytes());
-        aad.extend_from_slice(&master_key_generation.to_be_bytes());
-        aad
+    /// Authenticate the key identity along with the caller's record context.
+    fn aad(mut context: Vec<u8>, master_key_id: Uuid, master_key_generation: u64) -> Vec<u8> {
+        context.extend_from_slice(master_key_id.as_bytes());
+        context.extend_from_slice(&master_key_generation.to_be_bytes());
+        context
     }
+}
+
+/// Keep each secret version bound to its original IDs. Reserve space for
+/// the master key ID and generation that the keyring authenticates as well.
+fn secret_context(secret_id: Uuid, version_id: Uuid) -> Vec<u8> {
+    let mut context = Vec::with_capacity(AAD_PREFIX.len() + 56);
+    context.extend_from_slice(AAD_PREFIX);
+    context.extend_from_slice(secret_id.as_bytes());
+    context.extend_from_slice(version_id.as_bytes());
+    context
 }
 
 #[cfg(test)]

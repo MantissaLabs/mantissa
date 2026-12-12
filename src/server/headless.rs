@@ -274,7 +274,7 @@ impl HeadlessNode {
     }
 
     /// Keeps large bootstrap state and its result out of every constructor caller's stack.
-    fn start_with_stores(
+    pub(crate) fn start_with_stores(
         db: Arc<mantissa_store::database::Database>,
         self_id: Uuid,
         keys: HeadlessKeys,

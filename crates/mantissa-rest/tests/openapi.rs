@@ -428,6 +428,7 @@ fn expected_operations() -> BTreeSet<(String, String)> {
         ("POST", "/v1/agents/sessions/{session_id}/cancel"),
         ("POST", "/v1/agents/sessions/{session_id}/close"),
         ("POST", "/v1/agents/sessions/{session_id}/input"),
+        ("POST", "/v1/agents/sessions/{session_id}/snapshots"),
         ("POST", "/v1/jobs"),
         ("POST", "/v1/jobs/{job_id}/cancel"),
         ("POST", "/v1/networks"),

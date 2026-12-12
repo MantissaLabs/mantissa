@@ -372,6 +372,12 @@ const OPERATION_DOCS: &[OperationDoc] = &[
     ),
     (
         OperationMethod::Post,
+        "/v1/agents/sessions/{session_id}/snapshots",
+        "Publish agent snapshot",
+        "Publishes the saved disk on the bound node. The disk can contain credentials and deleted files. Retry with the same saved run and name after a timeout.",
+    ),
+    (
+        OperationMethod::Post,
         "/v1/agents/sessions/{session_id}/cancel",
         "Cancel session",
         "Requests cancellation for one active or queued agent session run.",

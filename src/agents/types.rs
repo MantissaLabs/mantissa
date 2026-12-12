@@ -1,3 +1,4 @@
+use crate::images::ImageOwner;
 use crate::workload::model::{ExecutionPlatform, IsolationMode, WorkloadVolumeMount};
 pub use crate::workload::types::WorkloadDeploymentPolicy as AgentDeploymentPolicy;
 use crate::workload::types::{ResolvedExecutionSpec, WorkloadAdmissionPolicy};
@@ -314,6 +315,15 @@ impl AgentSessionSpecValue {
         self.touch();
     }
 
+    /// Input and snapshot publication both need an idle session. A failed
+    /// turn can leave the last successful disk available for either operation.
+    pub(crate) fn is_idle(&self) -> bool {
+        matches!(
+            self.status,
+            AgentSessionStatus::WaitingInput | AgentSessionStatus::Failed
+        ) && self.active_run_id.is_none()
+    }
+
     /// Returns whether the session reached a terminal operator-controlled state.
     pub fn is_terminal(&self) -> bool {
         matches!(self.status, AgentSessionStatus::Closed)
@@ -553,6 +563,16 @@ pub struct AgentRunSpecValue {
 }
 
 impl AgentRunSpecValue {
+    /// The workload uses the run ID. Keep the epoch and attempt with it so
+    /// verification, publication and cleanup all select the same launch.
+    pub(super) fn image_owner(&self) -> ImageOwner {
+        ImageOwner {
+            workload_id: self.id,
+            task_epoch: self.task_epoch,
+            launch_attempt: self.launch_attempt,
+        }
+    }
+
     /// Builds one pending sandbox run from the owning session and current queued input.
     #[allow(clippy::too_many_arguments)]
     pub fn new(

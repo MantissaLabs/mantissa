@@ -739,6 +739,9 @@ pub enum AgentsCommand {
     /// Queue one user input on an existing session
     Input(AgentsInputArgs),
 
+    /// Publish the saved private filesystem, including files left by the agent
+    Snapshot(AgentsSnapshotArgs),
+
     /// Request cancellation for the active or queued run of one agent session
     Cancel(AgentsCancelArgs),
 
@@ -1270,6 +1273,21 @@ pub struct AgentsInputArgs {
     /// Input text to queue on the session
     #[arg(index = 2, value_name = "TEXT")]
     pub input: String,
+}
+
+#[derive(Args, Debug)]
+pub struct AgentsSnapshotArgs {
+    /// Session whose verified disk is on this node
+    #[arg(value_name = "SESSION-ID")]
+    pub session_id: Uuid,
+
+    /// Publish this exact save. Defaults to the session's saved run
+    #[arg(long)]
+    pub run_id: Option<Uuid>,
+
+    /// Repository and tag, for example snapshots/review:dev-v1
+    #[arg(long, value_name = "REPOSITORY:TAG")]
+    pub name: Option<String>,
 }
 
 #[derive(Args, Debug)]

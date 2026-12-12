@@ -9,7 +9,7 @@ use crate::stream::{
 use crate::types::{
     agents::{
         AgentInputRequest, AgentInputResponse, AgentRunSummary, AgentSession, AgentSessionDetail,
-        AgentSessionSummary, AgentSubmitRequest, AgentSubmitResponse,
+        AgentSessionSummary, AgentSnapshotRequest, AgentSubmitRequest, AgentSubmitResponse,
     },
     clusters::{
         ClusterOperation, ClusterSummary, ClusterView, ClusterViewSummary, SplitCandidateList,
@@ -163,6 +163,22 @@ impl ClientWorkerHandle {
         self.send(|respond_to| ClientCommand::SubmitAgentInput {
             session_id,
             request: Box::new(request),
+            respond_to,
+        })
+        .await
+    }
+
+    /// Forward publication to the local daemon with the caller's exact saved run.
+    pub async fn publish_agent_snapshot(
+        &self,
+        session_id: String,
+        request: AgentSnapshotRequest,
+    ) -> Result<agents::PublishedSnapshot, ClientWorkerError> {
+        let session_id = parse_uuid("agent session id", &session_id)?;
+
+        self.send(|respond_to| ClientCommand::PublishAgentSnapshot {
+            session_id,
+            request,
             respond_to,
         })
         .await
@@ -936,6 +952,11 @@ enum ClientCommand {
         request: Box<AgentInputRequest>,
         respond_to: oneshot::Sender<Result<AgentInputResponse, ClientWorkerError>>,
     },
+    PublishAgentSnapshot {
+        session_id: Uuid,
+        request: AgentSnapshotRequest,
+        respond_to: oneshot::Sender<Result<agents::PublishedSnapshot, ClientWorkerError>>,
+    },
     CancelAgentSession {
         session_id: String,
         respond_to: oneshot::Sender<Result<AgentSession, ClientWorkerError>>,
@@ -1237,6 +1258,27 @@ async fn client_worker_loop(config: ClientConfig, mut receiver: mpsc::Receiver<C
             } => {
                 let _ignored =
                     respond_to.send(submit_agent_input(&config, &session_id, *request).await);
+            }
+            ClientCommand::PublishAgentSnapshot {
+                session_id,
+                request,
+                respond_to,
+            } => {
+                // Uploading a disk can take minutes. Keep serving other requests
+                // while the registry waits for its holders to acknowledge the tag.
+                let config = config.clone();
+                tokio::task::spawn_local(async move {
+                    let result = agents::publish_snapshot(
+                        &config,
+                        session_id,
+                        Some(request.saved_run_id),
+                        request.name.as_deref(),
+                    )
+                    .await
+                    .map_err(|error| conflict_error(format!("{error:#}")));
+
+                    let _ignored = respond_to.send(result);
+                });
             }
             ClientCommand::CancelAgentSession {
                 session_id,

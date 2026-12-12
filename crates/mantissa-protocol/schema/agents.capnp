@@ -30,6 +30,12 @@ interface Agents {
 
   delete @7 (sessionId :Data) -> (session :AgentSessionSpec);
   # Delete one previously closed durable agent session and its retained run history.
+
+  snapshot @8 (sessionId :Data, savedRunId :Data, name :Text)
+      -> (reference :Text, savedRunId :Data, copies :UInt16);
+  # Publish the verified disk from savedRunId on the bound node. An empty
+  # name selects snapshots/agents:<run UUID>. Retry with the same arguments
+  # to recover the immutable cluster reference and confirmed copy count.
 }
 
 # Select which run records accompany the session in an inspect reply.

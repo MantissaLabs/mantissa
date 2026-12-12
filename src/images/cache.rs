@@ -28,6 +28,9 @@ use crate::store::local::images::ImageLeaseStore;
 mod build;
 mod copies;
 mod saved;
+mod snapshot;
+
+pub(crate) use snapshot::{PinnedSnapshot, SnapshotSource, StagedSnapshot};
 
 const MIB: u64 = 1024 * 1024;
 

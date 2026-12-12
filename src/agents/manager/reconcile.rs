@@ -145,7 +145,7 @@ impl AgentController {
 
             if let Err(error) = self
                 .images
-                .discard_session_disk(session.id, image_owner(&run))
+                .discard_session_disk(session.id, run.image_owner())
                 .await
             {
                 tracing::warn!(target: "agents", run = %id, "retrying agent disk removal: {error}");
@@ -340,7 +340,7 @@ impl AgentController {
 
         let verification = self
             .images
-            .verify_session_disk(run.session_id, image_owner(run))
+            .verify_session_disk(run.session_id, run.image_owner())
             .await;
         let Some(current) = self.workload_manager.try_inspect_workload(run.id).await? else {
             return Ok(None);
@@ -401,15 +401,6 @@ fn matches_run(spec: &WorkloadSpec, run: &AgentRunSpecValue) -> bool {
 /// A successful exit cannot publish a disk while the workload still owns slots.
 fn released(spec: &WorkloadSpec) -> bool {
     spec.state == WorkloadPhase::Exited(0) && spec.slot_ids.is_empty() && spec.slot_id.is_none()
-}
-
-/// Use the same lease identity for verification and eventual removal.
-fn image_owner(run: &AgentRunSpecValue) -> ImageOwner {
-    ImageOwner {
-        workload_id: run.id,
-        task_epoch: run.task_epoch,
-        launch_attempt: run.launch_attempt,
-    }
 }
 
 /// Prepare both records for one checked write. Only success replaces the

@@ -417,6 +417,18 @@ impl ImageService {
         self.disk_cache().await?.verify(session_id, owner).await
     }
 
+    /// Pin the verified disk so cleanup cannot remove it while the
+    /// controller checks whether the session still names this save.
+    pub(crate) async fn pin_session_snapshot(
+        &self,
+        session_id: uuid::Uuid,
+        owner: ImageOwner,
+    ) -> ImageResult<super::cache::PinnedSnapshot> {
+        self.disk_cache()
+            .await?
+            .pin_session_snapshot(session_id, owner)
+    }
+
     /// Release a saved run once the session no longer needs it for restoration.
     pub async fn discard_session_disk(
         &self,

@@ -1,3 +1,6 @@
+use std::sync::Arc;
+
+use mantissa_registry::Digest;
 use uuid::Uuid;
 
 use crate::images::leases::{ImageOwner, LeaseRecord, LeaseState};
@@ -5,7 +8,8 @@ use crate::images::{ImageError, ImageResult};
 use crate::runtime::records::PreparedImage;
 
 use super::{
-    DiskCache, RuntimeStorageReservation, cache_io, file_digest, open_disk, sync_directory,
+    DiskCache, PinnedSnapshot, RuntimeStorageReservation, SnapshotSource, cache_io, file_digest,
+    open_disk, sync_directory,
 };
 
 /// A session can discard its disk even if the cached base was lost during a restart.
@@ -14,6 +18,29 @@ pub(super) enum SavedImage {
     MissingBase {
         _reservation: RuntimeStorageReservation,
     },
+}
+
+/// Keep the lease owner and verified digest with the disk while a restore
+/// or publication reads it. Discard waits until the image is released.
+pub(super) struct VerifiedDisk {
+    pub owner: ImageOwner,
+    pub image: PreparedImage,
+    pub digest: String,
+}
+
+impl SnapshotSource {
+    /// Include the session in the digest so another session cannot
+    /// claim the tag by reusing the original workload ID.
+    pub(crate) fn for_session(session_id: Uuid, owner: ImageOwner) -> Self {
+        let ImageOwner {
+            workload_id,
+            task_epoch,
+            launch_attempt,
+        } = owner;
+        let identity = format!("session/{session_id}/{workload_id}/{task_epoch}/{launch_attempt}");
+
+        Self(Digest::of(identity.as_bytes()))
+    }
 }
 
 impl DiskCache {
@@ -150,6 +177,38 @@ impl DiskCache {
         run_id: Uuid,
         base: &PreparedImage,
     ) -> ImageResult<(PreparedImage, String)> {
+        let VerifiedDisk { image, digest, .. } = self.pin_saved_disk(session_id, run_id)?;
+        if image.cache_entry != base.cache_entry || image.filesystem_uuid != base.filesystem_uuid {
+            return Err(ImageError::Verification(
+                "saved disk belongs to a different application image".into(),
+            ));
+        }
+
+        Ok((image, digest))
+    }
+
+    /// Match the lease to the exact launch before export. A later attempt
+    /// of the same workload may have a different disk.
+    pub(crate) fn pin_session_snapshot(
+        self: &Arc<Self>,
+        session_id: Uuid,
+        owner: ImageOwner,
+    ) -> ImageResult<PinnedSnapshot> {
+        let disk = self.pin_saved_disk(session_id, owner.workload_id)?;
+        if disk.owner != owner {
+            return Err(unavailable());
+        }
+
+        Ok(PinnedSnapshot {
+            cache: self.clone(),
+            source: SnapshotSource::for_session(session_id, disk.owner),
+            disk,
+        })
+    }
+
+    /// Acquire a reader while holding the same lock as discard. A run can be
+    /// copied or exported only after verification has completed for this session.
+    fn pin_saved_disk(&self, session_id: Uuid, run_id: Uuid) -> ImageResult<VerifiedDisk> {
         let saved = self.saved.lock();
         let (record, image) = saved.get(&run_id).ok_or_else(unavailable)?;
         let (LeaseState::Verified(digest), SavedImage::Available(image)) = (&record.state, image)
@@ -161,13 +220,15 @@ impl DiskCache {
             return Err(unavailable());
         }
 
-        if record.cache_key != base.cache_entry || image.filesystem_uuid != base.filesystem_uuid {
-            return Err(ImageError::Verification(
-                "saved disk belongs to a different application image".into(),
-            ));
+        if record.cache_key != image.cache_entry || image.lease_id != Some(record.id) {
+            return Err(unavailable());
         }
 
-        Ok((image.clone(), digest.clone()))
+        Ok(VerifiedDisk {
+            owner: record.owner,
+            image: image.clone(),
+            digest: digest.clone(),
+        })
     }
 
     /// Block new readers before deletion. Existing copies must finish before the session retries.

@@ -24,6 +24,7 @@ pub struct ClusterSessionServices {
     pub workload: workload::Client,
     pub jobs: jobs::Client,
     pub agents: agents::Client,
+    pub(crate) peer_agents: agents::Client,
     pub scheduler: scheduler::Client,
     pub services: services::Client,
     pub secrets: secrets::Client,
@@ -186,6 +187,15 @@ impl ClusterSessionImpl {
         Ok(())
     }
 
+    /// Keep publication on the local admin socket for both ways of requesting Agents.
+    fn agents_capability(&self) -> agents::Client {
+        if self.peer_scope.is_some() {
+            return self.services.peer_agents.clone();
+        }
+
+        self.services.agents.clone()
+    }
+
     /// Gives each peer a sync capability that checks its view when reading registry metadata.
     fn sync_capability(self: &Rc<Self>) -> sync::Client {
         let Some(scope) = &self.peer_scope else {
@@ -235,7 +245,7 @@ impl cluster_session::Server for ClusterSessionImpl {
         caps.set_task(self.services.task.clone());
         caps.set_workload(self.services.workload.clone());
         caps.set_jobs(self.services.jobs.clone());
-        caps.set_agents(self.services.agents.clone());
+        caps.set_agents(self.agents_capability());
         caps.set_scheduler(self.services.scheduler.clone());
         caps.set_services(self.services.services.clone());
         caps.set_secrets(self.services.secrets.clone());
@@ -368,7 +378,7 @@ impl cluster_session::Server for ClusterSessionImpl {
     ) -> Result<(), capnp::Error> {
         self.ensure_online()?;
 
-        results.get().set_agents(self.services.agents.clone());
+        results.get().set_agents(self.agents_capability());
         Ok(())
     }
 

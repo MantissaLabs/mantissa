@@ -1,4 +1,4 @@
-use crate::agents::manager::{AgentController, Shutdown};
+use crate::agents::manager::{AgentController, Shutdown, SnapshotPublisher};
 use crate::agents::types::{
     AgentCheckpointPolicy, AgentDeploymentPolicy, AgentEventEntry, AgentEventKind,
     AgentRecordValue, AgentRunSpecValue, AgentRunStatus, AgentSessionSpecValue, AgentSessionStatus,
@@ -25,15 +25,27 @@ use std::rc::Rc;
 use uuid::Uuid;
 
 /// RPC surface exposing first-class agent session submission and inspection.
+#[derive(Clone)]
 pub struct AgentsRpc {
     manager: AgentController,
     topology: Topology,
+    publisher: Option<SnapshotPublisher>,
 }
 
 impl AgentsRpc {
     /// Builds one agents RPC capability from the controller and topology guard.
     pub fn new(manager: AgentController, topology: Topology) -> Self {
-        Self { manager, topology }
+        Self {
+            manager,
+            topology,
+            publisher: None,
+        }
+    }
+
+    /// Grant registry publication only to callers on the local admin socket.
+    pub(crate) fn with_publisher(mut self, publisher: SnapshotPublisher) -> Self {
+        self.publisher = Some(publisher);
+        self
     }
 }
 
@@ -71,6 +83,32 @@ impl agents::Server for AgentsRpc {
             result.set_run_id(id.as_bytes());
         }
 
+        Ok(())
+    }
+
+    /// Export the requested save without changing the session or starting a run.
+    async fn snapshot(
+        self: Rc<Self>,
+        params: agents::SnapshotParams,
+        mut results: agents::SnapshotResults,
+    ) -> Result<(), Error> {
+        self.topology
+            .ensure_no_active_cluster_operation("publish agent snapshots")?;
+
+        let request = params.get()?;
+        let session_id = read_uuid(request.get_session_id()?)?;
+        let saved_run_id = read_uuid(request.get_saved_run_id()?)?;
+        let name = request.get_name()?.to_str()?;
+        let published = self
+            .manager
+            .publish_snapshot(self.publisher.as_ref(), session_id, saved_run_id, name)
+            .await
+            .map_err(|error| Error::failed(error.to_string()))?;
+
+        let mut result = results.get();
+        result.set_reference(published.reference);
+        result.set_saved_run_id(saved_run_id.as_bytes());
+        result.set_copies(published.copies);
         Ok(())
     }
 

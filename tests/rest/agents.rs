@@ -214,6 +214,43 @@ local_test!(rest_agents_close_and_delete_closed_session, {
     assert_eq!(value["status"], "closed");
 });
 
+local_test!(
+    rest_agent_snapshots_require_authorization_and_an_exact_save,
+    {
+        let harness = RestTestHarness::new().await;
+        let (session, _) = submit_agent_session(&harness, "rest-agent-snapshot").await;
+        let path = format!("/v1/agents/sessions/{session}/snapshots");
+        let request = json!({
+            "saved_run_id": uuid::Uuid::new_v4(),
+            "name": "snapshots/review:v1"
+        });
+
+        let (status, _) = harness
+            .json_request(Method::POST, &path, false, Some(request.clone()))
+            .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        let (status, _) = harness
+            .json_request(Method::POST, &path, true, Some(json!({})))
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "missing saved_run_id");
+
+        let (status, error) = harness
+            .json_request(Method::POST, &path, true, Some(request))
+            .await;
+        assert_eq!(
+            status,
+            StatusCode::CONFLICT,
+            "run-scoped session was exportable"
+        );
+        assert!(
+            error["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("filesystem_lifetime"))
+        );
+    }
+);
+
 local_test!(rest_agents_reject_invalid_manifest_and_session_id, {
     let harness = RestTestHarness::new().await;
 

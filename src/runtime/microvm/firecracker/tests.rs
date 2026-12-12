@@ -29,6 +29,20 @@ mod secrets;
 mod session;
 mod startup;
 
+/// Run the packaged CLI against the test node's private admin socket.
+fn cli_command(state: &std::path::Path) -> Result<tokio::process::Command> {
+    let executable = std::env::current_exe()?;
+    let test_directory = executable.parent().context("Cargo test directory")?;
+    let build_directory = test_directory.parent().context("Cargo build directory")?;
+    let binary = build_directory.join("mantissa");
+    let mut command = tokio::process::Command::new(binary);
+    command
+        .env(mantissa_net::paths::STATE_DIR_ENV, state)
+        .kill_on_drop(true);
+
+    Ok(command)
+}
+
 struct Fixture {
     _directory: tempfile::TempDir,
     _registry: Registry,

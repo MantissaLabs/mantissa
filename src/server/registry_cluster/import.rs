@@ -1,4 +1,5 @@
 mod layout;
+mod snapshot;
 pub(super) mod upstream;
 
 use anyhow::{Context, Result, ensure};
@@ -16,10 +17,10 @@ use tokio::io::AsyncWriteExt;
 use tokio_util::io::{ReaderStream, SyncIoBridge};
 
 use self::layout::{ImageLayout, ImportedManifest};
-use super::RegistryCluster;
 use super::placement::Lookup;
 use super::publication::blob_destination;
 use super::transport::PeerOperation;
+use super::{RegistryCluster, is_snapshot_repository};
 use crate::cluster::ClusterViewId;
 use crate::store::replicated::registry_catalog::RepositoryPlacement;
 
@@ -188,13 +189,12 @@ impl RegistryCluster {
         layout: impl Future<Output = Result<ImageLayout>>,
         progress: &ImportProgress,
     ) -> Result<ImportedImage> {
+        ensure!(
+            !is_snapshot_repository(repository),
+            "use agents snapshot to publish a saved filesystem"
+        );
         let view = self.state.view.active_view();
-        self.require_registry_ready(view)?;
-        let _import = self
-            .state
-            .image_import
-            .try_acquire()
-            .context("an image import is already running on this node")?;
+        let _import = self.begin_import(view)?;
 
         let layout = layout.await?;
         let primary = layout
@@ -211,20 +211,7 @@ impl RegistryCluster {
         let stage = ImageImportStage::SavingCopies;
         progress.report(stage, 0, bytes).await;
 
-        let placement = {
-            // Allocation is a registry write and must stop while a split or merge is preparing.
-            let _mutation = self.registry_mutation(view)?;
-            match self.find_placement(view, repository).await? {
-                Lookup::Found(placement) => placement,
-                Lookup::Uncertain => anyhow::bail!("registry placement could not be confirmed"),
-                Lookup::Absent => self.allocate(view, repository, bytes).await?,
-            }
-        };
-        let target = ImportDestination {
-            view,
-            repository,
-            placement,
-        };
+        let target = self.import_destination(view, repository, bytes).await?;
         let mut saved = 0;
         for (&digest, &size) in &layout.blobs {
             let path = blob_destination(repository, digest);
@@ -263,6 +250,41 @@ impl RegistryCluster {
         })
     }
 
+    /// Bound staging across all imports, including snapshots of local disks.
+    fn begin_import(&self, view: ClusterViewId) -> Result<tokio::sync::SemaphorePermit<'_>> {
+        self.require_registry_ready(view)?;
+        self.state
+            .image_import
+            .try_acquire()
+            .context("an image import is already running on this node")
+    }
+
+    /// Recheck placement after staging. A split or merge may have started
+    /// while the caller was building the image.
+    async fn import_destination<'a>(
+        &self,
+        view: ClusterViewId,
+        repository: &'a str,
+        bytes: u64,
+    ) -> Result<ImportDestination<'a>> {
+        self.require_view(view)?;
+        let placement = {
+            // Allocation is a registry write and must stop while a split or merge is preparing.
+            let _mutation = self.registry_mutation(view)?;
+            match self.find_placement(view, repository).await? {
+                Lookup::Found(placement) => placement,
+                Lookup::Uncertain => anyhow::bail!("registry placement could not be confirmed"),
+                Lookup::Absent => self.allocate(view, repository, bytes).await?,
+            }
+        };
+
+        Ok(ImportDestination {
+            view,
+            repository,
+            placement,
+        })
+    }
+
     /// Reuses the original media type and file bytes for digest publication and the final tag.
     async fn publish_import_manifest(
         &self,
@@ -295,34 +317,44 @@ impl RegistryCluster {
         let response = self
             .route(target.placement.owner, target.view, operation, request)
             .await?;
-        let status = response.status();
-        if status != StatusCode::CREATED {
-            let body = to_bytes(response.into_body(), 4096)
-                .await
-                .unwrap_or_default();
-            anyhow::bail!(
-                "registry could not save {digest} ({status}): {}",
-                String::from_utf8_lossy(&body)
-            );
-        }
-        let headers = response.headers();
-        let saved: Digest = headers
-            .get("docker-content-digest")
-            .context("image owner did not confirm the digest")?
-            .to_str()?
-            .parse()?;
+        let (saved, copies) = import_confirmation(response).await?;
         ensure!(
             saved == digest,
             "image owner returned a different digest for {digest}"
         );
-        let copies = headers
-            .get(DURABLE_COPIES)
-            .context("image owner did not confirm durable copies")?
-            .to_str()?
-            .parse()?;
 
         Ok(copies)
     }
+}
+
+/// Verify the registry acknowledgement for both a new import and a retried tag.
+async fn import_confirmation(response: axum::response::Response) -> Result<(Digest, u16)> {
+    let status = response.status();
+    if status != StatusCode::CREATED {
+        let body = to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap_or_default();
+        anyhow::bail!(
+            "registry could not save content ({status}): {}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+
+    let headers = response.headers();
+    let saved: Digest = headers
+        .get("docker-content-digest")
+        .context("image owner did not confirm the digest")?
+        .to_str()?
+        .parse()?;
+    let copies = headers
+        .get(DURABLE_COPIES)
+        .context("image owner did not confirm durable copies")?
+        .to_str()?
+        .parse()?;
+
+    ensure!(copies > 0, "registry confirmed no durable copies");
+
+    Ok((saved, copies))
 }
 
 /// Requires a valid repository and tag before an image import reads the source.

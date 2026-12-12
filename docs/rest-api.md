@@ -334,6 +334,25 @@ disk. Inspection exposes `saved_run_id` separately from `last_run_id`.
 A failure or cancellation keeps the previous saved disk. Closing the
 session releases it.
 
+Use `POST /v1/agents/sessions/{session_id}/snapshots` on the bound
+node to [publish a verified save](cli.md#publish-an-agent-snapshot).
+This requires the REST operator token. The full disk can include sensitive
+files. The session must be idle and `saved_run_id` must match its current
+save. The optional `name` defaults to `snapshots/agents:<saved-run-uuid>`.
+
+```json
+{
+  "saved_run_id": "522c645c-9fe5-4011-9799-a762de717059",
+  "name": "snapshots/review:dev-v1"
+}
+```
+
+The response includes the digest-pinned `reference`, `saved_run_id` and
+the number of durable `copies`. Retry the same request after a timeout.
+If the registry committed the tag, the reply can be recovered even after
+the session advances or closes. Keep the session record until the request
+is confirmed.
+
 To retry a submission safely, supply a UUID in `session_id` alongside
 `manifest` and a distinct `run_id` if there is an initial input. For later
 inputs, send a new `run_id` and the idle session's `phase_version` as

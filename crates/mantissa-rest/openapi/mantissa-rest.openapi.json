@@ -731,6 +731,27 @@
         ],
         "type": "object"
       },
+      "AgentSnapshotRequest": {
+        "additionalProperties": false,
+        "description": "Require an exact run so retries cannot publish a later save.",
+        "properties": {
+          "name": {
+            "description": "Repository and tag. Omit to use snapshots/agents:<saved_run_id>.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "saved_run_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "saved_run_id"
+        ],
+        "type": "object"
+      },
       "AgentSubmitRequest": {
         "additionalProperties": false,
         "description": "REST request body for submitting one durable agent session.",
@@ -3127,6 +3148,32 @@
           "tcp_udp"
         ],
         "type": "string"
+      },
+      "PublishedSnapshot": {
+        "description": "Identifies the exact disk accepted by the registry, even after the session advances.",
+        "properties": {
+          "copies": {
+            "description": "Number of durable holders that acknowledged publication.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "reference": {
+            "description": "Immutable cluster image reference pinned to the manifest digest.",
+            "type": "string"
+          },
+          "saved_run_id": {
+            "description": "The successful turn that produced the disk, even if a later turn failed.",
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "reference",
+          "saved_run_id",
+          "copies"
+        ],
+        "type": "object"
       },
       "ReadinessKind": {
         "enum": [
@@ -7619,6 +7666,109 @@
           }
         },
         "summary": "List runs",
+        "tags": [
+          "agents"
+        ]
+      }
+    },
+    "/v1/agents/sessions/{session_id}/snapshots": {
+      "post": {
+        "description": "Publishes the saved disk on the bound node. The disk can contain credentials and deleted files. Retry with the same saved run and name after a timeout.",
+        "operationId": "publish_snapshot",
+        "parameters": [
+          {
+            "description": "Agent session UUID.",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AgentSnapshotRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PublishedSnapshot"
+                }
+              }
+            },
+            "description": "Published snapshot and confirmed copies."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RestErrorBody"
+                }
+              }
+            },
+            "description": "Invalid request syntax, query parameters, or resource selector."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RestErrorBody"
+                }
+              }
+            },
+            "description": "Missing or invalid REST bearer token."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RestErrorBody"
+                }
+              }
+            },
+            "description": "Requested resource was not found."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RestErrorBody"
+                }
+              }
+            },
+            "description": "Request conflicts with the current resource state."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RestErrorBody"
+                }
+              }
+            },
+            "description": "Unexpected REST facade or local client failure."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RestErrorBody"
+                }
+              }
+            },
+            "description": "Local daemon or REST worker is unavailable."
+          }
+        },
+        "summary": "Publish agent snapshot",
         "tags": [
           "agents"
         ]

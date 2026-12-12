@@ -1,4 +1,7 @@
 mod reconcile;
+mod snapshot;
+
+pub(crate) use snapshot::SnapshotPublisher;
 
 use crate::agents::policy::agent_sandbox_policy;
 use crate::agents::registry::AgentRegistry;
@@ -315,13 +318,7 @@ impl AgentController {
             return check_input_retry(&run, session_id, &input);
         }
 
-        ensure!(
-            matches!(
-                previous.status,
-                AgentSessionStatus::WaitingInput | AgentSessionStatus::Failed
-            ) && previous.active_run_id.is_none(),
-            "agent session is not idle"
-        );
+        ensure!(previous.is_idle(), "agent session is not idle");
         ensure!(
             previous.phase_version == expected_version,
             "agent session version changed"

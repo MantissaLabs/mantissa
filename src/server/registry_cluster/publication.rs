@@ -50,12 +50,7 @@ impl RegistryCluster {
         let (repository, operation) = Operation::parse(&request)?;
         match access {
             WriteAccess::Grant(grant) => {
-                if repository
-                    == crate::store::replicated::registry_catalog::MANAGED_GUEST_REPOSITORY
-                    && request.method() != Method::DELETE
-                {
-                    return Err(Error::Denied);
-                }
+                Self::check_external_write(&repository, request.method())?;
                 self.verify_grant(view, &repository, &operation, request.method(), grant)?;
             }
             WriteAccess::AdminImport => match (request.method(), &operation) {

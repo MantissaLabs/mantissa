@@ -53,6 +53,12 @@ impl RuntimeBuilder<'_> {
         let topology = cluster.topology.clone();
         let gossip = gossip.with_catalog_changed(move || topology.sync_once_now());
 
+        let agents = AgentsRpc::new(workloads.agents.clone(), cluster.topology.clone());
+        let publisher = crate::agents::manager::SnapshotPublisher {
+            registry: registry_cluster.clone(),
+            keyring: self.stores.secret_keyring.clone(),
+        };
+
         ClusterSessionServices {
             topology: capnp_rpc::new_client(cluster.topology.clone()),
             sync: capnp_rpc::new_client(sync_service.clone()),
@@ -69,10 +75,8 @@ impl RuntimeBuilder<'_> {
                 workloads.jobs.clone(),
                 cluster.topology.clone(),
             )),
-            agents: capnp_rpc::new_client(AgentsRpc::new(
-                workloads.agents.clone(),
-                cluster.topology.clone(),
-            )),
+            peer_agents: capnp_rpc::new_client(agents.clone()),
+            agents: capnp_rpc::new_client(agents.with_publisher(publisher)),
             scheduler: capnp_rpc::new_client(SchedulerService::new(
                 cluster.scheduler.clone(),
                 self.ctx.self_id,

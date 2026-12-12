@@ -8,13 +8,14 @@ use crate::{
     state::AppState,
     types::agents::{
         AgentInputRequest, AgentInputResponse, AgentRunSummary, AgentSession, AgentSessionDetail,
-        AgentSessionSummary, AgentSubmitRequest, AgentSubmitResponse,
+        AgentSessionSummary, AgentSnapshotRequest, AgentSubmitRequest, AgentSubmitResponse,
     },
 };
 use axum::{
     Json,
     extract::{Path, State},
 };
+use mantissa_client::agents::PublishedSnapshot;
 
 /// Lists durable agent sessions visible to the local daemon.
 #[utoipa::path(
@@ -116,6 +117,29 @@ pub async fn submit_input(
     state
         .client()
         .submit_agent_input(session_id, request)
+        .await
+        .map(Json)
+        .map_err(worker_error_to_rest)
+}
+
+/// Publishes a verified private filesystem to the cluster registry.
+#[utoipa::path(
+    post,
+    path = "/v1/agents/sessions/{session_id}/snapshots",
+    tag = "agents",
+    params(("session_id" = String, Path, description = "Agent session UUID.")),
+    request_body = AgentSnapshotRequest,
+    responses((status = 200, description = "Published snapshot and confirmed copies.", body = PublishedSnapshot))
+)]
+pub async fn publish_snapshot(
+    State(state): State<AppState>,
+    _auth: RestAuth,
+    Path(session_id): Path<String>,
+    RestJson(request): RestJson<AgentSnapshotRequest>,
+) -> Result<Json<PublishedSnapshot>, RestError> {
+    state
+        .client()
+        .publish_agent_snapshot(session_id, request)
         .await
         .map(Json)
         .map_err(worker_error_to_rest)
