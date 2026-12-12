@@ -10,6 +10,7 @@ mod network;
 mod process;
 mod validation;
 
+pub use filesystem::filesystem_uuid;
 pub(crate) use filesystem::sync_workload;
 pub(crate) use process::command;
 pub(crate) use process::prepare_child;

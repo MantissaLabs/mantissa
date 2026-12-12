@@ -147,4 +147,10 @@ enum FirecrackerStage {
   conflict @10;
   configuring @11;
   # The verified supervisor is ready and is applying workload configuration.
+
+  awaitingFlush @12;
+  # The application exited successfully. Guest stop must still confirm the filesystem flush.
+
+  flushed @13;
+  # Recovery can finish stopping this VMM and retain its private disk.
 }

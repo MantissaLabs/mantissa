@@ -53,6 +53,7 @@ impl RuntimeBackend for DockerRuntimeBackend {
         let RuntimeCreateRequest {
             name,
             image,
+            session_disk,
             execution_platform: _execution_platform,
             isolation_mode,
             isolation_profile: _isolation_profile,
@@ -76,6 +77,13 @@ impl RuntimeBackend for DockerRuntimeBackend {
             launch,
             startup_deadline: _,
         } = request;
+
+        if session_disk.is_some() {
+            return Err(RuntimeError::OperationFailed(
+                "session disks require a microVM".into(),
+            ));
+        }
+
         let crate::runtime::records::RuntimeImage::Oci(image) = image else {
             return Err(RuntimeError::OperationFailed(
                 "Docker requires an OCI reference rather than a prepared guest disk".into(),

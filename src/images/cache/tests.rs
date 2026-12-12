@@ -1,7 +1,7 @@
 use super::*;
-use crate::images::ImageOwner;
 use crate::images::config::RegistryConfig;
 use crate::images::fixtures::{Artifact, Registry, filesystem_layers, simple_layer};
+use crate::images::{ImageOwner, SessionDisk};
 use serde_json::json;
 use std::sync::atomic::Ordering as AtomicOrdering;
 use std::time::Duration;
@@ -137,11 +137,11 @@ async fn image_cache_prepares_private_disks_and_recovers_owners() {
         launch_attempt: 1,
     };
     let first = cache
-        .private_copy(owner, &base, &CancellationToken::new())
+        .private_copy(owner, &base, None, &CancellationToken::new())
         .await
         .unwrap();
     let repeated = cache
-        .private_copy(owner, &base, &CancellationToken::new())
+        .private_copy(owner, &base, None, &CancellationToken::new())
         .await
         .unwrap();
     let second = cache
@@ -151,6 +151,7 @@ async fn image_cache_prepares_private_disks_and_recovers_owners() {
                 ..owner
             },
             &base,
+            None,
             &CancellationToken::new(),
         )
         .await
@@ -411,6 +412,7 @@ async fn image_cache_enforces_capacity_and_removes_interrupted_staging() {
                 launch_attempt: 1,
             },
             &base,
+            None,
             &CancellationToken::new(),
         )
         .await
@@ -429,7 +431,8 @@ async fn image_cache_enforces_capacity_and_removes_interrupted_staging() {
             },
             cache_key: "00".repeat(32),
             disk_bytes: 1 << 20,
-            ready: false,
+            session: None,
+            state: LeaseState::Preparing,
         })
         .unwrap();
     let abandoned_path = cache.instances.join(abandoned.to_string());
@@ -546,6 +549,7 @@ async fn image_cache_boots_verified_filesystem_and_matches_docker_process_defaul
                             launch_attempt: 1,
                         },
                         &base,
+                        None,
                         &CancellationToken::new(),
                     )
                     .await?;
@@ -722,6 +726,7 @@ async fn image_cache_recovers_after_physical_disk_exhaustion() {
                 launch_attempt: 1,
             },
             &base,
+            None,
             &CancellationToken::new(),
         )
         .await
@@ -1166,24 +1171,22 @@ async fn image_cache_cancelled_delivery_cannot_delete_a_retried_launch_disk() {
         launch_attempt: 1,
     };
     let first_cancellation = CancellationToken::new();
-    let mut first = Box::pin(cache.private_copy(owner, &base, &first_cancellation));
+    let mut first = Box::pin(cache.private_copy(owner, &base, None, &first_cancellation));
     assert!(futures::poll!(first.as_mut()).is_pending());
-    let unclaimed = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            if let Some(id) = cache
-                .leases
-                .lock()
-                .values()
-                .find_map(|(record, _)| record.ready.then_some(record.id))
-            {
-                return id;
-            }
+    let unclaimed =
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(id) = cache.leases.lock().values().find_map(|(record, _)| {
+                    (record.state == LeaseState::Writable).then_some(record.id)
+                }) {
+                    return id;
+                }
 
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
 
     // The result is buffered in the reply channel because the first caller has not polled again.
     assert!(
@@ -1199,7 +1202,7 @@ async fn image_cache_cancelled_delivery_cannot_delete_a_retried_launch_disk() {
     let independent_cancellation = CancellationToken::new();
     let independent = tokio::time::timeout(
         Duration::from_secs(10),
-        cache.private_copy(independent_owner, &base, &independent_cancellation),
+        cache.private_copy(independent_owner, &base, None, &independent_cancellation),
     )
     .await
     .expect("an unrelated launch should not wait for the first disk to be acknowledged")
@@ -1213,7 +1216,7 @@ async fn image_cache_cancelled_delivery_cannot_delete_a_retried_launch_disk() {
 
     // Retrying the first launch must wait for its abandoned disk to be removed.
     let second_cancellation = CancellationToken::new();
-    let mut second = Box::pin(cache.private_copy(owner, &base, &second_cancellation));
+    let mut second = Box::pin(cache.private_copy(owner, &base, None, &second_cancellation));
     assert!(futures::poll!(second.as_mut()).is_pending());
     drop(first);
     let received = tokio::time::timeout(Duration::from_secs(10), second)
@@ -1232,10 +1235,191 @@ async fn image_cache_cancelled_delivery_cannot_delete_a_retried_launch_disk() {
             .expect("retried launch retains its disk lease");
 
         assert!(
-            record.ready,
+            record.state == LeaseState::Writable,
             "retried launch received an incomplete private disk"
         );
     }
 
     cache.release(received.lease_id.unwrap()).await.unwrap();
+}
+
+/// Failed restores must leave the saved disk charged and available for a later input.
+#[tokio::test]
+async fn firecracker_session_rejects_unverified_foreign_and_damaged_disks() -> anyhow::Result<()> {
+    use std::os::unix::fs::FileExt;
+
+    if !enabled() {
+        return Ok(());
+    }
+
+    let artifact = Artifact::new(
+        if std::env::consts::ARCH == "aarch64" {
+            "arm64"
+        } else {
+            "amd64"
+        },
+        vec![simple_layer(&[("file", b"data")])],
+        json!({}),
+        false,
+    );
+    let registry = Registry::start(&artifact).await;
+    let (directory, config, runtime, database) = fixture(&registry);
+    let cache = DiskCache::open(config.clone(), &runtime, database).await?;
+    let base = cache
+        .prepare(
+            artifact.digest.clone(),
+            std::env::consts::ARCH.into(),
+            session(&registry, &config).await,
+            None,
+        )
+        .await?;
+
+    let first = ImageOwner {
+        workload_id: Uuid::new_v4(),
+        task_epoch: 1,
+        launch_attempt: 1,
+    };
+    let second = ImageOwner {
+        workload_id: Uuid::new_v4(),
+        ..first
+    };
+    let session_id = Uuid::new_v4();
+    let initial = SessionDisk {
+        session_id,
+        restore_run_id: None,
+    };
+    let restore = SessionDisk {
+        session_id,
+        restore_run_id: Some(first.workload_id),
+    };
+    let cancellation = CancellationToken::new();
+
+    let disk = cache
+        .private_copy(first, &base, Some(initial), &cancellation)
+        .await?;
+
+    // A retry cannot change which disk the launch started from.
+    let different_source = SessionDisk {
+        restore_run_id: Some(Uuid::new_v4()),
+        ..initial
+    };
+    let changed_source = cache
+        .private_copy(first, &base, Some(different_source), &cancellation)
+        .await;
+    assert!(matches!(changed_source, Err(ImageError::Verification(_))));
+
+    let id = disk.lease_id.expect("private lease");
+    let path = disk.disk_path.clone();
+    drop(disk);
+
+    cache.retain(id, first).await?;
+    cache.release(id).await?;
+
+    let unverified = cache
+        .private_copy(second, &base, Some(restore), &cancellation)
+        .await;
+    assert!(matches!(unverified, Err(ImageError::Verification(_))));
+
+    drop(base);
+    wait_for_cache_release(cache).await;
+
+    // Reopen the database with a retained disk and no runtime records.
+    let database = Arc::new(Database::open(directory.path().join("state.redb"))?);
+    let cache = DiskCache::open(config.clone(), &runtime, database).await?;
+    cache.release_orphans(&Default::default()).await?;
+    cache.verify(session_id, first).await?;
+    let base = cache
+        .cached(&artifact.digest, std::env::consts::ARCH)
+        .expect("retained base");
+    let charged = 2 * base.allocated_bytes;
+    assert_eq!(cache.budget.reserved_bytes(), charged);
+
+    let foreign = SessionDisk {
+        session_id: Uuid::new_v4(),
+        ..restore
+    };
+    let stale = ImageOwner {
+        launch_attempt: 2,
+        ..first
+    };
+    let wrong_session = cache
+        .private_copy(second, &base, Some(foreign), &cancellation)
+        .await;
+    assert!(matches!(wrong_session, Err(ImageError::Verification(_))));
+    assert!(cache.discard(session_id, stale).await.is_err());
+
+    let remaining = cache.reserve(runtime.storage_limit_bytes - charged).await?;
+    let full = cache
+        .private_copy(second, &base, Some(restore), &cancellation)
+        .await;
+    assert!(matches!(full, Err(ImageError::Capacity(_))));
+    drop(remaining);
+
+    interrupt_restore(&cache, &base, second, restore, first).await?;
+    assert_eq!(cache.budget.reserved_bytes(), charged);
+
+    // Change the contents without changing the length. Only the digest can detect this.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)?
+        .write_all_at(b"changed", 0)?;
+    let corrupt = cache
+        .private_copy(second, &base, Some(restore), &cancellation)
+        .await;
+    assert!(matches!(corrupt, Err(ImageError::Verification(_))));
+    assert_eq!(cache.budget.reserved_bytes(), charged);
+    assert_eq!(cache.store.list()?.len(), 1);
+
+    // Loss of the base must leave the session's disk accounted for and removable.
+    let bytes = base.allocated_bytes;
+    std::fs::remove_file(&base.disk_path)?;
+    drop(base);
+    wait_for_cache_release(cache).await;
+
+    let database = Arc::new(Database::open(directory.path().join("state.redb"))?);
+    let cache = DiskCache::open(config, &runtime, database).await?;
+    assert_eq!(cache.budget.reserved_bytes(), bytes);
+    assert!(cache.verify(session_id, first).await.is_err());
+
+    cache.discard(session_id, first).await?;
+    assert!(!path.exists());
+    assert_eq!(cache.budget.reserved_bytes(), 0);
+
+    Ok(())
+}
+
+/// Hold the worker permits until the copy owns both its source and its new lease.
+/// Discard must wait for the copy to release its reference even on cancellation.
+async fn interrupt_restore(
+    cache: &Arc<DiskCache>,
+    base: &PreparedImage,
+    owner: ImageOwner,
+    restore: SessionDisk,
+    source: ImageOwner,
+) -> anyhow::Result<()> {
+    let _workers = cache
+        .workers
+        .permits
+        .acquire_many(cache.workers.permits.available_permits() as u32)
+        .await?;
+    let interrupted = CancellationToken::new();
+    let copy = cache.private_copy(owner, base, Some(restore), &interrupted);
+    tokio::pin!(copy);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while cache.leases.lock().is_empty() {
+            tokio::select! {
+                result = &mut copy => panic!("copy finished before a worker was available: {result:?}"),
+                _ = tokio::task::yield_now() => {}
+            }
+        }
+    }).await?;
+
+    assert!(matches!(
+        cache.discard(restore.session_id, source).await,
+        Err(ImageError::Capacity(_))
+    ));
+    interrupted.cancel();
+    assert!(matches!(copy.await, Err(ImageError::Cancelled)));
+
+    Ok(())
 }

@@ -25,6 +25,7 @@ mod jobs;
 mod networking;
 mod registry;
 mod secrets;
+mod session;
 mod startup;
 
 struct Fixture {
@@ -1028,6 +1029,7 @@ async fn firecracker_runtime_keeps_failed_cleanup_owned_and_resumes_removal() ->
                     launch_attempt: 1,
                 },
                 &base,
+                None,
             )
             .await?;
 

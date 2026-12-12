@@ -267,6 +267,8 @@ impl Default for RuntimeExecOptions {
 pub struct RuntimeCreateRequest {
     pub name: String,
     pub image: super::records::RuntimeImage,
+    /// Opts a fresh microVM into retaining its private disk on successful exit.
+    pub session_disk: Option<crate::images::SessionDisk>,
     pub boot: Option<crate::images::PreparedBoot>,
     pub launch: Option<super::records::RuntimeLaunchIdentity>,
     pub startup_deadline: StartupDeadline,

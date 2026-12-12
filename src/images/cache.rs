@@ -19,7 +19,7 @@ use crate::runtime::records::PreparedImage;
 use crate::runtime::resources::{RuntimeStorageBudget, RuntimeStorageReservation};
 
 use super::config::ImagesConfig;
-use super::leases::LeaseRecord;
+use super::leases::{LeaseRecord, LeaseState};
 use super::registry::RegistrySession;
 use super::worker::WorkerPool;
 use super::{ImageError, ImageResult};
@@ -27,6 +27,7 @@ use crate::store::local::images::ImageLeaseStore;
 
 mod build;
 mod copies;
+mod saved;
 
 const MIB: u64 = 1024 * 1024;
 
@@ -84,7 +85,10 @@ pub struct DiskCache {
     waiters: Arc<Semaphore>,
     entries: Mutex<BTreeMap<String, Entry>>,
     jobs: Mutex<HashMap<String, Arc<Job>>>,
+
+    // VM cleanup looks up a lease ID. Sessions look up a producing run ID.
     leases: Mutex<HashMap<Uuid, (LeaseRecord, PreparedImage)>>,
+    saved: Mutex<HashMap<Uuid, (LeaseRecord, saved::SavedImage)>>,
     copy_locks: Mutex<HashMap<ImageOwner, Weak<tokio::sync::Mutex<()>>>>,
     store: ImageLeaseStore,
     failed_cleanup: Mutex<Vec<Staging>>,
@@ -193,6 +197,7 @@ impl DiskCache {
             entries: Mutex::new(BTreeMap::new()),
             jobs: Mutex::new(HashMap::new()),
             leases: Mutex::new(HashMap::new()),
+            saved: Mutex::new(HashMap::new()),
             copy_locks: Mutex::new(HashMap::new()),
             store: ImageLeaseStore::new(database).map_err(cache_io)?,
             failed_cleanup: Mutex::new(Vec::new()),
@@ -203,17 +208,21 @@ impl DiskCache {
         Ok(cache)
     }
 
-    /// Reconstructs base and writable-copy charges before removing interrupted preparation directories.
+    /// Restore the storage charges and ownership of base, writable and saved disks.
     async fn restore(&self) -> ImageResult<()> {
         let mut records = self.store.list().map_err(cache_io)?;
 
-        for record in records.iter().filter(|record| !record.ready) {
-            self.release(record.id).await?;
+        for record in records
+            .iter()
+            .filter(|record| record.state == LeaseState::Preparing)
+        {
+            self.remove_disk(record.id).await?;
         }
 
-        records.retain(|record| record.ready);
-        let owned: std::collections::HashSet<_> = records
+        records.retain(|record| record.state != LeaseState::Preparing);
+        let required_by_vms: std::collections::HashSet<_> = records
             .iter()
+            .filter(|record| record.state == LeaseState::Writable)
             .map(|record| record.cache_key.as_str())
             .collect();
 
@@ -226,9 +235,9 @@ impl DiskCache {
             validate_key(&key)?;
             let image = match self.restore_base(&directory.path(), &key).await {
                 Ok(image) => image,
-                Err(error) if owned.contains(key.as_str()) => return Err(error),
+                Err(error) if required_by_vms.contains(key.as_str()) => return Err(error),
                 Err(error) => {
-                    tracing::warn!(cache_key = %key, %error, "discarding an invalid unreferenced prepared disk");
+                    tracing::warn!(cache_key = %key, %error, "discarding an invalid prepared disk with no VM owner");
                     tokio::fs::remove_dir_all(directory.path())
                         .await
                         .map_err(cache_io)?;
@@ -247,33 +256,52 @@ impl DiskCache {
 
         for record in records {
             validate_key(&record.cache_key)?;
+            let reservation = self.budget.restore(record.disk_bytes).map_err(|_| {
+                ImageError::Verification("restored private disk accounting overflow".into())
+            })?;
             let base = self
                 .entries
                 .lock()
                 .get(&record.cache_key)
-                .map(|entry| entry.image.clone())
-                .ok_or_else(|| {
-                    ImageError::Verification("image owner references a missing base disk".into())
-                })?;
-            if record.disk_bytes != base.allocated_bytes {
-                return Err(ImageError::Verification(
-                    "image owner disk allocation".into(),
-                ));
-            }
+                .filter(|entry| entry.image.allocated_bytes == record.disk_bytes)
+                .map(|entry| entry.image.clone());
 
-            let reservation = self.budget.restore(record.disk_bytes).map_err(|_| {
-                ImageError::Verification("restored private disk accounting overflow".into())
-            })?;
+            // A missing base prevents this session from restoring. Keep the saved
+            // disk charged and let other sessions and VMs recover independently.
+            let Some(base) = base else {
+                if record.state == LeaseState::Writable {
+                    return Err(ImageError::Verification(
+                        "VM disk has no matching base image".into(),
+                    ));
+                }
+
+                self.restore_saved(
+                    record,
+                    saved::SavedImage::MissingBase {
+                        _reservation: reservation,
+                    },
+                )?;
+                continue;
+            };
+
             let path = self
                 .instances
                 .join(record.id.to_string())
                 .join("application.ext4");
-            let metadata = tokio::fs::symlink_metadata(&path).await.map_err(cache_io)?;
+            let image = base.private_copy(record.id, record.session, path, reservation);
+
+            if record.state != LeaseState::Writable {
+                self.restore_saved(record, saved::SavedImage::Available(image))?;
+                continue;
+            }
+
+            let metadata = tokio::fs::symlink_metadata(&image.disk_path)
+                .await
+                .map_err(cache_io)?;
             if !metadata.is_file() || metadata.len() != record.disk_bytes {
                 return Err(ImageError::Verification("owned writable disk size".into()));
             }
 
-            let image = base.private_copy(record.id, path, reservation);
             self.leases.lock().insert(record.id, (record, image));
         }
 
@@ -512,7 +540,7 @@ impl DiskCache {
     /// Recovers only completed writable disks whose durable lease still belongs to a launch.
     pub(super) fn application_lease(&self, id: Uuid, owner: ImageOwner) -> Option<PreparedImage> {
         self.leases.lock().get(&id).and_then(|(record, image)| {
-            (record.ready && record.owner == owner).then(|| image.clone())
+            (record.state == LeaseState::Writable && record.owner == owner).then(|| image.clone())
         })
     }
 
@@ -635,14 +663,13 @@ async fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> ImageResult<T
         .map_err(|_| ImageError::Verification("cached image metadata encoding".into()))
 }
 
-/// Hashes a regular disk file for publication and restart verification without mounting it.
-async fn file_digest(path: &Path, expected_bytes: u64) -> ImageResult<String> {
-    use tokio::io::AsyncReadExt;
+/// Reject links and unexpected disk sizes before retention or hashing.
+async fn open_disk(path: &Path, expected_bytes: u64) -> ImageResult<tokio::fs::File> {
     let mut options = tokio::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
     options.custom_flags(libc::O_NOFOLLOW);
-    let mut file = options.open(path).await.map_err(cache_io)?;
+    let file = options.open(path).await.map_err(cache_io)?;
     let metadata = file.metadata().await.map_err(cache_io)?;
     if !metadata.is_file() || metadata.len() != expected_bytes {
         return Err(ImageError::Verification(
@@ -650,6 +677,13 @@ async fn file_digest(path: &Path, expected_bytes: u64) -> ImageResult<String> {
         ));
     }
 
+    Ok(file)
+}
+
+/// Hashes the entire disk before trusting its contents as a copy source.
+async fn file_digest(path: &Path, expected_bytes: u64) -> ImageResult<String> {
+    use tokio::io::AsyncReadExt;
+    let mut file = open_disk(path, expected_bytes).await?;
     let mut digest = Sha256::new();
     let mut buffer = vec![0u8; 1024 * 1024];
 

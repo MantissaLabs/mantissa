@@ -8,12 +8,31 @@ pub struct ImageOwner {
     pub launch_attempt: u64,
 }
 
+/// The workload ID identifies the new run. Its first disk comes from the
+/// base image unless the session names a previous run to restore.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SessionDisk {
+    pub session_id: Uuid,
+    pub restore_run_id: Option<Uuid>,
+}
+
+/// Only writable disks belong to live VMs. The session keeps the disk
+/// between retention at shutdown and verification after releasing slots.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum LeaseState {
+    Preparing,
+    Writable,
+    Retained,
+    Verified(String),
+}
+
 /// Local ownership is persisted before files are allocated and retained through runtime cleanup.
-#[derive(Clone)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct LeaseRecord {
     pub id: Uuid,
     pub owner: ImageOwner,
     pub cache_key: String,
     pub disk_bytes: u64,
-    pub ready: bool,
+    pub session: Option<SessionDisk>,
+    pub state: LeaseState,
 }

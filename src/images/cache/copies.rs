@@ -4,12 +4,18 @@ use std::sync::{Arc, Weak};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::images::leases::{ImageOwner, LeaseRecord};
+use crate::images::leases::{ImageOwner, LeaseRecord, LeaseState, SessionDisk};
 use crate::images::preparation::Request;
 use crate::images::{ImageError, ImageResult};
 use crate::runtime::records::PreparedImage;
 
 use super::{DiskCache, Metadata, cache_io, read_json, sync_directory, write_json};
+
+/// Keeps the source reserved until the worker has finished reading it.
+struct CopySource {
+    image: PreparedImage,
+    digest: String,
+}
 
 impl DiskCache {
     /// Runtime recovery calls this before admission, when no launch can still be acquiring a lease.
@@ -38,6 +44,7 @@ impl DiskCache {
         self: &Arc<Self>,
         owner: ImageOwner,
         base: &PreparedImage,
+        session: Option<SessionDisk>,
         cancellation: &CancellationToken,
     ) -> ImageResult<PreparedImage> {
         let permit = self
@@ -69,7 +76,9 @@ impl DiskCache {
                 copy = copy_lock.lock_owned() => copy,
             };
 
-            let result = cache.private_copy_inner(owner, &base, &cancellation).await;
+            let result = cache
+                .private_copy_inner(owner, &base, session, &cancellation)
+                .await;
             let new_lease_id = match &result {
                 Ok((image, true)) => image.lease_id,
                 _ => None,
@@ -110,20 +119,62 @@ impl DiskCache {
         lock
     }
 
+    /// Selects the exact source requested at admission. A missing save must fail the launch.
+    async fn copy_source(
+        &self,
+        base: &PreparedImage,
+        session: Option<SessionDisk>,
+    ) -> ImageResult<CopySource> {
+        if let Some(SessionDisk {
+            session_id,
+            restore_run_id: Some(run_id),
+        }) = session
+        {
+            let (image, digest) = self.verified_disk(session_id, run_id, base)?;
+            return Ok(CopySource { image, digest });
+        }
+
+        let metadata: Metadata = read_json(&base.disk_path.with_file_name("metadata.json")).await?;
+
+        Ok(CopySource {
+            image: base.clone(),
+            digest: metadata.disk_digest,
+        })
+    }
+
     /// Allocates a separate writable inode and records ownership before a runtime can receive it.
     async fn private_copy_inner(
         self: &Arc<Self>,
         owner: ImageOwner,
         base: &PreparedImage,
+        session: Option<SessionDisk>,
         cancellation: &CancellationToken,
     ) -> ImageResult<(PreparedImage, bool)> {
-        if let Some(image) = self.leases.lock().values().find_map(|(record, image)| {
-            (record.ready && record.owner == owner && record.cache_key == base.cache_entry)
-                .then(|| image.clone())
-        }) {
-            return Ok((image, false));
+        if let Some((record, image)) = self
+            .leases
+            .lock()
+            .values()
+            .find(|(record, _)| record.owner == owner)
+        {
+            if record.state != LeaseState::Writable
+                || record.cache_key != base.cache_entry
+                || record.session != session
+            {
+                return Err(ImageError::Verification(
+                    "launch already owns a different or incomplete disk".into(),
+                ));
+            }
+
+            return Ok((image.clone(), false));
         }
 
+        if self.saved.lock().contains_key(&owner.workload_id) {
+            return Err(ImageError::Verification(
+                "run already has a saved disk".into(),
+            ));
+        }
+
+        let source = self.copy_source(base, session).await?;
         let reservation = self.reserve(base.allocated_bytes).await?;
         let id = Uuid::new_v4();
         let path = self.instances.join(id.to_string());
@@ -132,13 +183,12 @@ impl DiskCache {
             owner,
             cache_key: base.cache_entry.clone(),
             disk_bytes: base.allocated_bytes,
-            ready: false,
+            session,
+            state: LeaseState::Preparing,
         };
         self.store.put(&record).map_err(cache_io)?;
-        let image = base.private_copy(id, path.join("application.ext4"), reservation);
-        self.leases
-            .lock()
-            .insert(id, (record.clone(), image.clone()));
+        let image = base.private_copy(id, session, path.join("application.ext4"), reservation);
+        self.leases.lock().insert(id, (record, image.clone()));
 
         let result = async {
             tokio::fs::create_dir(&path).await.map_err(cache_io)?;
@@ -153,7 +203,7 @@ impl DiskCache {
                 max_inodes: 0,
                 disk_bytes: base.allocated_bytes,
                 disk_inodes: 0,
-                filesystem_uuid: String::new(),
+                filesystem_uuid: base.filesystem_uuid.clone(),
                 umoci: PathBuf::new(),
                 mke2fs: PathBuf::new(),
             };
@@ -169,18 +219,16 @@ impl DiskCache {
                     "copy",
                     &input,
                     &output,
-                    base.disk_path.parent(),
+                    source.image.disk_path.parent(),
                     cancellation,
                 )
                 .await?;
 
-            let metadata: Metadata =
-                read_json(&base.disk_path.with_file_name("metadata.json")).await?;
             if result.get("digest").and_then(serde_json::Value::as_str)
-                != Some(metadata.disk_digest.as_str())
+                != Some(source.digest.as_str())
             {
                 return Err(ImageError::Verification(
-                    "private disk differs from its verified base".into(),
+                    "private disk differs from its verified source".into(),
                 ));
             }
 
@@ -190,16 +238,11 @@ impl DiskCache {
             tokio::fs::remove_dir_all(input).await.map_err(cache_io)?;
             tokio::fs::remove_dir_all(output).await.map_err(cache_io)?;
             sync_directory(&path).await?;
+            sync_directory(&self.instances).await?;
 
-            self.store
-                .put(&LeaseRecord {
-                    ready: true,
-                    ..record.clone()
-                })
-                .map_err(cache_io)?;
-            if let Some((record, _)) = self.leases.lock().get_mut(&id) {
-                record.ready = true;
-            }
+            let mut leases = self.leases.lock();
+            let (record, _) = leases.get_mut(&id).ok_or(ImageError::Cancelled)?;
+            self.store.set_state(record, LeaseState::Writable).map_err(cache_io)?;
 
             Ok((image, true))
         }
@@ -212,21 +255,28 @@ impl DiskCache {
         result
     }
 
-    /// Deletes an exited launch's writable disk before releasing its durable base reference.
+    /// Release only VM leases. An old runtime record can still name a disk
+    /// that already belongs to the session.
     pub async fn release(&self, id: Uuid) -> ImageResult<()> {
-        let record = self
-            .leases
-            .lock()
-            .get(&id)
-            .map(|(record, _)| record.clone());
-        if let Some(mut record) = record {
-            record.ready = false;
-            self.store.put(&record).map_err(cache_io)?;
-            if let Some((saved, _)) = self.leases.lock().get_mut(&id) {
-                saved.ready = false;
-            }
+        {
+            let mut leases = self.leases.lock();
+            let Some((record, _)) = leases.get_mut(&id) else {
+                return Ok(());
+            };
+
+            self.store
+                .set_state(record, LeaseState::Preparing)
+                .map_err(cache_io)?;
         }
 
+        self.remove_disk(id).await?;
+        self.leases.lock().remove(&id);
+
+        Ok(())
+    }
+
+    /// Keep the lease until deletion is durable so recovery can retry interrupted cleanup.
+    pub(super) async fn remove_disk(&self, id: Uuid) -> ImageResult<()> {
         let path = self.instances.join(id.to_string());
         match tokio::fs::remove_dir_all(path).await {
             Ok(()) => {}
@@ -234,9 +284,6 @@ impl DiskCache {
             Err(error) => return Err(cache_io(error)),
         }
         sync_directory(&self.instances).await?;
-        self.store.remove(id).map_err(cache_io)?;
-        self.leases.lock().remove(&id);
-
-        Ok(())
+        self.store.remove(id).map_err(cache_io)
     }
 }

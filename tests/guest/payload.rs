@@ -24,6 +24,18 @@ fn main() {
             commit_volume_probe();
             return;
         }
+        Some("write-session-file") => {
+            // Leave durability to the guest supervisor when the application exits.
+            fs::write("/session-file", b"first run").expect("write the session file");
+            return;
+        }
+        Some("edit-session-file") => {
+            let contents = fs::read("/session-file").expect("restore the first run's file");
+            assert_eq!(contents, b"first run");
+
+            fs::write("/session-file", b"second run").expect("edit the restored copy");
+            return;
+        }
         Some("write-restart-marker") => {
             let mut file = fs::File::create("/restart-marker").expect("open private disk marker");
             file.write_all(b"first boot")

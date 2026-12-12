@@ -42,6 +42,29 @@ impl FirecrackerRuntimeBackend {
             .launch
             .as_ref()
             .context("microVM launch identity is missing")?;
+        if let Some(session) = request.session_disk {
+            ensure!(
+                !launch.workload_id.is_nil()
+                    && !session.session_id.is_nil()
+                    && session.session_id != launch.workload_id,
+                "session and run need distinct identities"
+            );
+            ensure!(
+                session.restore_run_id.is_none_or(|id| !id.is_nil()
+                    && id != launch.workload_id
+                    && id != session.session_id),
+                "invalid session restore run"
+            );
+            ensure!(
+                launch.previous_attempt.is_none(),
+                "session runs cannot restart a previous attempt"
+            );
+            ensure!(
+                request.block_volumes.is_empty(),
+                "session disks do not support replicated volumes yet"
+            );
+        }
+
         let resources = request
             .reservation
             .context("microVM resource reservation is missing")?;
@@ -179,7 +202,9 @@ impl FirecrackerRuntimeBackend {
             deadline
                 .run(
                     "preparing the private application disk",
-                    self.inner.images.private_application(owner, &base),
+                    self.inner
+                        .images
+                        .private_application(owner, &base, request.session_disk),
                 )
                 .await??,
         );

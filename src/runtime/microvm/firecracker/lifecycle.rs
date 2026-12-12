@@ -459,6 +459,10 @@ impl FirecrackerRuntimeBackend {
             return Ok(());
         }
 
+        if matches!(instance.state.stage, Stage::AwaitingFlush | Stage::Flushed) {
+            return self.stop(instance, None).await;
+        }
+
         let process = self.owned_process(instance).map_err(failure)?;
         if instance.state.stage == Stage::Stopping {
             return self.finish_stop(instance, process).await;
@@ -495,7 +499,12 @@ impl FirecrackerRuntimeBackend {
         match self.guest_status(instance, Operation::Inspect).await {
             Ok(status) => {
                 instance.guest_unreachable_since = None;
-                self.observe(instance, status)
+                self.observe(instance, status)?;
+                if instance.state.stage == Stage::AwaitingFlush {
+                    return self.stop(instance, None).await;
+                }
+
+                Ok(())
             }
             Err(error @ RuntimeError::GuestControlUnavailable(_))
                 if matches!(instance.state.stage, Stage::Starting | Stage::Running) =>
@@ -573,39 +582,63 @@ impl FirecrackerRuntimeBackend {
             return Ok(());
         }
 
-        let previous = instance.state.stage;
-        self.save(instance, Stage::Stopping)?;
+        let maximum = Duration::from_secs(self.inner.config.stop_timeout_secs);
+        match instance.state.stage {
+            Stage::Flushed | Stage::Stopping => {}
+            Stage::AwaitingFlush => {
+                // The connection identifies the boot. Require the same PID and
+                // result before trusting the supervisor's reply for this disk.
+                let expected = Status {
+                    phase: Phase::Exited,
+                    pid: instance.state.guest_pid,
+                    exit_code: 0,
+                };
 
-        if process.is_some()
-            && matches!(
-                previous,
-                Stage::Configured | Stage::Starting | Stage::Running
-            )
-        {
-            let maximum = Duration::from_secs(self.inner.config.stop_timeout_secs);
-            let grace = timeout.unwrap_or(maximum).min(maximum);
+                if process.is_some() && self.stop_guest(instance, maximum).await == Some(expected) {
+                    self.save(instance, Stage::Flushed)?;
+                } else {
+                    instance.state.exit_code = None;
+                    instance.state.error = "guest did not confirm the session disk flush".into();
+                    self.save(instance, Stage::Stopping)?;
+                }
+            }
+            Stage::Configured | Stage::Starting | Stage::Running if process.is_some() => {
+                self.save(instance, Stage::Stopping)?;
+                let grace = timeout.unwrap_or(maximum).min(maximum);
 
-            let stopped =
-                tokio::time::timeout(grace, self.guest_status(instance, Operation::Stop(grace)))
-                    .await;
-
-            match stopped {
-                Ok(Ok(status)) if status.phase == Phase::Exited => {
+                if let Some(status) = self.stop_guest(instance, grace).await {
                     instance.state.guest_pid = status.pid;
                     instance.state.exit_code = Some(status.exit_code);
                     self.save(instance, Stage::Stopping)?;
-                }
-                _ if instance.state.exit_code.is_none() && !instance.state.startup_failed => {
+                } else if instance.state.exit_code.is_none() && !instance.state.startup_failed {
                     instance.state.error =
                         "guest did not confirm application shutdown before VMM termination".into();
                 }
-                _ => {}
             }
-
-            self.checkpoint_logs_before_stop(instance).await;
+            _ => self.save(instance, Stage::Stopping)?,
         }
 
         self.finish_stop(instance, process).await
+    }
+
+    /// Wait for the supervisor to finish all descendants and flush the guest filesystems.
+    /// A timeout or disconnect leaves the host without confirmation.
+    async fn stop_guest(&self, instance: &Instance, grace: Duration) -> Option<Status> {
+        let request = self.guest_status(instance, Operation::Stop(grace));
+        match tokio::time::timeout(grace, request).await {
+            Ok(Ok(status)) if status.phase == Phase::Exited => Some(status),
+            _ => None,
+        }
+    }
+
+    /// Identify the launch that allocated the private disk. Replacing a VM's
+    /// boot can advance the launch attempt while keeping that same disk.
+    fn disk_owner(instance: &Instance) -> crate::images::ImageOwner {
+        crate::images::ImageOwner {
+            workload_id: instance.record.workload_id,
+            task_epoch: instance.record.task_epoch,
+            launch_attempt: instance.state.disk_attempt,
+        }
     }
 
     /// Finishes a saved stop before reporting termination or allowing cleanup to release devices.
@@ -615,6 +648,10 @@ impl FirecrackerRuntimeBackend {
         process: Option<OwnedProcess>,
     ) -> RuntimeResult<()> {
         if let Some(process) = process {
+            if instance.state.guest_pid != 0 {
+                self.checkpoint_logs_before_stop(instance).await;
+            }
+
             process.terminate().await.map_err(failure)?;
         }
 
@@ -638,10 +675,25 @@ impl FirecrackerRuntimeBackend {
         instance.configuration = None;
         instance.record.process = None;
         instance.guest_unreachable_since = None;
+
+        if instance.state.stage == Stage::Flushed {
+            // The VMM is gone. A failed save must still let removal release
+            // this attempt's writable disk and return its slots.
+            let lease = instance.state.application_lease;
+            let owner = Self::disk_owner(instance);
+            match self.inner.images.retain_application(lease, owner).await {
+                Ok(()) => instance.state.error.clear(),
+                Err(error) => {
+                    instance.state.exit_code = None;
+                    instance.state.error = format!("could not retain session disk: {error}");
+                }
+            }
+        }
+
         self.save(instance, Stage::Stopped)
     }
 
-    /// Deletes mounted files and the private disk before dropping the durable ownership record.
+    /// Removes the jail and releases any disk that still belongs to this VM.
     async fn remove(&self, instance: &mut Instance, force: bool) -> RuntimeResult<()> {
         self.discover_interrupted_spawn(instance).await?;
         let alive = self.owned_process(instance).map_err(failure)?.is_some();
@@ -909,14 +961,7 @@ impl FirecrackerRuntimeBackend {
         instance.image = self
             .inner
             .images
-            .application_lease(
-                instance.state.application_lease,
-                crate::images::ImageOwner {
-                    workload_id: instance.record.workload_id,
-                    task_epoch: instance.record.task_epoch,
-                    launch_attempt: instance.state.disk_attempt,
-                },
-            )
+            .application_lease(instance.state.application_lease, Self::disk_owner(instance))
             .await
             .ok()
             .map(Arc::new);
@@ -967,6 +1012,10 @@ impl FirecrackerRuntimeBackend {
             }
             Stage::Removing => self.remove(instance, true).await?,
             Stage::Created | Stage::Stopped | Stage::Conflict => {}
+            Stage::AwaitingFlush | Stage::Flushed => self
+                .stop(instance, None)
+                .await
+                .map_err(super::restart::cleanup_pending)?,
             Stage::Starting | Stage::Running | Stage::Stopping => {
                 if instance.state.exit_code.is_none() && instance.state.error.is_empty() {
                     instance.state.error =

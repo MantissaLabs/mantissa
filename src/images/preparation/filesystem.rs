@@ -99,10 +99,21 @@ pub fn copy(request: &Request) -> Result<serde_json::Value> {
     use sha2::{Digest, Sha256};
     use std::io::{Read, Write};
 
-    let mut source = File::open("/base/application.ext4")?;
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+
+    let mut source = options.open("/base/application.ext4")?;
+    let metadata = source.metadata()?;
     ensure!(
-        source.metadata()?.len() == request.disk_bytes,
-        "base disk size changed"
+        metadata.is_file()
+            && metadata.permissions().readonly()
+            && metadata.len() == request.disk_bytes,
+        "copy source must be a read-only disk of the reserved size"
     );
 
     let mut target = File::options()
@@ -134,6 +145,19 @@ pub fn copy(request: &Request) -> Result<serde_json::Value> {
 
         target.write_all(&buffer[..length])?;
         digest.update(&buffer[..length]);
+    }
+
+    // Check the new inode before boot. A guest can change its own filesystem
+    // identity even when the saved bytes still match the recorded digest.
+    #[cfg(target_os = "linux")]
+    {
+        let path = Path::new("/output/application.ext4");
+        let identity =
+            mantissa_guest::filesystem_uuid(path, mantissa_guest::model::Filesystem::Ext4)?;
+        ensure!(
+            identity == Some(uuid::Uuid::parse_str(&request.filesystem_uuid)?),
+            "private disk filesystem UUID differs from the prepared image"
+        );
     }
 
     target.sync_all()?;

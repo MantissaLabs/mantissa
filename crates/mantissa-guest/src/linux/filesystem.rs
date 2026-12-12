@@ -233,7 +233,7 @@ fn device(
 
 /// Reads the UUID without mounting or modifying a disk. A different filesystem returns
 /// no identity so another disk with the same truncated serial can still be checked.
-fn filesystem_uuid(path: &Path, filesystem: Filesystem) -> Result<Option<uuid::Uuid>> {
+pub fn filesystem_uuid(path: &Path, filesystem: Filesystem) -> Result<Option<uuid::Uuid>> {
     let mut file = File::open(path)?;
     let mut bytes = [0u8; 128];
 

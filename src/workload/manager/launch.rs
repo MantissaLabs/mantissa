@@ -249,6 +249,7 @@ impl WorkloadManager {
             None
         };
         let create_request = RuntimeCreateRequest {
+            session_disk: None,
             boot: request.boot.cloned(),
             startup_deadline: request.deadline,
             launch: Some(crate::runtime::records::RuntimeLaunchIdentity {

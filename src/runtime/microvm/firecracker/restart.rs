@@ -70,9 +70,14 @@ impl FirecrackerRuntimeBackend {
             anyhow::bail!("microVM retry requires a prepared application disk");
         };
         ensure!(
-            requested_image.manifest_digest == image.manifest_digest,
+            requested_image.cache_entry == image.cache_entry,
             "microVM retry changed the application image"
         );
+        ensure!(
+            request.session_disk == image.session_disk,
+            "microVM retry changed the session disk source"
+        );
+
         boot.configuration.application.serial =
             mantissa_guest::drive_serial(&File::open(&image.disk_path)?)?;
         boot.configuration.validate()?;

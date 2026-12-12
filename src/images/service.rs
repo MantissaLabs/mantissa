@@ -23,7 +23,7 @@ use super::config::ImagesConfig;
 use super::reference::ManagedReference;
 use super::registry::{RegistrySession, RegistryUse};
 use super::signatures::BootTrust;
-use super::{ImageError, ImageOwner, ImageResult};
+use super::{ImageError, ImageOwner, ImageResult, SessionDisk};
 
 /// Shared image admission and preparation used by every controller on this node.
 pub struct ImageService {
@@ -356,10 +356,11 @@ impl ImageService {
         &self,
         owner: ImageOwner,
         base: &PreparedImage,
+        session: Option<SessionDisk>,
     ) -> ImageResult<PreparedImage> {
         self.disk_cache()
             .await?
-            .private_copy(owner, base, &CancellationToken::new())
+            .private_copy(owner, base, session, &CancellationToken::new())
             .await
     }
 
@@ -387,6 +388,33 @@ impl ImageService {
         owned: &std::collections::BTreeSet<uuid::Uuid>,
     ) -> ImageResult<()> {
         self.disk_cache().await?.release_orphans(owned).await
+    }
+
+    /// Transfer the stopped VM's disk before runtime cleanup can remove it.
+    pub(crate) async fn retain_application(
+        &self,
+        id: uuid::Uuid,
+        owner: ImageOwner,
+    ) -> ImageResult<()> {
+        self.disk_cache().await?.retain(id, owner).await
+    }
+
+    /// Verify a retained disk after the run has released its compute resources.
+    pub async fn verify_session_disk(
+        &self,
+        session_id: uuid::Uuid,
+        owner: ImageOwner,
+    ) -> ImageResult<()> {
+        self.disk_cache().await?.verify(session_id, owner).await
+    }
+
+    /// Release a saved run once the session no longer needs it for restoration.
+    pub async fn discard_session_disk(
+        &self,
+        session_id: uuid::Uuid,
+        owner: ImageOwner,
+    ) -> ImageResult<()> {
+        self.disk_cache().await?.discard(session_id, owner).await
     }
 
     /// Releases a private disk after the backend has confirmed that its VM has exited.

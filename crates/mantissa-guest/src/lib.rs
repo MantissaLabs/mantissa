@@ -35,6 +35,8 @@ mod transport;
 #[cfg(target_os = "linux")]
 pub use cgroup::cgroup_usage;
 #[cfg(target_os = "linux")]
+pub use linux::filesystem_uuid;
+#[cfg(target_os = "linux")]
 pub use rpc::serve;
 #[cfg(target_os = "linux")]
 pub use supervisor::Supervisor;

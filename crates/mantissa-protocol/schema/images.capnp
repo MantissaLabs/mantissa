@@ -19,6 +19,23 @@ struct ImageLease {
   diskBytes @5 :UInt64;
   # Reserved bytes for this launch's private writable disk.
 
-  ready @6 :Bool;
-  # Written durably before the disk can be passed to a VM backend.
+  union {
+    preparing @6 :Void;
+    # Recovery removes incomplete copies and disks pending deletion.
+
+    writable @7 :Void;
+    # Only the recorded launch may mount this disk.
+
+    retained @8 :Void;
+    # The guest flushed the disk and the VMM exited. Verification can resume.
+
+    verified @9 :Text;
+    # Expected SHA-256 digest when copying this disk for another run.
+  }
+
+  sessionId @10 :Data;
+  # Empty for ordinary launches. The producing run uses workloadId.
+
+  restoreRunId @11 :Data;
+  # A retry must copy the same source. Empty selects the base image.
 }

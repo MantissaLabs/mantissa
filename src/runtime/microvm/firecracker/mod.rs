@@ -337,11 +337,18 @@ impl FirecrackerRuntimeBackend {
 
     /// Retains actual application results while distinguishing a stopped process from a stopped VMM.
     fn observe(&self, instance: &mut Instance, status: Status) -> RuntimeResult<()> {
+        let session_disk = instance.image.as_ref().and_then(|image| image.session_disk);
         let stage = match status.phase {
             Phase::AwaitingConfiguration => {
                 return Err(failure("guest lost its accepted configuration"));
             }
             Phase::Configured => Stage::Configured,
+
+            // Start and inspection see natural exits. A stop request can also
+            // return zero, but it never passes through this observation.
+            Phase::Exited if session_disk.is_some() && status.exit_code == 0 && status.pid != 0 => {
+                Stage::AwaitingFlush
+            }
             Phase::Running | Phase::Stopping | Phase::Exited => Stage::Running,
         };
         let exit_code = if status.phase == Phase::Exited {
@@ -362,7 +369,16 @@ impl FirecrackerRuntimeBackend {
         instance.state.exit_code = exit_code;
         instance.state.error.clear();
 
-        self.save(instance, stage)
+        if let Err(error) = self.save(instance, stage) {
+            // A cached zero would skip inspection on retry and bypass the guest flush.
+            if stage == Stage::AwaitingFlush {
+                instance.state.exit_code = None;
+            }
+
+            return Err(error);
+        }
+
+        Ok(())
     }
 
     /// Reads only startup states from disk so live or stopping guests still require inspection.
@@ -402,11 +418,12 @@ impl FirecrackerRuntimeBackend {
     fn info(record: &RuntimeInstanceRecord, state: &State) -> RuntimeInfo {
         let running =
             state.stage == Stage::Running && state.exit_code.is_none() && !state.startup_failed;
+        let saving = matches!(state.stage, Stage::AwaitingFlush | Stage::Flushed);
         let status = if state.startup_failed {
             "failed"
         } else if state.stage == Stage::Conflict {
             "error"
-        } else if state.exit_code.is_some() {
+        } else if state.exit_code.is_some() && !saving {
             "exited"
         } else {
             match state.stage {
@@ -418,7 +435,7 @@ impl FirecrackerRuntimeBackend {
                 Stage::Configured => "configured",
                 Stage::Starting => "starting",
                 Stage::Running => "running",
-                Stage::Stopping => "stopping",
+                Stage::Stopping | Stage::AwaitingFlush | Stage::Flushed => "stopping",
                 Stage::Stopped if !state.error.is_empty() => "dead",
                 Stage::Stopped => "stopped",
                 Stage::Removing => "removing",
@@ -436,7 +453,7 @@ impl FirecrackerRuntimeBackend {
                 raw_status: Some(status.into()),
                 running: Some(running),
                 pid: None,
-                exit_code: if state.startup_failed {
+                exit_code: if state.startup_failed || saving {
                     None
                 } else {
                     state.exit_code

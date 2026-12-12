@@ -21,7 +21,7 @@ pub(crate) use boot::BootCachePin;
 pub use boot::PreparedBoot;
 pub(crate) use cache::PreparationPhase;
 pub use error::{ImageError, ImageResult};
-pub use leases::ImageOwner;
+pub use leases::{ImageOwner, SessionDisk};
 pub use preparation::{ImageProcess, run_worker_if_requested};
 pub(crate) use registry::RegistrySession;
 pub use service::ImageService;

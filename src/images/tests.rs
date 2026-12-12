@@ -348,6 +348,7 @@ async fn image_service_keeps_accepted_offline_access_separate_from_new_authoriza
                 launch_attempt: 1,
             },
             &cached,
+            None,
         )
         .await
         .unwrap();
