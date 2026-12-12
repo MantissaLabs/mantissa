@@ -1,0 +1,19 @@
+(
+    name: "review-parent",
+    execution_platform: "microvm",
+    filesystem_lifetime: session,
+    execution: (
+        image: "cluster://examples/snapshot-agent:1",
+        resources: (
+            cpu_millis: 500,
+            memory_mb: 128,
+        ),
+    ),
+    workspace: (
+        working_directory: Some("/review"),
+    ),
+    tools: (
+        allow_write: true,
+    ),
+    pending_input: Some("prepare"),
+)

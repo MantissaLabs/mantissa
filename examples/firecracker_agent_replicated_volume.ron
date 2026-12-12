@@ -1,0 +1,33 @@
+(
+    name: "review-workspace",
+    execution_platform: "microvm",
+    filesystem_lifetime: session,
+    volumes: [
+        (
+            name: "review-repo",
+            driver: replicated(()),
+            capacity_mb: Some(64),
+        ),
+    ],
+    execution: (
+        image: "cluster://examples/snapshot-agent:1",
+        command: ["/usr/local/bin/review-workspace.sh"],
+        resources: (
+            cpu_millis: 500,
+            memory_mb: 128,
+        ),
+    ),
+    workspace: (
+        working_directory: Some("/review"),
+        mount: Some((
+            source: "review-repo",
+            target: "/review/repo",
+            read_only: false,
+        )),
+        persistent: true,
+    ),
+    tools: (
+        allow_write: true,
+    ),
+    pending_input: Some("prepare"),
+)

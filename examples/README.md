@@ -235,6 +235,114 @@ Keep the old registry's data until workloads and rollback targets using its
 address have been removed. After the move, disable the old registry service
 and remove its signing key from the workers.
 
+## Start two Firecracker agents from one snapshot
+
+Use the [signed guest](../docs/registry.md#select-a-firecracker-guest) and
+a cluster of Firecracker workers with the same CPU architecture. These
+examples run Mantissa agent sessions with shell scripts in place of a
+model. The [default script](images/snapshot-agent/review.sh) checks a file
+on each turn without an API key or network access. The
+[image](images/snapshot-agent/Dockerfile) includes `/var/tmp` for the
+writable sandbox and keeps the file in `/review` on the private disk.
+The guest mounts `/tmp` in memory.
+
+Build the image on a machine with the workers' architecture. Import it
+once and start the [parent](firecracker_agent.ron) on the node that
+should keep its private disk.
+
+```sh
+docker buildx build --provenance=false --output type=oci,dest=review.tar \
+    examples/images/snapshot-agent
+mantissa images import review.tar --as examples/snapshot-agent:1
+mantissa agents run --file examples/firecracker_agent.ron
+```
+
+Use the returned session ID for `$parent` and run ID for `$saved_run`.
+The first turn writes `prepared` to `review.txt`. Wait for the save
+before publishing it on the same node.
+
+```sh
+mantissa agents wait "$parent" --run-id "$saved_run"
+mantissa agents snapshot "$parent" --run-id "$saved_run" --name snapshots/demo:v1
+```
+
+The CLI prints the immutable image name. Use that name for `$image` in
+both commands below. Each child gets a private copy even on the same
+worker. Run the commands on different workers to exercise a remote
+restore. Each child checks for `prepared` and replaces it with its own
+session ID.
+
+```sh
+mantissa agents submit reviewer-a --image "$image" --execution-platform microvm \
+    --filesystem-lifetime session --workdir /review --allow-write --input edit
+mantissa agents submit reviewer-b --image "$image" --execution-platform microvm \
+    --filesystem-lifetime session --workdir /review --allow-write --input edit
+```
+
+For each child, use its session ID for `$child` on the worker that
+accepted it. The second argument to `input` is the expected file
+content. The turn fails if it reads any other value.
+
+```sh
+mantissa agents wait "$child"
+mantissa agents input "$child" "$child"
+mantissa agents wait "$child"
+mantissa agents logs "$child"
+```
+
+On the parent node, verify that the original file still holds `prepared`.
+
+```sh
+mantissa agents input "$parent" prepared
+mantissa agents wait "$parent"
+mantissa agents logs "$parent"
+```
+
+### Keep a replicated workspace separate from the snapshot
+
+The [workspace example](firecracker_agent_replicated_volume.ron) uses the
+same image. Its `command` selects the [workspace script](images/snapshot-agent/review-workspace.sh)
+by its path inside the guest. Mantissa does not upload files from the
+manifest directory.
+
+This example needs three storage nodes. It creates a 64 MiB replicated
+volume named `review-repo`. Use a fresh name if that volume already exists.
+The first turn writes `prepared` on the private disk and `original` on
+the volume. Use the new session ID for `$session`.
+
+```sh
+mantissa agents run --file examples/firecracker_agent_replicated_volume.ron
+mantissa agents wait "$session"
+mantissa agents snapshot "$session" --name snapshots/workspace:v1
+mantissa agents input "$session" fail
+mantissa agents wait "$session"
+```
+
+The last command reports exit code 7. The failed turn synced a change
+to the volume before exiting. Check that the private file still contains
+`prepared` and the mounted file now contains `modified`.
+
+```sh
+mantissa agents input "$session" modified
+mantissa agents wait "$session"
+mantissa agents logs "$session"
+```
+
+To test cancellation, send `cancel` as input. Wait for `ready` in
+`mantissa agents logs "$session"` before running `mantissa agents cancel "$session"`.
+The guest allows five minutes for cancellation. After the run ends,
+repeat the check above with `cancelled` in place of `modified`.
+
+A child starts with the image's default command and no volume. To run
+the same check in a child, pass both `--command /usr/local/bin/review-workspace.sh`
+and `--workspace review-repo:/review/repo:rw`. The volume allows one
+writer at a time. For a child using `--filesystem-lifetime session`,
+submit it on the volume's bound node while that node can serve it.
+
+Close and delete each session on its own worker when finished. If
+`agents delete` reports pending disk cleanup, retry it after the disk
+is released. The volume has a separate [retention policy](../docs/volumes.md).
+
 ## Submit a simple finite job
 
 ```sh
