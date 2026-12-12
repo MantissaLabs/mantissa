@@ -10,7 +10,7 @@ mod split;
 pub(crate) use guest::{GuestRelease, MANAGED_GUEST_REPOSITORY};
 pub(crate) use images::ImageListPage;
 pub(crate) use merge::{MAX_REGISTRY_SNAPSHOT_BYTES, RegistryCatalogSnapshot};
-pub(crate) use placement::HolderReplacement;
+pub(crate) use placement::{HolderReplacement, PlacementRepair};
 pub use placement::{RegistryStorageConfig, RepositoryPlacement, StorageCandidate};
 pub use restore::mark_registry_restore;
 #[cfg(feature = "testkit")]
@@ -430,7 +430,9 @@ impl RegistryCatalog {
         Ok(())
     }
 
-    /// Records that all new holders activated the placement so restart need not replay it.
+    /// Commits the coordinator's placement and completion together after every
+    /// holder acknowledged activation. Sync may have changed either register
+    /// during the transfer, so check both under the same store lock.
     pub(crate) async fn finish_replacement(
         &self,
         view: ClusterViewId,
@@ -438,26 +440,42 @@ impl RegistryCatalog {
         replacement: &HolderReplacement,
     ) -> Result<()> {
         let partition = self.partition(view)?;
-        let pending = Row::Replacement {
+        let next = Row::Placement {
             repository: repository.to_owned(),
-            replacement: replacement.clone(),
-            complete: false,
+            placement: replacement.next.clone(),
         };
         let completed = Row::Replacement {
             repository: repository.to_owned(),
             replacement: replacement.clone(),
             complete: true,
         };
-        let changed = partition
+        let entries = [(next.key(), next), (completed.key(), completed)];
+        let committed = partition
             .store
-            .update_value(&pending.key(), |current| {
-                (current?.as_slice() == [pending]).then_some(completed)
+            .upsert_many_if(entries, |_, current, _| {
+                let Some(rows) = current else {
+                    return false;
+                };
+
+                rows.as_slice().iter().all(|row| match row {
+                    Row::Placement {
+                        repository: name,
+                        placement,
+                    } => name == repository && replacement.includes(placement),
+                    Row::Replacement {
+                        repository: name,
+                        replacement: plan,
+                        ..
+                    } => name == repository && plan == replacement,
+                    _ => false,
+                })
             })
             .await?;
-        if changed {
-            self.announce(view);
+        if !committed {
+            return Err(CatalogError::PlacementConflict);
         }
 
+        self.announce(view);
         Ok(())
     }
 
@@ -486,7 +504,14 @@ impl RegistryCatalog {
             })
             .await?;
 
-        if single_placement(partition.placements(repository)?)? != replacement.next {
+        // A retry can find the activated placement alongside a returning
+        // holder's old write. Leave both intact until completion reaches us.
+        let placements = partition.placements(repository)?;
+        if !placements.contains(&replacement.next)
+            || placements
+                .iter()
+                .any(|placement| !replacement.includes(placement))
+        {
             return Err(CatalogError::PlacementConflict);
         }
         if changed {

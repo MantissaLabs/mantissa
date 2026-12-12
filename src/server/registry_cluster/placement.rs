@@ -397,36 +397,8 @@ impl RegistryCluster {
             .repositories_for_holder(view, self.state.node)
             .map_err(catalog_error)?;
         for repository in repositories {
-            let placement = match catalog.placement_for_repair(view, &repository).await {
-                Ok(Some(placement)) => placement,
-                Ok(None) => continue,
-                Err(error) => {
-                    tracing::debug!(%error, %repository, "registry placement repair will retry");
-                    continue;
-                }
-            };
-
-            match self
-                .replace_unavailable_holders(view, &repository, &placement)
-                .await
-            {
-                Ok(true) => continue,
-                Ok(false) => {}
-                Err(error) => {
-                    tracing::debug!(%error, %repository, "registry holder replacement will retry");
-                    continue;
-                }
-            }
-            if placement.owner != self.state.node
-                || placement.holders.len() == usize::from(placement.required_replicas)
-            {
-                continue;
-            }
-            let Ok(_writer) = self.writer(&repository).try_lock() else {
-                continue;
-            };
-            if let Err(error) = self.expand_placement(view, &repository, &placement).await {
-                tracing::debug!(%error, %repository, "registry holders are still catching up");
+            if let Err(error) = self.repair_holders(view, &repository).await {
+                tracing::debug!(%error, %repository, "registry holder repair will retry");
             }
         }
 

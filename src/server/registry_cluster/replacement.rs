@@ -10,7 +10,7 @@ use super::transport::{PeerOperation, ReplicaPlacement};
 use super::{RegistryCluster, RetiredImage, catalog_error, request};
 use crate::cluster::ClusterViewId;
 use crate::store::replicated::registry_catalog::{
-    HolderReplacement, PublicationState, RepositoryPlacement,
+    HolderReplacement, PlacementRepair, PublicationState, RepositoryPlacement,
 };
 
 const INVENTORY_PAGE: usize = 128;
@@ -74,7 +74,8 @@ impl RegistryCluster {
         }
     }
 
-    /// Allows staged copies only from the surviving holder named in a valid replacement.
+    /// Accepts copies from the surviving coordinator. If the previous placement
+    /// reappears during activation, only the recorded plan may proceed.
     pub(super) fn authorize_replacement(
         &self,
         view: ClusterViewId,
@@ -85,82 +86,80 @@ impl RegistryCluster {
         mantissa_registry::validate_repository(repository)?;
         self.require_view(view)?;
         replacement.validate().map_err(catalog_error)?;
+
         if source != replacement.next.owner {
             return Err(Error::Denied);
         }
         if !replacement.next.holders.contains(&self.state.node) {
             return Err(Error::Denied);
         }
-        let current = self.local_placement(view, repository)?;
-        if current.is_some_and(|placement| {
-            placement != replacement.previous && placement != replacement.next
-        }) {
+
+        // A spare can receive the first copy before its catalog catches up.
+        // The coordinator must already hold the repository.
+        let catalog = &self.state.catalog;
+        let placements = catalog
+            .placements(view, repository)
+            .map_err(catalog_error)?;
+        if placements.is_empty() && self.state.node == source {
+            return Err(Error::Unavailable);
+        }
+        if placements
+            .iter()
+            .any(|placement| !replacement.includes(placement))
+        {
             return Err(Error::Unavailable);
         }
 
-        let plan = self
-            .state
-            .catalog
+        let plan = catalog
             .replacement_at(view, repository, replacement.previous.revision)
             .map_err(catalog_error)?;
-        if plan.is_some_and(|(recorded, _)| recorded != *replacement) {
-            return Err(Error::Unavailable);
+        match plan {
+            Some((recorded, _)) if recorded != *replacement => Err(Error::Unavailable),
+            None if placements.len() > 1 => Err(Error::Unavailable),
+            _ => Ok(()),
         }
+    }
+
+    /// Finishes an interrupted activation before considering a new replacement
+    /// or adding holders. Only the recorded coordinator may resume the copy.
+    pub(super) async fn repair_holders(&self, view: ClusterViewId, repository: &str) -> Result<()> {
+        let repair = self
+            .state
+            .catalog
+            .placement_for_repair(view, repository)
+            .await
+            .map_err(catalog_error)?;
+        let placement = match repair {
+            Some(PlacementRepair::Active(placement)) => placement,
+            Some(PlacementRepair::Resume(plan)) => {
+                if plan.next.owner == self.state.node {
+                    self.finish_holder_replacement(view, repository, &plan)
+                        .await?;
+                }
+
+                return Ok(());
+            }
+            None => return Ok(()),
+        };
+
+        if let Some(plan) = self.plan_replacement(view, repository, &placement)? {
+            return self
+                .finish_holder_replacement(view, repository, &plan)
+                .await;
+        }
+
+        if placement.owner != self.state.node
+            || placement.holders.len() == usize::from(placement.required_replicas)
+        {
+            return Ok(());
+        }
+
+        let Ok(_writer) = self.writer(repository).try_lock() else {
+            return Ok(());
+        };
+        self.expand_placement(view, repository, &placement).await?;
 
         Ok(())
-    }
-
-    /// Resumes a durable plan or starts one for an unavailable or draining holder.
-    pub(super) async fn replace_unavailable_holders(
-        &self,
-        view: ClusterViewId,
-        repository: &str,
-        placement: &RepositoryPlacement,
-    ) -> Result<bool> {
-        if let Some(replacement) = self.unfinished_replacement(view, repository, placement)? {
-            if replacement.next.owner == self.state.node {
-                self.finish_holder_replacement(view, repository, &replacement)
-                    .await?;
-            }
-
-            return Ok(true);
-        }
-
-        let Some(replacement) = self.plan_replacement(view, repository, placement)? else {
-            return Ok(false);
-        };
-        self.finish_holder_replacement(view, repository, &replacement)
-            .await?;
-
-        Ok(true)
-    }
-
-    /// Resumes a paused write or finishes activation that the local catalog learned by gossip.
-    fn unfinished_replacement(
-        &self,
-        view: ClusterViewId,
-        repository: &str,
-        placement: &RepositoryPlacement,
-    ) -> Result<Option<HolderReplacement>> {
-        let catalog = &self.state.catalog;
-        if let Some((replacement, _)) = catalog
-            .replacement_at(view, repository, placement.revision)
-            .map_err(catalog_error)?
-        {
-            return Ok(Some(replacement));
-        }
-
-        let Some(previous_revision) = placement.revision.checked_sub(1) else {
-            return Ok(None);
-        };
-        let Some((replacement, false)) = catalog
-            .replacement_at(view, repository, previous_revision)
-            .map_err(catalog_error)?
-        else {
-            return Ok(None);
-        };
-
-        Ok((replacement.next == *placement).then_some(replacement))
     }
 
     /// Picks a surviving owner and enough eligible storage nodes to preserve the existing copy count.
@@ -225,7 +224,8 @@ impl RegistryCluster {
         }))
     }
 
-    /// Copies the inventory with writes open and replays a small final batch under the write lock.
+    /// Verifies and copies the full inventory on every attempt. Only the
+    /// final batch and activation need the repository write lock.
     async fn finish_holder_replacement(
         &self,
         view: ClusterViewId,
@@ -247,12 +247,7 @@ impl RegistryCluster {
             .writer(repository)
             .try_lock()
             .map_err(|_| Error::Unavailable)?;
-        let current = self
-            .local_placement(view, repository)?
-            .ok_or(Error::Unavailable)?;
-        if current != replacement.previous && current != replacement.next {
-            return Err(Error::Unavailable);
-        }
+        self.authorize_replacement(view, self.state.node, repository, replacement)?;
 
         let after = self.replacement_inventory(view, repository)?;
         if !before.is_subset(&after) {
@@ -263,7 +258,7 @@ impl RegistryCluster {
             .take(MAX_REPLAY_ITEMS + 1)
             .collect();
         if !self.can_replay_now(repository, &added)? {
-            // The next pass resumes at the target's current inventory with the old writer open.
+            // Retry the copy outside the lock to keep the write pause short.
             return Err(Error::Unavailable);
         }
         for holder in self.other_holders(&replacement.next) {
@@ -356,11 +351,6 @@ impl RegistryCluster {
             }
         }
 
-        self.state
-            .catalog
-            .replace_placement(view, repository, replacement)
-            .await
-            .map_err(catalog_error)?;
         self.state
             .catalog
             .finish_replacement(view, repository, replacement)

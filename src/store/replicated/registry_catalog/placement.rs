@@ -135,6 +135,11 @@ pub(crate) struct HolderReplacement {
 }
 
 impl HolderReplacement {
+    /// A retry can see either side of activation, but must preserve any unrelated placement.
+    pub(crate) fn includes(&self, placement: &RepositoryPlacement) -> bool {
+        placement == &self.previous || placement == &self.next
+    }
+
     /// Requires a surviving coordinator and preserves both the recorded policy and copy count.
     pub(crate) fn validate(&self) -> Result<(), CatalogError> {
         self.previous.validate()?;
@@ -156,15 +161,20 @@ impl HolderReplacement {
     }
 }
 
+/// Only an agreed placement can be expanded or used to plan a new replacement.
+pub(crate) enum PlacementRepair {
+    Active(RepositoryPlacement),
+    Resume(HolderReplacement),
+}
+
 impl RegistryCatalog {
-    /// Returns the active placement for holder maintenance. A returning holder
-    /// may have written the original placement independently. Repair that
-    /// register first so the next pass uses the updated holder index.
+    /// Selects the work a holder can safely do after sync. A pending replacement
+    /// must go through inventory verification and activation again.
     pub(crate) async fn placement_for_repair(
         &self,
         view: ClusterViewId,
         repository: &str,
-    ) -> super::Result<Option<RepositoryPlacement>> {
+    ) -> super::Result<Option<PlacementRepair>> {
         mantissa_registry::validate_repository(repository)?;
         let partition = self.partition(view)?;
         let generation = partition.store.change_clock();
@@ -172,8 +182,38 @@ impl RegistryCatalog {
         let Some(mut current) = placements.pop_first() else {
             return Ok(None);
         };
+
+        // A returning holder can bring back the previous placement after a
+        // peer activated the next one. Resume only the exact recorded pair.
+        if let Some((plan, complete)) = self.replacement_at(view, repository, current.revision)? {
+            if plan.previous != current {
+                return Err(CatalogError::PlacementConflict);
+            }
+
+            if placements.is_empty() || !complete {
+                if placements.iter().any(|other| other != &plan.next) {
+                    return Err(CatalogError::PlacementConflict);
+                }
+
+                return Ok(Some(PlacementRepair::Resume(plan)));
+            }
+
+            current = plan.next;
+        }
+
         if placements.is_empty() {
-            return Ok(Some(current));
+            // Sync may have delivered the new placement before completion.
+            if let Some(revision) = current.revision.checked_sub(1)
+                && let Some((plan, false)) = self.replacement_at(view, repository, revision)?
+            {
+                if plan.next != current {
+                    return Err(CatalogError::PlacementConflict);
+                }
+
+                return Ok(Some(PlacementRepair::Resume(plan)));
+            }
+
+            return Ok(Some(PlacementRepair::Active(current)));
         }
 
         // Placements sort by revision. Check every observed value so a competing
@@ -351,7 +391,13 @@ mod tests {
             "a greater revision cannot fill in a missing replacement"
         );
 
-        catalog.pause_placement(view, REPOSITORY, &first).await?;
+        let pause = Row::Replacement {
+            repository: REPOSITORY.to_owned(),
+            replacement: first.clone(),
+            complete: false,
+        };
+        receive(&catalog, SPARE, pause).await?;
+
         assert!(
             matches!(
                 catalog.placement_for_repair(view, REPOSITORY).await,
@@ -361,13 +407,12 @@ mod tests {
         );
 
         // The spare can still advertise the pause after the owner recorded completion.
-        catalog.finish_replacement(view, REPOSITORY, &first).await?;
-        let pause = Row::Replacement {
+        let completion = Row::Replacement {
             repository: REPOSITORY.to_owned(),
             replacement: first,
-            complete: false,
+            complete: true,
         };
-        receive(&catalog, SPARE, pause).await?;
+        receive(&catalog, OWNER, completion).await?;
 
         catalog.placement_for_repair(view, REPOSITORY).await?;
 
@@ -385,7 +430,8 @@ mod tests {
         Ok(())
     }
 
-    /// A completed replacement only supersedes the exact placement it replaced.
+    /// Sync can deliver a conflict while the coordinator waits for acknowledgements.
+    /// Neither a retry nor a delayed completion may erase the competing record.
     #[tokio::test]
     async fn registry_repair_preserves_competing_placements_and_plans() -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
@@ -413,7 +459,6 @@ mod tests {
                 .install_placement(view, repository, plan.previous.clone())
                 .await?;
             catalog.replace_placement(view, repository, &plan).await?;
-            catalog.finish_replacement(view, repository, &plan).await?;
 
             if let Some(replacement) = proposal {
                 let pause = Row::Replacement {
@@ -429,6 +474,28 @@ mod tests {
                 placement: observed.clone(),
             };
             receive(&catalog, RETURNING, late).await?;
+
+            assert!(
+                matches!(
+                    catalog.placement_for_repair(view, repository).await,
+                    Err(CatalogError::PlacementConflict)
+                ),
+                "a pending plan must not resume for {repository}"
+            );
+            assert!(
+                matches!(
+                    catalog.finish_replacement(view, repository, &plan).await,
+                    Err(CatalogError::PlacementConflict)
+                ),
+                "activation must recheck both registers for {repository}"
+            );
+
+            let completion = Row::Replacement {
+                repository: repository.to_owned(),
+                replacement: plan.clone(),
+                complete: true,
+            };
+            receive(&catalog, SPARE, completion).await?;
 
             assert!(
                 matches!(

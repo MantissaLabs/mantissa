@@ -270,9 +270,9 @@ impl AgentController {
 
         session.bound_node_id = keep_disk.then_some(self.local_node_id);
 
-        // Later turns must run here. Verify this worker can serve the image
-        // and all mounts before binding even an idle session to it.
-        if keep_disk && (snapshot || !session.execution.volumes.is_empty()) {
+        // Every turn must run here. Check placement before an idle session
+        // can bind to a worker excluded by its own constraints.
+        if keep_disk {
             let request = reconcile::workload_request(&session, None);
             self.workload_manager
                 .check_session_placement(request)

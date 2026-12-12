@@ -5,6 +5,7 @@ use async_trait::async_trait;
 use chrono::{Duration as ChronoDuration, Utc};
 use common::convergence::wait_until;
 use common::testkit::{RuntimeBackendOverrideGuard, TestNode};
+use mantissa::runtime::resources::RuntimeOverhead;
 use mantissa::runtime::testing::InMemoryRuntimeBackend;
 use mantissa::runtime::types::{
     RuntimeAttachOptions, RuntimeAttachmentTarget, RuntimeBackend, RuntimeCreateRequest,
@@ -556,16 +557,20 @@ local_test!(agents_shutdown_during_admission_waits_for_stop, {
 local_test!(
     agents_sync_session_metadata_and_deletions_without_transferring_ownership,
     {
-        let _guard = RuntimeBackendOverrideGuard::install_default();
+        let _guard = RuntimeBackendOverrideGuard::install_factory(Arc::new(|| {
+            Arc::new(RecordingRuntimeBackend::new())
+        }));
         let nodes = TestNode::new_cluster_inproc(2).await.expect("create peers");
         let bound_node = &nodes[0].node;
         let peer = &nodes[1].node;
         let client = &bound_node.clients.cluster.agents;
+        let replica = &peer.clients.cluster.agents;
         let session = Uuid::new_v4();
 
-        // The session binds to the accepting node before its first disk exists.
-        let mut request = client.submit_request();
-        {
+        // Both workers can run Firecracker, but this ordinary image must stay
+        // on the selected node even before the session has its first input.
+        let submit = |agents: &agents::Client| {
+            let mut request = agents.submit_request();
             let mut builder = request.get().init_session();
             builder.set_id(session.as_bytes());
             builder.set_name("sync");
@@ -575,8 +580,30 @@ local_test!(
             builder.set_execution_platform("microvm");
             builder.set_isolation_mode("sandboxed");
             builder.set_filesystem_lifetime(mantissa_protocol::agents::FilesystemLifetime::Session);
-        }
-        request.send().promise.await.expect("submit idle session");
+
+            let mut constraint = builder.init_placement().init_constraints(1).get(0);
+            constraint.reborrow().init_selector().set_node_id(());
+            constraint.set_operator(mantissa_protocol::workload::PlacementConstraintOperator::Eq);
+            constraint.set_value(bound_node.id.to_string().as_str());
+
+            request.send().promise
+        };
+
+        let error = submit(replica)
+            .await
+            .err()
+            .expect("an excluded worker must reject the binding");
+        assert!(error.to_string().contains("cannot bind session"), "{error}");
+        assert!(
+            peer.controllers
+                .agents
+                .list_sessions()
+                .expect("read sessions")
+                .is_empty(),
+            "a rejected binding must leave the session ID available"
+        );
+
+        submit(client).await.expect("bind on the selected worker");
 
         let converged = async || {
             wait_until(
@@ -604,7 +631,6 @@ local_test!(
             "Agents roots did not converge after submission"
         );
 
-        let replica = &peer.clients.cluster.agents;
         let observed = current_session(replica, session)
             .await
             .expect("read replicated session");
@@ -1163,9 +1189,16 @@ impl RuntimeBackend for RecordingRuntimeBackend {
         self.inner.capabilities()
     }
 
-    /// Advertises sandbox policy support so admission can place the typed agent run.
+    /// Lets the scheduler check both OCI runs and sessions bound to a Firecracker worker.
     fn advertised_support(&self) -> RuntimeSupportProfile {
         let features = self.capabilities().feature_flags();
+        let mut microvm =
+            RuntimeSupportContract::new(ExecutionPlatform::MicroVm, IsolationMode::Sandboxed, None);
+        microvm.overhead = RuntimeOverhead {
+            generation: 1,
+            max_vcpus: 1,
+            ..Default::default()
+        };
 
         RuntimeSupportProfile::from_contracts(
             [
@@ -1186,6 +1219,7 @@ impl RuntimeBackend for RecordingRuntimeBackend {
                     IsolationMode::Sandboxed,
                     Some("nono-default"),
                 ),
+                microvm,
             ]
             .into_iter()
             .map(|contract| {

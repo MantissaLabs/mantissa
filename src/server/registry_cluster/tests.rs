@@ -5,10 +5,19 @@ use mantissa_registry::{Action, Digest, GrantSpec};
 use std::time::Duration;
 
 use crate::server::headless::HeadlessNode;
-use crate::store::replicated::registry_catalog::RepositoryPlacement;
+use crate::store::replicated::registry_catalog::{HolderReplacement, RepositoryPlacement};
 
 const REPOSITORY: &str = "test/guest";
 const INDEX_MEDIA_TYPE: &str = "application/vnd.oci.image.index.v1+json";
+
+/// A valid OCI index gives holder tests one manifest to copy without pulling an image.
+fn empty_index() -> serde_json::Result<Vec<u8>> {
+    serde_json::to_vec(&serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": INDEX_MEDIA_TYPE,
+        "manifests": [],
+    }))
+}
 
 /// Exercises the request dispatch shared by the TLS listener and holder transports.
 async fn call(
@@ -96,11 +105,7 @@ async fn registry_pull_survives_owner_loss_before_gossip() -> Result<(), Box<dyn
             owner.stop_runtime_background_tasks_for_test().await;
             reader.stop_runtime_background_tasks_for_test().await;
 
-            let manifest = serde_json::to_vec(&serde_json::json!({
-                "schemaVersion": 2,
-                "mediaType": INDEX_MEDIA_TYPE,
-                "manifests": [],
-            }))?;
+            let manifest = empty_index()?;
             let digest = Digest::of(&manifest);
             let path = format!("/v2/{REPOSITORY}/manifests/v1");
             let result = call(
@@ -203,6 +208,123 @@ async fn registry_pull_survives_owner_loss_before_gossip() -> Result<(), Box<dyn
             assert!(
                 cold.state.store.blob_size(REPOSITORY, digest)?.is_none(),
                 "the reader does not store content locally"
+            );
+
+            Ok::<_, Box<dyn std::error::Error>>(())
+        })
+        .await
+}
+
+/// An old placement can arrive after both new holders activate but before
+/// the coordinator records completion. Recovery must verify the copies again.
+#[tokio::test]
+async fn registry_resumes_interrupted_activation_after_a_holder_returns()
+-> Result<(), Box<dyn std::error::Error>> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (survivor, coordinator) = HeadlessNode::registry_fixture(56).await?;
+            let (spare, replica) = HeadlessNode::registry_fixture(57).await?;
+            let (returning, original) = HeadlessNode::registry_fixture(58).await?;
+            let view = coordinator.state.view.active_view();
+            let plan = HolderReplacement {
+                previous: RepositoryPlacement {
+                    revision: 0,
+                    owner: returning.id,
+                    required_replicas: 2,
+                    holders: [returning.id, survivor.id].into(),
+                },
+                next: RepositoryPlacement {
+                    revision: 1,
+                    owner: survivor.id,
+                    required_replicas: 2,
+                    holders: [survivor.id, spare.id].into(),
+                },
+            };
+
+            // Block the spare's acknowledgement until both new holders see
+            // the returning holder's independent write.
+            let writer = replica.writer(REPOSITORY).lock().await;
+            let catalog = &coordinator.state.catalog;
+            let peer = &replica.state.catalog;
+            let returning_catalog = &original.state.catalog;
+            for holder in [catalog, peer, returning_catalog] {
+                holder
+                    .install_placement(view, REPOSITORY, plan.previous.clone())
+                    .await?;
+            }
+
+            for holder in [catalog, peer] {
+                holder.replace_placement(view, REPOSITORY, &plan).await?;
+            }
+
+            let token = survivor.current_join_token().await?;
+            for node in [&spare, &returning] {
+                node.join_anchor_addr(&survivor.client_addr(), &token)
+                    .await?;
+            }
+
+            let mut tick = tokio::time::interval(Duration::from_millis(25));
+            let conflicting = [plan.previous.clone(), plan.next.clone()].into();
+            tokio::time::timeout(Duration::from_secs(12), async {
+                for holder in [catalog, peer] {
+                    while holder.placements(view, REPOSITORY)? != conflicting {
+                        tick.tick().await;
+                    }
+                }
+
+                Ok::<_, Box<dyn std::error::Error>>(())
+            })
+            .await
+            .expect("both new holders must see the returning holder's placement")?;
+
+            assert!(matches!(
+                coordinator.local_placement(view, REPOSITORY),
+                Err(Error::Unavailable)
+            ));
+            assert!(
+                coordinator.repair_holders(view, REPOSITORY).await.is_err(),
+                "activation must wait for the spare to acknowledge the placement"
+            );
+            assert_eq!(
+                catalog.replacement_at(view, REPOSITORY, 0)?,
+                Some((plan.clone(), false))
+            );
+
+            // Only the coordinator has these bytes. Choosing the newer revision
+            // without replaying the inventory would leave the spare incomplete.
+            let manifest = empty_index()?;
+            let digest = coordinator.state.store.put_manifest(
+                REPOSITORY,
+                mantissa_registry::ManifestReference::Tag("v1"),
+                INDEX_MEDIA_TYPE,
+                &manifest,
+            )?;
+            assert!(replica.state.store.blob_size(REPOSITORY, digest)?.is_none());
+
+            catalog
+                .record_publication(view, REPOSITORY, Some("v1"), digest)
+                .await?;
+            drop(writer);
+
+            let active = [plan.next.clone()].into();
+            let completed = Some((plan, true));
+            tokio::time::timeout(Duration::from_secs(12), async {
+                for holder in [catalog, peer, returning_catalog] {
+                    while holder.replacement_at(view, REPOSITORY, 0)? != completed
+                        || holder.placements(view, REPOSITORY)? != active
+                    {
+                        tick.tick().await;
+                    }
+                }
+
+                Ok::<_, Box<dyn std::error::Error>>(())
+            })
+            .await
+            .expect("all three catalogs must agree on the completed replacement")?;
+
+            assert!(
+                replica.state.store.verify_blob(REPOSITORY, digest)?,
+                "the spare must have the verified manifest after recovery"
             );
 
             Ok::<_, Box<dyn std::error::Error>>(())
