@@ -13,7 +13,7 @@ use crate::runtime::types::RuntimeSupportProfile;
 use crate::secrets::master_key::reconciler::SecretMasterKeyReconciler;
 use crate::secrets::master_key::replication::SecretMasterKeyGrantRecipient;
 use crate::server::credential::ClusterCredential;
-use crate::store::local::{LocalCredentialStore, LocalSessionStore};
+use crate::store::local::{LocalCredentialStore, LocalSessionStore, MasterKeyRecord};
 use crate::store::replicated::peers::PeersStore;
 use crate::store::replicated::secret_key_sync::{
     SecretMasterKeyCurrent, SecretMasterKeySyncRecord, current_for_scope, current_row_id,
@@ -385,33 +385,63 @@ impl Topology {
         }
     }
 
-    /// Publishes the current master-key rows for a node accepted by this anchor.
+    /// Open the keys before registering the peer. If this anchor lacks one,
+    /// the worker can retry elsewhere without an existing membership record.
+    pub(crate) async fn snapshot_keys_for_join(
+        &self,
+        view: ClusterViewId,
+    ) -> Result<Vec<MasterKeyRecord>, Error> {
+        let ids = self
+            .registry_catalog()
+            .snapshot_key_ids(view)
+            .map_err(|error| Error::failed(format!("read snapshot key references: {error}")))?;
+        let keyring = self.stores.secret_keyring.read().await.clone();
+        let keys = keyring
+            .snapshot_keys(ids)
+            .await
+            .map_err(|error| Error::failed(format!("open snapshot keys: {error}")))?;
+
+        // Loading a historical key can outlast the view accepted at admission.
+        if !self
+            .view_accepts_writes(view)
+            .map_err(|error| Error::failed(error.to_string()))?
+        {
+            return Err(Error::failed("cluster view changed during join".into()));
+        }
+
+        Ok(keys)
+    }
+
+    /// Grant a joining worker the current key and the keys needed to
+    /// open snapshots published before rotation or a split.
     pub(crate) async fn publish_master_key_grants_for_joiner(
         &self,
         joiner_id: Uuid,
         joiner_noise_static_pub: [u8; 32],
+        snapshot_keys: &[MasterKeyRecord],
     ) -> Result<Vec<SecretMasterKeySyncRecord>, Error> {
         let recipient = SecretMasterKeyGrantRecipient {
             node_id: joiner_id,
             noise_static_pub: joiner_noise_static_pub,
         };
 
-        // Keep the keyring read lock until the current row and grants are durable. Otherwise a
-        // rotation or replicated-current adoption could switch the local current key between
-        // "which key did this anchor grant?" and "which current key did the joiner adopt?".
-        // Join must only grant the cached current key here: loading all historical keys unwraps
-        // every local envelope and moves production Argon2 work back onto the registerNode path.
+        // A rotation must not change the current key before its grant is durable.
         let keyring = self.stores.secret_keyring.read().await;
         let current = keyring
             .current_record()
             .map_err(|err| Error::failed(format!("load active master key: {err}")))?;
+
         self.stores
             .secret_master_store
             .commit_current_for_replication(current.key_id())
             .map_err(|err| Error::failed(format!("commit join master key grant: {err}")))?;
         self.stores
             .secret_master_key_publisher
-            .publish_current_key_returning_records(&current, &[recipient])
+            .publish_current_with_key_grants_returning_records(
+                &current,
+                snapshot_keys,
+                &[recipient],
+            )
             .await
             .map_err(|err| Error::failed(format!("publish join master-key grants: {err}")))
     }

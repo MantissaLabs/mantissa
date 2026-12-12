@@ -6,7 +6,7 @@ use crate::common::convergence::{
 use crate::common::testkit::TestNode;
 use mantissa::cluster::ClusterViewId;
 use mantissa::node::id::set_node_id;
-use mantissa_protocol::topology::ClusterOperationStage;
+use mantissa_protocol::topology::{ClusterOperationStage, SplitNetworkPolicy, SplitServicePolicy};
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -15,6 +15,23 @@ pub async fn split_two_node_cluster(
     anchor: &TestNode,
     joiner: &TestNode,
 ) -> (Uuid, ClusterViewId, ClusterViewId) {
+    split_two_nodes_with_policy(
+        anchor,
+        joiner,
+        SplitServicePolicy::Partitioned,
+        SplitNetworkPolicy::Isolate,
+    )
+    .await
+}
+
+/// Choose both policies explicitly so a test can exercise a split that
+/// would otherwise preserve every service and network row.
+pub async fn split_two_nodes_with_policy(
+    anchor: &TestNode,
+    joiner: &TestNode,
+    services: SplitServicePolicy,
+    networks: SplitNetworkPolicy,
+) -> (Uuid, ClusterViewId, ClusterViewId) {
     let source_view = current_cluster_view(&anchor.topology()).await;
     let mut split_req = anchor.topology().split_cluster_request();
     {
@@ -22,6 +39,9 @@ pub async fn split_two_node_cluster(
         req.set_operation_id(Uuid::new_v4().as_bytes());
         req.reborrow().init_dependency_operation_ids(0);
         source_view.write_capnp(req.reborrow().init_source_view());
+
+        req.set_service_policy(services);
+        req.set_network_policy(networks);
 
         let mut targets = req.reborrow().init_targets(2);
         let mut left = targets.reborrow().get(0);

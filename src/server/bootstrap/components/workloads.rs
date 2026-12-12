@@ -2,7 +2,7 @@ use super::{
     RuntimeBuilder, cluster::ClusterComponents, network::NetworkComponents,
     secrets::SecretComponents,
 };
-use crate::agents::{AgentController, AgentControllerConfig, AgentRegistry};
+use crate::agents::{AgentController, AgentControllerConfig};
 use crate::config;
 use crate::jobs::{JobController, JobControllerConfig, JobRegistry};
 use crate::server::bootstrap::channels::WorkloadChannels;
@@ -45,9 +45,8 @@ impl RuntimeBuilder<'_> {
             replicated_volumes,
         } = inputs;
 
-        let agents = AgentRegistry::new(self.stores.agents.clone(), self.ctx.self_id);
         let workload_manager = WorkloadManager::new(WorkloadManagerConfig {
-            agents: agents.clone(),
+            agents: cluster.registries.agents.clone(),
             store: self.stores.workloads.clone(),
             database: self.ctx.db.clone(),
             tx: self.gossip_sender.clone(),
@@ -91,7 +90,7 @@ impl RuntimeBuilder<'_> {
         });
 
         let agent_controller = AgentController::new(AgentControllerConfig {
-            registry: agents,
+            registry: cluster.registries.agents.clone(),
             topology: cluster.topology.clone(),
             images: cluster.images.clone(),
             workload_manager: workload_manager.clone(),

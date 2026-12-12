@@ -351,18 +351,41 @@ async fn delete_manifest(node: &HeadlessNode, reference: &str) -> Result<()> {
 
 /// Join after both registry copies exist. The child must pull its disk
 /// from a holder and keep its new save on this worker.
-pub(super) async fn start_remote_child(parent: &HeadlessNode, image: &str) -> Result<()> {
+pub(super) async fn start_remote_child(
+    holder: &HeadlessNode,
+    image: &str,
+    disk: mantissa_registry::Digest,
+    ready: &tokio::sync::Barrier,
+) -> Result<()> {
     let mut worker = Fixture::new().await?;
     worker
         .with_cleanup(async |worker, active| {
             let backend = active.as_ref().context("child runtime")?;
             let root = worker._directory.path();
             let database = Arc::new(Database::create(root.join("child.redb"))?);
-            let store = ContentStore::open(root.join("registry"), Default::default())?;
+
+            // Stay below the registry's 64 MiB placement threshold. A worker
+            // can cache reads but cannot replace the offline holder.
+            let limits = mantissa_registry::Limits {
+                repository_bytes: 32 << 20,
+                ..Default::default()
+            };
+            let store = ContentStore::open(root.join("registry"), limits)?;
 
             with_agent_node(worker, backend, database, &store, async |node, client| {
-                let token = parent.current_join_token().await?;
-                node.join_anchor_addr(&parent.client_addr(), &token).await?;
+                let token = holder.current_join_token().await?;
+                node.join_anchor_addr(&holder.client_addr(), &token).await?;
+
+                tokio::time::timeout(TURN_TIMEOUT, ready.wait())
+                    .await
+                    .context("waiting for all snapshot workers to join")?;
+
+                // A failed placement must not download the disk.
+                let mut oversized = agent_manifest(image, "session", "child edit")?;
+                oversized.execution.resources.memory_mb = 1 << 30;
+                let denied = agents::run_manifest(client, &oversized, Default::default()).await;
+                ensure!(denied.is_err(), "accepted an oversized child");
+                assert_eq!(node.worker_reads(disk), 0);
 
                 let session = Uuid::new_v4();
                 let run = Uuid::new_v4();
@@ -378,7 +401,12 @@ pub(super) async fn start_remote_child(parent: &HeadlessNode, image: &str) -> Re
                 assert_eq!(node.controllers.agents.list_runs(Some(session))?.len(), 1);
                 assert_eq!(detail.snapshot.image, image);
                 assert_eq!(detail.snapshot.bound_node_id, Some(node.id));
-                assert_ne!(node.id, parent.id);
+                assert_ne!(node.id, holder.id);
+                assert_eq!(
+                    node.worker_reads(disk),
+                    1,
+                    "expected one cold disk download"
+                );
                 assert_eq!(detail.snapshot.saved_run_id, Some(run));
 
                 close_and_delete(client, &id).await

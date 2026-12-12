@@ -86,26 +86,8 @@ impl SecretMasterKeyPublisher {
             .map(|rows| rows.len())
     }
 
-    /// Ensures current key rows exist and returns rows for latency-sensitive join seeding.
-    pub async fn publish_current_key_returning_records(
-        &self,
-        record: &MasterKeyRecord,
-        recipients: &[SecretMasterKeyGrantRecipient],
-    ) -> Result<Vec<SecretMasterKeySyncRecord>> {
-        self.publish_current_with_key_grants_returning_records(
-            record,
-            std::slice::from_ref(record),
-            recipients,
-        )
-        .await
-    }
-
-    /// Ensures all known key grants exist for recipients and advances the current pointer.
-    ///
-    /// Callers that must make historical ciphertext readable for a recipient
-    /// can pass every locally known key. The join fast path intentionally uses
-    /// `publish_current_key_returning_records` instead so registerNode does
-    /// not unwrap every local envelope before it can return.
+    /// Grant the requested historical keys along with the active key so
+    /// the recipient can still decrypt data written before a rotation.
     pub async fn publish_current_with_key_grants(
         &self,
         current: &MasterKeyRecord,

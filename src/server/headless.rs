@@ -642,6 +642,17 @@ impl HeadlessNode {
         )
     }
 
+    /// Inspect downloads by the worker's image service, even on a registry holder.
+    #[cfg(all(test, feature = "firecracker-tests"))]
+    pub(crate) fn worker_reads(&self, digest: mantissa_registry::Digest) -> usize {
+        self.lifecycle
+            .server
+            .registry_cluster
+            .as_ref()
+            .expect("test registry")
+            .worker_reads(digest)
+    }
+
     /// Quick-start **in-process** node with a custom sync tick.
     pub async fn new_inproc_with_tick(tick: Duration) -> io::Result<Box<Self>> {
         Self::new_inproc_custom(Some(tick), None, None).await

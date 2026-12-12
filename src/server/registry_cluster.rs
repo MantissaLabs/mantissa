@@ -35,14 +35,16 @@ use mantissa_registry::{
     ClusterHandler, ContentStore, Error, GrantReader, Operation, registry_error,
 };
 use mantissa_store::uuid_key::UuidKey;
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::{Mutex, RwLock, Semaphore};
 use tower::ServiceExt;
 use uuid::Uuid;
 
 use crate::cluster::{ClusterViewId, ClusterViewState};
+use crate::secrets::crypto::SecretKeyring;
 use crate::store::replicated::cluster_operations::ClusterOperationStore;
 use crate::store::replicated::peers::PeersStore;
 use crate::store::replicated::registry_catalog::RegistryCatalog;
+pub(crate) use crate::store::replicated::registry_catalog::is_snapshot_repository;
 use crate::topology::peers::PeerValue;
 use crate::workload::manager::WorkloadSubmissions;
 
@@ -68,6 +70,7 @@ pub(super) struct RegistryClusterDependencies {
     pub noise_keys: Arc<NoiseKeys>,
     pub view: ClusterViewState,
     pub catalog: RegistryCatalog,
+    pub keyring: Arc<RwLock<SecretKeyring>>,
     pub peers: PeersStore,
     pub operations: ClusterOperationStore,
     pub health: Arc<mantissa_health::HealthMonitor>,
@@ -81,9 +84,10 @@ struct RegistryClusterState {
     noise_keys: Arc<NoiseKeys>,
     view: ClusterViewState,
     catalog: RegistryCatalog,
+    keyring: Arc<RwLock<SecretKeyring>>,
     peers: PeersStore,
     operations: ClusterOperationStore,
-    mutations: tokio::sync::RwLock<()>,
+    mutations: RwLock<()>,
     health: Arc<mantissa_health::HealthMonitor>,
     workload_submissions: WorkloadSubmissions,
     retirement_references: RetirementReferences,
@@ -98,14 +102,25 @@ struct RegistryClusterState {
     cache: cache::LayerCache,
     #[cfg(feature = "testkit")]
     holder_blob_reads: std::sync::atomic::AtomicUsize,
-}
-
-/// Only the snapshot publisher can bind a tag to a verified disk.
-pub(crate) fn is_snapshot_repository(repository: &str) -> bool {
-    repository.starts_with("snapshots/")
+    #[cfg(all(test, feature = "firecracker-tests"))]
+    worker_reads: parking_lot::Mutex<std::collections::BTreeMap<mantissa_registry::Digest, usize>>,
 }
 
 impl RegistryCluster {
+    /// Each member must be able to open the snapshots in its frozen catalog.
+    /// Merge grants the other view access only after both sides pass this check.
+    async fn check_snapshot_keys(&self, view: ClusterViewId) -> mantissa_registry::Result<()> {
+        let ids = self
+            .state
+            .catalog
+            .snapshot_key_ids(view)
+            .map_err(catalog_error)?;
+        let keyring = self.state.keyring.read().await.clone();
+        keyring.snapshot_keys(ids).await?;
+
+        Ok(())
+    }
+
     /// Holds one content store and the membership state used by both OCI and peer transfers.
     pub(super) fn new(store: ContentStore, deps: RegistryClusterDependencies) -> Self {
         let cache = cache::LayerCache::new(deps.catalog.read_cache_bytes());
@@ -115,9 +130,10 @@ impl RegistryCluster {
             noise_keys: deps.noise_keys,
             view: deps.view,
             catalog: deps.catalog,
+            keyring: deps.keyring,
             peers: deps.peers,
             operations: deps.operations,
-            mutations: tokio::sync::RwLock::new(()),
+            mutations: RwLock::new(()),
             health: deps.health,
             workload_submissions: deps.workload_submissions,
             retirement_references: deps.retirement_references,
@@ -132,6 +148,8 @@ impl RegistryCluster {
             cache,
             #[cfg(feature = "testkit")]
             holder_blob_reads: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(all(test, feature = "firecracker-tests"))]
+            worker_reads: Default::default(),
         });
 
         Self { state }
@@ -157,6 +175,18 @@ impl RegistryCluster {
         self.state
             .holder_blob_reads
             .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Count disk transfers to this worker independently of registry cache
+    /// fills, which can serve several workers from one holder request.
+    #[cfg(all(test, feature = "firecracker-tests"))]
+    pub(super) fn worker_reads(&self, digest: mantissa_registry::Digest) -> usize {
+        self.state
+            .worker_reads
+            .lock()
+            .get(&digest)
+            .copied()
+            .unwrap_or_default()
     }
 
     /// Runs local expiry and file checks independently of transfers that add image holders.

@@ -78,6 +78,8 @@ impl RegistryCluster {
             .ok_or(Error::Denied)?;
         let members = split_members(&split, assignment.target_index);
 
+        self.check_snapshot_keys(view).await?;
+
         catalog
             .stage_split_catalog(view, operation, target, &members)
             .await

@@ -93,6 +93,12 @@ impl AgentController {
             return Ok(());
         };
 
+        // Shutdown and verification can finish during a split. Leave the
+        // active run for the next pass to reread after commit or abort.
+        if !self.topology.view_accepts_writes(view)? {
+            return Ok(());
+        }
+
         let mut next = session.clone();
         let mut updated = run.clone();
 
@@ -197,9 +203,11 @@ impl AgentController {
             return Ok(waiting(run, detail));
         }
 
-        if view != self.topology.active_cluster_view()
-            || self.registry.get_run(run.id)?.as_ref() != Some(run)
-        {
+        if !self.topology.view_accepts_writes(view)? {
+            return Ok(None);
+        }
+
+        if self.registry.get_run(run.id)?.as_ref() != Some(run) {
             return Ok(None);
         }
 

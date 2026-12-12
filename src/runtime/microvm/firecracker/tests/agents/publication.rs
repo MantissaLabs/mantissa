@@ -14,6 +14,7 @@ pub(super) struct Publication {
     replica: Box<HeadlessNode>,
     _directory: tempfile::TempDir,
     saved: agents::PublishedSnapshot,
+    disk: Digest,
 }
 
 /// A failed attempt leaves the previous successful turn available for export.
@@ -75,15 +76,16 @@ pub(super) async fn publish(
         task_epoch: run.task_epoch,
         launch_attempt: run.launch_attempt,
     };
-    for holder in [store, &remote] {
-        check_artifact(holder, node, session, owner, &saved.reference).await?;
-    }
+    let disk = check_artifact(store, node, session, owner, &saved.reference).await?;
+    let copy = check_artifact(&remote, &replica, session, owner, &saved.reference).await?;
+    assert_eq!(copy, disk);
 
     check_registry_access(&replica).await?;
 
     Ok(Publication {
         replica,
         saved,
+        disk,
         _directory: directory,
     })
 }
@@ -157,7 +159,7 @@ async fn check_artifact(
     session: Uuid,
     owner: ImageOwner,
     reference: &str,
-) -> Result<()> {
+) -> Result<Digest> {
     let image = ManagedReference::parse(reference)?.context("missing cluster reference")?;
     assert_eq!(image.repository, REPOSITORY);
     let mut manifest = store
@@ -196,6 +198,12 @@ async fn check_artifact(
         .context("missing snapshot config")?;
     let encrypted = read_blob(store, &config).await?;
     let envelope: SecretCiphertext = serde_json::from_slice(&encrypted)?;
+    let topology = &node.controllers.topology;
+    let keys = topology
+        .registry_catalog()
+        .snapshot_key_ids(topology.active_cluster_view())?;
+    assert_eq!(keys, [envelope.master_key_id].into());
+
     let keyring = node.stores.secret_keyring.read().await.clone();
     assert!(
         keyring
@@ -224,7 +232,7 @@ async fn check_artifact(
     assert!(defaults["disk_bytes"].as_u64().is_some_and(|size| size > 0));
     read_blob(store, layer).await?;
 
-    Ok(())
+    Ok(layer.digest.parse()?)
 }
 
 /// Check descriptor length and digest independently on each holder.
@@ -242,9 +250,63 @@ async fn read_blob(store: &ContentStore, descriptor: &Descriptor) -> Result<Vec<
 }
 
 impl Publication {
-    /// Give a new worker only the immutable image name returned to the parent.
-    pub(super) fn reference(&self) -> &str {
-        &self.saved.reference
+    /// Three independent workers must be able to use the second holder
+    /// after the node that published the snapshot goes offline.
+    pub(super) async fn restore_on_workers(&self, publisher: &mut HeadlessNode) -> Result<()> {
+        // The new workers join through the surviving holder after rotation.
+        // None of them has ever seen the key that encrypted the configuration.
+        self.replica
+            .clients
+            .cluster
+            .secrets
+            .rotate_master_key_request()
+            .send()
+            .promise
+            .await?
+            .get()?;
+
+        let before = self.replica.registry_holder_blob_reads_for_test();
+        publisher.stop_cluster_background_tasks();
+        publisher.stop().await?;
+
+        let ready = tokio::sync::Barrier::new(3);
+        let workers = (0..3).map(|_| {
+            restore::start_remote_child(&self.replica, &self.saved.reference, self.disk, &ready)
+        });
+        let results = futures::future::join_all(workers).await;
+
+        publisher.start().await?;
+        publisher.ensure_cluster_background_tasks();
+        for result in results {
+            result?;
+        }
+
+        let reads = self.replica.registry_holder_blob_reads_for_test() - before;
+        ensure!(reads > 0, "no child downloaded the published snapshot");
+        assert_eq!(
+            self.replica.worker_reads(self.disk),
+            0,
+            "holder launched an unassigned child"
+        );
+        assert_eq!(
+            publisher.worker_reads(self.disk),
+            0,
+            "publisher fetched a child disk"
+        );
+
+        // A running listener is insufficient for the two-copy retry. The
+        // surviving holder must see the publisher as available again.
+        let health = self.replica.registries.peers.health_monitor();
+        tokio::time::timeout(TURN_TIMEOUT, async {
+            let mut poll = tokio::time::interval(Duration::from_millis(100));
+            while health.status(publisher.id) != mantissa_health::Status::Alive {
+                poll.tick().await;
+            }
+        })
+        .await
+        .context("the returning publisher was not reachable")?;
+
+        Ok(())
     }
 
     /// A later successful turn needs a new tag and cannot replace an existing setup.

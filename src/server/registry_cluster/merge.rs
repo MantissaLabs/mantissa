@@ -41,6 +41,8 @@ impl RegistryCluster {
             .catalog
             .freeze_for_transition(view, operation)
             .await?;
+        self.check_snapshot_keys(view).await?;
+
         let catalog = self.state.catalog.merge_snapshot(view)?;
         let mut members = BTreeSet::new();
         for (node, peer) in self.active_peers(view)? {

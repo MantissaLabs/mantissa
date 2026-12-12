@@ -302,12 +302,18 @@ impl mantissa_protocol::server::Server for Server {
 
         let join_request = JoinRequest::from_params(params)?;
         self.validate_join_request(&join_request).await?;
+        let snapshot_keys = self
+            .topology
+            .snapshot_keys_for_join(join_request.active_view)
+            .await?;
+
         self.register_join_request(&join_request).await?;
         let master_key_records = self
             .topology
             .publish_master_key_grants_for_joiner(
                 join_request.joiner_id,
                 join_request.peer.noise_static_pub,
+                &snapshot_keys,
             )
             .await?;
 

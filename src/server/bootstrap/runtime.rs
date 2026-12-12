@@ -4,7 +4,7 @@ use super::replicated_volumes::{
 };
 use super::tasks::{RuntimeTaskHandles, spawn_runtime_tasks};
 use super::{BootstrapContext, BootstrapResult, stores::BootstrapStores};
-use crate::agents::AgentController;
+use crate::agents::{AgentController, AgentRegistry};
 use crate::cluster::{ClusterViewState, RootSchemaState};
 use crate::config;
 use crate::gossip::DEFAULT_FANOUT;
@@ -114,6 +114,7 @@ pub struct RuntimeControllers {
 /// Peer connections and desired service, network, ingress, and volume state shared by controllers.
 pub struct RuntimeRegistries {
     pub peers: Registry,
+    pub agents: AgentRegistry,
     pub services: ServiceRegistry,
     pub networks: NetworkRegistry,
     pub ingress_pools: IngressPoolRegistry,

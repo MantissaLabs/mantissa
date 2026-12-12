@@ -770,7 +770,7 @@ impl RegistryCluster {
             Err(_) => Some(reference),
         };
         let reference = tag.map_or(ManifestReference::Digest(digest), ManifestReference::Tag);
-        let (actual, _, _) = self
+        let (actual, metadata, _) = self
             .state
             .store
             .manifest_info(repository, reference)?
@@ -779,9 +779,10 @@ impl RegistryCluster {
             return Err(Error::DigestMismatch);
         }
 
+        let snapshot_key_id = self.snapshot_key_id(repository, &metadata).await?;
         self.state
             .catalog
-            .stage_publication(view, repository, tag, digest)
+            .stage_publication(view, repository, tag, digest, snapshot_key_id)
             .await
             .map_err(catalog_error)?;
 

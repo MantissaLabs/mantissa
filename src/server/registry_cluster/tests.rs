@@ -209,3 +209,92 @@ async fn registry_pull_survives_owner_loss_before_gossip() -> Result<(), Box<dyn
         })
         .await
 }
+
+/// A child needs both a holder and the master key. Retirement must keep
+/// the key for existing sessions until the last reference is deleted.
+#[tokio::test]
+async fn snapshot_key_follows_the_digest_across_registry_transitions()
+-> Result<(), Box<dyn std::error::Error>> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (node, registry) = HeadlessNode::registry_fixture(54).await?;
+            let catalog = &registry.state.catalog;
+            let view = registry.state.view.active_view();
+            let repository = "snapshots/setup";
+            let digest = Digest::of(b"saved workspace");
+            let key = node.stores.secret_keyring.read().await.current_key_id();
+            let placement = RepositoryPlacement {
+                revision: 0,
+                owner: node.id,
+                required_replicas: 1,
+                holders: [node.id].into(),
+            };
+            catalog
+                .install_placement(view, repository, placement)
+                .await?;
+            catalog
+                .stage_publication(view, repository, Some("v1"), digest, Some(key))
+                .await?;
+
+            registry.check_snapshot_keys(view).await?;
+            let published = catalog.merge_snapshot(view)?;
+            let repositories = catalog.retained_repositories(view)?;
+            assert_eq!(repositories.len(), 1);
+            assert!(repositories[0].manifests.contains(&digest));
+
+            catalog.retire(view, repository, digest, Some(key)).await?;
+            let retiring = catalog.merge_snapshot(view)?;
+            assert_eq!(catalog.snapshot_key_ids(view)?, [key].into());
+            assert!(
+                published.clone().merge(retiring).is_err(),
+                "ignored conflicting retirement"
+            );
+
+            catalog
+                .record_deletion(view, repository, digest, true)
+                .await?;
+            let deleted = catalog.merge_snapshot(view)?;
+            assert!(catalog.snapshot_key_ids(view)?.is_empty());
+            assert!(
+                deleted.merge(published).is_err(),
+                "merged a deleted snapshot with a live copy"
+            );
+
+            // A member that never imported the encryption key must block
+            // preparation even when every required holder has a copy.
+            let unknown = Uuid::new_v4();
+            catalog
+                .stage_publication(
+                    view,
+                    repository,
+                    Some("v2"),
+                    Digest::of(b"next workspace"),
+                    Some(unknown),
+                )
+                .await?;
+            assert!(
+                registry.check_snapshot_keys(view).await.is_err(),
+                "accepted a missing master key"
+            );
+
+            let (worker, _) = HeadlessNode::registry_fixture(55).await?;
+            let token = node.current_join_token().await?;
+            let error = worker
+                .join_anchor_addr(&node.client_addr(), &token)
+                .await
+                .expect_err("granted an unavailable snapshot key");
+            assert!(error.to_string().contains("open snapshot keys"), "{error}");
+            assert!(
+                node.registries
+                    .peers
+                    .peer_value_unscoped(worker.id)
+                    .is_none(),
+                "failed join left the worker registered"
+            );
+
+            worker.shutdown().await?;
+            node.shutdown().await?;
+            Ok(())
+        })
+        .await
+}

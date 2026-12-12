@@ -160,6 +160,7 @@ impl RuntimeBuilder<'_> {
                 noise_keys: self.ctx.noise_keys.clone(),
                 view: cluster.replication.cluster_view.clone(),
                 catalog: cluster.replication.stores.catalog().clone(),
+                keyring: self.stores.secret_keyring.clone(),
                 peers: self.stores.peers.clone(),
                 operations: self.stores.cluster_operations.clone(),
                 health: cluster.registries.peers.health_monitor(),

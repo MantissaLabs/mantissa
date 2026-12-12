@@ -72,7 +72,8 @@ impl SplitFilterKind {
 pub enum SplitServicePolicy {
     /// Keep services active per resulting partition by pruning out-of-scope task runtime rows.
     Partitioned,
-    /// Preserve service/task runtime rows without split-time pruning.
+    /// Keep service and ordinary workload rows in both views. Sessions
+    /// with a private disk follow the bound node under either policy.
     Preserve,
 }
 

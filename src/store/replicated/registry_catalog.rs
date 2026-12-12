@@ -157,6 +157,8 @@ enum Row {
         repository: String,
         digest: Digest,
         retired: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        snapshot_key_id: Option<Uuid>,
     },
     Grant {
         id: Uuid,
@@ -215,6 +217,24 @@ enum RowType {
     SplitPrepared = 11,
     GuestRelease = 12,
     GuestSelection = 13,
+    Snapshot = 14,
+}
+
+/// Only the agent publisher can write a verified disk to this namespace.
+pub(crate) fn is_snapshot_repository(repository: &str) -> bool {
+    repository.starts_with("snapshots/")
+}
+
+/// Keep snapshots together so key grants and collection can skip ordinary
+/// images. The digest stays in the same register through retirement.
+fn publication_key(repository: &str, digest: Digest) -> UuidKey {
+    let kind = if is_snapshot_repository(repository) {
+        RowType::Snapshot
+    } else {
+        RowType::Publication
+    };
+
+    kind.key(&[repository.as_bytes(), digest.to_string().as_bytes()])
 }
 
 impl RegistryCatalog {
@@ -856,7 +876,7 @@ impl RegistryCatalog {
         digest: Digest,
     ) -> Result<()> {
         if self
-            .stage_publication(view, repository, tag, digest)
+            .stage_publication(view, repository, tag, digest, None)
             .await?
         {
             self.announce(view);
@@ -872,18 +892,21 @@ impl RegistryCatalog {
         repository: &str,
         tag: Option<&str>,
         digest: Digest,
+        snapshot_key_id: Option<Uuid>,
     ) -> Result<bool> {
-        mantissa_registry::validate_repository(repository)?;
+        let publication = Row::Publication {
+            repository: repository.to_owned(),
+            digest,
+            retired: false,
+            snapshot_key_id,
+        };
+        publication.validate()?;
+
         let partition = self.partition(view)?;
         if partition.deletion(repository, digest)?.is_some() {
             return Err(CatalogError::Retired);
         }
 
-        let publication = Row::Publication {
-            repository: repository.to_owned(),
-            digest,
-            retired: false,
-        };
         let mut rows = vec![(publication.key(), publication)];
         if let Some(tag) = tag {
             ManifestReference::Tag(tag).validate()?;
@@ -1049,7 +1072,7 @@ impl RegistryCatalog {
             return Ok(Some(PublicationState::Deleted));
         }
 
-        let key = RowType::Publication.key(&[repository.as_bytes(), digest.to_string().as_bytes()]);
+        let key = publication_key(repository, digest);
         let rows = partition.values(&key)?;
         let mut state = None;
         for row in rows {
@@ -1057,6 +1080,7 @@ impl RegistryCatalog {
                 repository: name,
                 digest: target,
                 retired,
+                ..
             } = row
             else {
                 continue;
@@ -1166,20 +1190,38 @@ impl RegistryCatalog {
         Ok(())
     }
 
-    /// Stores the retirement decision after a writer has verified the manifest.
+    /// Keep a snapshot's master key through retirement. A durable deletion
+    /// ends the need for the key even if an old publication arrives again.
+    pub(crate) fn snapshot_key_ids(&self, view: ClusterViewId) -> Result<BTreeSet<Uuid>> {
+        let partition = self.partition(view)?;
+        let mut ids = BTreeSet::new();
+        partition.visit_publications(RowType::Snapshot, |_, _, key| {
+            if let Some(id) = key {
+                ids.insert(id);
+            }
+        })?;
+
+        Ok(ids)
+    }
+
+    /// Keep a retiring snapshot's key available until the last accepted
+    /// child has finished using the digest and deletion is durable.
     pub async fn retire(
         &self,
         view: ClusterViewId,
         repository: &str,
         digest: Digest,
+        snapshot_key_id: Option<Uuid>,
     ) -> Result<bool> {
-        mantissa_registry::validate_repository(repository)?;
         let partition = self.partition(view)?;
         let row = Row::Publication {
             repository: repository.to_owned(),
             digest,
             retired: true,
+            snapshot_key_id,
         };
+        row.validate()?;
+
         let changed = partition
             .store
             .update_value(&row.key(), |current| {
@@ -1217,6 +1259,38 @@ impl GrantReader for RegistryCatalog {
 }
 
 impl Partition {
+    /// Split preparation and key retention must agree on which digests still
+    /// exist. A retiring image can serve existing children until deletion.
+    fn visit_publications(
+        &self,
+        kind: RowType,
+        mut visit: impl FnMut(String, Digest, Option<Uuid>),
+    ) -> Result<()> {
+        for (key, register) in self.rows(kind)? {
+            for row in register.read_values() {
+                if row.key() != key {
+                    return Err(CatalogError::PlacementConflict);
+                }
+
+                let Row::Publication {
+                    repository,
+                    digest,
+                    snapshot_key_id,
+                    ..
+                } = row
+                else {
+                    return Err(CatalogError::PlacementConflict);
+                };
+
+                if self.deletion(&repository, digest)?.is_none() {
+                    visit(repository, digest, snapshot_key_id);
+                }
+            }
+        }
+
+        Ok(())
+    }
+
     /// Reads deletion independently of the publication register and its tombstones.
     fn deletion(&self, repository: &str, digest: Digest) -> Result<Option<bool>> {
         let key = RowType::Deletion.key(&[repository.as_bytes(), digest.to_string().as_bytes()]);
@@ -1322,7 +1396,7 @@ impl Row {
             }
             Self::Publication {
                 repository, digest, ..
-            } => RowType::Publication.key(&[repository.as_bytes(), digest.to_string().as_bytes()]),
+            } => publication_key(repository, *digest),
             Self::Deletion {
                 repository, digest, ..
             } => RowType::Deletion.key(&[repository.as_bytes(), digest.to_string().as_bytes()]),
@@ -1382,7 +1456,19 @@ impl Row {
                 mantissa_registry::validate_repository(repository)?;
                 ManifestReference::Tag(tag).validate()?;
             }
-            Self::Publication { repository, .. } | Self::Deletion { repository, .. } => {
+            Self::Publication {
+                repository,
+                snapshot_key_id,
+                ..
+            } => {
+                mantissa_registry::validate_repository(repository)?;
+                if is_snapshot_repository(repository) != snapshot_key_id.is_some() {
+                    return Err(
+                        mantissa_registry::Error::State("invalid snapshot key reference").into(),
+                    );
+                }
+            }
+            Self::Deletion { repository, .. } => {
                 mantissa_registry::validate_repository(repository)?
             }
             Self::Grant { record, .. } => record.spec.validate_scope()?,
@@ -1523,13 +1609,13 @@ mod tests {
         catalog
             .record_publication(view, shared_repository, Some("v1"), digest)
             .await?;
-        catalog.retire(view, repository, digest).await?;
+        catalog.retire(view, repository, digest, None).await?;
         catalog
             .record_deletion(view, repository, digest, true)
             .await?;
 
         let partition = catalog.partition(view)?;
-        let key = RowType::Publication.key(&[repository.as_bytes(), digest.to_string().as_bytes()]);
+        let key = publication_key(repository, digest);
         let old_publication = old_catalog
             .partition(view)?
             .store

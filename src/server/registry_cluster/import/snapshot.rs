@@ -9,10 +9,13 @@ use http::{Method, StatusCode};
 use mantissa_registry::{Digest, Error, ManifestReference, Operation};
 use tokio::io::AsyncReadExt;
 use tokio_util::io::ReaderStream;
+use uuid::Uuid;
 
 use super::{ImportedImage, import_confirmation, is_snapshot_repository, parse_destination};
 use crate::cluster::ClusterViewId;
+use crate::images::config::MAX_CONFIG_BYTES;
 use crate::images::{SnapshotSource, StagedSnapshot};
+use crate::secrets::types::SecretCiphertext;
 use crate::server::registry_cluster::placement::Lookup;
 use crate::server::registry_cluster::publication::{WriteAccess, blob_destination};
 use crate::server::registry_cluster::transport::PeerOperation;
@@ -93,6 +96,43 @@ impl RegistryCluster {
         self.require_view(view)?;
 
         Ok(snapshot_reference(repository, digest, copies))
+    }
+
+    /// Read the key ID from the same encrypted configuration that a child will
+    /// open. Each holder records it with the digest before acknowledging the PUT.
+    pub(in crate::server::registry_cluster) async fn snapshot_key_id(
+        &self,
+        repository: &str,
+        manifest: &mantissa_registry::ManifestMetadata,
+    ) -> mantissa_registry::Result<Option<Uuid>> {
+        if !is_snapshot_repository(repository) {
+            return Ok(None);
+        }
+
+        let config = manifest
+            .config
+            .as_ref()
+            .ok_or(Error::Manifest("missing snapshot config"))?;
+        if config.size > MAX_CONFIG_BYTES {
+            return Err(Error::Manifest("snapshot config exceeds size limit"));
+        }
+
+        let digest = config.digest.parse()?;
+        let blob = self
+            .state
+            .store
+            .open_blob(repository, digest)?
+            .ok_or(Error::ManifestBlobUnknown)?;
+        let mut bytes = Vec::new();
+        blob.take(config.size + 1).read_to_end(&mut bytes).await?;
+        if bytes.len() as u64 != config.size || Digest::of(&bytes) != digest {
+            return Err(Error::DigestMismatch);
+        }
+
+        let envelope: SecretCiphertext = serde_json::from_slice(&bytes)
+            .map_err(|_| Error::Manifest("invalid snapshot config"))?;
+
+        Ok(Some(envelope.master_key_id))
     }
 
     /// The owner may have stored the tag before a replica or the caller lost

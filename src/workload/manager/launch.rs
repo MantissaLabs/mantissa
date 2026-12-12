@@ -9,6 +9,7 @@ use crate::runtime::types::{
     RuntimePortBinding, RuntimePortProtocol, RuntimeSandboxPolicy, RuntimeSupportContract,
     StartupDeadline,
 };
+use crate::store::replicated::cluster_views::ClusterViewStore;
 use crate::workload::model::{
     ExecutionPlatform, IsolationMode, WorkloadEnvironmentVariable as TaskEnvironmentVariable,
     WorkloadOwner, WorkloadSecretFile, WorkloadVolumeMount as TaskVolumeMount,
@@ -148,6 +149,13 @@ impl WorkloadManager {
             task_epoch: request.task_epoch,
             launch_attempt: request.launch_attempt,
         };
+
+        let check_session = |owner, view| {
+            ClusterViewStore::check_launch_view(&self.runtime.database, view)?;
+            self.core
+                .agents
+                .check_session_launch(owner, launch, request.volume_mounts)
+        };
         let agent = request.owner.and_then(WorkloadOwner::as_agent_run);
         let session = match agent {
             Some(owner) if owner.bound_node_id.is_some() => {
@@ -156,11 +164,11 @@ impl WorkloadManager {
                         && request.isolation_mode == IsolationMode::Sandboxed,
                     "session filesystem requires a sandboxed microVM"
                 );
-                self.core
-                    .agents
-                    .check_session_launch(owner, launch, request.volume_mounts)?;
 
-                Some(owner)
+                let view = self.core.registry.cluster_view().active_view();
+                check_session(owner, view)?;
+
+                Some((owner, view))
             }
             Some(owner) if owner.restore_run_id.is_some() => {
                 return Err(anyhow!("restoring an agent disk requires a bound node"));
@@ -215,7 +223,7 @@ impl WorkloadManager {
             ),
         };
 
-        let session_disk = session.map(|owner| SessionDisk {
+        let session_disk = session.map(|(owner, _)| SessionDisk {
             session_id: owner.session_id,
             restore_run_id: owner.restore_run_id,
             volumes: block_volumes.iter().map(|volume| volume.key).collect(),
@@ -393,12 +401,10 @@ impl WorkloadManager {
             self.apply_runtime_networks(request.task_id, &instance_id, &networks, request.deadline)
                 .await?;
 
-            // Copying a disk can take long enough for an operator to cancel.
-            // Recheck before the entrypoint gets the prompt.
-            if let Some(owner) = session {
-                self.core
-                    .agents
-                    .check_session_launch(owner, launch, request.volume_mounts)?;
+            // Copying the disk can outlast the view that admitted the run.
+            // Check the view and cancellation before the guest gets the prompt.
+            if let Some((owner, view)) = session {
+                check_session(owner, view)?;
             }
 
             self.runtime

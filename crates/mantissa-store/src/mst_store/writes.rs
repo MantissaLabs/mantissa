@@ -329,6 +329,41 @@ where
         Ok(sequence)
     }
 
+    /// Drop selected live replicas in one transaction during a split. The write
+    /// lock keeps each selection valid until commit. Leave existing tombstones
+    /// intact and let the next indexed read rebuild the tree from durable rows.
+    pub async fn purge_local_where(
+        &self,
+        remove: impl Fn(&C::Snapshot) -> bool,
+    ) -> crate::Result<Vec<C::Key>> {
+        let _write_guard = self.write_lock.lock().await;
+        self.recover_database().await?;
+
+        let mut keys = Vec::new();
+        self.for_each_snapshot(|key, snapshot| {
+            if remove(&snapshot) {
+                keys.push(key);
+            }
+        })?;
+
+        if keys.is_empty() {
+            return Ok(keys);
+        }
+
+        let w = self.begin_write()?;
+        {
+            let mut values = w.open_table(T::values()).map_err(into_store_error)?;
+            for key in &keys {
+                values
+                    .remove(Self::encode_key(key).as_slice())
+                    .map_err(into_store_error)?;
+            }
+        }
+        self.commit_store_write(w, true)?;
+
+        Ok(keys)
+    }
+
     /// Forgets a key locally without publishing a deletion, allowing peers to restore its value.
     ///
     /// Tree reconstruction is deferred until its next indexed read. Cleanup can therefore

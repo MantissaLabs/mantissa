@@ -1,8 +1,7 @@
 use crate::store::replicated::workloads::WorkloadStore;
-use crate::workload::model::{WorkloadValue, select_best_workload_value};
-use anyhow::{Result, anyhow};
+use crate::workload::model::{WorkloadValue, best_workload_value};
+use anyhow::Result;
 use mantissa_store::uuid_key::UuidKey;
-use std::collections::HashSet;
 use uuid::Uuid;
 
 /// Read/write registry over replicated workload rows used by higher-level orchestration paths.
@@ -19,50 +18,32 @@ impl WorkloadRegistry {
 
     /// Lists the canonical workload values currently assigned to one node.
     pub fn list_values_on_node(&self, node_id: Uuid) -> Result<Vec<WorkloadValue>> {
-        Ok(self
-            .canonical_entries()?
-            .into_iter()
-            .filter_map(|(_id, value)| (value.node_id == node_id).then_some(value))
-            .collect())
-    }
-
-    /// Purges the local replica of workload rows assigned to the provided node ids without tombstones.
-    ///
-    /// Split-time pruning uses this to remove out-of-scope task runtime rows reversibly so later
-    /// merge or anti-entropy can restore them from the retained partition.
-    pub async fn purge_local_for_nodes(&self, node_ids: &HashSet<Uuid>) -> Result<Vec<Uuid>> {
-        let entries = self.canonical_entries()?;
-        let mut removed = Vec::new();
-        for (id, value) in entries {
-            if !node_ids.contains(&value.node_id) {
-                continue;
+        let mut values = Vec::new();
+        self.store.for_each_snapshot(|_, snapshot| {
+            if let Some(value) = best_workload_value(snapshot.as_slice())
+                && value.node_id == node_id
+            {
+                values.push(value.clone());
             }
+        })?;
 
-            self.store
-                .purge_local(&UuidKey::from(id))
-                .await
-                .map_err(|e| anyhow!("workload purge_local failed: {e}"))?;
-            removed.push(id);
-        }
-
-        removed.sort_unstable();
-        Ok(removed)
-    }
-
-    /// Builds the canonical workload projection set keyed by workload identifier.
-    fn canonical_entries(&self) -> Result<Vec<(Uuid, WorkloadValue)>> {
-        let (entries, _) = self
-            .store
-            .load_all()
-            .map_err(|e| anyhow!("workload store load_all failed: {e}"))?;
-
-        let mut values = Vec::with_capacity(entries.len());
-        for (key, snapshot) in entries {
-            if let Some(value) = select_best_workload_value(snapshot.as_slice()) {
-                values.push((key.to_uuid(), value));
-            }
-        }
         Ok(values)
+    }
+
+    /// Forget local replicas selected by the split without sending deletions
+    /// to the child that still owns them. Services track the missing IDs until merge.
+    pub(crate) async fn purge_local_where(
+        &self,
+        remove: impl Fn(&WorkloadValue) -> bool,
+    ) -> Result<Vec<Uuid>> {
+        let removed = self
+            .store
+            .purge_local_where(|snapshot| {
+                best_workload_value(snapshot.as_slice()).is_some_and(&remove)
+            })
+            .await?;
+
+        Ok(removed.into_iter().map(UuidKey::to_uuid).collect())
     }
 }
 
@@ -160,7 +141,7 @@ mod tests {
 
     /// Split pruning should remove only rows for evicted nodes while keeping retained workloads.
     #[tokio::test]
-    async fn purge_local_for_nodes_keeps_retained_rows() {
+    async fn purge_local_where_keeps_retained_rows() {
         let registry = temp_registry();
         let evicted = Uuid::new_v4();
         let retained = Uuid::new_v4();
@@ -183,7 +164,7 @@ mod tests {
             .expect("upsert retained task");
 
         let removed = registry
-            .purge_local_for_nodes(&HashSet::from([evicted]))
+            .purge_local_where(|value| value.node_id == evicted)
             .await
             .expect("purge local workloads");
 

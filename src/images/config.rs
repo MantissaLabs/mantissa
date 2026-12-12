@@ -3,6 +3,9 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+/// Bound configuration reads at both registry publication and image preparation.
+pub(crate) const MAX_CONFIG_BYTES: u64 = 1 << 20;
+
 /// Registry access and filesystem limits shared by submissions and local preparation.
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
@@ -34,7 +37,7 @@ impl Default for ImagesConfig {
             registries: BTreeMap::new(),
             signatures: SignaturePolicy::default(),
             max_manifest_bytes: 2 << 20,
-            max_config_bytes: 1 << 20,
+            max_config_bytes: MAX_CONFIG_BYTES,
             max_layer_bytes: 2 << 30,
             max_compressed_bytes: 4 << 30,
             max_expanded_bytes: 8 << 30,
@@ -79,7 +82,7 @@ impl ImagesConfig {
         anyhow::ensure!(
             self.max_manifest_bytes > 0
                 && self.max_config_bytes > 0
-                && self.max_config_bytes <= 1 << 20
+                && self.max_config_bytes <= MAX_CONFIG_BYTES
                 && self.max_layer_bytes > 0
                 && self.max_compressed_bytes >= self.max_layer_bytes
                 && self.max_expanded_bytes > 0

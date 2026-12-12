@@ -137,7 +137,7 @@ mod tests {
         catalog
             .record_publication(view, repository, Some("retired"), retired)
             .await?;
-        catalog.retire(view, repository, retired).await?;
+        catalog.retire(view, repository, retired, None).await?;
         catalog
             .record_publication(view, "examples/other", Some("v1"), digest)
             .await?;

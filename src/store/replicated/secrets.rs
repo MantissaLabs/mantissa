@@ -1,11 +1,14 @@
+use crate::cluster::ClusterViewId;
 use crate::secrets::types::SecretValue;
 use crate::store::replicated::open::open_arc_store;
+use crate::store::replicated::registry_catalog::{CatalogError, RegistryCatalog};
 use mantissa_store::adapter::{CompactingStoreMvRegAdapterSorted, MvRegCompactionRanker};
 use mantissa_store::hash::XXHash128;
 use mantissa_store::mst_store::CrdtMstStore;
 use mantissa_store::mvreg::MvRegEntry;
 use mantissa_store::table_set::TableSet;
 use mantissa_store::uuid_key::UuidKey;
+use std::collections::HashSet;
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -37,6 +40,26 @@ pub type SecretRegAdapter =
 pub type SecretStoreInner = CrdtMstStore<SecretRegAdapter, XXHash128, SecretTables>;
 
 pub type SecretStore = Arc<SecretStoreInner>;
+
+/// Merge and garbage collection must agree on which historical keys remain
+/// in use. A snapshot can outlive both its source session and the key rotation.
+pub(crate) fn referenced_master_key_ids(
+    secrets: &SecretStore,
+    catalog: &RegistryCatalog,
+    view: ClusterViewId,
+) -> Result<HashSet<Uuid>, CatalogError> {
+    let mut ids = HashSet::new();
+    secrets.for_each_snapshot(|_, snapshot| {
+        for secret in snapshot.as_slice() {
+            ids.insert(secret.current_version.master_key_id);
+            ids.insert(secret.current_version.ciphertext.master_key_id);
+        }
+    })?;
+
+    ids.extend(catalog.snapshot_key_ids(view)?);
+
+    Ok(ids)
+}
 
 /// Opens the replicated secret store backed by Redb.
 pub fn open_secret_store(

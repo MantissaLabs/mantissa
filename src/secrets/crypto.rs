@@ -1,6 +1,4 @@
-use crate::secrets::master_key::envelope::{
-    MASTER_KEY_SIZE, MasterKeyDescriptor, MasterKeyPlaintext,
-};
+use crate::secrets::master_key::envelope::{MASTER_KEY_SIZE, MasterKeyDescriptor};
 use crate::secrets::types::SecretCiphertext;
 use crate::store::local::{MasterKeyRecord, SecretMasterStore};
 use chacha20poly1305::{
@@ -8,7 +6,7 @@ use chacha20poly1305::{
     aead::{Aead, KeyInit, Payload},
 };
 use parking_lot::RwLock;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -23,7 +21,7 @@ pub struct SecretKeyring {
 
 struct Inner {
     master_store: SecretMasterStore,
-    cache: RwLock<HashMap<Uuid, MasterKeyPlaintext>>,
+    cache: RwLock<HashMap<Uuid, MasterKeyRecord>>,
     current_descriptor: RwLock<MasterKeyDescriptor>,
 }
 
@@ -31,11 +29,12 @@ impl SecretKeyring {
     /// Constructs a keyring bound to the provided master key store and active record.
     pub fn new(master_store: SecretMasterStore, active: MasterKeyRecord) -> Self {
         let mut cache = HashMap::new();
-        cache.insert(active.key_id(), active.key);
+        let current_descriptor = active.descriptor.clone();
+        cache.insert(active.key_id(), active);
         let inner = Inner {
             master_store,
             cache: RwLock::new(cache),
-            current_descriptor: RwLock::new(active.descriptor),
+            current_descriptor: RwLock::new(current_descriptor),
         };
         Self {
             inner: Arc::new(inner),
@@ -47,29 +46,46 @@ impl SecretKeyring {
         self.inner.current_descriptor.read().key_id
     }
 
-    /// Returns the cached active master key record for transfer operations.
-    ///
-    /// The active key should always be in memory after bootstrap or rotation.
-    /// The store fallback is retained for defensive recovery, but the normal
-    /// join path avoids another passphrase KDF by cloning the cached key.
+    /// Return the active record to callers that need to grant the current key.
     pub fn current_record(&self) -> io::Result<MasterKeyRecord> {
-        let descriptor = self.inner.current_descriptor.read().clone();
+        self.record(self.current_key_id())
+    }
+
+    /// Only a cold historical key needs passphrase derivation. Keep that
+    /// work off the RPC executor during joins and registry transitions.
+    pub(crate) async fn snapshot_keys(
+        &self,
+        ids: BTreeSet<Uuid>,
+    ) -> io::Result<Vec<MasterKeyRecord>> {
         {
             let cache = self.inner.cache.read();
-            if let Some(key) = cache.get(&descriptor.key_id) {
-                return MasterKeyRecord::new(descriptor, key.clone());
+            let cached: Option<Vec<_>> = ids.iter().map(|id| cache.get(id).cloned()).collect();
+            if let Some(records) = cached {
+                return Ok(records);
             }
+        }
+
+        let keyring = self.clone();
+        tokio::task::spawn_blocking(move || ids.into_iter().map(|id| keyring.record(id)).collect())
+            .await
+            .map_err(io::Error::other)?
+    }
+
+    /// Cache the descriptor with the plaintext so joining workers can receive
+    /// historical snapshot keys without unwrapping each envelope on every join.
+    fn record(&self, id: Uuid) -> io::Result<MasterKeyRecord> {
+        if let Some(record) = self.inner.cache.read().get(&id) {
+            return Ok(record.clone());
         }
 
         let record = self
             .inner
             .master_store
-            .load_key(descriptor.key_id)?
+            .load_key(id)?
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "master key missing"))?;
+        self.cache_key(&record);
 
-        let mut cache = self.inner.cache.write();
-        let entry = cache.entry(record.key_id()).or_insert(record.key);
-        MasterKeyRecord::new(record.descriptor, entry.clone())
+        Ok(record)
     }
 
     /// Installs `record` as the new active master key while caching its material.
@@ -77,17 +93,14 @@ impl SecretKeyring {
         // Keep previous keys in memory and on disk. Rotation rewraps secrets to
         // the new key, but a node can still read older replicated ciphertext
         // while the cluster converges or while historical versions are retained.
-        {
-            let mut cache = self.inner.cache.write();
-            cache.insert(record.key_id(), record.key.clone());
-        }
+        self.cache_key(record);
         *self.inner.current_descriptor.write() = record.descriptor.clone();
     }
 
     /// Caches one non-current master key for future decrypts by key id.
     pub fn cache_key(&self, record: &MasterKeyRecord) {
         let mut cache = self.inner.cache.write();
-        cache.insert(record.key_id(), record.key.clone());
+        cache.insert(record.key_id(), record.clone());
     }
 
     /// Rebuilds a master key record from cached key material and replicated metadata.
@@ -103,8 +116,7 @@ impl SecretKeyring {
         let cache = self.inner.cache.read();
         cache
             .get(&descriptor.key_id)
-            .cloned()
-            .map(|key| MasterKeyRecord::new(descriptor.clone(), key))
+            .map(|record| MasterKeyRecord::new(descriptor.clone(), record.key.clone()))
             .transpose()
     }
 
@@ -116,20 +128,13 @@ impl SecretKeyring {
     ) -> io::Result<R> {
         {
             let cache = self.inner.cache.read();
-            if let Some(key) = cache.get(&key_id) {
-                return f(key.as_bytes());
+            if let Some(record) = cache.get(&key_id) {
+                return f(record.key.as_bytes());
             }
         }
 
-        let record = self
-            .inner
-            .master_store
-            .load_key(key_id)?
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "master key missing"))?;
-
-        let mut cache = self.inner.cache.write();
-        let entry = cache.entry(record.key_id()).or_insert(record.key);
-        f(entry.as_bytes())
+        let record = self.record(key_id)?;
+        f(record.key.as_bytes())
     }
 
     /// Encrypts a secret version and authenticates its identifiers for storage and replication.

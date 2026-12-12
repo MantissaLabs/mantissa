@@ -1,3 +1,4 @@
+use crate::agents::AgentRegistry;
 use crate::cluster::ClusterViewId;
 use crate::cluster::coordinator::ClusterTransitionCoordinator;
 use crate::cluster::operations::{
@@ -12,6 +13,7 @@ use crate::secrets::master_key::replication::SecretMasterKeyGrantRecipient;
 use crate::services::ServiceReconcileTrigger;
 use crate::store::local::MasterKeyRecord;
 use crate::store::replicated::secret_key_sync::current_for_scope;
+use crate::store::replicated::secrets::referenced_master_key_ids;
 use crate::topology::Topology;
 use crate::topology::peers::PeerValue;
 use crate::workload::WorkloadRegistry;
@@ -427,7 +429,13 @@ impl ClusterTransitionParticipant for MergeSecretMasterKeyParticipant {
             Some(_) => "reused_observed",
             None => "awaiting_destination_current",
         };
-        let mut referenced_key_ids = self.referenced_secret_master_key_ids()?;
+        let mut referenced_key_ids = referenced_master_key_ids(
+            &self.topology.stores.secrets,
+            self.topology.registry_catalog(),
+            self.topology.active_cluster_view(),
+        )
+        .map_err(|error| capnp::Error::failed(format!("load master key references: {error}")))?;
+
         if let Some(record) = target_current.as_ref() {
             referenced_key_ids.insert(record.key_id());
         }
@@ -629,22 +637,6 @@ impl MergeSecretMasterKeyParticipant {
             (current.descriptor.scope_view == transition.local_target_view)
                 .then(|| current.clone()),
         )
-    }
-
-    /// Returns every master-key id currently referenced by visible secret values.
-    fn referenced_secret_master_key_ids(&self) -> Result<HashSet<uuid::Uuid>, capnp::Error> {
-        let (entries, _) =
-            self.topology.stores.secrets.load_all().map_err(|err| {
-                capnp::Error::failed(format!("load secret rows for merge: {err}"))
-            })?;
-        let mut key_ids = HashSet::new();
-        for (_, snapshot) in entries {
-            for secret in snapshot.as_slice() {
-                key_ids.insert(secret.current_version.master_key_id);
-                key_ids.insert(secret.current_version.ciphertext.master_key_id);
-            }
-        }
-        Ok(key_ids)
     }
 
     /// Selects one preferred publisher for every locally provisioned merge key.
@@ -855,6 +847,7 @@ impl Topology {
 }
 
 struct SplitTaskRuntimeParticipant {
+    agents: AgentRegistry,
     workloads: WorkloadRegistry,
     service_reconcile_trigger: ServiceReconcileTrigger,
 }
@@ -866,31 +859,50 @@ impl ClusterTransitionParticipant for SplitTaskRuntimeParticipant {
         "split_task_runtime"
     }
 
-    /// Prunes out-of-scope task runtime rows when split policy requests service partitioning.
+    /// Keep a private disk's history only in the child that can advance it.
+    /// Otherwise a merge could restore a stale copy after deletion and tombstone GC.
     async fn on_commit(
         &self,
         transition: &ClusterTransition,
     ) -> Result<ClusterParticipantReport, capnp::Error> {
-        let mut report = ClusterParticipantReport::new(self.name());
+        let report = ClusterParticipantReport::new(self.name());
         if transition.is_merge() {
             self.service_reconcile_trigger
                 .clear_split_pruned_workloads();
             return Ok(report);
         }
 
-        if transition.is_split()
-            && transition.split_service_policy == SplitServicePolicy::Partitioned
-        {
-            let removed = self
-                .workloads
-                .purge_local_for_nodes(&transition.out_of_view_node_ids)
-                .await
-                .map_err(|err| capnp::Error::failed(err.to_string()))?;
+        let members = &transition.local_view_node_ids;
+        let removed_agents = self
+            .agents
+            .purge_local_for_split(members)
+            .await
+            .map_err(|err| capnp::Error::failed(err.to_string()))?;
+
+        let partitioned = transition.split_service_policy == SplitServicePolicy::Partitioned;
+        let removed = self
+            .workloads
+            .purge_local_where(|workload| {
+                if let Some(node) = workload
+                    .agent_run_owner()
+                    .and_then(|owner| owner.bound_node_id)
+                {
+                    return !members.contains(&node);
+                }
+
+                partitioned && transition.out_of_view_node_ids.contains(&workload.node_id)
+            })
+            .await
+            .map_err(|err| capnp::Error::failed(err.to_string()))?;
+
+        if partitioned {
             self.service_reconcile_trigger
                 .remember_split_pruned_workloads(&removed);
-            report = report.add_detail("removed_tasks", removed.len().to_string());
         }
-        Ok(report)
+
+        Ok(report
+            .add_detail("removed_agent_records", removed_agents.to_string())
+            .add_detail("removed_tasks", removed.len().to_string()))
     }
 }
 
@@ -1014,6 +1026,7 @@ impl Topology {
                 topology: self.clone(),
             }),
             Box::new(SplitTaskRuntimeParticipant {
+                agents: self.deps.agent_registry.clone(),
                 workloads: self.deps.workload_registry.clone(),
                 service_reconcile_trigger: self.deps.service_reconcile_trigger.clone(),
             }),

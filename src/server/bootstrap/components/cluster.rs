@@ -1,4 +1,5 @@
 use super::RuntimeBuilder;
+use crate::agents::AgentRegistry;
 use crate::config;
 use crate::gossip::Message;
 use crate::ingress::registry::IngressPoolRegistry;
@@ -126,6 +127,7 @@ impl RuntimeBuilder<'_> {
             self.stores.network_addresses.clone(),
             self.ctx.db.clone(),
         )?;
+        let agents = AgentRegistry::new(self.stores.agents.clone(), self.ctx.self_id);
         let workload_registry = WorkloadRegistry::new(self.stores.workloads.clone());
         let service_registry = ServiceRegistry::new(self.stores.services.clone());
         let service_reconcile_trigger = ServiceReconcileTrigger::new();
@@ -169,6 +171,7 @@ impl RuntimeBuilder<'_> {
             deps: TopologyDependencies {
                 registry: registry.clone(),
                 network_registry: network_registry.clone(),
+                agent_registry: agents.clone(),
                 workload_registry,
                 service_registry: service_registry.clone(),
                 service_reconcile_trigger: service_reconcile_trigger.clone(),
@@ -191,6 +194,7 @@ impl RuntimeBuilder<'_> {
             map_capacity,
             registries: RuntimeRegistries {
                 peers: registry,
+                agents,
                 services: service_registry,
                 networks: network_registry,
                 ingress_pools: ingress_pool_registry,

@@ -527,7 +527,9 @@ enum SplitServicePolicy {
   # Keep service control-plane scoped per split target by pruning out-of-scope task runtime state.
 
   preserve @1;
-  # Preserve existing service/task runtime rows as-is after split.
+  # Preserve service and ordinary workload rows in each child.
+  # Under either policy, sessions with a private disk, their runs and their
+  # workloads stay in the child that contains the bound node.
 }
 
 enum SplitNetworkPolicy {

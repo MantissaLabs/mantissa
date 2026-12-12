@@ -162,15 +162,29 @@ Split stores both a service policy and a network policy.
 
 Service policy:
 
-- `partitioned`: prune out-of-scope task runtime rows so each resulting view
-  keeps only the work assigned to it.
-- `preserve`: keep service and task runtime rows as-is.
+- `partitioned` keeps the workloads assigned to each resulting view.
+- `preserve` keeps service and ordinary workload rows in both views.
 
 Network policy:
 
 - `isolate`: prune out-of-scope network peer and attachment rows so overlays
   become partition-local.
 - `preserve`: keep network runtime rows as-is.
+
+### Agent sessions and snapshots
+
+Under either service policy, a session that keeps a private disk stays in
+the view containing its bound node. Other views discard local copies of
+the session, its runs and their workloads. A merge restores visibility
+through sync. The bound node continues to own the disk. If it is offline,
+a peer can show the last known state but cannot accept another turn.
+
+[Published snapshots](registry.md#agent-snapshots) follow the registry's
+copy and key requirements. Each view can start independent children from
+the same digest. Mounted volumes remain separate. If replica replacement
+moved a volume away from an idle session, a split may leave the entire
+volume group in another view. The session needs an eligible local copy
+and a writer grant before its next turn can start.
 
 ### Replicated Volumes
 
@@ -206,14 +220,11 @@ source-node outage has finished.
 
 ### Split Commit Effects
 
-When a split commits locally, Mantissa:
-
-1. installs the deterministic key for the assigned target view,
-2. computes and persists the local target view,
-3. excludes evicted peers from normal scoped loops while retaining credentials
-   for cluster-wide repair,
-4. optionally prunes task runtime rows,
-5. optionally prunes network runtime rows.
+During a split, Mantissa pauses writes in the parent view before it removes
+local replicas. It installs the target view's key, removes agent rows bound
+to other targets, and applies the service and network policies. It then
+persists the target view and excludes peers in other targets from normal
+sync. It retains their credentials for cluster-wide repair.
 
 ## Merge Behavior
 

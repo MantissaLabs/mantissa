@@ -1494,6 +1494,7 @@ async fn check_snapshot_downloads(
 
     let mut layer = Vec::new();
     snapshot.disk.read_to_end(&mut layer)?;
+    let disk = format!("/v2/application/blobs/{}", snapshot.layer.digest);
     let artifact = Artifact {
         digest: digest(&snapshot.manifest),
         manifest: snapshot.manifest,
@@ -1504,7 +1505,7 @@ async fn check_snapshot_downloads(
     };
     let registry = Registry::start(&artifact).await;
     let (_directory, config, runtime, database) = fixture(&registry);
-    let cache = DiskCache::open(config.clone(), &runtime, database).await?;
+    let cache = DiskCache::open(config.clone(), &runtime, database.clone()).await?;
     let requests = || registry.state.blob_requests.load(AtomicOrdering::Relaxed);
 
     let external = session(&registry, &config).await;
@@ -1515,7 +1516,7 @@ async fn check_snapshot_downloads(
     assert_eq!(requests(), 0, "external image fetched the private config");
 
     // Give only the simulated cluster reads the same keys as the publisher.
-    let prepare = async || {
+    let prepare = async |cache: &Arc<DiskCache>| {
         let mut client = session(&registry, &config).await;
         client.snapshot_keys = Some(keyring.clone());
 
@@ -1533,13 +1534,52 @@ async fn check_snapshot_downloads(
     let occupied = cache
         .reserve(runtime.storage_limit_bytes - 24 * MIB)
         .await?;
-    assert!(matches!(prepare().await, Err(ImageError::Capacity(_))));
+    assert!(matches!(
+        prepare(&cache).await,
+        Err(ImageError::Capacity(_))
+    ));
     assert_eq!(requests(), 1, "only the configuration should be fetched");
     drop(occupied);
     assert_eq!(cache.budget.reserved_bytes(), 0);
 
+    // Stop the last waiter after it owns a reservation and has requested
+    // the disk. Let the configuration response through first.
+    let resume = Arc::new(Notify::new());
+    *registry.state.pause_blobs.lock() = Some(resume.clone());
+    {
+        let download = prepare(&cache);
+        tokio::pin!(download);
+        let requested_disk = async {
+            registry.state.requested.notified().await;
+            resume.notify_one();
+            registry.state.requested.notified().await;
+        };
+        tokio::select! {
+            result = &mut download => {
+                anyhow::bail!("download finished before interruption: {result:?}")
+            }
+            result = tokio::time::timeout(Duration::from_secs(10), requested_disk) => result?,
+        }
+        assert!(cache.budget.reserved_bytes() > 0);
+    }
+    wait_for_cache_release(cache).await;
+    *registry.state.pause_blobs.lock() = None;
+    resume.notify_one();
+
+    // Reopen the worker cache while the holder is missing the disk.
+    // Neither attempt may leave a usable image or charge the next retry.
+    let cache = DiskCache::open(config.clone(), &runtime, database).await?;
+    assert_eq!(cache.budget.reserved_bytes(), 0);
+    assert!(registry.state.content.lock().remove(&disk).is_some());
+    assert!(prepare(&cache).await.is_err(), "restored a missing layer");
+    assert!(cache.entries.lock().is_empty());
+    assert_eq!(cache.budget.reserved_bytes(), 0);
+    assert_eq!(std::fs::read_dir(cache.root.join("staging"))?.count(), 0);
+
+    registry.publish(&artifact);
     let before = requests();
-    let (review, implementation, tests) = tokio::try_join!(prepare(), prepare(), prepare())?;
+    let (review, implementation, tests) =
+        tokio::try_join!(prepare(&cache), prepare(&cache), prepare(&cache))?;
     assert_eq!(requests() - before, 2, "expected one config and one layer");
     assert_eq!(review.disk_path, implementation.disk_path);
     assert_eq!(review.disk_path, tests.disk_path);
@@ -1627,9 +1667,26 @@ async fn interrupt_publication(
     assert!(stale.is_err(), "published across a view change");
     assert!(catalog.resolve_tag(next, repository, "v1")?.is_none());
 
-    // The catalog only allows reads in the active view. Switch back to
-    // verify the interrupted publication left no tag in the original view.
+    // A proposed split can also freeze the catalog during staging while
+    // the publisher still sees the original view.
     topology.install_cluster_view(view, Default::default());
+    assert!(catalog.resolve_tag(view, repository, "v1")?.is_none());
+
+    let freeze = async {
+        let snapshot = cache
+            .pin_session_snapshot(session_id, owner)?
+            .stage(keyring.clone())
+            .await?;
+        catalog.freeze_for_transition(view, Uuid::new_v4()).await?;
+
+        Ok(snapshot)
+    };
+    let frozen = registry.publish_snapshot(view, name, source, freeze).await;
+    let error = frozen.err().expect("published after the split freeze");
+    assert!(matches!(
+        error.downcast_ref(),
+        Some(mantissa_registry::Error::Unavailable)
+    ));
     assert!(catalog.resolve_tag(view, repository, "v1")?.is_none());
 
     node.shutdown().await?;

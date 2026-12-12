@@ -1,6 +1,6 @@
 use crate::cluster::operations::{
     ClusterOperationKind, ClusterOperationRecord, ClusterOperationStage, ClusterOperationStageRank,
-    MergeServicePolicy, SplitNetworkPolicy, SplitServicePolicy,
+    MergeServicePolicy,
 };
 use crate::cluster::transition::ClusterTransition;
 use crate::cluster::{ClusterId, ClusterViewId};
@@ -1075,16 +1075,14 @@ impl Topology {
                     ))
                 })?;
 
-            let prunes_partitioned_state = transition.split_service_policy
-                == SplitServicePolicy::Partitioned
-                || transition.split_network_policy == SplitNetworkPolicy::Isolate;
-            if prunes_partitioned_state {
-                self.stores
-                    .cluster_view_store
-                    .pause_split_view_writes(source_view, operation.id)
-                    .map_err(|error| capnp::Error::failed(error.to_string()))?;
-            }
+            // Even a split that preserves services drops replicas of sessions
+            // bound to another child. A late parent delta could put them back.
+            self.stores
+                .cluster_view_store
+                .pause_split_view_writes(source_view, operation.id)
+                .map_err(|error| capnp::Error::failed(error.to_string()))?;
         }
+
         let reports = self
             .run_cluster_transition_participants(&transition)
             .await?;

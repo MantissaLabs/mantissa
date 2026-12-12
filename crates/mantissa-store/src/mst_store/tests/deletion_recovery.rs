@@ -163,3 +163,43 @@ async fn mixed_delta_removes_damaged_row_and_preserves_other_values() {
         &["received".to_string()]
     );
 }
+
+/// A split can resume between domains after a crash. Repeating the scan
+/// must leave the same live values, tombstones and Merkle root.
+#[tokio::test]
+async fn split_purge_keeps_tombstones_and_is_safe_to_repeat() -> crate::Result<()> {
+    let (_directory, db) = temp_db();
+    let store: CrdtMstStore<Adapter, XXHash128, TestTables> = CrdtMstStore::open(db, actor(1))?;
+    store
+        .upsert_many([
+            (key(1), "keep".into()),
+            (key(2), "remote".into()),
+            (key(3), "remote".into()),
+            (key(4), "deleted".into()),
+        ])
+        .await?;
+    store.remove(&key(4)).await?;
+
+    let before = store.root_hex().await?;
+    let removed = store
+        .purge_local_where(|values| values.as_slice() == ["remote"])
+        .await?;
+    let after = store.root_hex().await?;
+    assert_eq!(removed, vec![key(2), key(3)]);
+    assert_ne!(before, after);
+
+    assert!(store.get_snapshot(&key(1))?.is_some());
+    for id in removed {
+        assert!(store.get_snapshot(&id)?.is_none());
+        assert!(!store.has_tombstone(&id)?);
+    }
+    assert!(store.has_tombstone(&key(4))?);
+
+    let repeated = store
+        .purge_local_where(|values| values.as_slice() == ["remote"])
+        .await?;
+    assert!(repeated.is_empty());
+    assert_eq!(store.root_hex().await?, after);
+
+    Ok(())
+}

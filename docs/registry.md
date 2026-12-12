@@ -29,16 +29,24 @@ deletions still require the corresponding repository grant.
 Each snapshot contains an encrypted configuration and one encrypted,
 compressed filesystem layer. The configuration identifies the workload,
 task epoch and launch attempt that produced the disk. The manifest
-contains a digest that lets the registry confirm retries without reading
-the configuration. The default tag includes the saved run ID.
+contains a digest that identifies retries without decrypting the
+configuration. The default tag includes the saved run ID.
 
 Only the private disk is published. Replicated volume data, mount
 assignments and writer grants stay out of the image. A child must request
 each volume it needs and acquire its own writer grant at launch.
 
-Keep the cluster master keys that protect the configuration when backing
-up or moving registry data. Losing the key can make all copies of a
-snapshot unreadable.
+Each holder records the configuration's master key ID with the published
+digest. Rotation keeps that key available to new workers until the digest
+is deleted. Removing a tag or retiring the digest still allows existing
+children to read the snapshot.
+
+Before a split or merge, members check that they can open the keys for
+the snapshots in their view. A joining worker receives grants for these
+keys from its anchor. If the anchor lacks a key, the join fails before
+registration and the worker can retry with a different anchor. Back up
+the cluster master keys with the registry. A lost key can make every
+copy of a snapshot unreadable.
 
 When an operator [starts a child](cli.md#start-an-agent-from-a-snapshot),
 Mantissa checks the manifest and encrypted configuration at submission.

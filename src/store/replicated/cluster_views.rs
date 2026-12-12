@@ -528,12 +528,29 @@ impl ClusterViewStore {
         })
     }
 
+    /// Refuse to start a guest if the view that prepared its disk can no
+    /// longer publish the launch. The write still checks again at commit.
+    pub(crate) fn check_launch_view(db: &Database, expected: ClusterViewId) -> io::Result<()> {
+        with_read_tx(db, |tx| {
+            let views = tx.open_table(T_ACTIVE_CLUSTER_VIEW).map_err(into_io)?;
+            Self::check_write_view(&views, expected)
+        })
+    }
+
     /// Accepts a view-scoped mutation only while this transaction can still write for that view.
     pub(crate) fn require_write_view(
         tx: &WriteTransaction<'_>,
         expected: ClusterViewId,
     ) -> io::Result<()> {
         let views = tx.open_table(T_ACTIVE_CLUSTER_VIEW).map_err(into_io)?;
+        Self::check_write_view(&views, expected)
+    }
+
+    /// Use the same durable view and split pause for preflight and commit.
+    fn check_write_view(
+        views: &impl ReadableTable<&'static str, &'static [u8]>,
+        expected: ClusterViewId,
+    ) -> io::Result<()> {
         if views.get(PAUSED_WRITES_KEY).map_err(into_io)?.is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
@@ -541,7 +558,7 @@ impl ClusterViewStore {
             ));
         }
 
-        let active = read_active_view(&views)?.unwrap_or_else(ClusterViewId::legacy_default);
+        let active = read_active_view(views)?.unwrap_or_else(ClusterViewId::legacy_default);
         if active != expected {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,

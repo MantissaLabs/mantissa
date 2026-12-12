@@ -1,6 +1,9 @@
 #[macro_use]
 mod common;
 
+#[path = "cluster_view_protocol/agents.rs"]
+mod agents;
+
 use common::convergence::{current_cluster_view, wait_for_cluster_view, wait_for_operation_stage};
 use common::testkit::TestNode;
 use mantissa::cluster::operations::{

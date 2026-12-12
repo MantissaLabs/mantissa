@@ -1,3 +1,4 @@
+use crate::agents::AgentRegistry;
 use crate::cluster::{ClusterViewId, ClusterViewState, RootSchemaInfo, RootSchemaState};
 use crate::config;
 use crate::gossip::{GossipContext, Message};
@@ -181,6 +182,7 @@ pub struct TopologyStorage {
 pub struct TopologyDependencies {
     pub registry: Registry,
     pub network_registry: NetworkRegistry,
+    pub agent_registry: AgentRegistry,
     pub workload_registry: WorkloadRegistry,
     pub service_registry: ServiceRegistry,
     pub service_reconcile_trigger: ServiceReconcileTrigger,
@@ -267,6 +269,17 @@ impl Topology {
     /// Returns the currently active cluster view identifier.
     pub fn active_cluster_view(&self) -> ClusterViewId {
         self.local.cluster_view.active_view()
+    }
+
+    /// Avoid starting work that cannot publish its result during split pruning.
+    /// The transaction must still check the view in case it changes after this read.
+    pub(crate) fn view_accepts_writes(&self, view: ClusterViewId) -> io::Result<bool> {
+        Ok(self.active_cluster_view() == view
+            && self
+                .stores
+                .cluster_view_store
+                .split_with_paused_view_writes()?
+                .is_none())
     }
 
     /// Returns the highest semantic root schema version this binary supports.

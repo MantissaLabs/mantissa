@@ -57,7 +57,8 @@ pub enum SplitServicePolicy {
     /// Keep services active in each resulting partition and prune out-of-scope runtime tasks.
     #[default]
     Partitioned,
-    /// Preserve service/task runtime rows as-is after split.
+    /// Keep service and ordinary workload rows in both views. Sessions
+    /// with a private disk follow the bound node under either policy.
     Preserve,
 }
 

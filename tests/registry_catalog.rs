@@ -210,7 +210,7 @@ local_test!(registry_syncing_member_cannot_accept_new_workloads, {
     );
 
     catalog
-        .retire(view, REPOSITORY, digest)
+        .retire(view, REPOSITORY, digest, None)
         .await
         .expect("mark the digest for retirement");
     let images = [format!("{REPOSITORY}@{digest}")];

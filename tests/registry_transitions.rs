@@ -536,3 +536,35 @@ local_test!(registry_restore_waits_for_a_member_known_to_the_backup, {
         "a peer outside the backup cannot confirm the deletion history"
     );
 });
+
+// Reject oversized catalogs before decoding rows or staging a merge on disk.
+local_test!(registry_merge_rejects_catalog_above_four_mib, {
+    let member = RegistryNode::start(None).await;
+    let mut request = member
+        .node
+        .clients
+        .cluster
+        .topology
+        .stage_registry_merge_request();
+    let mut input = request.get();
+    input.set_operation(Uuid::new_v4().as_bytes());
+    member.view().write_capnp(input.reborrow().init_view());
+    input.set_snapshot(&vec![0; 4 * 1024 * 1024 + 1]);
+
+    let error = request
+        .send()
+        .promise
+        .await
+        .err()
+        .expect("accepted oversized merge catalog");
+    assert!(
+        error.to_string().contains("exceeds the transfer limit"),
+        "unexpected rejection: {error}"
+    );
+
+    member
+        .node
+        .shutdown()
+        .await
+        .expect("shutdown registry member");
+});

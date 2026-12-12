@@ -1236,17 +1236,13 @@ mod tests {
         Ok(())
     }
 
-    /// Reproduce the order of writes when cancellation commits while the
-    /// image worker is hashing a disk. Its late success must change neither row.
-    #[tokio::test]
-    async fn cancellation_during_verification_keeps_the_previous_disk() -> anyhow::Result<()> {
-        let directory = tempdir()?;
-        let db = mantissa_store::database::Database::create(directory.path().join("agents.redb"))?;
-        let bound_node_id = Uuid::new_v4();
-        let store = open_agent_store(Arc::new(db), bound_node_id)?;
-        let registry = crate::agents::AgentRegistry::new(store, bound_node_id);
+    /// Leave both records at the start of verification so tests can
+    /// interleave cancellation or a split with the disk hash.
+    async fn pending_save(
+        registry: &crate::agents::AgentRegistry,
+        bound_node_id: Uuid,
+    ) -> anyhow::Result<(AgentSessionSpecValue, AgentRunSpecValue)> {
         let view = crate::cluster::ClusterViewId::legacy_default();
-
         let mut session = sample_session();
         session.bound_node_id = Some(bound_node_id);
         session.saved_run_id = Some(Uuid::new_v4());
@@ -1279,9 +1275,96 @@ mod tests {
                 .await?
         );
 
+        Ok((saving, candidate))
+    }
+
+    /// The verifier may finish during pruning. An abort reopens the parent,
+    /// while a committed split requires a fresh read and a child-view write.
+    #[tokio::test]
+    async fn pending_save_retries_only_in_the_writable_view() -> anyhow::Result<()> {
+        use crate::cluster::{ClusterId, ClusterViewId};
+        use crate::store::replicated::cluster_views::ClusterViewStore;
+
+        let directory = tempdir()?;
+        let db = Arc::new(mantissa_store::database::Database::create(
+            directory.path().join("agents.redb"),
+        )?);
+        let node = Uuid::new_v4();
+        let views = ClusterViewStore::new(db.clone(), node)?;
+        let store = open_agent_store(db.clone(), node)?;
+        let registry = crate::agents::AgentRegistry::new(store.clone(), node);
+        let peer = crate::agents::AgentRegistry::new(store, Uuid::new_v4());
+        let parent = ClusterViewId::legacy_default();
+        let child = ClusterViewId::new(ClusterId::from_uuid(Uuid::new_v4()), parent.epoch + 1);
+
+        for (case, target) in [("abort", parent), ("commit", child)] {
+            let (session, run) = pending_save(&registry, node).await?;
+            let publish = async |writer: &crate::agents::AgentRegistry, view| {
+                let mut next = session.clone();
+                let mut verified = run.clone();
+                next.mark_waiting_input(run.id, None);
+                next.saved_run_id = Some(run.id);
+                verified.mark_succeeded(Some(0), None);
+
+                writer
+                    .commit(view, Some(&session), next, Some(&run), Some(verified))
+                    .await
+            };
+
+            let split = Uuid::new_v4();
+            views.pause_split_view_writes(parent, split)?;
+            assert!(ClusterViewStore::check_launch_view(&db, parent).is_err());
+            assert!(
+                publish(&registry, parent).await.is_err(),
+                "{case} allowed a paused save"
+            );
+
+            if target == parent {
+                views.resume_aborted_split_view_writes(split)?;
+            } else {
+                views.install_cluster_transition(split, child, &[parent], &Default::default())?;
+                assert!(ClusterViewStore::check_launch_view(&db, parent).is_err());
+                assert!(
+                    publish(&registry, parent).await.is_err(),
+                    "accepted the old view"
+                );
+            }
+
+            ClusterViewStore::check_launch_view(&db, target)?;
+            assert!(
+                publish(&peer, target).await.is_err(),
+                "{case} allowed a remote save"
+            );
+            assert_eq!(registry.get_session(session.id)?.as_ref(), Some(&session));
+            assert_eq!(registry.get_run(run.id)?.as_ref(), Some(&run));
+            assert!(
+                publish(&registry, target).await?,
+                "{case} blocked the bound node"
+            );
+            assert!(
+                !publish(&registry, target).await?,
+                "{case} repeated the same save"
+            );
+        }
+
+        Ok(())
+    }
+
+    /// Reproduce the order of writes when cancellation commits while the
+    /// image worker is hashing a disk. Its late success must change neither row.
+    #[tokio::test]
+    async fn cancellation_during_verification_keeps_the_previous_disk() -> anyhow::Result<()> {
+        let directory = tempdir()?;
+        let db = mantissa_store::database::Database::create(directory.path().join("agents.redb"))?;
+        let bound_node_id = Uuid::new_v4();
+        let store = open_agent_store(Arc::new(db), bound_node_id)?;
+        let registry = crate::agents::AgentRegistry::new(store, bound_node_id);
+        let view = crate::cluster::ClusterViewId::legacy_default();
+
+        let (saving, candidate) = pending_save(&registry, bound_node_id).await?;
         let mut cancelling = saving.clone();
         let mut cancelled = candidate.clone();
-        cancelling.mark_cancel_requested(run.id, None);
+        cancelling.mark_cancel_requested(candidate.id, None);
         cancelled.request_cancel(None);
         assert!(
             registry
@@ -1297,8 +1380,8 @@ mod tests {
 
         let mut published = saving.clone();
         let mut verified = candidate.clone();
-        published.mark_waiting_input(run.id, None);
-        published.saved_run_id = Some(run.id);
+        published.mark_waiting_input(candidate.id, None);
+        published.saved_run_id = Some(candidate.id);
         verified.mark_succeeded(Some(0), None);
         let committed = registry
             .commit(
@@ -1311,8 +1394,8 @@ mod tests {
             .await?;
 
         assert!(!committed, "published the disk after cancellation");
-        assert_eq!(registry.get_session(session.id)?, Some(cancelling));
-        assert_eq!(registry.get_run(run.id)?, Some(cancelled));
+        assert_eq!(registry.get_session(saving.id)?, Some(cancelling));
+        assert_eq!(registry.get_run(candidate.id)?, Some(cancelled));
 
         Ok(())
     }

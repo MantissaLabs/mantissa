@@ -121,6 +121,13 @@ impl RegistryCluster {
             ReadAccess::Managed,
         )?;
 
+        #[cfg(all(test, feature = "firecracker-tests"))]
+        if let Operation::Blob(digest) = operation
+            && request.method() == Method::GET
+        {
+            *self.state.worker_reads.lock().entry(digest).or_default() += 1;
+        }
+
         let response = self
             .read(view, repository, ReadAccess::Managed, request)
             .await?;

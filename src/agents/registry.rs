@@ -11,6 +11,7 @@ use mantissa_store::table_set::TableSet;
 use mantissa_store::uuid_key::UuidKey;
 use redb::ReadableTable;
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use uuid::Uuid;
 
 /// Thin accessor over the replicated agent store.
@@ -277,6 +278,25 @@ impl AgentRegistry {
             AgentRecordValue::Run(value) => Some(*value),
             AgentRecordValue::Session(_) => None,
         })
+    }
+
+    /// Drop replicas whose private disk belongs to a different split child.
+    /// A run can arrive before its session, so each row carries its own binding.
+    pub(crate) async fn purge_local_for_split(&self, members: &HashSet<Uuid>) -> Result<usize> {
+        let removed = self
+            .store
+            .purge_local_where(|snapshot| {
+                let node = match best_record(snapshot.as_slice()) {
+                    Some(AgentRecordValue::Session(session)) => session.bound_node_id,
+                    Some(AgentRecordValue::Run(run)) => run.bound_node_id,
+                    None => return false,
+                };
+
+                node.is_some_and(|id| !members.contains(&id))
+            })
+            .await?;
+
+        Ok(removed.len())
     }
 
     /// Lists every canonical agent session sorted by operator-facing name and identifier.

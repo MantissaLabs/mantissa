@@ -160,17 +160,18 @@ impl RegistryCluster {
         digest: Digest,
     ) -> Result<()> {
         self.require_view(view)?;
-        let local = self
+        let (_, metadata, _) = self
             .state
             .store
-            .manifest_info(repository, ManifestReference::Digest(digest))?;
-        if local.is_none() {
-            return Err(Error::ManifestUnknown);
-        }
+            .manifest_info(repository, ManifestReference::Digest(digest))?
+            .ok_or(Error::ManifestUnknown)?;
 
+        // A replacement holder can receive retirement before the publication
+        // row. Recover the key reference directly from its verified copy.
+        let snapshot_key_id = self.snapshot_key_id(repository, &metadata).await?;
         self.state
             .catalog
-            .retire(view, repository, digest)
+            .retire(view, repository, digest, snapshot_key_id)
             .await
             .map_err(catalog_error)?;
 

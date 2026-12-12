@@ -10,6 +10,7 @@ use tokio::task::LocalSet;
 
 mod publication;
 mod restore;
+mod split;
 mod volumes;
 
 const TURN_TIMEOUT: Duration = Duration::from_secs(45);
@@ -121,7 +122,7 @@ async fn firecracker_agent_restores_successful_turns_after_restart() -> Result<(
                 .await
                 .context("close did not release all session disks")??;
 
-                restore::start_remote_child(node, publication.reference()).await?;
+                publication.restore_on_workers(node).await?;
                 publication.retry_after_close(client, session).await?;
 
                 Ok(())
@@ -147,7 +148,7 @@ async fn with_agent_node<T>(
     backend: &FirecrackerRuntimeBackend,
     database: Arc<Database>,
     store: &ContentStore,
-    test: impl AsyncFnOnce(&HeadlessNode, &ClientConfig) -> Result<T>,
+    test: impl AsyncFnOnce(&mut HeadlessNode, &ClientConfig) -> Result<T>,
 ) -> Result<T> {
     let root = fixture._directory.path();
 
@@ -168,7 +169,7 @@ async fn with_agent_node<T>(
 
     LocalSet::new()
         .run_until(Box::pin(async {
-            let node = HeadlessNode::start_with_stores(
+            let mut node = HeadlessNode::start_with_stores(
                 database,
                 fixture.node_id,
                 keys,
@@ -185,7 +186,7 @@ async fn with_agent_node<T>(
                 socket: Some(socket),
                 ..Default::default()
             };
-            let result = test(&node, &client).await;
+            let result = test(&mut node, &client).await;
             node.shutdown().await?;
 
             result
@@ -200,7 +201,10 @@ async fn check_slot_reuse(node: &HeadlessNode, session: Uuid, run: Uuid) -> Resu
         loop {
             poll.tick().await;
             let runs = node.controllers.agents.list_runs(Some(session))?;
-            let current = runs.first().context("missing accepted run")?;
+            let current = runs
+                .iter()
+                .find(|candidate| candidate.id == run)
+                .context("missing accepted run")?;
             ensure!(
                 !current.is_terminal(),
                 "expected Saving, got {:?}: {:?}",

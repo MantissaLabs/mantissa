@@ -74,23 +74,10 @@ impl RegistryCatalog {
     ) -> Result<Vec<RegistryRepository>> {
         let partition = self.partition(view)?;
         let mut manifests = BTreeMap::<String, BTreeSet<Digest>>::new();
-        for (key, register) in partition.rows(RowType::Publication)? {
-            for row in register.read_values() {
-                if row.key() != key {
-                    return Err(CatalogError::PlacementConflict);
-                }
-                let Row::Publication {
-                    repository, digest, ..
-                } = row
-                else {
-                    return Err(CatalogError::PlacementConflict);
-                };
-                if partition.deletion(&repository, digest)?.is_some() {
-                    continue;
-                }
-
+        for kind in [RowType::Publication, RowType::Snapshot] {
+            partition.visit_publications(kind, |repository, digest, _| {
                 manifests.entry(repository).or_default().insert(digest);
-            }
+            })?;
         }
 
         let mut tags = BTreeMap::<String, BTreeMap<String, Digest>>::new();
@@ -477,6 +464,7 @@ impl Partition {
         for kind in [
             RowType::Tag,
             RowType::Publication,
+            RowType::Snapshot,
             RowType::Deletion,
             RowType::Durability,
             RowType::GuestRelease,

@@ -6265,25 +6265,46 @@ async fn request_task_stop_is_idempotent_while_stopping() {
     );
 }
 
-/// Reject an incompatible session binding before reserving compute or
-/// pulling a snapshot. Identify the mount the operator needs to move.
+/// After replica replacement the original plan can still name the worker.
+/// The next turn must use the current copies even if all three moved away.
 #[tokio::test]
-async fn session_placement_requires_an_active_workspace_copy() {
+async fn session_placement_requires_an_active_workspace_copy() -> Result<()> {
     let (manager, _scheduler, _runtime, _networks) = setup_manager().await;
     let volume = create_ready_replicated_volume(&manager, "repo").await;
     let mut request = standalone_volume_task_request(&volume, "/workspace");
     request.execution_platform = ExecutionPlatform::MicroVm;
     request.isolation_mode = crate::workload::model::IsolationMode::Sandboxed;
-    request.target_node = Some(Uuid::new_v4());
+    request.target_node = Some(manager.local_node_id);
 
-    let error = manager.check_session_placement(request).await.unwrap_err();
+    let registry = &manager.volumes.volume_registry;
+    let mut group = registry
+        .get_group_status(volume.id)?
+        .expect("ready workspace");
+    assert!(group.copy_node_ids.contains(&manager.local_node_id));
+
+    group.committed_index += 1;
+    group.control_revision += 1;
+    group
+        .copy_node_ids
+        .retain(|node| *node != manager.local_node_id);
+    group.copy_node_ids.push(Uuid::new_v4());
+    group.voter_node_ids.clone_from(&group.copy_node_ids);
+    registry.upsert_group_status(group).await?;
+
+    let error = manager
+        .check_session_placement(request)
+        .await
+        .expect_err("worker no longer has the workspace");
     let message = error.to_string();
+    assert!(message.contains("no active copy"), "{message}");
 
     assert!(message.contains("repo"), "missing volume name in {message}");
     assert!(
         message.contains("/workspace"),
         "missing target in {message}"
     );
+
+    Ok(())
 }
 
 /// Once a guest may have received its input, losing the writer must leave

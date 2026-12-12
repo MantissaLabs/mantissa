@@ -10,10 +10,11 @@ use crate::config::RuntimeStoreGcConfig;
 use crate::registry::Registry;
 use crate::store::replicated::cluster_views::ClusterViewStore;
 use crate::store::replicated::registry::ReplicatedStoreEntry;
+use crate::store::replicated::registry_catalog::{CatalogError, RegistryCatalog};
 use crate::store::replicated::secret_key_sync::{
     SecretMasterKeyStore, SecretMasterKeySyncRecord, current_for_scope,
 };
-use crate::store::replicated::secrets::SecretStore;
+use crate::store::replicated::secrets::{SecretStore, referenced_master_key_ids};
 use crate::sync::{SyncGcProgress, SyncStores, is_cluster_wide_domain};
 use mantissa_protocol::sync::Domain;
 use mantissa_store::gc::{GcBarrier, StoreGcReport};
@@ -236,6 +237,7 @@ impl StoreGcRunner {
                             &self.secret_master_keys,
                             SecretMasterKeyGcContext {
                                 progress: &self.progress,
+                                catalog: self.stores.catalog(),
                                 active_view_remote_peers,
                                 cluster_wide_remote_peers,
                                 cluster_view,
@@ -252,7 +254,7 @@ impl StoreGcRunner {
                         )
                         .await
                     }
-                    Err(error) => Err(error),
+                    Err(error) => Err(error.into()),
                 };
                 match prune_result {
                     Ok(pruned) if pruned > 0 => {
@@ -385,6 +387,7 @@ fn secret_master_key_gc_owner_score(node_id: uuid::Uuid) -> u128 {
 /// Convergence proof and active scope used by one semantic master-key GC pass.
 struct SecretMasterKeyGcContext<'a> {
     progress: &'a SyncGcProgress,
+    catalog: &'a RegistryCatalog,
     active_view_remote_peers: &'a [uuid::Uuid],
     cluster_wide_remote_peers: &'a [uuid::Uuid],
     cluster_view: crate::cluster::ClusterViewId,
@@ -396,14 +399,16 @@ struct SecretMasterKeyGcContext<'a> {
     retired_scope_retention_ms: u64,
 }
 
-/// Tombstones secret-master-key rows that no converged secret or active current uses.
+/// Retire master key rows only after the active view agrees on both the
+/// secrets and the published snapshots that could still use each key.
 async fn prune_unreferenced_secret_master_key_rows(
     secrets: &SecretStore,
     secret_master_keys: &SecretMasterKeyStore,
     context: SecretMasterKeyGcContext<'_>,
-) -> mantissa_store::Result<usize> {
+) -> Result<usize, CatalogError> {
     let SecretMasterKeyGcContext {
         progress,
+        catalog,
         active_view_remote_peers,
         cluster_wide_remote_peers,
         cluster_view,
@@ -448,6 +453,24 @@ async fn prune_unreferenced_secret_master_key_rows(
     ) else {
         return Ok(0);
     };
+
+    // A missing snapshot publication could be the last reference to an old key.
+    let catalog_root = catalog
+        .sync_entry(cluster_view)?
+        .store
+        .root_digest_at_version(root_schema_version)
+        .await?;
+    let Some(_catalog_barrier) = progress.barrier_for_domain(
+        active_view_remote_peers.iter().copied(),
+        Domain::RegistryCatalog,
+        cluster_view,
+        root_schema_version,
+        catalog_root,
+        now_unix_ms,
+    ) else {
+        return Ok(0);
+    };
+
     let master_keys_root_digest = secret_master_keys
         .root_digest_at_version(root_schema_version)
         .await?;
@@ -558,7 +581,7 @@ async fn prune_unreferenced_secret_master_key_rows(
                 .get(&scope_view.cluster_id)
                 .is_none_or(|retired_epoch| scope_view.epoch > *retired_epoch)
     };
-    let mut retained_key_ids = referenced_secret_master_key_ids(secrets)?;
+    let mut retained_key_ids = referenced_master_key_ids(secrets, catalog, cluster_view)?;
     retained_key_ids.insert(active_current.key_id);
 
     // Every current in an active or not-yet-retired scope is a root. Descriptor and grant rows at
@@ -643,21 +666,6 @@ async fn prune_unreferenced_secret_master_key_rows(
     Ok(pruned)
 }
 
-/// Returns master-key ids referenced by the converged visible secret set.
-fn referenced_secret_master_key_ids(
-    secrets: &SecretStore,
-) -> mantissa_store::Result<HashSet<uuid::Uuid>> {
-    let (entries, _) = secrets.load_all()?;
-    let mut key_ids = HashSet::new();
-    for (_, snapshot) in entries {
-        for secret in snapshot.as_slice() {
-            key_ids.insert(secret.current_version.master_key_id);
-            key_ids.insert(secret.current_version.ciphertext.master_key_id);
-        }
-    }
-    Ok(key_ids)
-}
-
 /// Computes a small startup jitter so nodes do not sweep at exactly the same instant.
 fn initial_jitter(interval: Duration) -> Duration {
     let interval_ms = interval.as_millis().min(u128::from(u64::MAX)) as u64;
@@ -694,6 +702,25 @@ mod tests {
     use std::sync::Arc;
 
     const TEST_PEERS_ROOT_DIGEST: [u8; 16] = [6; 16];
+
+    /// Record the actual catalog root so master key collection can proceed
+    /// only after the peer has observed the same snapshot publications.
+    async fn record_catalog_barrier(
+        progress: &SyncGcProgress,
+        catalog: &RegistryCatalog,
+        peer: uuid::Uuid,
+        view: ClusterViewId,
+    ) {
+        let root = catalog
+            .sync_entry(view)
+            .expect("catalog in the active view")
+            .store
+            .root_digest_at_version(1)
+            .await
+            .expect("registry root");
+
+        progress.record_equal_root(peer, Domain::RegistryCatalog, view, 1, root, 10);
+    }
 
     /// Records the synthetic converged peer-membership root used by semantic GC fixtures.
     fn record_peer_barrier(
@@ -795,7 +822,8 @@ mod tests {
         let peer = uuid::Uuid::from_u128(2);
         let secrets = open_secret_store(db.clone(), actor).expect("secret store");
         let cluster_views = ClusterViewStore::new(db.clone(), actor).expect("cluster-view store");
-        let master_keys = open_secret_master_key_store(db, actor).expect("master-key store");
+        let master_keys =
+            open_secret_master_key_store(db.clone(), actor).expect("master-key store");
         let progress = SyncGcProgress::new();
         let retired_scope_observed_at = Mutex::new(HashMap::new());
         let source_view = ClusterViewId::new(ClusterId::from_uuid(uuid::Uuid::from_u128(100)), 2);
@@ -803,7 +831,16 @@ mod tests {
             ClusterViewId::new(ClusterId::from_uuid(uuid::Uuid::from_u128(200)), 2);
         let source = descriptor(uuid::Uuid::from_u128(1_000), 2, source_view);
         let destination = descriptor(uuid::Uuid::from_u128(2_000), 2, destination_view);
+
+        let catalog = RegistryCatalog::new(
+            &db,
+            ClusterViewState::new(source_view),
+            actor,
+            Default::default(),
+        )
+        .expect("registry catalog");
         record_peer_barrier(&progress, &[peer], source_view);
+        record_catalog_barrier(&progress, &catalog, peer, source_view).await;
 
         for record in [
             SecretMasterKeySyncRecord::Descriptor(source.clone()),
@@ -850,6 +887,7 @@ mod tests {
             &master_keys,
             SecretMasterKeyGcContext {
                 progress: &progress,
+                catalog: &catalog,
                 active_view_remote_peers: &[peer],
                 cluster_wide_remote_peers: &[peer],
                 cluster_view: source_view,
@@ -905,6 +943,7 @@ mod tests {
             &master_keys,
             SecretMasterKeyGcContext {
                 progress: &progress,
+                catalog: &catalog,
                 active_view_remote_peers: &[peer],
                 cluster_wide_remote_peers: &[peer],
                 cluster_view: source_view,
@@ -954,6 +993,7 @@ mod tests {
             &master_keys,
             SecretMasterKeyGcContext {
                 progress: &progress,
+                catalog: &catalog,
                 active_view_remote_peers: &[peer],
                 cluster_wide_remote_peers: &[peer],
                 cluster_view: source_view,
@@ -974,6 +1014,7 @@ mod tests {
             &master_keys,
             SecretMasterKeyGcContext {
                 progress: &progress,
+                catalog: &catalog,
                 active_view_remote_peers: &[peer],
                 cluster_wide_remote_peers: &[peer],
                 cluster_view: source_view,
@@ -1039,7 +1080,8 @@ mod tests {
         let cross_view_peer = uuid::Uuid::from_u128(3);
         let secrets = open_secret_store(db.clone(), actor).expect("secret store");
         let cluster_views = ClusterViewStore::new(db.clone(), actor).expect("cluster-view store");
-        let master_keys = open_secret_master_key_store(db, actor).expect("secret master-key store");
+        let master_keys =
+            open_secret_master_key_store(db.clone(), actor).expect("secret master-key store");
         let progress = SyncGcProgress::new();
         let retired_scope_observed_at = Mutex::new(HashMap::new());
         let active_view = ClusterViewId::new(ClusterId::from_uuid(uuid::Uuid::from_u128(100)), 3);
@@ -1054,7 +1096,31 @@ mod tests {
         let mut active = descriptor(active_key, 3, active_view);
         let referenced = descriptor(referenced_key, 2, referenced_view);
         let unreferenced = descriptor(unreferenced_key, 2, unreferenced_view);
+
+        let catalog = RegistryCatalog::new(
+            &db,
+            ClusterViewState::new(active_view),
+            actor,
+            Default::default(),
+        )
+        .expect("registry catalog");
+
+        let snapshot_key = uuid::Uuid::from_u128(1_003);
+        let snapshot = descriptor(snapshot_key, 1, unreferenced_view);
+        let digest = mantissa_registry::Digest::of(b"saved disk");
+        catalog
+            .stage_publication(
+                active_view,
+                "snapshots/setup",
+                Some("v1"),
+                digest,
+                Some(snapshot_key),
+            )
+            .await
+            .expect("publish snapshot with an older key");
         record_peer_barrier(&progress, &[peer, cross_view_peer], active_view);
+        record_catalog_barrier(&progress, &catalog, peer, active_view).await;
+
         // Parent ids prove key lineage but do not make replicated parent key material live. Once
         // the child is current and no secret references its retired parent, GC may remove it.
         active.parent_key_ids = vec![unreferenced_key];
@@ -1067,6 +1133,8 @@ mod tests {
             SecretMasterKeySyncRecord::Descriptor(unreferenced.clone()),
             SecretMasterKeySyncRecord::Current(current_from_descriptor(&unreferenced)),
             grant_record(&unreferenced),
+            SecretMasterKeySyncRecord::Descriptor(snapshot.clone()),
+            grant_record(&snapshot),
         ] {
             upsert_record(&master_keys, record)
                 .await
@@ -1111,25 +1179,28 @@ mod tests {
             cluster_views_root_digest,
             10,
         );
-        let skipped = prune_unreferenced_secret_master_key_rows(
-            &secrets,
-            &master_keys,
-            SecretMasterKeyGcContext {
-                progress: &progress,
-                active_view_remote_peers: &[peer],
-                cluster_wide_remote_peers: &[peer],
-                cluster_view: active_view,
-                root_schema_version: 1,
-                now_unix_ms: 20,
-                peers_root_digest: TEST_PEERS_ROOT_DIGEST,
-                cluster_view_store: &cluster_views,
-                retired_scope_observed_at: &retired_scope_observed_at,
-                retired_scope_retention_ms: 0,
-            },
-        )
-        .await
-        .expect("skip without master-key barrier");
-        assert_eq!(skipped, 0);
+        let collect = async |peers: &[uuid::Uuid]| {
+            prune_unreferenced_secret_master_key_rows(
+                &secrets,
+                &master_keys,
+                SecretMasterKeyGcContext {
+                    progress: &progress,
+                    catalog: &catalog,
+                    active_view_remote_peers: &[peer],
+                    cluster_wide_remote_peers: peers,
+                    cluster_view: active_view,
+                    root_schema_version: 1,
+                    now_unix_ms: 20,
+                    peers_root_digest: TEST_PEERS_ROOT_DIGEST,
+                    cluster_view_store: &cluster_views,
+                    retired_scope_observed_at: &retired_scope_observed_at,
+                    retired_scope_retention_ms: 0,
+                },
+            )
+            .await
+            .expect("collect unused master keys")
+        };
+        assert_eq!(collect(&[peer]).await, 0, "missing master key root");
 
         let master_keys_root_digest = master_keys
             .root_digest_at_version(1)
@@ -1143,25 +1214,9 @@ mod tests {
             master_keys_root_digest,
             10,
         );
-        let pruned = prune_unreferenced_secret_master_key_rows(
-            &secrets,
-            &master_keys,
-            SecretMasterKeyGcContext {
-                progress: &progress,
-                active_view_remote_peers: &[peer],
-                cluster_wide_remote_peers: &[peer, cross_view_peer],
-                cluster_view: active_view,
-                root_schema_version: 1,
-                now_unix_ms: 20,
-                peers_root_digest: TEST_PEERS_ROOT_DIGEST,
-                cluster_view_store: &cluster_views,
-                retired_scope_observed_at: &retired_scope_observed_at,
-                retired_scope_retention_ms: 0,
-            },
-        )
-        .await
-        .expect("skip without cross-view master-key barrier");
-        assert_eq!(pruned, 0);
+
+        let peers = [peer, cross_view_peer];
+        assert_eq!(collect(&peers).await, 0, "missing cross-view roots");
 
         progress.record_equal_root(
             cross_view_peer,
@@ -1179,25 +1234,31 @@ mod tests {
             cluster_views_root_digest,
             10,
         );
-        let pruned = prune_unreferenced_secret_master_key_rows(
-            &secrets,
-            &master_keys,
-            SecretMasterKeyGcContext {
-                progress: &progress,
-                active_view_remote_peers: &[peer],
-                cluster_wide_remote_peers: &[peer, cross_view_peer],
-                cluster_view: active_view,
-                root_schema_version: 1,
-                now_unix_ms: 20,
-                peers_root_digest: TEST_PEERS_ROOT_DIGEST,
-                cluster_view_store: &cluster_views,
-                retired_scope_observed_at: &retired_scope_observed_at,
-                retired_scope_retention_ms: 0,
-            },
-        )
-        .await
-        .expect("semantic master-key prune after cross-view convergence");
+
+        // The observed registry root predates retirement. Collection must
+        // wait for the new root and still retain the retiring snapshot's key.
+        catalog
+            .retire(active_view, "snapshots/setup", digest, Some(snapshot_key))
+            .await
+            .expect("retire snapshot");
+        assert_eq!(collect(&peers).await, 0, "stale registry root");
+
+        record_catalog_barrier(&progress, &catalog, peer, active_view).await;
+        let pruned = collect(&peers).await;
         assert_eq!(pruned, 4);
+
+        for id in [
+            descriptor_row_id(snapshot_key),
+            grant_row_id(snapshot_key, uuid::Uuid::from_u128(21)),
+        ] {
+            assert!(
+                master_keys
+                    .get_snapshot(&UuidKey::from(id))
+                    .expect("snapshot key row")
+                    .is_some(),
+                "collected a key still needed by a published snapshot"
+            );
+        }
 
         assert!(
             master_keys
@@ -1252,7 +1313,8 @@ mod tests {
         let peer = uuid::Uuid::from_u128(2);
         let secrets = open_secret_store(db.clone(), actor).expect("secret store");
         let cluster_views = ClusterViewStore::new(db.clone(), actor).expect("cluster-view store");
-        let master_keys = open_secret_master_key_store(db, actor).expect("secret master-key store");
+        let master_keys =
+            open_secret_master_key_store(db.clone(), actor).expect("secret master-key store");
         let progress = SyncGcProgress::new();
         let retired_scope_observed_at = Mutex::new(HashMap::new());
         let active_view = ClusterViewId::new(ClusterId::from_uuid(uuid::Uuid::from_u128(100)), 3);
@@ -1260,7 +1322,17 @@ mod tests {
         let active_key = uuid::Uuid::from_u128(2_000);
         let stale_key = uuid::Uuid::from_u128(2_001);
         let active = descriptor(active_key, 3, active_view);
+
+        let catalog = RegistryCatalog::new(
+            &db,
+            ClusterViewState::new(active_view),
+            actor,
+            Default::default(),
+        )
+        .expect("registry catalog");
         record_peer_barrier(&progress, &[peer], active_view);
+        record_catalog_barrier(&progress, &catalog, peer, active_view).await;
+
         for record in [
             SecretMasterKeySyncRecord::Descriptor(active.clone()),
             SecretMasterKeySyncRecord::Current(current_from_descriptor(&active)),
@@ -1320,6 +1392,7 @@ mod tests {
             &master_keys,
             SecretMasterKeyGcContext {
                 progress: &progress,
+                catalog: &catalog,
                 active_view_remote_peers: &[peer],
                 cluster_wide_remote_peers: &[peer],
                 cluster_view: active_view,

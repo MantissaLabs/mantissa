@@ -1593,6 +1593,11 @@ pub(crate) fn select_removed_task_epoch(values: &[WorkloadStoreValue]) -> Option
 pub(crate) fn select_best_workload_value<T: WorkloadValueSource>(
     values: &[T],
 ) -> Option<WorkloadValue> {
+    best_workload_value(values).cloned()
+}
+
+/// Scans can inspect the winner without copying its execution settings or logs.
+pub(super) fn best_workload_value<T: WorkloadValueSource>(values: &[T]) -> Option<&WorkloadValue> {
     let removed_through_epoch = values
         .iter()
         .filter_map(WorkloadValueSource::removed_task_epoch)
@@ -1614,7 +1619,7 @@ pub(crate) fn select_best_workload_value<T: WorkloadValueSource>(
             }
         }
     }
-    best.cloned()
+    best
 }
 
 /// Selects the winning admission group record from concurrent store values.
