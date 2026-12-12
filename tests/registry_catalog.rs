@@ -514,6 +514,87 @@ local_test!(registry_repairs_corrupt_file_with_equal_catalog_roots, {
     );
 });
 
+// A returning holder can bring back an independent write of the original placement.
+local_test!(registry_recovers_after_a_replaced_holder_returns, {
+    let directory = tempfile::tempdir().expect("registry directories");
+    let start = |name: &str| {
+        let store = ContentStore::open(directory.path().join(name), Limits::default())
+            .expect("open registry");
+        HeadlessNode::new_tcp_with_registry(store)
+    };
+    let returning = start("returning").await.expect("start isolated holder");
+    let survivor = start("survivor").await.expect("start surviving holder");
+    let spare = start("spare").await.expect("start spare");
+    let view = survivor.controllers.topology.active_cluster_view();
+
+    // Both holders recorded the same decision before they could exchange their clocks.
+    let candidates = [returning.id, survivor.id].map(|node| StorageCandidate {
+        node,
+        available_bytes: 1024,
+        failure_domain: None,
+    });
+    for node in [&returning, &survivor] {
+        node.controllers
+            .topology
+            .registry_catalog()
+            .plan_placement(view, REPOSITORY, 1, &candidates)
+            .await
+            .expect("record the original holder set independently");
+    }
+
+    let token = survivor.current_join_token().await.expect("join token");
+    spare
+        .join_anchor_addr(&survivor.client_addr(), &token)
+        .await
+        .expect("join the spare");
+
+    let expected = [survivor.id, spare.id].into();
+    let has_replacement = |node: &HeadlessNode| {
+        let catalog = node.controllers.topology.registry_catalog();
+        let placements = catalog
+            .placements(view, REPOSITORY)
+            .expect("read placements");
+
+        placements.len() == 1
+            && placements
+                .first()
+                .is_some_and(|placement| placement.holders == expected)
+    };
+    assert!(
+        wait_until(
+            Duration::from_secs(15),
+            Duration::from_millis(25),
+            || async { has_replacement(&survivor) && has_replacement(&spare) }
+        )
+        .await,
+        "the spare must replace the missing holder before it returns"
+    );
+
+    returning
+        .join_anchor_addr(&survivor.client_addr(), &token)
+        .await
+        .expect("reconnect the original holder");
+
+    assert!(
+        wait_until(
+            Duration::from_secs(15),
+            Duration::from_millis(25),
+            || async {
+                let root = catalog_root(&survivor, view).await.ok().flatten();
+
+                root.is_some()
+                    && catalog_root(&returning, view).await.ok().flatten() == root
+                    && catalog_root(&spare, view).await.ok().flatten() == root
+                    && has_replacement(&survivor)
+                    && has_replacement(&spare)
+                    && has_replacement(&returning)
+            }
+        )
+        .await,
+        "all catalogs must converge on the verified holders after the old write arrives"
+    );
+});
+
 // Replaces a failed owner while keeping retiring images available to accepted workloads.
 local_test!(registry_replaces_a_failed_owner_and_preserves_retirement, {
     const MEDIA_TYPE: &str = "application/vnd.oci.image.index.v1+json";

@@ -34,12 +34,12 @@ impl RegistryCluster {
         repository: &str,
         placement: &RepositoryPlacement,
     ) -> Result<()> {
-        let replacements = self
+        let replacement = self
             .state
             .catalog
-            .replacements(view, repository, placement.revision)
+            .replacement_at(view, repository, placement.revision)
             .map_err(catalog_error)?;
-        if !replacements.is_empty() {
+        if replacement.is_some() {
             return Err(Error::Unavailable);
         }
 
@@ -98,19 +98,12 @@ impl RegistryCluster {
             return Err(Error::Unavailable);
         }
 
-        let plans = self
+        let plan = self
             .state
             .catalog
-            .replacements(view, repository, replacement.previous.revision)
+            .replacement_at(view, repository, replacement.previous.revision)
             .map_err(catalog_error)?;
-        if plans.len() > 1 {
-            return Err(Error::Unavailable);
-        }
-        if plans
-            .keys()
-            .next()
-            .is_some_and(|recorded| recorded != replacement)
-        {
+        if plan.is_some_and(|(recorded, _)| recorded != *replacement) {
             return Err(Error::Unavailable);
         }
 
@@ -149,38 +142,25 @@ impl RegistryCluster {
         repository: &str,
         placement: &RepositoryPlacement,
     ) -> Result<Option<HolderReplacement>> {
-        if let Some((replacement, _)) = self.replacement_at(view, repository, placement.revision)? {
+        let catalog = &self.state.catalog;
+        if let Some((replacement, _)) = catalog
+            .replacement_at(view, repository, placement.revision)
+            .map_err(catalog_error)?
+        {
             return Ok(Some(replacement));
         }
+
         let Some(previous_revision) = placement.revision.checked_sub(1) else {
             return Ok(None);
         };
-        let Some((replacement, false)) =
-            self.replacement_at(view, repository, previous_revision)?
+        let Some((replacement, false)) = catalog
+            .replacement_at(view, repository, previous_revision)
+            .map_err(catalog_error)?
         else {
             return Ok(None);
         };
 
         Ok((replacement.next == *placement).then_some(replacement))
-    }
-
-    /// Uses only agreed replacement records so intersecting recovery attempts cannot overwrite one another.
-    fn replacement_at(
-        &self,
-        view: ClusterViewId,
-        repository: &str,
-        revision: u64,
-    ) -> Result<Option<(HolderReplacement, bool)>> {
-        let replacements = self
-            .state
-            .catalog
-            .replacements(view, repository, revision)
-            .map_err(catalog_error)?;
-        if replacements.len() > 1 {
-            return Err(Error::Unavailable);
-        }
-
-        Ok(replacements.into_iter().next())
     }
 
     /// Picks a surviving owner and enough eligible storage nodes to preserve the existing copy count.

@@ -1,4 +1,5 @@
-use super::CatalogError;
+use super::{CatalogError, RegistryCatalog, Row};
+use crate::cluster::ClusterViewId;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap};
@@ -155,6 +156,81 @@ impl HolderReplacement {
     }
 }
 
+impl RegistryCatalog {
+    /// Returns the active placement for holder maintenance. A returning holder
+    /// may have written the original placement independently. Repair that
+    /// register first so the next pass uses the updated holder index.
+    pub(crate) async fn placement_for_repair(
+        &self,
+        view: ClusterViewId,
+        repository: &str,
+    ) -> super::Result<Option<RepositoryPlacement>> {
+        mantissa_registry::validate_repository(repository)?;
+        let partition = self.partition(view)?;
+        let generation = partition.store.change_clock();
+        let mut placements = partition.placements(repository)?;
+        let Some(mut current) = placements.pop_first() else {
+            return Ok(None);
+        };
+        if placements.is_empty() {
+            return Ok(Some(current));
+        }
+
+        // Placements sort by revision. Check every observed value so a competing
+        // holder set at any revision keeps this repository unavailable.
+        for observed in placements {
+            self.verify_replacements(view, repository, current, &observed)?;
+            current = observed;
+        }
+
+        // Check the catalog under the store lock because sync can change either
+        // the plans or the placements. A normal register write includes every
+        // observed clock, so replaying the old write cannot restore it.
+        let row = Row::Placement {
+            repository: repository.to_owned(),
+            placement: current,
+        };
+        let changed = partition
+            .store
+            .update_value(&row.key(), |_| {
+                (partition.store.change_clock() == generation).then_some(row)
+            })
+            .await?;
+        if changed {
+            self.announce(view);
+        }
+
+        Ok(None)
+    }
+
+    /// Follows completed plans between two observed placements. A returning
+    /// holder may have missed several replacements while it was offline.
+    fn verify_replacements(
+        &self,
+        view: ClusterViewId,
+        repository: &str,
+        mut current: RepositoryPlacement,
+        observed: &RepositoryPlacement,
+    ) -> super::Result<()> {
+        for revision in current.revision..observed.revision {
+            let Some((replacement, true)) = self.replacement_at(view, repository, revision)? else {
+                return Err(CatalogError::PlacementConflict);
+            };
+            if replacement.previous != current {
+                return Err(CatalogError::PlacementConflict);
+            }
+
+            current = replacement.next;
+        }
+
+        if current != *observed {
+            return Err(CatalogError::PlacementConflict);
+        }
+
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 struct Rank {
     score: [u8; 32],
@@ -185,4 +261,189 @@ fn highest(mut ranked: Vec<Rank>, count: usize) -> BTreeSet<Uuid> {
     }
 
     ranked.into_iter().map(|rank| rank.node).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cluster::ClusterViewState;
+    use mantissa_store::database::Database;
+    use mantissa_store::mvreg::MvReg;
+
+    const REPOSITORY: &str = "examples/review";
+    const OWNER: Uuid = Uuid::from_u128(1);
+    const RETURNING: Uuid = Uuid::from_u128(2);
+    const SPARE: Uuid = Uuid::from_u128(3);
+
+    /// Opens an isolated catalog so the test controls when each peer's writes arrive.
+    fn open_catalog(directory: &tempfile::TempDir) -> anyhow::Result<RegistryCatalog> {
+        let database = Database::create(directory.path().join("state.redb"))?;
+        let view = ClusterViewState::new(ClusterViewId::legacy_default());
+
+        Ok(RegistryCatalog::new(
+            &database,
+            view,
+            OWNER,
+            RegistryStorageConfig::default(),
+        )?)
+    }
+
+    /// Keeps the same owner as other holders leave and join over several revisions.
+    fn placement(revision: u64, other: Uuid) -> RepositoryPlacement {
+        RepositoryPlacement {
+            revision,
+            required_replicas: 2,
+            holders: [OWNER, other].into(),
+            owner: OWNER,
+        }
+    }
+
+    /// Delivers an independent write through the same register merge used by catalog sync.
+    async fn receive(catalog: &RegistryCatalog, actor: Uuid, row: Row) -> anyhow::Result<()> {
+        let partition = catalog.partition(ClusterViewId::legacy_default())?;
+        let key = row.key();
+        let mut register = MvReg::new();
+        register.write(actor, row);
+
+        partition
+            .store
+            .apply_delta_chunk_update_mst(vec![(key, register)], Vec::new())
+            .await?;
+
+        Ok(())
+    }
+
+    /// Checks that a delayed completion connects two placements even after the
+    /// register has dropped the intermediate placement.
+    #[tokio::test]
+    async fn registry_repair_waits_for_each_completed_replacement() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let catalog = open_catalog(&directory)?;
+        let view = ClusterViewId::legacy_default();
+        let first = HolderReplacement {
+            previous: placement(0, RETURNING),
+            next: placement(1, SPARE),
+        };
+        let second = HolderReplacement {
+            previous: first.next.clone(),
+            next: placement(2, Uuid::from_u128(4)),
+        };
+
+        catalog
+            .install_placement(view, REPOSITORY, second.previous.clone())
+            .await?;
+        catalog.replace_placement(view, REPOSITORY, &second).await?;
+        catalog
+            .finish_replacement(view, REPOSITORY, &second)
+            .await?;
+
+        let old = Row::Placement {
+            repository: REPOSITORY.to_owned(),
+            placement: first.previous.clone(),
+        };
+        receive(&catalog, RETURNING, old.clone()).await?;
+
+        assert!(
+            matches!(
+                catalog.placement_for_repair(view, REPOSITORY).await,
+                Err(CatalogError::PlacementConflict)
+            ),
+            "a greater revision cannot fill in a missing replacement"
+        );
+
+        catalog.pause_placement(view, REPOSITORY, &first).await?;
+        assert!(
+            matches!(
+                catalog.placement_for_repair(view, REPOSITORY).await,
+                Err(CatalogError::PlacementConflict)
+            ),
+            "a write pause cannot confirm activation"
+        );
+
+        // The spare can still advertise the pause after the owner recorded completion.
+        catalog.finish_replacement(view, REPOSITORY, &first).await?;
+        let pause = Row::Replacement {
+            repository: REPOSITORY.to_owned(),
+            replacement: first,
+            complete: false,
+        };
+        receive(&catalog, SPARE, pause).await?;
+
+        catalog.placement_for_repair(view, REPOSITORY).await?;
+
+        let expected = [second.next].into();
+        assert_eq!(catalog.placements(view, REPOSITORY)?, expected);
+        assert!(catalog.repositories_for_holder(view, RETURNING)?.is_empty());
+
+        receive(&catalog, RETURNING, old).await?;
+        assert_eq!(
+            catalog.placements(view, REPOSITORY)?,
+            expected,
+            "replaying the old write must not require another repair"
+        );
+
+        Ok(())
+    }
+
+    /// A completed replacement only supersedes the exact placement it replaced.
+    #[tokio::test]
+    async fn registry_repair_preserves_competing_placements_and_plans() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let catalog = open_catalog(&directory)?;
+        let view = ClusterViewId::legacy_default();
+        let plan = HolderReplacement {
+            previous: placement(0, RETURNING),
+            next: placement(1, SPARE),
+        };
+
+        let other_owner = RepositoryPlacement {
+            owner: RETURNING,
+            ..plan.previous.clone()
+        };
+        let other_plan = HolderReplacement {
+            previous: plan.previous.clone(),
+            next: placement(1, Uuid::from_u128(4)),
+        };
+        for (repository, observed, proposal) in [
+            ("different-owner", other_owner, None),
+            ("different-target", other_plan.next.clone(), None),
+            ("competing-plan", plan.previous.clone(), Some(other_plan)),
+        ] {
+            catalog
+                .install_placement(view, repository, plan.previous.clone())
+                .await?;
+            catalog.replace_placement(view, repository, &plan).await?;
+            catalog.finish_replacement(view, repository, &plan).await?;
+
+            if let Some(replacement) = proposal {
+                let pause = Row::Replacement {
+                    repository: repository.to_owned(),
+                    replacement,
+                    complete: false,
+                };
+                receive(&catalog, RETURNING, pause).await?;
+            }
+
+            let late = Row::Placement {
+                repository: repository.to_owned(),
+                placement: observed.clone(),
+            };
+            receive(&catalog, RETURNING, late).await?;
+
+            assert!(
+                matches!(
+                    catalog.placement_for_repair(view, repository).await,
+                    Err(CatalogError::PlacementConflict)
+                ),
+                "repair must reject {repository}"
+            );
+            assert_eq!(
+                catalog.placements(view, repository)?,
+                [observed, plan.next.clone()].into(),
+                "repair must preserve both values for {repository}"
+            );
+        }
+
+        Ok(())
+    }
 }

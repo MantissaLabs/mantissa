@@ -360,16 +360,19 @@ impl RegistryCatalog {
         placement.validate()
     }
 
-    /// Loads the write pause for a specific placement and preserves concurrent proposals.
-    pub(crate) fn replacements(
+    /// Reads the agreed plan and whether every new holder activated it.
+    /// A peer can still report the earlier write pause for a completed plan.
+    /// Only a different plan for this revision is a conflict.
+    pub(crate) fn replacement_at(
         &self,
         view: ClusterViewId,
         repository: &str,
         revision: u64,
-    ) -> Result<BTreeMap<HolderReplacement, bool>> {
+    ) -> Result<Option<(HolderReplacement, bool)>> {
         let key = RowType::Replacement.key(&[repository.as_bytes(), &revision.to_be_bytes()]);
         let rows = self.partition(view)?.values(&key)?;
-        let mut replacements = BTreeMap::new();
+        let mut plan = None;
+        let mut completed = false;
         for row in rows {
             if row.key() != key {
                 continue;
@@ -386,10 +389,15 @@ impl RegistryCatalog {
                 continue;
             }
 
-            *replacements.entry(replacement).or_insert(false) |= complete;
+            if plan.as_ref().is_some_and(|known| known != &replacement) {
+                return Err(CatalogError::PlacementConflict);
+            }
+
+            plan = Some(replacement);
+            completed |= complete;
         }
 
-        Ok(replacements)
+        Ok(plan.map(|replacement| (replacement, completed)))
     }
 
     /// Persists the old placement's write pause before a replacement can become active.
@@ -411,8 +419,8 @@ impl RegistryCatalog {
             .store
             .update_value(&row.key(), |current| current.is_none().then_some(row))
             .await?;
-        let recorded = self.replacements(view, repository, replacement.previous.revision)?;
-        if recorded.len() != 1 || !recorded.contains_key(replacement) {
+        let recorded = self.replacement_at(view, repository, replacement.previous.revision)?;
+        if recorded.is_none_or(|(plan, _)| plan != *replacement) {
             return Err(CatalogError::PlacementConflict);
         }
         if changed {

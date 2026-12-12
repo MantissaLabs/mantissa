@@ -356,7 +356,7 @@ impl RegistryCluster {
         Ok(())
     }
 
-    /// Catches up provisional repositories owned by this node as storage members arrive.
+    /// Revisits local repositories as holders leave, return, or finish syncing.
     pub(in crate::server) async fn complete_bootstrap(&self) {
         let mut interval = tokio::time::interval(Duration::from_secs(2));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -369,7 +369,8 @@ impl RegistryCluster {
         }
     }
 
-    /// Walks the local holder index and skips repositories at their configured durability.
+    /// Repairs each local placement before replacing missing holders or adding copies.
+    /// A conflict in one repository must leave the others free to recover.
     async fn bootstrap_pass(&self, view: ClusterViewId) -> mantissa_registry::Result<()> {
         if self.state.catalog.recovery_pending() {
             return Ok(());
@@ -391,15 +392,20 @@ impl RegistryCluster {
             self.write_count(view, target, available).await?;
         }
 
-        let repositories = self
-            .state
-            .catalog
+        let catalog = &self.state.catalog;
+        let repositories = catalog
             .repositories_for_holder(view, self.state.node)
             .map_err(catalog_error)?;
         for repository in repositories {
-            let Some(placement) = self.local_placement(view, &repository)? else {
-                continue;
+            let placement = match catalog.placement_for_repair(view, &repository).await {
+                Ok(Some(placement)) => placement,
+                Ok(None) => continue,
+                Err(error) => {
+                    tracing::debug!(%error, %repository, "registry placement repair will retry");
+                    continue;
+                }
             };
+
             match self
                 .replace_unavailable_holders(view, &repository, &placement)
                 .await
