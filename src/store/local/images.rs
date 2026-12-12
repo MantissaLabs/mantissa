@@ -5,7 +5,9 @@ use mantissa_store::database::Database;
 use redb::{ReadableTable, TableDefinition};
 use uuid::Uuid;
 
-use crate::images::leases::{ImageOwner, LeaseRecord, LeaseState, SessionDisk};
+use crate::images::leases::{
+    ImageOwner, LeaseRecord, LeaseState, SessionDisk, read_volume_keys, write_volume_keys,
+};
 use crate::store::tx::{into_io, with_read_tx, with_write_tx};
 
 const LEASES: TableDefinition<[u8; 16], &'static [u8]> =
@@ -35,11 +37,16 @@ impl ImageLeaseStore {
         builder.set_cache_key(&record.cache_key);
         builder.set_disk_bytes(record.disk_bytes);
 
-        if let Some(session) = record.session {
+        if let Some(session) = &record.session {
             builder.set_session_id(session.session_id.as_bytes());
             if let Some(run_id) = session.restore_run_id {
                 builder.set_restore_run_id(run_id.as_bytes());
             }
+
+            let volumes = builder
+                .reborrow()
+                .init_volumes(session.volumes.len() as u32);
+            write_volume_keys(volumes, &session.volumes);
         }
 
         match &record.state {
@@ -147,8 +154,8 @@ impl ImageLeaseStore {
 }
 
 /// Reconstructs the source choice so a retry cannot switch to another session's disk.
-fn read_session(reader: image_lease::Reader<'_>) -> std::io::Result<Option<SessionDisk>> {
-    if !reader.has_session_id() && !reader.has_restore_run_id() {
+fn read_session(reader: image_lease::Reader<'_>) -> std::io::Result<Option<Arc<SessionDisk>>> {
+    if !reader.has_session_id() && !reader.has_restore_run_id() && !reader.has_volumes() {
         return Ok(None);
     }
 
@@ -161,15 +168,20 @@ fn read_session(reader: image_lease::Reader<'_>) -> std::io::Result<Option<Sessi
         None
     };
 
-    Ok(Some(SessionDisk {
+    let volumes =
+        read_volume_keys(reader.get_volumes().map_err(into_io)?).map_err(std::io::Error::other)?;
+
+    Ok(Some(Arc::new(SessionDisk {
         session_id,
         restore_run_id,
-    }))
+        volumes,
+    })))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mantissa_volume::{VolumeGeneration, VolumeId, catalog::ReplicaKey};
     use sha2::{Digest, Sha256};
 
     /// Each restart must recover the same source, owner and stage before deciding
@@ -180,6 +192,10 @@ mod tests {
         let path = directory.path().join("leases.redb");
         let database = Database::create(&path).map_err(into_io)?;
         let store = ImageLeaseStore::new(Arc::new(database))?;
+
+        let workspace_id = VolumeId::new(Uuid::new_v4()).unwrap();
+        let generation = VolumeGeneration::new(3).unwrap();
+        let workspace = ReplicaKey::new(workspace_id, generation);
         let mut record = LeaseRecord {
             id: Uuid::new_v4(),
             owner: ImageOwner {
@@ -189,10 +205,11 @@ mod tests {
             },
             cache_key: blake3::hash(b"base").to_hex().to_string(),
             disk_bytes: 64 << 20,
-            session: Some(SessionDisk {
+            session: Some(Arc::new(SessionDisk {
                 session_id: Uuid::new_v4(),
                 restore_run_id: Some(Uuid::new_v4()),
-            }),
+                volumes: vec![workspace],
+            })),
             state: LeaseState::Preparing,
         };
         store.put(&record)?;

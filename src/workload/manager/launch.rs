@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use tracing::{debug, warn};
 use uuid::Uuid;
 
-use crate::images::ImageOwner;
+use crate::images::{ImageOwner, SessionDisk};
 use crate::runtime::types::{
     ResourceLimits, RuntimeCreateRequest, RuntimeError, RuntimeInstanceRef, RuntimeNetworkConfig,
     RuntimePortBinding, RuntimePortProtocol, RuntimeSandboxPolicy, RuntimeSupportContract,
@@ -149,18 +149,18 @@ impl WorkloadManager {
             launch_attempt: request.launch_attempt,
         };
         let agent = request.owner.and_then(WorkloadOwner::as_agent_run);
-        let session_disk = match agent {
+        let session = match agent {
             Some(owner) if owner.bound_node_id.is_some() => {
                 anyhow::ensure!(
                     request.execution_platform == ExecutionPlatform::MicroVm
                         && request.isolation_mode == IsolationMode::Sandboxed,
                     "session filesystem requires a sandboxed microVM"
                 );
-                anyhow::ensure!(
-                    request.volume_mounts.is_empty(),
-                    "session filesystem does not yet support mounts"
-                );
-                Some(self.core.agents.session_disk(owner, launch)?)
+                self.core
+                    .agents
+                    .check_session_launch(owner, launch, request.volume_mounts)?;
+
+                Some(owner)
             }
             Some(owner) if owner.restore_run_id.is_some() => {
                 return Err(anyhow!("restoring an agent disk requires a bound node"));
@@ -214,6 +214,12 @@ impl WorkloadManager {
                 Vec::new(),
             ),
         };
+
+        let session_disk = session.map(|owner| SessionDisk {
+            session_id: owner.session_id,
+            restore_run_id: owner.restore_run_id,
+            volumes: block_volumes.iter().map(|volume| volume.key).collect(),
+        });
 
         let gpu_device_ids = if request.gpu_count > 0 {
             let mut ids = request.gpu_device_ids.to_vec();
@@ -389,8 +395,10 @@ impl WorkloadManager {
 
             // Copying a disk can take long enough for an operator to cancel.
             // Recheck before the entrypoint gets the prompt.
-            if let Some(owner) = agent.filter(|owner| owner.bound_node_id.is_some()) {
-                self.core.agents.session_disk(owner, launch)?;
+            if let Some(owner) = session {
+                self.core
+                    .agents
+                    .check_session_launch(owner, launch, request.volume_mounts)?;
             }
 
             self.runtime

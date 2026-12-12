@@ -292,7 +292,7 @@ impl DiskCache {
                 .instances
                 .join(record.id.to_string())
                 .join("application.ext4");
-            let image = base.private_copy(record.id, record.session, path, reservation);
+            let image = base.private_copy(record.id, record.session.clone(), path, reservation);
 
             if record.state != LeaseState::Writable {
                 self.restore_saved(record, saved::SavedImage::Available(image))?;

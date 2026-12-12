@@ -322,9 +322,8 @@ services. The list and delete routes return the compact `ServiceSummary`.
 By default each input starts with a fresh private filesystem. To continue
 from the last successful turn, set `"execution_platform": "microvm"`,
 `"isolation_mode": "sandboxed"` and `"filesystem_lifetime": "session"`
-inside `manifest`. This requires Firecracker and private storage without
-volume mounts. The node that accepts the session runs every turn and
-keeps the saved disk. Send subsequent inputs, cancellation, close and
+inside `manifest`. The accepting node runs every turn with Firecracker
+and keeps the private disk. Send subsequent inputs, cancellation, close and
 deletion requests to the node identified by `bound_node_id`. This field
 is null for the default `run` lifetime.
 
@@ -333,6 +332,12 @@ before submitting more input. During `saving`, the worker verifies the
 disk. Inspection exposes `saved_run_id` separately from `last_run_id`.
 A failure or cancellation keeps the previous saved disk. Closing the
 session releases it.
+
+Firecracker accepts [replicated volumes](volumes.md#drivers) for either
+lifetime. Each turn attaches the current volumes. A session restore fails
+if a volume was replaced or rebuilt with a new generation. Failed and
+cancelled turns can leave writes on those volumes. Closing the session
+and publishing a snapshot leave their contents in place.
 
 Use `POST /v1/agents/sessions/{session_id}/snapshots` on the bound
 node to [publish a verified save](cli.md#publish-an-agent-snapshot).

@@ -68,7 +68,11 @@ impl AgentController {
 
             // Recover a lost reply before acting on a shutdown request. Cleanup
             // still needs the launch identity once stop has removed the workload.
-            Some(spec) if run.workload_id.is_none() => Some(bound(&spec)),
+            Some(spec)
+                if run.workload_id.is_none() || run.launch_attempt != spec.launch_attempt =>
+            {
+                Some(bound(&spec))
+            }
             Some(spec) => self.observe_workload(&run, &spec).await?,
             None if self.workload_manager.agent_workload_removed(run_id).await? => {
                 if run.cancel_requested {
@@ -409,8 +413,17 @@ fn matches_run(spec: &WorkloadSpec, run: &AgentRunSpecValue) -> bool {
         return false;
     }
 
-    run.workload_id.is_none()
-        || (spec.task_epoch == run.task_epoch && spec.launch_attempt == run.launch_attempt)
+    if run.workload_id.is_none() {
+        return true;
+    }
+    if spec.task_epoch != run.task_epoch {
+        return false;
+    }
+
+    // A remote reservation starts at zero. Pulling on the selected worker
+    // creates its first launch. A bound session always starts locally.
+    spec.launch_attempt == run.launch_attempt
+        || (run.bound_node_id.is_none() && run.launch_attempt == 0 && spec.launch_attempt == 1)
 }
 
 /// A successful exit cannot publish a disk while the workload still owns slots.

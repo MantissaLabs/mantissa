@@ -314,7 +314,7 @@ async fn exercise_local_saves(
 }
 
 /// Wait for the controller to release the saved disk before deleting the history.
-async fn close_and_delete(client: &ClientConfig, id: &str) -> Result<()> {
+pub(super) async fn close_and_delete(client: &ClientConfig, id: &str) -> Result<()> {
     agents::close(client, id).await?;
     tokio::time::timeout(TURN_TIMEOUT, async {
         let mut poll = tokio::time::interval(Duration::from_millis(50));

@@ -607,6 +607,51 @@ fn agent_turn() {
             );
             fs::write("/work/test", "test").expect("write test");
         }
+        "prepare workspace" => {
+            fs::write("/work/fix.patch", "fix").expect("save private patch");
+            fs::write("/work/repo/version", "initial").expect("save workspace version");
+        }
+        "child private" => {
+            assert_eq!(
+                fs::read("/work/repo/version").unwrap_err().kind(),
+                io::ErrorKind::NotFound,
+                "parent volume data leaked into the snapshot"
+            );
+        }
+        "child edit workspace" => {
+            check_workspace("initial");
+            fs::write("/work/repo/version", "child").expect("edit shared workspace");
+        }
+        "fail workspace" | "cancel workspace" => {
+            let expected = if input == "fail workspace" {
+                "child"
+            } else {
+                "fail workspace"
+            };
+            check_workspace(expected);
+
+            // Both writes reach disk before the unsuccessful exit. The next
+            // turn must see only the edit on the replicated filesystem.
+            for (path, contents) in [
+                ("/work/fix.patch", "uncommitted"),
+                ("/work/repo/version", input.as_str()),
+            ] {
+                let mut file = fs::File::create(path).expect("open test file");
+                file.write_all(contents.as_bytes())
+                    .expect("write test file");
+                file.sync_all().expect("sync test file");
+            }
+
+            if input == "fail workspace" {
+                std::process::exit(7);
+            }
+
+            println!("workspace writes synced");
+            loop {
+                std::thread::park();
+            }
+        }
+        "child verify workspace" | "verify workspace" => check_workspace("cancel workspace"),
         "child edit" => {
             fs::write("/work/fix.patch", "changed").expect("edit child patch");
         }
@@ -635,4 +680,16 @@ fn agent_turn() {
 
     fs::write("/work/session", session).expect("record the producing session");
     fs::write("/work/run", run).expect("record the producing run");
+}
+
+/// Compare the current volume with the last successful private save.
+fn check_workspace(expected: &str) {
+    assert_eq!(
+        fs::read_to_string("/work/repo/version").expect("workspace version"),
+        expected
+    );
+    assert_eq!(
+        fs::read_to_string("/work/fix.patch").expect("private patch"),
+        "fix"
+    );
 }

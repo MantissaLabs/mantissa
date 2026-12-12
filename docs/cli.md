@@ -101,6 +101,13 @@ deleted data it contains. Use a dedicated preparation session. Ordinary
 turns only save locally. Closing the session leaves published snapshots
 in the registry.
 
+Mounted volumes stay outside the snapshot. For example, submit an agent
+with `--workspace repo:/workspace:rw --workdir /workspace --allow-write`
+to use an existing [replicated volume](volumes.md#drivers) named `repo`.
+Each turn sees its current files, including writes from failed or cancelled
+turns. The worker must be able to attach the volume. Replacing it or
+rebuilding it with a new generation prevents a session restore.
+
 ## Start an agent from a snapshot
 
 As an operator, pass the published snapshot to a new sandboxed Firecracker
@@ -118,6 +125,11 @@ Each child gets a new session, a fresh process and its own writable copy of
 the files. Supply the child's permissions, credentials and any command override
 when submitting it. By default, every input starts from the published disk
 and can run on a different worker.
+
+Declare the child's mounts explicitly. Reusing `repo` shares its current
+contents and requires exclusive access. To give each child its own copy
+of a checkout, put the checkout on the parent's private disk before
+publishing.
 
 To keep a child's changes between turns, add `--filesystem-lifetime session`
 on the worker that should keep its disk. Each successful turn replaces the

@@ -6265,6 +6265,66 @@ async fn request_task_stop_is_idempotent_while_stopping() {
     );
 }
 
+/// Reject an incompatible session binding before reserving compute or
+/// pulling a snapshot. Identify the mount the operator needs to move.
+#[tokio::test]
+async fn session_placement_requires_an_active_workspace_copy() {
+    let (manager, _scheduler, _runtime, _networks) = setup_manager().await;
+    let volume = create_ready_replicated_volume(&manager, "repo").await;
+    let mut request = standalone_volume_task_request(&volume, "/workspace");
+    request.execution_platform = ExecutionPlatform::MicroVm;
+    request.isolation_mode = crate::workload::model::IsolationMode::Sandboxed;
+    request.target_node = Some(Uuid::new_v4());
+
+    let error = manager.check_session_placement(request).await.unwrap_err();
+    let message = error.to_string();
+
+    assert!(message.contains("repo"), "missing volume name in {message}");
+    assert!(
+        message.contains("/workspace"),
+        "missing target in {message}"
+    );
+}
+
+/// Once a guest may have received its input, losing the writer must leave
+/// a terminal result even if the worker has yet to publish Running.
+#[tokio::test]
+async fn agent_volume_loss_cannot_replay_a_prompt() -> Result<()> {
+    let (manager, scheduler, _runtime, _networks) = setup_manager().await;
+    scheduler
+        .init_slots(vec![SlotSpec::new(
+            1,
+            SlotCapacity::new(500, 128 * 1_024 * 1_024, 0),
+        )])
+        .await?;
+
+    for phase in [WorkloadPhase::Creating, WorkloadPhase::Running] {
+        let mut task = test_task_spec(&manager, "review");
+        let mut agent = WorkloadAgentRunMetadata::new(Uuid::new_v4(), "session", task.id);
+        agent.bound_node_id = Some(manager.local_node_id);
+        task.owner = Some(WorkloadOwner::AgentRun(agent));
+        task.execution_platform = ExecutionPlatform::MicroVm;
+        task.state = phase.clone();
+        task.launch_attempt = 1;
+        manager.persist_spec(&task).await?;
+
+        let error = manager
+            .mark_task_volume_unavailable(task.clone(), anyhow!("workspace lost quorum"))
+            .await;
+        let saved = manager.load_spec(task.id).await?;
+
+        assert_eq!(saved.state, WorkloadPhase::Failed, "{phase:?}: {error:#}");
+        assert_eq!(saved.phase_reason.as_deref(), Some("workspace lost quorum"));
+        assert_eq!(
+            saved.last_terminal_observed_launch,
+            Some(task.launch_attempt)
+        );
+    }
+
+    Ok(())
+}
+
+/// A delayed volume failure cannot undo an operator's stop request.
 #[tokio::test]
 async fn volume_failure_does_not_overwrite_concurrent_stop() {
     let (manager, scheduler, _mock_runtime, _network_registry) = setup_manager().await;

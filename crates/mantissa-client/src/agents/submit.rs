@@ -171,14 +171,10 @@ async fn prepare_raw_submit_spec(
 
     let execution_platform = normalize_execution_platform(options.execution_platform)?;
     let isolation_mode = normalize_isolation_mode(options.isolation_mode)?;
-    let has_volumes = !options.volumes.is_empty()
-        || options.workspace_mount.is_some()
-        || options.checkpoint_mount.is_some();
     options.filesystem_lifetime.validate(
         &execution_platform,
         &isolation_mode,
         options.isolation_profile,
-        has_volumes,
     )?;
 
     let resolved_volumes = volumes::resolve_cli_volume_mounts(cfg, options.volumes).await?;

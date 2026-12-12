@@ -4,6 +4,12 @@
 //! the filesystem a stable device path while the underlying ublk device changes.
 //! Cleanup removes the mount and mapping before stopping the device that serves them.
 
+use std::time::Duration;
+
+use mantissa_volume::storage::replica_file::connection::{
+    ReplicaDataConnection, ReplicaDataConnectionError,
+};
+
 use super::{
     Arc, Context, DriverAttachment, FixedReplicaCopy, FixedReplicaPath, LocalAttachmentRecord,
     MappedVolumeLayout, PathBuf, PreparedDriverCopy, ReplicaDataConnectionOpen,
@@ -137,11 +143,43 @@ impl ReplicatedVolumeRuntime {
             .with_context(|| format!("connect to writer replica {copy} timed out"))??;
             let progress = tokio::time::timeout(
                 self.operation_timeout,
-                connection.progress(record.descriptor().clone(), attachment.fence),
+                self.wait_for_writer_progress(&connection, record, attachment),
             )
             .await
             .with_context(|| format!("inspect writer replica {copy} timed out"))??;
             Ok((PreparedDriverCopy::Remote(connection), progress))
+        }
+    }
+
+    /// A quorum can grant the writer before every copy applies the grant.
+    /// Retry only the initial progress read under the caller's timeout. A
+    /// changed grant ends the wait before any device is exposed to the guest.
+    async fn wait_for_writer_progress(
+        &self,
+        connection: &ReplicaDataConnection,
+        record: &ReplicaRecord,
+        attachment: DriverAttachment,
+    ) -> Result<ReplicaDataProgress> {
+        let mut delay = Duration::from_millis(50);
+        loop {
+            let progress = connection
+                .progress(record.descriptor().clone(), attachment.fence)
+                .await;
+            match progress {
+                Err(ReplicaDataConnectionError::Rejected { .. }) if !self.is_stopping() => {}
+                result => return result.map_err(Into::into),
+            }
+
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(Duration::from_secs(1));
+
+            let current = self.read_quorum_state(record.key()).await?;
+            validate_saved_writer(
+                &current,
+                self.volume_node_id,
+                attachment.session_id,
+                attachment.fence,
+            )?;
         }
     }
 
@@ -557,13 +595,7 @@ impl ReplicatedVolumeRuntime {
             )
             .await
             .context("format deterministic replicated-volume filesystem")?;
-        let flush = {
-            let driver = self
-                .tracked_driver(key)
-                .context("volume driver disappeared after formatting")?;
-            driver.lock().await.flush_handle()?
-        };
-        flush.run().await?;
+        self.flush_writer(key).await?;
         let signatures = self.fs.probe(mapped_path).await?;
         if !is_exact_filesystem(&signatures, filesystem, filesystem_id) {
             anyhow::bail!(

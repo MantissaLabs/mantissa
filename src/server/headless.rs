@@ -926,6 +926,21 @@ impl HeadlessNode {
         }
     }
 
+    /// Keep a handle to the worker's durable records so a test can check
+    /// detach retries after shutdown without opening the database twice.
+    #[cfg(all(test, feature = "firecracker-tests", target_os = "linux"))]
+    pub(crate) fn replica_catalog_for_test(
+        &self,
+    ) -> anyhow::Result<mantissa_volume::catalog::ReplicaCatalog> {
+        let runtime = self
+            .lifecycle
+            .replicated_volumes
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("replicated-volume runtime is disabled"))?;
+
+        Ok(runtime.replica_catalog_for_test())
+    }
+
     /// Exercises the production guest claim from the local KVM integration suite.
     #[cfg(feature = "firecracker-tests")]
     #[doc(hidden)]

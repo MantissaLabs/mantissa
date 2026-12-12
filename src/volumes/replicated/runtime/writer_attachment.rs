@@ -307,6 +307,34 @@ impl ReplicatedVolumeRuntime {
             .and_then(|saved| saved.guest()))
     }
 
+    /// The guest flushes its filesystem before shutdown. After VMM exit,
+    /// make the last device writes durable on every active copy while the
+    /// original launch still owns the writer.
+    pub(crate) async fn flush_guest_volume(&self, key: ReplicaKey, launch_id: Uuid) -> Result<()> {
+        let _lifecycle = self.driver_lifecycle.read().await;
+        let singleflight = self.volume_singleflight.get(key);
+        let _singleflight = singleflight.lock().await;
+
+        ensure!(
+            self.guest_volume_claim(key)?
+                .is_some_and(|guest| guest.launch_id == launch_id),
+            "guest no longer owns the volume writer"
+        );
+
+        self.flush_writer(key).await
+    }
+
+    /// Keep the driver lock out of the wait for acknowledgements from replicas.
+    pub(super) async fn flush_writer(&self, key: ReplicaKey) -> Result<()> {
+        let driver = self
+            .tracked_driver(key)
+            .context("volume driver disappeared")?;
+        let flush = driver.lock().await.flush_handle()?;
+
+        flush.run().await?;
+        Ok(())
+    }
+
     /// Releases only the stopped VM's claim and leaves a durable detach retry on failure.
     pub(crate) async fn release_guest_volume(
         &self,

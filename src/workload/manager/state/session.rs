@@ -9,11 +9,15 @@ impl WorkloadManager {
     /// A crash between guest start and publishing Running leaves a Creating
     /// workload. Inspect that launch instead of sending its prompt a second time.
     pub(super) async fn reconcile_session_vm(&self, spec: &mut WorkloadSpec) -> Result<()> {
-        let agent = spec.session_agent().context("missing session owner")?;
-        ensure!(
-            agent.bound_node_id == Some(self.local_node_id) && agent.run_id == spec.id,
-            "session workload assigned to the wrong worker or run"
-        );
+        let agent = spec.agent_vm().context("missing agent VM owner")?;
+        ensure!(agent.run_id == spec.id, "agent VM belongs to another run");
+        if let Some(worker) = agent.bound_node_id {
+            ensure!(
+                worker == self.local_node_id,
+                "session bound to another worker"
+            );
+        }
+
         let owner = ImageOwner {
             workload_id: spec.id,
             task_epoch: spec.task_epoch,
@@ -23,11 +27,12 @@ impl WorkloadManager {
         let Some(instance) = self.inspect_runtime_for_task(spec).await? else {
             // VM removal and slot release can be interrupted independently.
             // A retained disk is durable proof of a successful, flushed exit.
-            let retained = self
-                .runtime
-                .images
-                .retained_session_disk(agent.session_id, owner)
-                .await?;
+            let retained = agent.bound_node_id.is_some()
+                && self
+                    .runtime
+                    .images
+                    .retained_session_disk(agent.session_id, owner)
+                    .await?;
             let result = if retained {
                 RuntimeTerminal::Exited {
                     code: 0,

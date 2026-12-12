@@ -379,6 +379,13 @@ impl ReplicatedVolumeRuntime {
         }
     }
 
+    /// Let the headless test node inspect committed writer records after
+    /// dropping the runtime and its in-memory device state.
+    #[cfg(all(test, feature = "firecracker-tests", target_os = "linux"))]
+    pub(crate) fn replica_catalog_for_test(&self) -> ReplicaCatalog {
+        self.replicas.clone()
+    }
+
     /// Returns whether local shutdown has closed new lifecycle work.
     #[must_use]
     pub(crate) fn is_stopping(&self) -> bool {

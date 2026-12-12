@@ -337,7 +337,11 @@ impl FirecrackerRuntimeBackend {
 
     /// Retains actual application results while distinguishing a stopped process from a stopped VMM.
     fn observe(&self, instance: &mut Instance, status: Status) -> RuntimeResult<()> {
-        let session_disk = instance.image.as_ref().and_then(|image| image.session_disk);
+        let keeps_disk = instance
+            .image
+            .as_ref()
+            .is_some_and(|image| image.session_disk.is_some());
+        let needs_flush = keeps_disk || !instance.state.volumes.is_empty();
         let stage = match status.phase {
             Phase::AwaitingConfiguration => {
                 return Err(failure("guest lost its accepted configuration"));
@@ -346,7 +350,7 @@ impl FirecrackerRuntimeBackend {
 
             // Start and inspection see natural exits. A stop request can also
             // return zero, but it never passes through this observation.
-            Phase::Exited if session_disk.is_some() && status.exit_code == 0 && status.pid != 0 => {
+            Phase::Exited if needs_flush && status.exit_code == 0 && status.pid != 0 => {
                 Stage::AwaitingFlush
             }
             Phase::Running | Phase::Stopping | Phase::Exited => Stage::Running,

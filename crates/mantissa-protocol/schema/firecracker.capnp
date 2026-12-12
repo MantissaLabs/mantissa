@@ -1,5 +1,7 @@
 @0xc32bff0175684a51;
 
+using import "images.capnp".VolumeGeneration;
+
 # Local recovery data for InstanceRecord entries whose backendKind is firecracker.
 # The shared runtime schema stores these bytes without interpreting them.
 
@@ -64,7 +66,7 @@ struct FirecrackerState {
   egress @19 :FirecrackerEgress;
   # Host routing policy retained with the launch so adoption cannot broaden access.
 
-  volumes @20 :List(FirecrackerVolume);
+  volumes @20 :List(VolumeGeneration);
   # Generations potentially claimed by this launch, saved before asking storage for a device.
 
   retryCount @21 :UInt64;
@@ -78,14 +80,6 @@ struct FirecrackerState {
 
   startupFailed @24 :Bool;
   # Startup exceeded its deadline. Recovery must remove this boot before it can run.
-}
-
-struct FirecrackerVolume {
-  volumeId @0 :Data;
-  # 16-byte UUID of the replicated volume referenced by the workload.
-
-  generation @1 :UInt64;
-  # Exact storage generation to verify or release during instance recovery.
 }
 
 struct FirecrackerEgress {
@@ -152,5 +146,5 @@ enum FirecrackerStage {
   # The application exited successfully. Guest stop must still confirm the filesystem flush.
 
   flushed @13;
-  # Recovery can finish stopping this VMM and retain its private disk.
+  # Stop the VMM and flush its replicated drives. Only sessions keep the private disk.
 }

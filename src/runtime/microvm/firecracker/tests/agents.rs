@@ -10,6 +10,7 @@ use tokio::task::LocalSet;
 
 mod publication;
 mod restore;
+mod volumes;
 
 const TURN_TIMEOUT: Duration = Duration::from_secs(45);
 
@@ -130,6 +131,16 @@ async fn firecracker_agent_restores_successful_turns_after_restart() -> Result<(
         .await
 }
 
+/// Give each test worker distinct keys that survive its simulated restart.
+fn agent_keys(id: Uuid) -> HeadlessKeys {
+    let noise = blake3::derive_key("agent test noise identity", id.as_bytes());
+    let signing = blake3::derive_key("agent test signing identity", id.as_bytes());
+    HeadlessKeys::new(
+        Arc::new(NoiseKeys::from_private_bytes(noise)),
+        ed25519_dalek::SigningKey::from_bytes(&signing),
+    )
+}
+
 /// Drop the local task set after shutdown so no old controller keeps an image lease open.
 async fn with_agent_node<T>(
     fixture: &Fixture,
@@ -140,13 +151,7 @@ async fn with_agent_node<T>(
 ) -> Result<T> {
     let root = fixture._directory.path();
 
-    // Give each test worker distinct keys that survive its simulated restart.
-    let noise = blake3::derive_key("agent test noise identity", fixture.node_id.as_bytes());
-    let signing = blake3::derive_key("agent test signing identity", fixture.node_id.as_bytes());
-    let keys = HeadlessKeys::new(
-        Arc::new(NoiseKeys::from_private_bytes(noise)),
-        ed25519_dalek::SigningKey::from_bytes(&signing),
-    );
+    let keys = agent_keys(fixture.node_id);
     let config = HeadlessConfig {
         transport: HeadlessTransport::Tcp {
             addr: "127.0.0.1:0".into(),

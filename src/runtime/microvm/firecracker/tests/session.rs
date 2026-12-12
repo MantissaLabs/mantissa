@@ -16,6 +16,7 @@ impl Fixture {
         request.session_disk = Some(SessionDisk {
             session_id,
             restore_run_id,
+            volumes: Default::default(),
         });
 
         let launch = request.launch.as_ref().context("session launch")?;

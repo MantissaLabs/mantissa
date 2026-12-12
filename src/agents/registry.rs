@@ -2,10 +2,10 @@ use crate::agents::types::{
     AgentRecordValue, AgentRunSpecValue, AgentRunStatus, AgentSessionSpecValue, parse_timestamp,
 };
 use crate::cluster::ClusterViewId;
-use crate::images::{ImageOwner, SessionDisk};
+use crate::images::ImageOwner;
 use crate::store::replicated::agents::{AgentStore, AgentTables};
 use crate::store::replicated::cluster_views::ClusterViewStore;
-use crate::workload::model::WorkloadAgentRunMetadata;
+use crate::workload::model::{WorkloadAgentRunMetadata, WorkloadVolumeMount};
 use anyhow::{Result, anyhow, ensure};
 use mantissa_store::table_set::TableSet;
 use mantissa_store::uuid_key::UuidKey;
@@ -49,11 +49,12 @@ impl AgentRegistry {
 
     /// Only a locally accepted, pending input can start a VM that reads a private disk.
     /// A delayed workload definition must not launch after cancellation or publication.
-    pub(crate) fn session_disk(
+    pub(crate) fn check_session_launch(
         &self,
         owner: &WorkloadAgentRunMetadata,
         launch: ImageOwner,
-    ) -> Result<SessionDisk> {
+        mounts: &[WorkloadVolumeMount],
+    ) -> Result<()> {
         ensure!(
             owner.run_id == launch.workload_id,
             "agent workload ID mismatch"
@@ -96,10 +97,14 @@ impl AgentRegistry {
             );
         }
 
-        Ok(SessionDisk {
-            session_id: session.id,
-            restore_run_id: run.restore_run_id,
-        })
+        // A private save can only accompany the volume IDs, targets and
+        // access modes that the operator specified for this session.
+        ensure!(
+            mounts == session.execution.volumes && mounts == run.execution.volumes,
+            "session volume mounts changed"
+        );
+
+        Ok(())
     }
 
     /// Compare both records inside the write transaction. A concurrent cancellation,

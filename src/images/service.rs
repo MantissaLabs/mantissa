@@ -188,6 +188,12 @@ impl ImageService {
         true
     }
 
+    /// Register Firecracker with the same boot bundle and storage paths
+    /// that the image service uses to resolve and prepare its disks.
+    pub(crate) fn microvm_config(&self) -> &MicrovmRuntimeConfig {
+        &self.runtime
+    }
+
     /// Exposes the configured guest to retirement checks before it has any workload references.
     pub(crate) fn approved_boot_bundle(&self) -> Option<&str> {
         self.runtime.boot_bundle.as_deref()

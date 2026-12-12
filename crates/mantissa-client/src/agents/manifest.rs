@@ -35,13 +35,12 @@ pub enum FilesystemLifetime {
 }
 
 impl FilesystemLifetime {
-    /// Reject unsupported storage before manifest volumes can be provisioned.
+    /// Check the runtime before the client provisions any declared volumes.
     pub(super) fn validate(
         self,
         platform: &str,
         isolation: &str,
         profile: Option<&str>,
-        has_volumes: bool,
     ) -> Result<()> {
         if self == Self::Run {
             return Ok(());
@@ -57,9 +56,6 @@ impl FilesystemLifetime {
             return Err(anyhow!(
                 "session filesystem requires the firecracker-nono isolation profile"
             ));
-        }
-        if has_volumes {
-            return Err(anyhow!("session filesystem does not yet support volumes"));
         }
 
         Ok(())
@@ -265,16 +261,22 @@ impl AgentManifest {
 
         let platform = normalize_execution_platform(&self.execution_platform)?;
         let isolation = normalize_isolation_mode(&self.isolation_mode)?;
-        let has_volumes = !self.volumes.is_empty()
-            || !self.execution.volumes.is_empty()
-            || self.workspace.mount.is_some()
-            || self.checkpoint.mount.is_some();
         self.filesystem_lifetime.validate(
             &platform,
             &isolation,
             self.isolation_profile.as_deref(),
-            has_volumes,
         )?;
+
+        if platform == "microvm" {
+            for volume in &self.volumes {
+                if !matches!(volume.driver, VolumeDriver::Replicated(_)) {
+                    return Err(anyhow!(
+                        "microVM volume '{}' requires replicated block storage",
+                        volume.name
+                    ));
+                }
+            }
+        }
 
         let declared_volume_names = validate_declared_volumes(&self.volumes)?;
         validate_execution(&self.execution, &declared_volume_names)?;
@@ -1099,7 +1101,7 @@ mod tests {
 
     /// Reject unsupported mounts before the submit path creates any volume.
     #[test]
-    fn session_filesystem_requires_private_microvm_storage() {
+    fn session_filesystem_accepts_only_replicated_mounts() {
         let mut manifest = base_manifest();
         manifest.filesystem_lifetime = FilesystemLifetime::Session;
         assert!(
@@ -1117,13 +1119,17 @@ mod tests {
         assert!(error.to_string().contains("firecracker-nono"));
 
         manifest.isolation_profile = Some("firecracker-nono".into());
-        assert!(
-            manifest
-                .validate()
-                .unwrap_err()
-                .to_string()
-                .contains("volumes")
-        );
+        let error = manifest.validate().expect_err("host directory mount");
+        assert!(error.to_string().contains("replicated block storage"));
+
+        let volume = &mut manifest.volumes[0];
+        volume.driver = VolumeDriver::Replicated(crate::jobs::manifest::ReplicatedVolumeSpec {
+            ownership: Default::default(),
+            filesystem: Default::default(),
+        });
+        volume.binding_mode = VolumeBindingMode::WaitForFirstConsumer;
+        volume.capacity_mb = Some(64);
+        manifest.validate().expect("replicated workspace");
 
         manifest.workspace.mount = None;
         manifest.volumes.clear();

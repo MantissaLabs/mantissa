@@ -102,7 +102,7 @@ impl WorkloadManager {
                     same_launch.then_some(value)
                 },
                 |tx| {
-                    if current.session_agent().is_some() {
+                    if current.agent_vm().is_some() {
                         return ClusterViewStore::require_write_view(tx, view);
                     }
 

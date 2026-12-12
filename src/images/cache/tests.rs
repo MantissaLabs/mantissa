@@ -2,6 +2,7 @@ use super::*;
 use crate::images::config::RegistryConfig;
 use crate::images::fixtures::{Artifact, Registry, filesystem_layers, simple_layer};
 use crate::images::{ImageOwner, SessionDisk};
+use mantissa_volume::{VolumeGeneration, VolumeId, catalog::ReplicaKey};
 use serde_json::json;
 use std::sync::atomic::Ordering as AtomicOrdering;
 use std::time::Duration;
@@ -1287,18 +1288,22 @@ async fn firecracker_session_rejects_unverified_foreign_and_damaged_disks() -> a
         ..first
     };
     let session_id = Uuid::new_v4();
+    let volume_id = VolumeId::new(Uuid::new_v4())?;
+    let generation = VolumeGeneration::new(1)?;
+    let workspace = ReplicaKey::new(volume_id, generation);
     let initial = SessionDisk {
         session_id,
         restore_run_id: None,
+        volumes: vec![workspace],
     };
     let restore = SessionDisk {
-        session_id,
         restore_run_id: Some(first.workload_id),
+        ..initial.clone()
     };
     let cancellation = CancellationToken::new();
 
     let disk = cache
-        .private_copy(first, &base, Some(initial), &cancellation)
+        .private_copy(first, &base, Some(initial.clone()), &cancellation)
         .await?;
 
     // A retry cannot change which disk the launch started from.
@@ -1319,7 +1324,7 @@ async fn firecracker_session_rejects_unverified_foreign_and_damaged_disks() -> a
     cache.release(id).await?;
 
     let unverified = cache
-        .private_copy(second, &base, Some(restore), &cancellation)
+        .private_copy(second, &base, Some(restore.clone()), &cancellation)
         .await;
     assert!(matches!(unverified, Err(ImageError::Verification(_))));
 
@@ -1345,16 +1350,40 @@ async fn firecracker_session_rejects_unverified_foreign_and_damaged_disks() -> a
     let charged = 2 * base.allocated_bytes;
     assert_eq!(cache.budget.reserved_bytes(), charged);
 
+    // After a restart the local lease still identifies the original storage.
+    // Reusing the name of a deleted or rebuilt volume cannot restore this turn.
+    let replacement = ReplicaKey::new(VolumeId::new(Uuid::new_v4())?, generation);
+    let rebuilt = ReplicaKey::new(volume_id, VolumeGeneration::new(2)?);
+    for (change, volumes) in [
+        ("removed", vec![]),
+        ("replaced", vec![replacement]),
+        ("rebuilt", vec![rebuilt]),
+    ] {
+        let changed = SessionDisk {
+            volumes,
+            ..restore.clone()
+        };
+        let result = cache
+            .private_copy(second, &base, Some(changed), &cancellation)
+            .await;
+
+        assert!(
+            matches!(result, Err(ImageError::Verification(_))),
+            "restored a disk after its workspace was {change}"
+        );
+        assert_eq!(cache.budget.reserved_bytes(), charged);
+    }
+
     let foreign = SessionDisk {
         session_id: Uuid::new_v4(),
-        ..restore
+        ..restore.clone()
     };
     let stale = ImageOwner {
         launch_attempt: 2,
         ..first
     };
     let wrong_session = cache
-        .private_copy(second, &base, Some(foreign), &cancellation)
+        .private_copy(second, &base, Some(foreign.clone()), &cancellation)
         .await;
     assert!(matches!(wrong_session, Err(ImageError::Verification(_))));
     assert!(cache.discard(session_id, stale).await.is_err());
@@ -1396,7 +1425,7 @@ async fn firecracker_session_rejects_unverified_foreign_and_damaged_disks() -> a
     drop(export);
 
     let full = cache
-        .private_copy(second, &base, Some(restore), &cancellation)
+        .private_copy(second, &base, Some(restore.clone()), &cancellation)
         .await;
     assert!(matches!(full, Err(ImageError::Capacity(_))));
     drop(remaining);
@@ -1407,7 +1436,7 @@ async fn firecracker_session_rejects_unverified_foreign_and_damaged_disks() -> a
         .await?;
     check_snapshot_downloads(snapshot, &keyring).await?;
 
-    interrupt_restore(&cache, &base, second, restore, first).await?;
+    interrupt_restore(&cache, &base, second, &restore, first).await?;
     tokio::task::LocalSet::new()
         .run_until(interrupt_publication(&cache, session_id, first, &keyring))
         .await?;
@@ -1419,7 +1448,7 @@ async fn firecracker_session_rejects_unverified_foreign_and_damaged_disks() -> a
         .open(&path)?
         .write_all_at(b"changed", 0)?;
     let corrupt = cache
-        .private_copy(second, &base, Some(restore), &cancellation)
+        .private_copy(second, &base, Some(restore.clone()), &cancellation)
         .await;
     assert!(matches!(corrupt, Err(ImageError::Verification(_))));
     assert_eq!(cache.budget.reserved_bytes(), charged);
@@ -1613,7 +1642,7 @@ async fn interrupt_restore(
     cache: &Arc<DiskCache>,
     base: &PreparedImage,
     owner: ImageOwner,
-    restore: SessionDisk,
+    restore: &SessionDisk,
     source: ImageOwner,
 ) -> anyhow::Result<()> {
     let _workers = cache
@@ -1622,7 +1651,7 @@ async fn interrupt_restore(
         .acquire_many(cache.workers.permits.available_permits() as u32)
         .await?;
     let interrupted = CancellationToken::new();
-    let copy = cache.private_copy(owner, base, Some(restore), &interrupted);
+    let copy = cache.private_copy(owner, base, Some(restore.clone()), &interrupted);
     tokio::pin!(copy);
     tokio::time::timeout(Duration::from_secs(5), async {
         while cache.leases.lock().is_empty() {

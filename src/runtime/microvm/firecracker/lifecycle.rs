@@ -594,12 +594,23 @@ impl FirecrackerRuntimeBackend {
                     exit_code: 0,
                 };
 
-                if process.is_some() && self.stop_guest(instance, maximum).await == Some(expected) {
-                    self.save(instance, Stage::Flushed)?;
+                // Storage can fail while the guest flushes its filesystems.
+                // Verify the writer and device again before accepting success.
+                let flushed = if process.is_some()
+                    && self.stop_guest(instance, maximum).await == Some(expected)
+                {
+                    self.check_launch_volumes(instance).await
                 } else {
-                    instance.state.exit_code = None;
-                    instance.state.error = "guest did not confirm the session disk flush".into();
-                    self.save(instance, Stage::Stopping)?;
+                    Err(failure("guest did not confirm the filesystem flush"))
+                };
+
+                match flushed {
+                    Ok(()) => self.save(instance, Stage::Flushed)?,
+                    Err(error) => {
+                        instance.state.exit_code = None;
+                        instance.state.error = error.to_string();
+                        self.save(instance, Stage::Stopping)?;
+                    }
                 }
             }
             Stage::Configured | Stage::Starting | Stage::Running if process.is_some() => {
@@ -676,9 +687,28 @@ impl FirecrackerRuntimeBackend {
         instance.record.process = None;
         instance.guest_unreachable_since = None;
 
+        // No more device writes can arrive after process termination.
+        // On failure keep the old save and let removal release the writer.
+        if instance.state.guest_pid != 0
+            && let Err(error) = self.flush_launch_volumes(instance).await
+        {
+            instance.state.exit_code = None;
+            instance.state.error = error.to_string();
+            return self.save(instance, Stage::Stopped);
+        }
+
         if instance.state.stage == Stage::Flushed {
-            // The VMM is gone. A failed save must still let removal release
-            // this attempt's writable disk and return its slots.
+            // A run with only replicated storage has finished flushing.
+            // A missing writable lease can also mean a restart interrupted
+            // a session save, so let retain_application verify that case.
+            if instance
+                .image
+                .as_ref()
+                .is_some_and(|image| image.session_disk.is_none())
+            {
+                return self.save(instance, Stage::Stopped);
+            }
+
             let lease = instance.state.application_lease;
             let owner = Self::disk_owner(instance);
             match self.inner.images.retain_application(lease, owner).await {

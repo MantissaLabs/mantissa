@@ -8,6 +8,12 @@ use crate::volumes::types::ReplicatedVolumeFilesystem;
 
 use super::*;
 
+/// Use the same jail filename on launch and recovery. Firecracker permits
+/// only letters, digits and underscores in its drive API paths.
+fn volume_drive_id(index: usize) -> String {
+    format!("volume_{index}")
+}
+
 impl FirecrackerRuntimeBackend {
     /// Claims and grants each drive to the reserved jail user before the VMM can boot.
     pub(super) async fn prepare_volumes(&self, instance: &mut Instance) -> RuntimeResult<()> {
@@ -31,8 +37,11 @@ impl FirecrackerRuntimeBackend {
                     request.filesystem,
                 )
                 .await
+                .with_context(|| {
+                    format!("attach replicated volume at {}", request.target.display())
+                })
                 .map_err(failure)?;
-            let drive_id = format!("volume-{index}");
+            let drive_id = volume_drive_id(index);
             let serial = host::create_volume_alias(
                 &instance.paths,
                 &drive_id,
@@ -101,10 +110,13 @@ impl FirecrackerRuntimeBackend {
                     .await
                     .map_err(failure)?
             {
-                return Err(failure("microVM no longer owns a serving volume"));
+                return Err(failure(format!(
+                    "microVM lost its replicated volume at {}",
+                    attachment.target.display()
+                )));
             }
 
-            let alias = instance.paths.root.join(format!("volume-{index}"));
+            let alias = instance.paths.root.join(volume_drive_id(index));
             let source = std::fs::metadata(path)
                 .context("inspect mapped volume")
                 .map_err(failure)?;
@@ -119,21 +131,50 @@ impl FirecrackerRuntimeBackend {
         Ok(())
     }
 
-    /// Releases storage only after the instance has lost access to every jail device.
+    /// A failed or cancelled turn can also leave writes on the mounted
+    /// filesystems. Flush the remaining drives even if one has failed.
+    pub(super) async fn flush_launch_volumes(&self, instance: &Instance) -> RuntimeResult<()> {
+        if instance.state.volumes.is_empty() {
+            return Ok(());
+        }
+
+        let storage = self.volume_runtime()?;
+        let mut result = Ok(());
+        for (key, mount) in instance
+            .state
+            .volumes
+            .iter()
+            .zip(&instance.record.attachments)
+        {
+            let flushed = storage
+                .flush_guest_volume(*key, instance.record.launch_id)
+                .await
+                .with_context(|| format!("flush replicated volume at {}", mount.target.display()))
+                .map_err(failure);
+            result = result.and(flushed);
+        }
+
+        result
+    }
+
+    /// Release every claimed drive after jail removal. One failed detach
+    /// must not block other volumes while cleanup waits to retry.
     pub(super) async fn release_launch_volumes(&self, instance: &Instance) -> RuntimeResult<()> {
         if instance.state.volumes.is_empty() {
             return Ok(());
         }
 
         let storage = self.volume_runtime()?;
+        let mut result = Ok(());
         for key in &instance.state.volumes {
-            storage
+            let released = storage
                 .release_guest_volume(*key, instance.record.launch_id)
                 .await
-                .map_err(failure)?;
+                .map_err(failure);
+            result = result.and(released);
         }
 
-        Ok(())
+        result
     }
 
     /// Keeps incomplete recovery records when storage inventory is unavailable.

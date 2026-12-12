@@ -141,7 +141,7 @@ impl WorkloadManager {
             .into_iter()
             .collect::<HashMap<_, _>>();
         for intent in intents {
-            let mut required_node: Option<Uuid> = None;
+            let mut required_node = intent.target_node;
             let mut needs_replicated_storage = false;
             let mut new_replica_bytes = 0_u64;
             let mut existing_replica_nodes: Option<HashSet<Uuid>> = None;
@@ -159,9 +159,10 @@ impl WorkloadManager {
                         )
                     })?;
                 anyhow::ensure!(
-                    intent.execution_platform != crate::workload::model::ExecutionPlatform::MicroVm
-                        || !matches!(spec.driver, VolumeDriver::Local(_)),
-                    "microVM execution cannot attach host-directory volumes"
+                    intent.execution_platform != ExecutionPlatform::MicroVm
+                        || spec.driver.is_replicated(),
+                    "microVM volume '{}' requires replicated block storage",
+                    spec.name
                 );
 
                 if spec.driver.is_replicated() {
@@ -180,8 +181,8 @@ impl WorkloadManager {
                                 })
                                 .ok_or_else(|| {
                                     VolumeAccessError::unavailable(format!(
-                                        "replicated volume '{}' has no current active-copy observation",
-                                        spec.name
+                                        "no active copy reported for replicated volume '{}' at '{}'",
+                                        spec.name, mount.target
                                     ))
                                 })?,
                         )
@@ -205,6 +206,16 @@ impl WorkloadManager {
                         )?;
                     }
                     if let Some(group) = group {
+                        if let Some(target) = intent.target_node
+                            && !group.copy_node_ids.contains(&target)
+                        {
+                            return Err(VolumeAccessError::unavailable(format!(
+                                "node {target} has no active copy of '{}' for mount '{}'",
+                                spec.name, mount.target
+                            ))
+                            .into());
+                        }
+
                         let copies = group.copy_node_ids.into_iter().collect::<HashSet<_>>();
                         if let Some(current) = &mut existing_replica_nodes {
                             current.retain(|node_id| copies.contains(node_id));
@@ -213,42 +224,41 @@ impl WorkloadManager {
                         }
                     }
 
-                    if bound_can_serve && let Some(bound_node_id) = spec.bound_node_id {
-                        match required_node {
-                            Some(current) if current != bound_node_id => {
-                                return Err(anyhow!(
-                                    "task '{}' references volumes bound to different nodes",
-                                    intent.name
-                                ));
-                            }
-                            None => required_node = Some(bound_node_id),
-                            _ => {}
-                        }
+                    // A replaced replica can leave a stale binding. Let the
+                    // scheduler choose among the currently active copies.
+                    if !bound_can_serve {
+                        continue;
                     }
-                    continue;
                 }
 
-                match spec.bound_node_id {
-                    Some(bound_node_id) => match required_node {
-                        Some(current) if current != bound_node_id => {
-                            return Err(anyhow!(
-                                "task '{}' references volumes bound to different nodes",
-                                intent.name
-                            ));
-                        }
-                        None => required_node = Some(bound_node_id),
-                        _ => {}
-                    },
-                    None => {
-                        if matches!(spec.binding_mode, VolumeBindingMode::Immediate) {
-                            return Err(VolumeAccessError::unavailable(format!(
-                                "task '{}' references immediate volume '{}' before it is bound",
-                                intent.name, spec.name
-                            ))
-                            .into());
-                        }
+                let Some(bound_node) = spec.bound_node_id else {
+                    if spec.binding_mode == VolumeBindingMode::Immediate {
+                        return Err(VolumeAccessError::unavailable(format!(
+                            "task '{}' references immediate volume '{}' before it is bound",
+                            intent.name, spec.name
+                        ))
+                        .into());
                     }
+                    continue;
+                };
+
+                if let Some(target) = intent.target_node
+                    && target != bound_node
+                {
+                    return Err(anyhow!(
+                        "mount '{}' requires volume '{}' on node {bound_node}, but the request targeted {target}",
+                        mount.target,
+                        spec.name
+                    ));
                 }
+                if required_node.is_some_and(|node| node != bound_node) {
+                    return Err(anyhow!(
+                        "task '{}' references volumes bound to different nodes",
+                        intent.name
+                    ));
+                }
+
+                required_node = Some(bound_node);
             }
 
             if needs_replicated_storage {
@@ -289,33 +299,12 @@ impl WorkloadManager {
                     ))
                     .into());
                 }
-                if let Some(target_node) = intent.target_node
-                    && !allowed.contains(&target_node)
-                {
-                    return Err(VolumeAccessError::unavailable(format!(
-                        "target node {target_node} cannot currently run the replicated volumes for task '{}'",
-                        intent.name
-                    ))
-                    .into());
-                }
                 intent.allowed_volume_nodes = Some(allowed);
             } else {
                 intent.allowed_volume_nodes = None;
             }
 
-            if let Some(required_node) = required_node {
-                if let Some(target_node) = intent.target_node
-                    && target_node != required_node
-                {
-                    return Err(anyhow!(
-                        "task '{}' is pinned to node {} by volume locality but the request targeted {}",
-                        intent.name,
-                        required_node,
-                        target_node
-                    ));
-                }
-                intent.target_node = Some(required_node);
-            }
+            intent.target_node = required_node;
         }
 
         Ok(())

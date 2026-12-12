@@ -383,7 +383,7 @@ impl ReplicatedVolumeConfig {
 
     /// Fills paths and addresses around the built-in filesystem profiles.
     #[allow(clippy::too_many_arguments)]
-    fn with_defaults(
+    pub(crate) fn with_defaults(
         pool_path: PathBuf,
         catalog_path: PathBuf,
         mount_root: PathBuf,

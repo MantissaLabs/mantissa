@@ -32,6 +32,10 @@ task epoch and launch attempt that produced the disk. The manifest
 contains a digest that lets the registry confirm retries without reading
 the configuration. The default tag includes the saved run ID.
 
+Only the private disk is published. Replicated volume data, mount
+assignments and writer grants stay out of the image. A child must request
+each volume it needs and acquire its own writer grant at launch.
+
 Keep the cluster master keys that protect the configuration when backing
 up or moving registry data. Losing the key can make all copies of a
 snapshot unreadable.

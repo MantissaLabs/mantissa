@@ -734,10 +734,11 @@ impl WorkloadSpec {
         self.owner.as_ref().and_then(WorkloadOwner::as_job_attempt)
     }
 
-    /// Session filesystems require local teardown and must never replay a prompt.
-    pub(crate) fn session_agent(&self) -> Option<&WorkloadAgentRunMetadata> {
+    /// Both agent lifetimes must stop the VM and release any guest drives
+    /// before reporting a result. Neither can safely replay a prompt.
+    pub(crate) fn agent_vm(&self) -> Option<&WorkloadAgentRunMetadata> {
         self.agent_run_owner()
-            .filter(|owner| owner.bound_node_id.is_some())
+            .filter(|_| self.execution_platform == ExecutionPlatform::MicroVm)
     }
 
     /// Returns agent-run ownership metadata when this workload belongs to an agent run.

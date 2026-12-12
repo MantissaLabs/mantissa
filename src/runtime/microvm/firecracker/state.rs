@@ -5,6 +5,7 @@ use mantissa_protocol::firecracker_capnp as wire;
 use mantissa_volume::catalog::ReplicaKey;
 use uuid::Uuid;
 
+use crate::images::leases::{read_volume_keys, write_volume_keys};
 use crate::runtime::types::RuntimeNetworkConfig;
 
 pub(super) use wire::FirecrackerStage as Stage;
@@ -72,12 +73,8 @@ impl State {
         target.set_image_digest(&self.image_digest);
         target.set_host_boot_id(self.host_boot_id.as_bytes());
 
-        let mut volumes = target.reborrow().init_volumes(self.volumes.len() as u32);
-        for (index, key) in self.volumes.iter().enumerate() {
-            let mut volume = volumes.reborrow().get(index as u32);
-            volume.set_volume_id(key.volume_id().as_bytes());
-            volume.set_generation(key.generation().get());
-        }
+        let volumes = target.reborrow().init_volumes(self.volumes.len() as u32);
+        write_volume_keys(volumes, &self.volumes);
 
         if let Some(egress) = &self.egress {
             let mut entry = target.reborrow().init_egress();
@@ -129,16 +126,8 @@ impl State {
             capnp::message::ReaderOptions::new(),
         )?;
         let source = message.get_root::<wire::firecracker_state::Reader<'_>>()?;
-        let volumes = source
-            .get_volumes()?
-            .iter()
-            .map(|volume| {
-                Ok(ReplicaKey::new(
-                    mantissa_volume::VolumeId::new(Uuid::from_slice(volume.get_volume_id()?)?)?,
-                    mantissa_volume::VolumeGeneration::new(volume.get_generation())?,
-                ))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let volumes = read_volume_keys(source.get_volumes()?)?;
+
         let egress = if source.has_egress() {
             let egress = source.get_egress()?;
             let destinations = egress

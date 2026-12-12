@@ -38,4 +38,16 @@ struct ImageLease {
 
   restoreRunId @11 :Data;
   # A retry must copy the same source. Empty selects the base image.
+
+  volumes @12 :List(VolumeGeneration);
+  # Replicated drives used by this session, in mount order. A later turn
+  # must open the same generations before it can reuse the private disk.
+}
+
+struct VolumeGeneration {
+  volumeId @0 :Data;
+  # Stable UUID of the replicated volume, independent of its display name.
+
+  generation @1 :UInt64;
+  # A destructive rebuild changes this value. Ordinary writes preserve it.
 }

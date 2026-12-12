@@ -220,8 +220,8 @@ impl AgentController {
         validate_agent_execution(execution)?;
 
         // Admission and each run must see the same effective mount targets.
-        merge_mount(&mut execution.volumes, session.workspace.mount.as_ref());
-        merge_mount(&mut execution.volumes, session.checkpoint.mount.as_ref());
+        merge_mount(&mut execution.volumes, session.workspace.mount.as_ref())?;
+        merge_mount(&mut execution.volumes, session.checkpoint.mount.as_ref())?;
 
         if keep_disk || snapshot {
             ensure!(
@@ -235,13 +235,6 @@ impl AgentController {
                     .as_deref()
                     .is_none_or(|profile| profile == "firecracker-nono"),
                 "session filesystems and snapshots require the firecracker-nono isolation profile"
-            );
-        }
-
-        if keep_disk {
-            ensure!(
-                execution.volumes.is_empty(),
-                "session filesystem does not yet support volume mounts"
             );
         }
 
@@ -277,9 +270,9 @@ impl AgentController {
 
         session.bound_node_id = keep_disk.then_some(self.local_node_id);
 
-        // A session child cannot move after acceptance. Check this worker
-        // before committing the binding, even if the first input comes later.
-        if keep_disk && snapshot {
+        // Later turns must run here. Verify this worker can serve the image
+        // and all mounts before binding even an idle session to it.
+        if keep_disk && (snapshot || !session.execution.volumes.is_empty()) {
             let request = reconcile::workload_request(&session, None);
             self.workload_manager
                 .check_session_placement(request)
@@ -821,19 +814,32 @@ fn append_literal_env(
     });
 }
 
-/// Adds one workspace or checkpoint mount to the execution template when it is not present yet.
-fn merge_mount(targets: &mut Vec<WorkloadVolumeMount>, mount: Option<&WorkloadVolumeMount>) {
+/// Keep the session template and the guest's drive list in agreement.
+/// Never silently omit a conflicting workspace or checkpoint mount.
+fn merge_mount(
+    targets: &mut Vec<WorkloadVolumeMount>,
+    mount: Option<&WorkloadVolumeMount>,
+) -> Result<()> {
     let Some(mount) = mount else {
-        return;
+        return Ok(());
     };
-    if targets.iter().any(|current| {
-        current.volume_id == mount.volume_id
-            || current.target == mount.target
-            || current.volume_name == mount.volume_name
-    }) {
-        return;
+
+    for current in targets.iter() {
+        if current == mount {
+            return Ok(());
+        }
+        ensure!(
+            current.volume_id != mount.volume_id
+                && current.target != mount.target
+                && current.volume_name != mount.volume_name,
+            "conflicting agent mount for '{}' at '{}'",
+            mount.volume_name,
+            mount.target
+        );
     }
+
     targets.push(mount.clone());
+    Ok(())
 }
 
 /// Normalizes one boolean into the environment-variable values used by agent sandboxes.
@@ -916,6 +922,29 @@ mod tests {
             ports: Vec::new(),
             placement: Default::default(),
         }
+    }
+
+    /// The session can repeat a workspace in its execution settings, but
+    /// a conflicting mount must never silently change where the guest writes.
+    #[test]
+    fn merge_mount_requires_an_exact_match() {
+        let workspace = WorkloadVolumeMount {
+            volume_id: Uuid::new_v4(),
+            volume_name: "repo".into(),
+            target: "/workspace".into(),
+            read_only: true,
+        };
+        let mut mounts = vec![workspace.clone()];
+        merge_mount(&mut mounts, Some(&workspace)).expect("same mount");
+
+        let mut writable = workspace.clone();
+        writable.read_only = false;
+        assert!(merge_mount(&mut mounts, Some(&writable)).is_err());
+
+        let mut replacement = workspace.clone();
+        replacement.volume_id = Uuid::new_v4();
+        assert!(merge_mount(&mut mounts, Some(&replacement)).is_err());
+        assert_eq!(mounts, [workspace]);
     }
 
     /// Rejects agent sessions that would run without scheduler and runtime bounds.

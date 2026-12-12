@@ -173,11 +173,18 @@ impl DiskCache {
     /// Pin only a verified disk for the requested session and the same prepared image.
     pub(super) fn verified_disk(
         &self,
-        session_id: Uuid,
+        session: &crate::images::SessionDisk,
         run_id: Uuid,
         base: &PreparedImage,
     ) -> ImageResult<(PreparedImage, String)> {
-        let VerifiedDisk { image, digest, .. } = self.pin_saved_disk(session_id, run_id)?;
+        let VerifiedDisk { image, digest, .. } = self.pin_saved_disk(session.session_id, run_id)?;
+        let saved = image.session_disk.as_ref().ok_or_else(unavailable)?;
+        if saved.volumes != session.volumes {
+            return Err(ImageError::Verification(
+                "replicated volume or generation changed since the last successful turn".into(),
+            ));
+        }
+
         if image.cache_entry != base.cache_entry || image.filesystem_uuid != base.filesystem_uuid {
             return Err(ImageError::Verification(
                 "saved disk belongs to a different application image".into(),
@@ -216,7 +223,7 @@ impl DiskCache {
             return Err(unavailable());
         };
 
-        if record.session.map(|session| session.session_id) != Some(session_id) {
+        if record.session.as_ref().map(|session| session.session_id) != Some(session_id) {
             return Err(unavailable());
         }
 
@@ -269,7 +276,8 @@ impl DiskCache {
 
 /// Check the session and the exact launch before verifying or discarding a saved disk.
 fn check_owner(record: &LeaseRecord, session_id: Uuid, owner: ImageOwner) -> ImageResult<()> {
-    if record.owner != owner || record.session.map(|session| session.session_id) != Some(session_id)
+    if record.owner != owner
+        || record.session.as_ref().map(|session| session.session_id) != Some(session_id)
     {
         return Err(unavailable());
     }

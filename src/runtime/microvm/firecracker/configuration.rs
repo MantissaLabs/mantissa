@@ -42,7 +42,7 @@ impl FirecrackerRuntimeBackend {
             .launch
             .as_ref()
             .context("microVM launch identity is missing")?;
-        if let Some(session) = request.session_disk {
+        if let Some(session) = &request.session_disk {
             ensure!(
                 !launch.workload_id.is_nil()
                     && !session.session_id.is_nil()
@@ -60,8 +60,12 @@ impl FirecrackerRuntimeBackend {
                 "session runs cannot restart a previous attempt"
             );
             ensure!(
-                request.block_volumes.is_empty(),
-                "session disks do not support replicated volumes yet"
+                session
+                    .volumes
+                    .iter()
+                    .copied()
+                    .eq(request.block_volumes.iter().map(|volume| volume.key)),
+                "session disk volume generations differ from the requested drives"
             );
         }
 
@@ -550,7 +554,7 @@ fn guest_configuration(
 
     // An image may set environment defaults. Only the verified restore source
     // can tell a session entrypoint which run's files it is opening.
-    if let Some(session) = request.session_disk {
+    if let Some(session) = &request.session_disk {
         const RESTORED_FROM: &str = "MANTISSA_AGENT_RESTORED_FROM_RUN";
         environment.retain(|(name, _)| name != RESTORED_FROM);
         if let Some(run) = session.restore_run_id {

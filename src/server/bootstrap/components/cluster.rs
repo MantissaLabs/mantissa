@@ -285,7 +285,10 @@ impl RuntimeBuilder<'_> {
             ));
         }
 
-        let configuration = config::global_config().runtimes;
+        let configuration = config::RuntimeRegistryConfig {
+            microvm: images.microvm_config().clone(),
+            ..config::global_config().runtimes
+        };
         configuration.validate()?;
         let mut unavailable = Vec::new();
         let mut registrations: Vec<(

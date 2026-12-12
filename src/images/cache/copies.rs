@@ -123,14 +123,12 @@ impl DiskCache {
     async fn copy_source(
         &self,
         base: &PreparedImage,
-        session: Option<SessionDisk>,
+        session: Option<&SessionDisk>,
     ) -> ImageResult<CopySource> {
-        if let Some(SessionDisk {
-            session_id,
-            restore_run_id: Some(run_id),
-        }) = session
+        if let Some(session) = session
+            && let Some(run_id) = session.restore_run_id
         {
-            let (image, digest) = self.verified_disk(session_id, run_id, base)?;
+            let (image, digest) = self.verified_disk(session, run_id, base)?;
             return Ok(CopySource { image, digest });
         }
 
@@ -158,7 +156,7 @@ impl DiskCache {
         {
             if record.state != LeaseState::Writable
                 || record.cache_key != base.cache_entry
-                || record.session != session
+                || record.session.as_deref() != session.as_ref()
             {
                 return Err(ImageError::Verification(
                     "launch already owns a different or incomplete disk".into(),
@@ -174,16 +172,17 @@ impl DiskCache {
             ));
         }
 
-        let source = self.copy_source(base, session).await?;
+        let source = self.copy_source(base, session.as_ref()).await?;
         let reservation = self.reserve(base.allocated_bytes).await?;
         let id = Uuid::new_v4();
         let path = self.instances.join(id.to_string());
+        let session = session.map(Arc::new);
         let record = LeaseRecord {
             id,
             owner,
             cache_key: base.cache_entry.clone(),
             disk_bytes: base.allocated_bytes,
-            session,
+            session: session.clone(),
             state: LeaseState::Preparing,
         };
         self.store.put(&record).map_err(cache_io)?;

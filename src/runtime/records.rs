@@ -73,7 +73,7 @@ pub struct PreparedImage {
     pub cache_entry: String,
     pub process: std::sync::Arc<crate::images::ImageProcess>,
     pub lease_id: Option<Uuid>,
-    pub(crate) session_disk: Option<crate::images::SessionDisk>,
+    pub(crate) session_disk: Option<std::sync::Arc<crate::images::SessionDisk>>,
     pub filesystem_uuid: String,
     base: Option<std::sync::Arc<PreparedImage>>,
     storage: std::sync::Arc<super::resources::RuntimeStorageReservation>,
@@ -179,7 +179,7 @@ impl PreparedImage {
     pub(crate) fn private_copy(
         &self,
         lease_id: Uuid,
-        session_disk: Option<crate::images::SessionDisk>,
+        session_disk: Option<std::sync::Arc<crate::images::SessionDisk>>,
         path: PathBuf,
         storage: super::resources::RuntimeStorageReservation,
     ) -> Self {

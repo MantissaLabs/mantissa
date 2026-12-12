@@ -2361,7 +2361,7 @@ impl WorkloadManager {
         updated.phase_reason = None;
         updated.phase_progress = None;
         updated.updated_at = Utc::now().to_rfc3339();
-        if spec.session_agent().is_some() {
+        if spec.agent_vm().is_some() {
             self.release_session_slots(&spec).await?;
             updated.slot_ids.clear();
             updated.slot_id = None;
@@ -2450,7 +2450,7 @@ impl WorkloadManager {
                     .await
                 {
                     Ok(runtime) => runtime,
-                    Err(err) if spec.session_agent().is_some() => return Err(err.into()),
+                    Err(err) if spec.agent_vm().is_some() => return Err(err.into()),
                     Err(err) => {
                         warn!(
                             target: "task",
@@ -2527,7 +2527,7 @@ impl WorkloadManager {
             .teardown_runtime_attachments(id, HashSet::new(), true)
             .await
         {
-            if spec.session_agent().is_some() {
+            if spec.agent_vm().is_some() {
                 return Err(err);
             }
 
@@ -2645,7 +2645,7 @@ impl WorkloadManager {
         mut spec: WorkloadSpec,
         error: anyhow::Error,
     ) -> anyhow::Error {
-        if spec.session_agent().is_some() {
+        if spec.agent_vm().is_some() {
             let result = RuntimeTerminal::Failed(format!("{error:#}"));
             if let Err(cleanup) = self.finish_session_vm(&spec, result).await {
                 return cleanup.context(error);
@@ -2871,6 +2871,14 @@ impl WorkloadManager {
         mut spec: WorkloadSpec,
         error: anyhow::Error,
     ) -> anyhow::Error {
+        // Creating is durable before Firecracker receives the prompt. After
+        // that point a retry could execute the same input a second time.
+        if spec.agent_vm().is_some()
+            && matches!(spec.state, WorkloadPhase::Creating | WorkloadPhase::Running)
+        {
+            return self.mark_task_failed(spec, error).await;
+        }
+
         let task_id = spec.id;
         let reason = error.to_string();
         warn!(
@@ -3141,7 +3149,7 @@ impl WorkloadManager {
         if working.node_id != self.local_node_id || !accepts_runtime_reconcile(&working.state) {
             return Ok(());
         }
-        if working.session_agent().is_some()
+        if working.agent_vm().is_some()
             && matches!(
                 working.state,
                 WorkloadPhase::Creating | WorkloadPhase::Running
@@ -3497,7 +3505,7 @@ impl WorkloadManager {
     ) -> Result<(), anyhow::Error> {
         // Session teardown must inspect and remove the VM even after restart.
         // An empty instance map cannot prove that the jail and disk are released.
-        let mut needs_runtime_stop = spec.session_agent().is_some()
+        let mut needs_runtime_stop = spec.agent_vm().is_some()
             || self
                 .local_state
                 .local_instances

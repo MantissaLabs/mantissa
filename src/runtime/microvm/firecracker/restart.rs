@@ -74,7 +74,7 @@ impl FirecrackerRuntimeBackend {
             "microVM retry changed the application image"
         );
         ensure!(
-            request.session_disk == image.session_disk,
+            request.session_disk.as_ref() == image.session_disk.as_deref(),
             "microVM retry changed the session disk source"
         );
 

@@ -1534,6 +1534,12 @@ impl WorkloadManager {
         // The caller must submit directly to the chosen worker. Forwarding
         // automatically could bind a retry to a different node after a timeout.
         intents[0].target_node = None;
+
+        // A bound volume can still restrict the alternative to this worker.
+        if has_volumes {
+            self.apply_volume_locality_to_intents(&mut intents).await?;
+        }
+
         if let Ok(placement) = self.compute_assignment(&intents).await
             && let Some(candidate) = placement.remote.first()
         {
