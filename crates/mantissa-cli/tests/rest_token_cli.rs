@@ -225,7 +225,12 @@ impl RestTlsFixture {
     ) -> Result<RustlsClientConfig, Box<dyn std::error::Error + Send + Sync>> {
         let mut roots = RootCertStore::empty();
         roots.add(self.ca_cert.clone())?;
-        let builder = RustlsClientConfig::builder().with_root_certificates(roots);
+
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let builder = RustlsClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()?
+            .with_root_certificates(roots);
+
         match client_certificate {
             ClientCertificate::Allowed => {
                 let key = PrivateKeyDer::try_from(self.client_key_der.clone())?;

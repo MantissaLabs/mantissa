@@ -24,7 +24,7 @@ sha2 = { version = "0.10.9", optional = true }
 [target.'cfg(target_os = "linux")'.dependencies]
 capnp.workspace = true
 capnp-rpc.workspace = true
-futures = "0.3.31"
+futures = { workspace = true }
 libc = "0.2"
 mantissa-protocol = { path = "../mantissa-protocol" }
 nix = { version = "0.29", default-features = false, features = ["fs", "mount"] }
@@ -32,8 +32,8 @@ rustix = { version = "1.1.6", default-features = false, features = ["std", "fs",
 uuid = { version = "1", default-features = false, features = ["std", "v4"] }
 zeroize = { version = "1.9.1", default-features = false, features = ["alloc"] }
 rtnetlink = { version = "0.18.1", default-features = false, features = ["tokio_socket"] }
-tokio = { version = "1.54.1", features = ["rt", "macros", "net", "process", "signal", "sync", "time", "io-util"] }
-tokio-util = { version = "0.7", features = ["compat", "rt"] }
+tokio = { workspace = true, features = ["rt", "macros", "net", "process", "signal", "sync", "time", "io-util"] }
+tokio-util = { workspace = true, features = ["compat", "rt"] }
 
 [build-dependencies]
 sha2 = "0.10.9"

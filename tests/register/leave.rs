@@ -260,7 +260,7 @@ local_test!(node_leave_keeps_membership_without_delivery, {
         "leave should stop after three rounds"
     );
     assert!(
-        error.extra.contains("leave notification dropped by test"),
+        error.extra().contains("leave notification dropped by test"),
         "leave should return the notification failure, got {error}"
     );
 

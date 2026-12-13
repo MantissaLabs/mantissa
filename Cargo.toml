@@ -38,10 +38,19 @@ repository = "https://github.com/MantissaLabs/mantissa"
 
 [workspace.dependencies]
 # Cap'n Proto schema and RPC tooling shared across workspace crates.
-capnp = "0.27.2"
-capnp-rpc = "0.27.1"
-capnp-futures = "0.27.0"
-capnpc = "0.27.0"
+capnp = "0.28.6"
+capnp-rpc = "0.28.5"
+capnp-futures = "0.28.0"
+capnpc = "0.28.3"
+
+# Each crate selects the Tokio features it needs, including the guest runtime.
+tokio = { version = "1.54.2", default-features = false }
+tokio-util = "0.7.20"
+futures = "0.3.34"
+futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
+
+# The REST server and its test clients use the same TLS provider.
+rustls = "0.23.49"
 
 # Use the same Noise implementation for peer connections and handshake tests.
 snow = { version = "0.10.3", default-features = false, features = ["ring-accelerated"] }
@@ -62,9 +71,12 @@ parking_lot = "0.12"
 # Share the pinned OCI client revision between node delivery and explicit boot publication.
 oci-client = { git = "https://github.com/oras-project/rust-oci-client", rev = "014c445fdf9dee55680bb19de5d04eae5e4c127a", default-features = false }
 
+# Keep one Redb version for node state, Raft, the registry and volumes.
+redb = "4.6.0"
+
 # Consensus stays typed in memory. Serde remains disabled because Mantissa
 # encodes structured Raft wire and durable records with Cap'n Proto.
-openraft = { version = "=0.9.25", default-features = false, features = [
+openraft = { version = "=0.9.26", default-features = false, features = [
     "generic-snapshot-data",
     "storage-v2",
 ] }
@@ -101,9 +113,9 @@ anyhow = "1"
 thiserror = "2.0.12"
 async-trait = "0.1.88"
 async-channel = "2.5.0"
-futures = "0.3.31"
-tokio = { version = "1.54.1", features = ["full"] }
-tokio-util = { version = "0.7", features = ["compat", "io-util", "rt"] }
+futures = { workspace = true }
+tokio = { workspace = true, features = ["full"] }
+tokio-util = { workspace = true, features = ["compat", "io-util", "rt"] }
 arc-swap = "1.9.3"
 parking_lot = { workspace = true }
 openraft = { workspace = true }
@@ -150,8 +162,8 @@ http = "1"
 http-body = "1"
 http-body-util = "0.1"
 axum = "0.8"
-hyper = { version = "1", features = ["client", "server", "http1"] }
-hyper-util = { version = "0.1", features = ["tokio"] }
+hyper = { version = "1.13.1", features = ["client", "server", "http1"] }
+hyper-util = { version = "0.1.22", features = ["tokio"] }
 jsonwebtoken = { version = "10", default-features = false, features = ["aws_lc_rs"] }
 tower = { version = "0.5", default-features = false, features = ["util"] }
 
@@ -172,8 +184,7 @@ tempfile = "3"
 libc = "0.2"
 
 # Storage, replication, and deterministic hashing
-# redb is used as our storage engine for the cluster state.
-redb = "4.4.0"
+redb = { workspace = true }
 
 # crdt based structures useful for state replication and conflict resolution.
 merkle-search-tree = "0.8.0"
@@ -208,12 +219,12 @@ mantissa = { path = ".", features = ["testkit"] }
 anyhow = "1"
 snow = { workspace = true }
 tempfile = "3"
-tokio = { version = "1.54.1", features = ["rt", "macros", "net", "time"] }
+tokio = { workspace = true, features = ["rt", "macros", "net", "time"] }
 
 # REST, TLS, and task WebSocket integration tests
 mantissa-rest = { path = "crates/mantissa-rest" }
 rcgen = { version = "0.14", features = ["pem"] }
-rustls = "0.23.46"
+rustls = { workspace = true }
 tokio-tungstenite = "0.27"
 tokio-rustls = "0.26"
 

@@ -38,9 +38,7 @@ pub async fn wait_for_operation_stage(
             Err(error) if is_cluster_operation_not_found(&error) => {
                 assert!(
                     Instant::now() <= deadline,
-                    "operation did not become visible before reaching expected stage {:?}: {}",
-                    expected,
-                    error.extra
+                    "operation did not become visible while waiting for {expected:?}: {error}"
                 );
                 sleep(Duration::from_millis(25)).await;
                 continue;
@@ -66,9 +64,9 @@ pub async fn wait_for_operation_stage(
     }
 }
 
-/// Return whether `getClusterOperation` is still waiting for local operation propagation.
-fn is_cluster_operation_not_found(error: &capnp::Error) -> bool {
-    error.kind == ErrorKind::Failed && error.extra.starts_with("cluster operation not found:")
+/// Distinguish a missing cluster operation from an RPC failure when checking local state.
+pub(crate) fn is_cluster_operation_not_found(error: &capnp::Error) -> bool {
+    error.kind == ErrorKind::Failed && error.extra().starts_with("cluster operation not found:")
 }
 
 /// Wait until topology reports the expected active cluster view.

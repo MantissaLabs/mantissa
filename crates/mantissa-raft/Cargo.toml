@@ -15,18 +15,18 @@ capnp = { workspace = true }
 capnp-rpc = { workspace = true }
 chacha20poly1305 = "0.10.1"
 getrandom = { workspace = true }
-futures = "0.3.31"
+futures = { workspace = true }
 mantissa-net = { path = "../mantissa-net" }
 mantissa-protocol = { path = "../mantissa-protocol" }
 openraft = { workspace = true }
 parking_lot = { workspace = true }
-redb = "4.4.0"
+redb = { workspace = true }
 thiserror = "2"
-tokio = { version = "1.54.1", features = ["io-util", "net", "rt", "sync", "time"] }
-tokio-util = { version = "0.7", features = ["compat", "rt"] }
+tokio = { workspace = true, features = ["io-util", "net", "rt", "sync", "time"] }
+tokio-util = { workspace = true, features = ["compat", "rt"] }
 tracing = "0.1"
 zeroize = "1.9.1"
 
 [dev-dependencies]
 tempfile = "3"
-tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "test-util"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }

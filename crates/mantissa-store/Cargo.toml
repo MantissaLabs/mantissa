@@ -12,10 +12,10 @@ workspace = true
 serde = { version = "1", features = ["derive"] }
 capnp = { workspace = true }
 mantissa-protocol = { path = "../mantissa-protocol" }
-redb = "4.4.0"
+redb = { workspace = true }
 merkle-search-tree = "0.8.0"
 crdts = "7.3.2"
-tokio = { version = "1.54.1", features = ["sync"], default-features = false }
+tokio = { workspace = true, features = ["sync"] }
 tracing = "0.1"
 uuid = { version = "1", features = ["serde"] }
 base64 = "0.22.1"
@@ -24,6 +24,6 @@ thiserror = "1"
 parking_lot = { workspace = true }
 
 [dev-dependencies]
-tokio = { version = "1.54.1", features = ["rt", "macros"] }
+tokio = { workspace = true, features = ["rt", "macros"] }
 tempfile = "3"
 uuid = { version = "1", features = ["v4", "v7", "fast-rng", "serde"] }

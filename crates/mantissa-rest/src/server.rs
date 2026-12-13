@@ -259,7 +259,7 @@ async fn log_request(request: Request<Body>, next: Next) -> Response {
     response
 }
 
-/// Builds the optional rustls server config for one REST listener.
+/// Configure the REST listener's server certificate and any required client authentication.
 fn build_rustls_config(tls: &RestTlsConfig) -> Result<Option<RustlsConfig>, RestServerError> {
     if !tls.server_tls_enabled() {
         return Ok(None);
@@ -275,42 +275,39 @@ fn build_rustls_config(tls: &RestTlsConfig) -> Result<Option<RustlsConfig>, Rest
     let certs = read_certificate_chain(cert_path)?;
     let key = read_private_key(key_path)?;
 
-    let mut config = if let Some(client_ca_path) = tls.client_ca_path.as_deref() {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let server = ServerConfig::builder_with_provider(Arc::clone(&provider))
+        .with_safe_default_protocol_versions()
+        .map_err(|error| RestServerError::tls(format!("select REST TLS versions: {error}")))?;
+
+    let server = if let Some(client_ca_path) = tls.client_ca_path.as_deref() {
         let client_roots = read_root_store(client_ca_path)?;
-        let base_verifier = WebPkiClientVerifier::builder(Arc::new(client_roots))
-            .build()
-            .map_err(|error| {
-                RestServerError::tls(format!(
-                    "build REST client certificate verifier from {}: {error}",
-                    client_ca_path.display()
-                ))
-            })?;
+        let base_verifier =
+            WebPkiClientVerifier::builder_with_provider(Arc::new(client_roots), provider)
+                .build()
+                .map_err(|error| {
+                    RestServerError::tls(format!(
+                        "build REST client certificate verifier from {}: {error}",
+                        client_ca_path.display()
+                    ))
+                })?;
         let client_verifier = Arc::new(ClientFingerprintVerifier::new(
             base_verifier,
             &tls.client_cert_sha256,
         )?);
-        ServerConfig::builder()
-            .with_client_cert_verifier(client_verifier)
-            .with_single_cert(certs, key)
-            .map_err(|error| {
-                RestServerError::tls(format!(
-                    "build REST TLS server config from {} and {}: {error}",
-                    cert_path.display(),
-                    key_path.display()
-                ))
-            })?
+
+        server.with_client_cert_verifier(client_verifier)
     } else {
-        ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(certs, key)
-            .map_err(|error| {
-                RestServerError::tls(format!(
-                    "build REST TLS server config from {} and {}: {error}",
-                    cert_path.display(),
-                    key_path.display()
-                ))
-            })?
+        server.with_no_client_auth()
     };
+
+    let mut config = server.with_single_cert(certs, key).map_err(|error| {
+        RestServerError::tls(format!(
+            "build REST TLS server config from {} and {}: {error}",
+            cert_path.display(),
+            key_path.display()
+        ))
+    })?;
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
 
     Ok(Some(RustlsConfig::from_config(Arc::new(config))))

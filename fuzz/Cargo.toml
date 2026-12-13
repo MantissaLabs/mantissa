@@ -11,7 +11,7 @@ cargo-fuzz = true
 
 [dependencies]
 arbitrary = { version = "1", features = ["derive"] }
-capnp = "0.27.2"
+capnp = "0.28.6"
 ed25519-dalek = "3.0.0"
 libfuzzer-sys = "0.4"
 mantissa = { path = "..", features = ["testkit"] }
@@ -20,10 +20,10 @@ mantissa-health = { path = "../crates/mantissa-health" }
 mantissa-net = { path = "../crates/mantissa-net" }
 mantissa-protocol = { path = "../crates/mantissa-protocol" }
 mantissa-store = { path = "../crates/mantissa-store" }
-redb = "4.4.0"
+redb = "4.6.0"
 ron = "0.10.1"
 tempfile = "3"
-tokio = { version = "1.54.1", features = ["io-util", "rt"] }
+tokio = { version = "1.54.2", features = ["io-util", "rt"] }
 uuid = "1"
 
 [[bin]]

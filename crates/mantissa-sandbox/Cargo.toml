@@ -19,7 +19,7 @@ thiserror = "2.0.12"
 [dev-dependencies]
 mantissa = { path = "../.." }
 tempfile = "3"
-tokio = { version = "1.54.1", features = ["macros", "rt", "time"] }
+tokio = { workspace = true, features = ["macros", "rt", "time"] }
 
 [[bin]]
 name = "mantissa-sandbox-init"

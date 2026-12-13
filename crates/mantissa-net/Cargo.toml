@@ -25,9 +25,9 @@ getrandom = { workspace = true }
 hkdf = "0.12.4"
 sha2 = "0.10.9"
 async-trait = "0.1.88"
-futures = "0.3.31"
-tokio = { version = "1.54.1", features = ["full"] }
-tokio-util = { version = "0.7", features = ["compat"] }
+futures = { workspace = true }
+tokio = { workspace = true, features = ["full"] }
+tokio-util = { workspace = true, features = ["compat"] }
 libc = "0.2"
 ipnet = "2.11"
 

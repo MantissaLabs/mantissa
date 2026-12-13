@@ -20,7 +20,11 @@ impl Https {
         let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let key =
             rustls::pki_types::PrivatePkcs8KeyDer::from(certificate.signing_key.serialize_der());
-        let configuration = rustls::ServerConfig::builder()
+
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let configuration = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("select TLS versions for the registry fixture")
             .with_no_client_auth()
             .with_single_cert(vec![certificate.cert.der().clone()], key.into())
             .unwrap();

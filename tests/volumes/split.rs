@@ -1,7 +1,8 @@
 use super::support::*;
 use crate::common;
 use crate::common::convergence::{
-    current_cluster_view, wait_for_cluster_view, wait_for_operation_stage,
+    current_cluster_view, is_cluster_operation_not_found, wait_for_cluster_view,
+    wait_for_operation_stage,
 };
 use mantissa::cluster::operations::{
     ClusterOperationKind, ClusterOperationRecord, ClusterOperationStage as StoredOperationStage,
@@ -879,7 +880,7 @@ async fn ensure_operation_was_not_saved(node: &TestNode, operation_id: Uuid) -> 
     let mut request = node.topology().get_cluster_operation_request();
     request.get().set_id(operation_id.as_bytes());
     match request.send().promise.await {
-        Err(error) if error.extra.starts_with("cluster operation not found:") => Ok(()),
+        Err(error) if is_cluster_operation_not_found(&error) => Ok(()),
         Err(error) => anyhow::bail!("read rejected split operation: {error}"),
         Ok(_) => anyhow::bail!("unsafe split operation was saved despite preflight rejection"),
     }

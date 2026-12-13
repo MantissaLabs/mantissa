@@ -194,7 +194,12 @@ impl RestTlsFixture {
     ) -> Result<ClientConfig, Box<dyn std::error::Error + Send + Sync>> {
         let mut roots = RootCertStore::empty();
         roots.add(self.ca_cert.clone())?;
-        let builder = ClientConfig::builder().with_root_certificates(roots);
+
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let builder = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()?
+            .with_root_certificates(roots);
+
         if include_client_cert {
             let key = PrivateKeyDer::try_from(self.client_key_der.clone())?;
             Ok(builder.with_client_auth_cert(vec![self.client_cert.clone()], key)?)
