@@ -168,9 +168,14 @@ impl ImageService {
     /// Explicit test fixtures can use synthetic image names without contacting public registries.
     #[cfg(any(test, feature = "testkit"))]
     pub fn test_images() -> Arc<Self> {
+        // Synthetic images have no disk store. A privileged test must never
+        // acquire the host daemon's Firecracker directories by accident.
         let mut service = Self::new(
             ImagesConfig::default(),
-            MicrovmRuntimeConfig::default(),
+            MicrovmRuntimeConfig {
+                enabled: false,
+                ..Default::default()
+            },
             None,
         );
         service.test_images = true;
@@ -192,6 +197,16 @@ impl ImageService {
     /// that the image service uses to resolve and prepare its disks.
     pub(crate) fn microvm_config(&self) -> &MicrovmRuntimeConfig {
         &self.runtime
+    }
+
+    /// Verify that the worker can find umoci and mke2fs before it creates
+    /// directories or configures cgroups for Firecracker.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn check_preparation_tools(&self) -> ImageResult<()> {
+        super::worker::tool_path(&self.configuration.umoci)?;
+        super::worker::tool_path(&self.configuration.mke2fs)?;
+
+        Ok(())
     }
 
     /// Exposes the configured guest to retirement checks before it has any workload references.

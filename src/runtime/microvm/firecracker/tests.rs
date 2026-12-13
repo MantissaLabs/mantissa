@@ -11,7 +11,6 @@ use crate::images::config::{ImagesConfig, RegistryConfig, SignaturePolicy};
 use crate::images::fixtures::{Artifact, Registry, filesystem_layers};
 use crate::images::{ImageError, ImageOwner};
 use crate::runtime::records::RuntimeLaunchIdentity;
-use crate::runtime::resources::RuntimeOverhead;
 use crate::runtime::set::RuntimeSet;
 use crate::workload::execution::ResolvedExecution;
 
@@ -21,6 +20,7 @@ mod admission;
 mod agents;
 mod attach;
 mod boot_cache;
+mod discovery;
 mod health;
 mod jobs;
 mod networking;
@@ -97,7 +97,6 @@ impl Fixture {
         );
         let registry = Registry::start(&artifact).await;
         let config = MicrovmRuntimeConfig {
-            enabled: true,
             state_root: directory.path().join("runtime"),
             cache_root: directory.path().join("cache"),
             boot_bundle: Some(reference),
@@ -106,17 +105,8 @@ impl Fixture {
                 public_keys: vec![artifacts.join("verification-key.pem")],
                 ..Default::default()
             },
-            overhead: RuntimeOverhead {
-                generation: 1,
-                guest_memory_bytes: 64 << 20,
-                host_memory_bytes: 128 << 20,
-                cpu_millis: 50,
-                max_vcpus: 2,
-            },
             max_instances: 2,
             max_parallel_starts: 2,
-            preparation_cpu_millis: 1000,
-            preparation_memory_bytes: 256 << 20,
             ..Default::default()
         };
         let mut image_config = ImagesConfig {
@@ -181,6 +171,7 @@ impl Fixture {
             self.store.clone(),
             self.images.clone(),
             None,
+            !self.store.list()?.is_empty(),
         )
         .await
     }

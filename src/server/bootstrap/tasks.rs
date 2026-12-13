@@ -5,6 +5,7 @@ use crate::gossip::{self, DedupeStateHandle, Message};
 use crate::network::gossip::NetworkGossiper;
 use crate::observability::metrics::{self as runtime_metrics, MetricsSamplerInputs};
 use crate::scheduler::digest::SchedulerDigestReplicator;
+use crate::store::local::runtime::record_runtime_publication;
 use crate::store::path::default_db_path;
 use crate::store::replicated::gc::StoreGcRunner;
 use crate::topology::Topology;
@@ -336,16 +337,7 @@ async fn run_runtime_health(
         }
 
         let result = async {
-            for kind in support
-                .contracts
-                .iter()
-                .map(|contract| contract.backend_kind.as_str())
-                .collect::<std::collections::BTreeSet<_>>()
-            {
-                crate::store::local::runtime::remember_runtime_backend(&database, kind)?;
-            }
-            support.generation =
-                crate::store::local::runtime::next_runtime_publication_generation(&database)?;
+            support.generation = record_runtime_publication(&database, &support)?;
             topology.publish_runtime_support(support.clone()).await
         }
         .await;

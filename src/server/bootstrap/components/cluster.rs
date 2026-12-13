@@ -22,6 +22,7 @@ use crate::server::bootstrap::{
     runtime::RuntimeReplication, stores::BootstrapStores,
 };
 use crate::services::{ServiceReconcileTrigger, ServiceRegistry};
+use crate::store::local::runtime::{record_runtime_publication, runtime_backend_known};
 use crate::store::replicated::registry::{ReplicatedStoreHandles, replicated_store_registry};
 use crate::sync::{SyncRunner, SyncStores};
 use crate::topology::{Keys, Topology, TopologyConfig, TopologyDependencies, TopologyStorage};
@@ -143,18 +144,25 @@ impl RuntimeBuilder<'_> {
             volumes.cluster_view.clone(),
         );
 
-        let map_capacity = MapCapacityPlan::for_network(&config::global_config().network)
-            .map_err(|error| std::io::Error::other(format!("size eBPF maps: {error:#}")))?;
-        let scheduler = self.build_scheduler(registry.clone(), map_capacity).await?;
         let images = self.build_image_service();
         images.set_guest_approval_catalog(sync_stores.catalog().clone());
         let runtime_set = self
             .build_runtime_set(images.clone(), volumes.runtime.clone())
             .await?;
-        scheduler.set_runtime_set(runtime_set.clone());
+
+        let map_capacity = MapCapacityPlan::for_network(&config::global_config().network)
+            .map_err(|error| std::io::Error::other(format!("size eBPF maps: {error:#}")))?;
+        let (scheduler, runtime_set) = self
+            .build_scheduler(
+                registry.clone(),
+                map_capacity,
+                runtime_set,
+                images.microvm_config(),
+            )
+            .await?;
+
         let mut runtime_support = runtime_set.advertised_support();
-        runtime_support.generation =
-            crate::store::local::runtime::next_runtime_publication_generation(&self.ctx.db)?;
+        runtime_support.generation = record_runtime_publication(&self.ctx.db, &runtime_support)?;
 
         let topology = Topology::new(TopologyConfig {
             addr: self.ctx.listen_addr.clone(),
@@ -241,34 +249,46 @@ impl RuntimeBuilder<'_> {
         replicator
     }
 
-    /// Initializes local scheduler slots before topology recovery or workload admission.
+    /// Set up scheduler slots for the runtimes found on this node. If existing
+    /// workloads leave too little room to prepare VM disks, keep Firecracker
+    /// available for recovery and decline new VMs until the next restart.
     async fn build_scheduler(
         &self,
         registry: Registry,
         map_capacity: MapCapacityPlan,
-    ) -> BootstrapResult<Rc<Scheduler>> {
-        let runtime_config = config::scheduler_runtime_config();
-        let scheduler = Rc::new(
-            Scheduler::new(
-                self.stores.scheduler_store.clone(),
-                registry,
-                self.ctx.self_id,
-            )
-            .map_err(|error| -> Box<dyn std::error::Error> { Box::new(error) })?,
-        );
-        scheduler
-            .initialize_with_node(
-                &self.ctx.node,
-                runtime_config,
-                map_capacity.reserved_bytes(),
-            )
-            .await
-            .map_err(|error| -> Box<dyn std::error::Error> { Box::new(error) })?;
+        mut runtimes: RuntimeSet,
+        worker: &config::MicrovmRuntimeConfig,
+    ) -> BootstrapResult<(Rc<Scheduler>, RuntimeSet)> {
+        let scheduler = Rc::new(Scheduler::new(
+            self.stores.scheduler_store.clone(),
+            registry,
+            self.ctx.self_id,
+        )?);
+        let config = config::global_config().scheduler;
+        let map_bytes = map_capacity.reserved_bytes();
+        let mut budget = config.for_node(map_bytes, None);
 
-        Ok(scheduler)
+        if runtimes.is_backend_enabled("firecracker") {
+            let candidate = config.for_node(map_bytes, Some(worker));
+            if scheduler.can_reserve_preparation(&self.ctx.node, candidate) {
+                budget = candidate;
+            } else {
+                let reason = "insufficient capacity for Firecracker image preparation";
+                tracing::warn!(target: "task", "{reason}");
+                runtimes = runtimes.with_disabled("firecracker", reason.into())?;
+            }
+        }
+
+        scheduler
+            .initialize_with_node(&self.ctx.node, budget)
+            .await?;
+        scheduler.set_runtime_set(runtimes.clone());
+
+        Ok((scheduler, runtimes))
     }
 
-    /// Resolves the injected or configured runtime so topology advertises its capabilities.
+    /// Discover local runtimes before telling peers which workloads this node can run.
+    /// Tests can supply their own runtimes to avoid probing the host.
     async fn build_runtime_set(
         &self,
         images: Arc<crate::images::ImageService>,
@@ -294,22 +314,24 @@ impl RuntimeBuilder<'_> {
             ..config::global_config().runtimes
         };
         configuration.validate()?;
+
+        // Only a previously advertised backend can own instances from an earlier start.
+        let known_docker = runtime_backend_known(&self.ctx.db, "docker")?;
+        let known_firecracker = runtime_backend_known(&self.ctx.db, "firecracker")?;
         let mut unavailable = Vec::new();
         let mut registrations: Vec<(
             &str,
             Arc<dyn crate::runtime::types::RuntimeBackend + Send + Sync>,
         )> = Vec::new();
-        let retain_docker = configuration.oci.enabled
-            || crate::store::local::runtime::runtime_backend_known(&self.ctx.db, "docker")?;
-        if retain_docker {
+
+        if configuration.oci.enabled || known_docker {
             match DockerRuntimeBackend::register().await {
                 Ok(docker) => registrations.push(("docker", Arc::new(docker))),
-                Err(error) => unavailable.push(("docker", error.to_string())),
+                Err(error) => unavailable.push(("docker", known_docker, error.to_string())),
             }
         }
-        let retain_microvm = configuration.microvm.enabled
-            || crate::store::local::runtime::runtime_backend_known(&self.ctx.db, "firecracker")?;
-        if retain_microvm {
+
+        if configuration.microvm.enabled || known_firecracker {
             #[cfg(target_os = "linux")]
             match crate::runtime::microvm::firecracker::FirecrackerRuntimeBackend::register(
                 configuration.microvm.clone(),
@@ -317,34 +339,50 @@ impl RuntimeBuilder<'_> {
                 self.stores.runtime_instances.clone(),
                 images.clone(),
                 volumes,
+                known_firecracker,
             )
             .await
             {
                 Ok(backend) => registrations.push(("firecracker", Arc::new(backend))),
-                Err(error) => unavailable.push(("firecracker", error.to_string())),
+                Err(error) => {
+                    unavailable.push(("firecracker", known_firecracker, error.to_string()))
+                }
             }
 
             #[cfg(not(target_os = "linux"))]
-            unavailable.push(("firecracker", "Firecracker requires Linux".into()));
+            unavailable.push((
+                "firecracker",
+                known_firecracker,
+                "Firecracker requires Linux".into(),
+            ));
         }
 
         let mut runtimes = RuntimeSet::new(registrations)?;
-        for (kind, reason) in unavailable {
+        for (kind, known, reason) in unavailable {
+            // A missing runtime can block slot release only if it ran here before.
+            // Otherwise it cannot own any of this node's slots.
+            if !known {
+                tracing::debug!(target: "task", backend = kind, "skipping runtime: {reason}");
+                continue;
+            }
+
             tracing::warn!(target: "task", backend = kind, "runtime unavailable: {reason}");
             runtimes = runtimes.with_unavailable(kind, reason)?;
         }
-        runtimes.refresh_health().await;
-        for (kind, enabled, retained) in [
-            ("docker", configuration.oci.enabled, retain_docker),
-            ("firecracker", configuration.microvm.enabled, retain_microvm),
-        ] {
-            if enabled && runtimes.unavailable_reason(kind).is_none() {
-                crate::store::local::runtime::remember_runtime_backend(&self.ctx.db, kind)?;
-            } else if retained && !enabled {
-                runtimes = runtimes
-                    .with_disabled(kind, "backend disabled by runtime configuration".into())?;
-            }
+
+        if known_docker && !configuration.oci.enabled {
+            runtimes =
+                runtimes.with_disabled("docker", "Docker disabled by configuration".into())?;
         }
+
+        if known_firecracker && !configuration.microvm.enabled {
+            runtimes = runtimes.with_disabled(
+                "firecracker",
+                "Firecracker disabled by configuration".into(),
+            )?;
+        }
+
+        runtimes.refresh_health().await;
 
         Ok(runtimes)
     }

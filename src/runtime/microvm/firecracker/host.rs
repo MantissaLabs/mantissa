@@ -85,7 +85,8 @@ impl Paths {
 }
 
 impl Tools {
-    /// Verifies actual KVM creation and the pinned static Firecracker and jailer pair.
+    /// Try creating a KVM VM and check the host's controllers and binaries
+    /// before the daemon claims any resources for Firecracker.
     pub(super) fn check(config: &MicrovmRuntimeConfig) -> Result<Self> {
         ensure!(
             nix::unistd::geteuid().is_root(),
@@ -95,10 +96,7 @@ impl Tools {
             .context("open KVM")?
             .create_vm()
             .context("create KVM virtual machine")?;
-        ensure!(
-            Path::new("/sys/fs/cgroup/cgroup.controllers").is_file(),
-            "Firecracker requires cgroup v2"
-        );
+        check_controllers(Path::new("/sys/fs/cgroup"))?;
 
         let firecracker = File::open(executable(&config.firecracker)?)?;
         let jailer = File::open(executable(&config.jailer)?)?;
@@ -456,22 +454,33 @@ fn prepare_controllers(parent: &Path) -> Result<()> {
 
     for directory in [root, family, parent] {
         fs::create_dir_all(directory)?;
-        let controllers = fs::read_to_string(directory.join("cgroup.controllers"))?;
-
-        for required in ["cpu", "memory", "pids"] {
-            ensure!(
-                controllers
-                    .split_whitespace()
-                    .any(|controller| controller == required),
-                "required VMM cgroup controller is unavailable: {required}"
-            );
-        }
+        check_controllers(directory)?;
 
         fs::write(
             directory.join("cgroup.subtree_control"),
             "+cpu +memory +pids",
         )?;
     }
+
+    Ok(())
+}
+
+/// Verify that the daemon can configure CPU, memory and process limits.
+/// Opening the control file for writing leaves the current limits untouched.
+fn check_controllers(directory: &Path) -> Result<()> {
+    let controllers = fs::read_to_string(directory.join("cgroup.controllers"))
+        .context("Firecracker requires cgroup v2")?;
+    for required in ["cpu", "memory", "pids"] {
+        ensure!(
+            controllers.split_whitespace().any(|name| name == required),
+            "required VMM cgroup controller is unavailable: {required}"
+        );
+    }
+
+    OpenOptions::new()
+        .write(true)
+        .open(directory.join("cgroup.subtree_control"))
+        .context("Firecracker requires writable cgroup v2 controllers")?;
 
     Ok(())
 }

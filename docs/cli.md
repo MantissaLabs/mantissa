@@ -79,7 +79,9 @@ to follow progress. Unknown services fail before a stop request is sent.
 
 ## Publish an agent snapshot
 
-Use a sandboxed Firecracker agent with `--filesystem-lifetime session`.
+Use a sandboxed agent with `--filesystem-lifetime session` on a
+[Firecracker worker](configuration.md#firecracker) with an
+[approved guest](registry.md#select-a-firecracker-guest).
 After a successful turn, run this command on the session's bound node.
 The [cluster registry](registry.md) must be available.
 

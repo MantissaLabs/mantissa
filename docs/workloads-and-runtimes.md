@@ -1,20 +1,10 @@
 # Workloads and Runtime Platforms
 
-Mantissa schedules *workloads*. A workload is the generic schedulable unit in
-the control plane, but that does not mean every user-facing concept collapsed
-into one bland type. The point of the current structure is the opposite: it
-separates lifecycle semantics from execution mechanics.
-
-A direct task, a service replica, a job attempt, and an agent run can all be
-scheduled through the same workload machinery while still meaning different
-things to the controllers that own them. In the same way, a workload can ask
-for OCI-style execution, a sandbox contract, or a MicroVM family without
-forcing the rest of the system to treat every backend like Docker.
-
-This document explains that split from two angles. First it describes the
-conceptual model: what a task, service, job, agent session, and agent run are
-supposed to mean. Then it maps those concepts onto the code layout so it is
-clear where the responsibilities live.
+A direct task, a service replica, a job attempt and an agent run share the
+same scheduler. Each workload can request a Docker container or a Firecracker
+microVM. Mantissa [discovers both runtimes](configuration.md#workload-runtimes)
+on each worker. To run microVMs, [select a signed guest](registry.md#select-a-firecracker-guest)
+once per cluster.
 
 ## The Mental Model
 
@@ -54,7 +44,7 @@ flowchart TB
         Trait["RuntimeBackend"]
         Docker["Docker runtime backend"]
         Memory["In-memory runtime backend"]
-        Future["Future MicroVM backend"]
+        Firecracker["Firecracker microVM backend"]
     end
 
     Task --> TaskStart
@@ -67,7 +57,7 @@ flowchart TB
     Manager --> Trait
     Trait --> Docker
     Trait --> Memory
-    Trait -.-> Future
+    Trait --> Firecracker
 ```
 
 The important consequence is that names describe different axes:
@@ -143,7 +133,7 @@ fields such as `active_workload_id`, `last_workload_id`, and
 to a separate job-specific execution store.
 
 For the operator-facing jobs surface, manifest format, and day-to-day job
-commands, see [docs/jobs.md](/Users/abronan/hack/mantissa/docs/jobs.md).
+commands, see [docs/jobs.md](jobs.md).
 
 ### Agent Session and Agent Run
 
@@ -151,8 +141,9 @@ Agents are deliberately split in two.
 
 An `AgentSession` is the durable control-plane object. It owns workspace
 policy, tool policy, checkpoint policy, interaction policy, deployment
-deadlines, queued input, and recent structured event history. It may exist while
-consuming no runtime capacity at all.
+deadlines, queued input, and recent structured event history. An idle session
+releases CPU and memory. With `--filesystem-lifetime session`, its saved disk
+still counts toward the bound worker's storage limit.
 
 An `AgentRun` is the schedulable execution slice created from that session. It
 is the thing that actually turns into an underlying workload and then into a
@@ -172,7 +163,7 @@ row remains the generic schedulable execution beneath it.
 | Service | Desired state for replicated long-lived work | No | `src/services` |
 | Service replica | One schedulable execution owned by a service | Yes | `src/services`, `src/workload` |
 | Job | Durable finite-work controller with retries | Its attempts consume capacity | `src/jobs` |
-| Agent session | Durable agent identity, policy, and event record | No | `src/agents` |
+| Agent session | Durable agent identity, policy, and event record | Only storage for a saved disk while idle | `src/agents` |
 | Agent run | One schedulable execution slice of an agent session | Yes | `src/agents`, `src/workload` |
 
 ## The Shared Execution Shape
@@ -233,60 +224,42 @@ platform.
 
 ### OCI, MicroVM, and Sandboxed Isolation
 
-`oci` means container-style execution. The current production backend for that
-family is Docker.
+The default platform, `oci`, runs the workload in Docker. Set
+`execution_platform: "microvm"` to start a Firecracker VM with the
+cluster's approved guest and a private writable application disk.
+The scheduler requires the requested platform even when both runtimes
+are available on the same node.
 
-`microvm` means a MicroVM-style execution family. The model, planner, and
-support profile can express it, but there is no production MicroVM backend in
-the tree yet.
-
-`sandboxed` is an isolation contract, not a third platform. A workload that
-requests `ExecutionPlatform::Oci` with `IsolationMode::Sandboxed` is asking
-for container-backed sandboxing. A workload that requests
-`ExecutionPlatform::MicroVm` with `IsolationMode::Sandboxed` is asking for a
-MicroVM-backed sandbox. Today only OCI-backed sandboxing is implemented.
-
-That is why "sandbox" and "MicroVM" are not synonyms. A sandbox may be
-implemented on top of OCI or on top of a MicroVM backend. The execution
-platform expresses where the workload runs. The isolation mode expresses how
-strongly isolated that execution should be. The backend fulfills that request
-on a node.
+Both platforms support `standard` and `sandboxed` isolation. Docker uses a
+host-provided helper for sandboxed execution. Firecracker enforces the
+policy inside the guest. Sandboxed Firecracker agents can also
+[keep a private disk between runs and publish snapshots](cli.md#publish-an-agent-snapshot).
 
 ### Capabilities and Support Profiles
 
-Nodes advertise their runtime support with `RuntimeSupportProfile`. The profile
-contains four kinds of information: which execution platforms a node
-supports, which isolation modes it exposes, which named isolation profiles it
-supports, and which optional runtime features are available.
+Each node publishes its `RuntimeSupportProfile` in the replicated peer record.
+Peers exchange it when they join and keep it current through gossip and sync.
+The scheduler matches the requested platform, isolation, features and resource
+allowances against a single backend on the worker.
 
-Those feature flags matter because not every backend supports the same
-interaction surface. A backend may support logs but not attach, or exec but not
-lifecycle events. The workload manager therefore treats attach, exec, logs, and
-lifecycle events as capabilities rather than as universal assumptions.
+Mantissa rechecks registered runtimes every five seconds and publishes changes
+to the node's capabilities. For example, Docker can keep accepting standard
+workloads when the sandbox helper is unavailable. Firecracker workers also
+report whether they can attach TAP devices and replicated volumes.
 
 ### Current Runtime Backend Matrix
 
-The runtime model is broader than the set of backends currently implemented.
-This table reflects what exists in the repository today.
-
-| Backend | Status | Advertised execution platforms | Isolation modes | Isolation profiles | Exec | Interactive exec | Logs | Attach | Lifecycle events | Primary code |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `docker-standard` backend | Production backend | `oci` | `standard` | `default` | Yes | Yes | Yes | Yes | Yes | `src/runtime/oci/docker/` |
-| `docker-sandboxed` backend | Production backend when `nono` helper is available on the host | `oci` | `sandboxed` | `oci-default`, `nono-default` | Yes | Yes | Yes | Yes | Yes | `src/runtime/oci/docker/` |
-| In-memory runtime backend | Test and local harness backend | `oci` | `standard`, `sandboxed` | `default`, `oci-default` | Yes | Yes | Yes | No | No | `src/runtime/testing/in_memory.rs` |
-| MicroVM backend | Not implemented yet | None in code today | None in code today | None in code today | N/A | N/A | N/A | N/A | N/A | Not present |
-
-The important reading of this table is that support is advertised per backend,
-not implied by the shared model. The presence of `ExecutionPlatform::MicroVm` in the
-model means the scheduler and runtime APIs can express that family. It does not
-mean a MicroVM engine is already wired into the runtime layer. It also means a
-node only advertises `docker-sandboxed` when it can actually honor that
-contract. If the `nono` helper cannot be resolved at startup, the node keeps
-`docker-standard` and does not publish sandboxed OCI support.
+| Backend | Platform | Isolation | Named profiles | Exec and interactive exec | Logs | Attach | Lifecycle events |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Docker | `oci` | `standard` | `default` | Yes | Yes | Yes | Yes |
+| Docker | `oci` | `sandboxed` | `oci-default`, `nono-default` | Yes | Yes | Yes | Yes |
+| Firecracker | `microvm` | `standard` | `firecracker` | Yes | Yes | Yes | No |
+| Firecracker | `microvm` | `sandboxed` | `firecracker-nono` | Yes | Yes | Yes | No |
+| In-memory tests | `oci` | `standard`, `sandboxed` | `default`, `oci-default` | Yes | Yes | No | No |
 
 ### Private Registry Images
 
-Image pulls select credentials in this order:
+For Docker pulls, Mantissa checks the following sources in order.
 
 1. A workload's optional `registry_auth` secret.
 2. The executing node's Docker configuration when no secret is specified.
@@ -429,14 +402,11 @@ cargo test -p mantissa --lib private_registry_pull_real_docker -- --ignored
 
 ### Sandboxed Agents with `nono`
 
-The first real `nono` integration target is agent runs. An agent session can
-request `ExecutionPlatform::Oci`, `IsolationMode::Sandboxed`, and the
-`nono-default` isolation profile without changing the higher-level agent
-controller model.
+Sandboxed agents use the same policy on both platforms. Docker runs the
+host's `mantissa-sandbox-init` helper inside the container. Firecracker
+uses the sandbox support built into the signed guest.
 
-The split of responsibilities is deliberate:
-
-| Agent controller still owns | Runtime sandbox now owns |
+| Agent controller | Runtime sandbox |
 | --- | --- |
 | Allowed tools, workspace policy, checkpoint policy, interaction rules | Filesystem grants, working directory, and network enforcement |
 
@@ -499,11 +469,7 @@ Today the shared runtime model supports three attachment target forms:
 | --- | --- |
 | `NetworkNamespacePid` | OCI-style process namespace attachment |
 | `NetworkNamespacePath` | Backends that expose a network namespace path directly |
-| `TapDevice` | Backends that wire guest networking through a tap device, such as a MicroVM design |
-
-This is the piece that lets OCI backends and future MicroVM-style backends share
-the same attachment orchestration without pretending they expose identical
-network primitives.
+| `TapDevice` | Firecracker guest network interfaces connected to a host TAP device |
 
 ## How Scheduling Fits Together
 
@@ -563,6 +529,7 @@ flowchart LR
     subgraph Runtime["Runtime abstraction and backends"]
         RuntimeTypes["src/runtime/types.rs"]
         Docker["src/runtime/oci/docker/"]
+        Firecracker["src/runtime/microvm/firecracker/"]
         Memory["src/runtime/testing/in_memory.rs"]
     end
 
@@ -585,6 +552,7 @@ flowchart LR
     Agents --> Manager
     Manager --> RuntimeTypes
     RuntimeTypes --> Docker
+    RuntimeTypes --> Firecracker
     RuntimeTypes --> Memory
     Manager --> Scheduler
     Manager --> Network
@@ -646,7 +614,7 @@ Agent manifests accept the same top-level `deployment` defaults as services and
 jobs. The agent controller uses `progress_deadline_secs` while a run is queued
 before workload launch and `healthy_deadline_secs` while the launched workload
 is still bootstrapping. See
-[docs/deployment-deadlines.md](/Users/abronan/hack/mantissa/docs/deployment-deadlines.md).
+[docs/deployment-deadlines.md](deployment-deadlines.md).
 
 ### `src/runtime`
 
@@ -658,6 +626,10 @@ the `RuntimeBackend` trait itself.
 contract. The module is split by responsibility into runtime operations,
 interactive attach and exec handling, image pull helpers, conversions, and
 backend tests.
+
+`src/runtime/microvm/firecracker/` manages the VM process, guest configuration,
+devices and recovery. The image service in `src/images/` prepares the guest
+and application disks and retains successful session saves.
 
 `src/runtime/testing/in_memory.rs` contains the in-memory backend used by the
 test harness and local synthetic execution paths.
@@ -681,12 +653,6 @@ useful:
 | An optional named isolation policy such as `oci-default` | Isolation profile |
 | A higher-level isolation request that may be implemented by OCI or MicroVM backends | Sandboxed isolation |
 
-The model becomes much easier to reason about once those terms are kept on
-their own axes. A service replica can be task-shaped in execution terms
-without being a direct task. An agent run can use sandboxed isolation
-without the sandbox itself being the agent. A future MicroVM backend can
-support sandboxed isolation without changing the job or service controller
-logic.
-
-That separation is the main organizing principle of the current workload and
-runtime design.
+For example, the [Firecracker service](../examples/firecracker_service.ron)
+runs a web server in a microVM and a client in Docker. The service controller
+manages both templates through the same workload manager.

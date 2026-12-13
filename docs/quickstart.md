@@ -7,10 +7,15 @@ This guide covers the two fastest ways to spin up a Mantissa cluster:
 
 ## Prerequisites
 
-- Rust 1.74+ installed via rustup.
+- Rust 1.98 or newer installed via rustup for builds from source.
 - Cap'n Proto tooling (`capnp` plus headers such as `libcapnp-dev` on Debian/Ubuntu).
 - Clang/LLVM toolchain when hacking on networking/eBPF components.
 - Optional: Lima for multi-VM clusters (`setup-dev-cluster.sh`).
+
+Mantissa [discovers runtimes](configuration.md#workload-runtimes) at startup.
+The service below needs a worker with Docker Engine. For microVMs, use a
+[Firecracker worker](configuration.md#firecracker) and
+[install a guest](registry.md#select-a-firecracker-guest) once for the cluster.
 
 ## Option A: Two Nodes on One Machine
 

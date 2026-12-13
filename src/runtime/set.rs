@@ -255,6 +255,13 @@ impl RuntimeSet {
         Ok(())
     }
 
+    /// Returns true if this node registered the backend and allows it to run new workloads.
+    /// A failed health check pauses launches but leaves the backend enabled.
+    pub(crate) fn is_backend_enabled(&self, kind: &str) -> bool {
+        self.entry_by_kind(kind)
+            .is_some_and(|entry| entry.backend.is_some() && entry.disabled.is_none())
+    }
+
     /// Exposes why one registered backend cannot admit work without hiding its inventory.
     pub fn unavailable_reason(&self, kind: &str) -> Option<String> {
         self.entry_by_kind(kind).and_then(|entry| {
@@ -1162,6 +1169,8 @@ mod tests {
             .with_disabled("docker", "operator disabled admission".into())
             .expect("disable admission");
 
+        assert!(!runtimes.is_backend_enabled("docker"));
+        assert!(!runtimes.is_backend_enabled("firecracker"));
         assert!(runtimes.advertised_support().contracts.is_empty());
         assert!(
             runtimes
@@ -1201,6 +1210,7 @@ mod tests {
             ),
         ])
         .expect("mixed runtime registry");
+
         runtimes
             .set_unavailable("docker", Some("daemon stopped".into()))
             .expect("withdraw Docker");
@@ -1214,7 +1224,12 @@ mod tests {
             ))
             .expect("select healthy Firecracker");
 
+        assert!(
+            runtimes.is_backend_enabled("docker"),
+            "Docker can resume work when the daemon responds again"
+        );
         assert!(!profile.supports_execution_platform(ExecutionPlatform::Oci));
+
         assert_eq!(selected.backend_kind(), "firecracker");
         assert!(profile.supports_execution_platform(ExecutionPlatform::MicroVm));
     }

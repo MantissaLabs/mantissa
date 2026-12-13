@@ -924,9 +924,7 @@ impl HealthConfig {
     }
 }
 
-/// # Description:
-///
-/// Runtime registry configuration.
+/// Workers discover each runtime independently unless the operator disables it.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct RuntimeRegistryConfig {
     #[serde(default)]
@@ -935,14 +933,11 @@ pub struct RuntimeRegistryConfig {
     pub microvm: MicrovmRuntimeConfig,
 }
 
-/// # Description:
-///
-/// OCI runtime configuration.
+/// Docker discovery uses the local socket unless an endpoint is configured.
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(default)]
 pub struct OciRuntimeConfig {
-    #[serde(default = "default_runtime_enabled")]
     pub enabled: bool,
-    #[serde(default)]
     pub host: Option<String>,
 }
 
@@ -984,10 +979,11 @@ pub struct MicrovmEgressConfig {
 }
 
 impl Default for MicrovmRuntimeConfig {
-    /// Keeps local microVM execution opt-in and leaves the submission default unset.
+    /// Supplies the resource allowance for the packaged guest. The cluster
+    /// still selects a signed guest before accepting microVM workloads.
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
             boot_bundle: None,
             boot_release_repository: None,
             boot_signatures: crate::images::config::SignaturePolicy {
@@ -1001,13 +997,19 @@ impl Default for MicrovmRuntimeConfig {
             cache_root: "/var/cache/mantissa/microvm".into(),
             max_parallel_preparations: 2,
             storage_limit_bytes: 20 * 1024 * 1024 * 1024,
-            preparation_cpu_millis: 100,
-            preparation_memory_bytes: 128 * 1024 * 1024,
-            overhead: Default::default(),
+            preparation_cpu_millis: 500,
+            preparation_memory_bytes: 256 << 20,
+            overhead: crate::runtime::resources::RuntimeOverhead {
+                generation: 1,
+                guest_memory_bytes: 64 << 20,
+                host_memory_bytes: 128 << 20,
+                cpu_millis: 50,
+                max_vcpus: 2,
+            },
             uid_start: 3_000_000,
             max_instances: 1024,
             max_parallel_starts: 4,
-            startup_timeout_secs: 30,
+            startup_timeout_secs: 90,
             stop_timeout_secs: 10,
             egress: None,
         }
@@ -1022,11 +1024,6 @@ impl Default for OciRuntimeConfig {
             host: None,
         }
     }
-}
-
-/// Enables the existing OCI backend when reading configurations without an explicit switch.
-fn default_runtime_enabled() -> bool {
-    true
 }
 
 impl RuntimeRegistryConfig {
@@ -1111,14 +1108,13 @@ impl RuntimeRegistryConfig {
             "microVM identity range, concurrency, or operation deadlines are invalid"
         );
 
-        if microvm.overhead.generation != 0 {
-            anyhow::ensure!(
-                microvm.overhead.guest_memory_bytes > 0
-                    && microvm.overhead.host_memory_bytes > 0
-                    && (1..=32).contains(&microvm.overhead.max_vcpus),
-                "microVM admission requires a complete measured runtime allowance"
-            );
-        }
+        anyhow::ensure!(
+            microvm.overhead.generation > 0
+                && microvm.overhead.guest_memory_bytes > 0
+                && microvm.overhead.host_memory_bytes > 0
+                && (1..=32).contains(&microvm.overhead.max_vcpus),
+            "microVM admission requires a complete measured runtime allowance"
+        );
 
         if let Some(egress) = &microvm.egress {
             anyhow::ensure!(
@@ -1196,17 +1192,31 @@ pub struct RuntimeSchedulerConfig {
 }
 
 impl SchedulerConfig {
-    /// # Description:
-    ///
-    /// Converts persisted scheduler reserve settings into the runtime form used by bootstrap.
-    fn as_runtime(&self) -> RuntimeSchedulerConfig {
-        RuntimeSchedulerConfig {
+    /// Add the memory used by eBPF maps to the node's system reserve. If this
+    /// node runs Firecracker, also set aside CPU and memory for preparing disks.
+    pub(crate) fn for_node(
+        &self,
+        map_memory_bytes: u64,
+        worker: Option<&MicrovmRuntimeConfig>,
+    ) -> RuntimeSchedulerConfig {
+        let mut scheduler = RuntimeSchedulerConfig {
             reserved_cpu_millis: self.reserved_cpu_millis,
-            reserved_memory_bytes: self.reserved_memory_bytes,
+            reserved_memory_bytes: self.reserved_memory_bytes.saturating_add(map_memory_bytes),
             target_slot_cpu_millis: self.target_slot_cpu_millis,
             target_slot_memory_bytes: self.target_slot_memory_bytes,
             max_slots: self.max_slots,
+        };
+
+        if let Some(worker) = worker {
+            scheduler.reserved_cpu_millis = scheduler
+                .reserved_cpu_millis
+                .saturating_add(worker.preparation_cpu_millis);
+            scheduler.reserved_memory_bytes = scheduler
+                .reserved_memory_bytes
+                .saturating_add(worker.preparation_memory_bytes);
         }
+
+        scheduler
     }
 }
 
@@ -1492,24 +1502,6 @@ pub fn bpf_attach_enabled() -> bool {
 /// Resolve the configured BPF artifact directory, if provided.
 pub fn bpf_artifact_dir() -> Option<PathBuf> {
     global_config().network.bpf.artifact_dir.map(PathBuf::from)
-}
-
-/// # Description:
-///
-/// Resolve the scheduler reserve configuration used while deriving allocatable capacity.
-pub fn scheduler_runtime_config() -> RuntimeSchedulerConfig {
-    let configuration = global_config();
-    let mut scheduler = configuration.scheduler.as_runtime();
-    if configuration.runtimes.microvm.enabled {
-        scheduler.reserved_cpu_millis = scheduler
-            .reserved_cpu_millis
-            .saturating_add(configuration.runtimes.microvm.preparation_cpu_millis);
-        scheduler.reserved_memory_bytes = scheduler
-            .reserved_memory_bytes
-            .saturating_add(configuration.runtimes.microvm.preparation_memory_bytes);
-    }
-
-    scheduler
 }
 
 /// # Description:
@@ -2947,15 +2939,92 @@ mod tests {
         )
     }
 
+    /// Check what the scheduler charges for a one-vCPU VM with the default settings.
+    #[test]
+    fn runtime_discovery_defaults_cover_both_platforms() -> anyhow::Result<()> {
+        let config = Config::default();
+        config.validate()?;
+
+        assert!(config.runtimes.oci.enabled);
+        let worker = &config.runtimes.microvm;
+        assert!(worker.enabled);
+        assert!(worker.boot_bundle.is_none());
+
+        let reservation = worker.overhead.reserve(1000, 64 << 20, true)?;
+
+        assert_eq!(reservation.vcpus, 1);
+        assert_eq!(reservation.reserved_cpu_millis, 1050);
+        assert_eq!(reservation.guest_memory_bytes, 128 << 20);
+        assert_eq!(reservation.reserved_memory_bytes, 256 << 20);
+
+        Ok(())
+    }
+
+    /// The scheduler reserves the image preparation pool once, even when two
+    /// disks can be prepared at the same time.
+    #[test]
+    fn only_firecracker_workers_reserve_image_preparation_resources() {
+        let config = Config::default();
+        let worker = &config.runtimes.microvm;
+        let map_bytes = 16 << 20;
+        let submitter = config.scheduler.for_node(map_bytes, None);
+        let active = config.scheduler.for_node(map_bytes, Some(worker));
+
+        assert_eq!(
+            submitter.reserved_cpu_millis,
+            config.scheduler.reserved_cpu_millis
+        );
+        assert_eq!(
+            submitter.reserved_memory_bytes,
+            config.scheduler.reserved_memory_bytes + map_bytes
+        );
+
+        assert_eq!(
+            active.reserved_cpu_millis,
+            submitter.reserved_cpu_millis + worker.preparation_cpu_millis
+        );
+        assert_eq!(
+            active.reserved_memory_bytes,
+            submitter.reserved_memory_bytes + worker.preparation_memory_bytes
+        );
+    }
+
+    /// Disabling either runtime leaves discovery enabled for the other, even
+    /// when its configuration includes an override.
+    #[test]
+    fn runtime_discovery_can_be_disabled_independently() -> anyhow::Result<()> {
+        let docker: RuntimeRegistryConfig = ron::from_str(
+            r#"(
+                microvm: (enabled: false),
+                oci: (host: Some("unix:///run/docker.sock")),
+            )"#,
+        )?;
+
+        assert!(docker.oci.enabled);
+        assert!(!docker.microvm.enabled);
+
+        let firecracker: RuntimeRegistryConfig = ron::from_str(
+            "(
+                oci: (enabled: false),
+                microvm: (max_parallel_starts: 1),
+            )",
+        )?;
+
+        assert!(!firecracker.oci.enabled);
+        assert!(firecracker.microvm.enabled);
+        assert_eq!(
+            firecracker.microvm.overhead,
+            MicrovmRuntimeConfig::default().overhead
+        );
+
+        Ok(())
+    }
+
     /// Checks boot trust on submitters and worker budgets only where VMs can run locally.
     #[test]
     fn microvm_configuration_rejects_mutable_bundles_and_unbounded_budgets() {
         let mut config = Config::default();
-        config.validate().expect("Docker-only node with no guest");
-        assert!(
-            !config.runtimes.microvm.enabled,
-            "submission checks must run with the worker disabled"
-        );
+        config.runtimes.microvm.enabled = false;
         config.runtimes.microvm.boot_bundle = Some("registry.example/boot:latest".into());
 
         assert!(
@@ -2996,6 +3065,14 @@ mod tests {
         config
             .validate()
             .expect("worker can launch accepted references without a submission default");
+
+        config.runtimes.microvm.overhead.generation = 0;
+        assert!(
+            config.validate().is_err(),
+            "generation zero would silently prevent all VM placements"
+        );
+
+        config.runtimes.microvm.overhead = MicrovmRuntimeConfig::default().overhead;
         config.runtimes.microvm.cache_root = config.runtimes.microvm.state_root.join("cache");
 
         assert!(

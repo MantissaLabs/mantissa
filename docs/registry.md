@@ -227,6 +227,9 @@ index. [OCI image layout](https://github.com/opencontainers/image-spec/blob/v1.1
 
 ## Select a Firecracker guest
 
+Mantissa [detects Firecracker](configuration.md#firecracker) on each worker.
+Guest selection applies to the whole cluster.
+
 Run the install once from a cluster member. It verifies the signed release
 for ARM64 and AMD64, confirms the approval on the image holders, and selects
 it for new submissions. Workloads already accepted keep their saved guest.

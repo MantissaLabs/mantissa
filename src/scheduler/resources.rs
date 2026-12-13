@@ -106,27 +106,53 @@ impl Scheduler {
             .collect()
     }
 
-    /// Derives the initial slot specifications from allocatable node resources after reserve.
-    ///
-    /// Bootstrap subtracts a small per-node CPU and memory reserve before materializing slots so
-    /// control-plane and system work retain headroom even when user workloads fill the scheduler.
-    pub fn derive_slot_specs(
+    /// Compute the same workload budget for new slots and slots restored after restart.
+    fn workload_capacity(
         node: &crate::node::Node,
-        runtime_config: crate::config::RuntimeSchedulerConfig,
-    ) -> Vec<SlotSpec> {
+        config: crate::config::RuntimeSchedulerConfig,
+    ) -> SlotCapacity {
         let info = &node.system_info.info;
-
         let logical_cpus = info
             .cpu_info
             .as_ref()
             .map(|cpu| cpu.num_logical_cpus.max(1) as u64)
             .unwrap_or(1);
+        let memory = info.mem_info.as_ref().map(|mem| mem.total).unwrap_or(0);
 
-        let total_memory = info.mem_info.as_ref().map(|mem| mem.total).unwrap_or(0);
-        let total_cpu_millis = logical_cpus.saturating_mul(1_000);
-        let allocatable_cpu_millis =
-            total_cpu_millis.saturating_sub(runtime_config.reserved_cpu_millis);
-        let allocatable_memory = total_memory.saturating_sub(runtime_config.reserved_memory_bytes);
+        SlotCapacity::new(
+            (logical_cpus * 1_000).saturating_sub(config.reserved_cpu_millis),
+            memory.saturating_sub(config.reserved_memory_bytes),
+            0,
+        )
+    }
+
+    /// Check whether the node can prepare VM disks without taking CPU or
+    /// memory already promised to workloads before the daemon restarted.
+    pub(crate) fn can_reserve_preparation(
+        &self,
+        node: &crate::node::Node,
+        config: crate::config::RuntimeSchedulerConfig,
+    ) -> bool {
+        let capacity = Self::workload_capacity(node, config);
+        if capacity.cpu_millis == 0 || capacity.memory_bytes == 0 {
+            return false;
+        }
+
+        self.state.load().as_ref().is_none_or(|state| {
+            let occupied = occupied_capacity(&state.snapshot.slots);
+            occupied.cpu_millis <= capacity.cpu_millis
+                && occupied.memory_bytes <= capacity.memory_bytes
+        })
+    }
+
+    /// Divide the node's CPU and memory among slots after setting aside system reserves.
+    pub fn derive_slot_specs(
+        node: &crate::node::Node,
+        runtime_config: crate::config::RuntimeSchedulerConfig,
+    ) -> Vec<SlotSpec> {
+        let capacity = Self::workload_capacity(node, runtime_config);
+        let allocatable_cpu_millis = capacity.cpu_millis;
+        let allocatable_memory = capacity.memory_bytes;
         let target_slot_cpu_millis = runtime_config.target_slot_cpu_millis.max(1);
         let target_slot_memory_bytes = runtime_config.target_slot_memory_bytes.max(1);
         let max_slots = runtime_config
@@ -263,31 +289,15 @@ impl Scheduler {
         specs
     }
 
-    /// Reserve memory for eBPF before publishing allocatable resources.
-    /// On restart, fit the free slots into the new budget without changing
-    /// the IDs or capacity of slots already committed to workloads.
+    /// Build or resize the node's slots from the resources left for workloads.
+    /// Keep the IDs and capacity of any slots already leased or reserved.
     pub async fn initialize_with_node(
         &self,
         node: &crate::node::Node,
-        mut runtime_config: crate::config::RuntimeSchedulerConfig,
-        map_memory_bytes: u64,
+        runtime_config: crate::config::RuntimeSchedulerConfig,
     ) -> Result<SchedulerSnapshot, SchedulerError> {
-        runtime_config.reserved_memory_bytes = runtime_config
-            .reserved_memory_bytes
-            .saturating_add(map_memory_bytes);
-
         if let Some(snapshot) = self.snapshot().await? {
-            let memory_limit = node
-                .system_info
-                .info
-                .mem_info
-                .as_ref()
-                .filter(|_| map_memory_bytes > 0)
-                .map(|memory| {
-                    memory
-                        .total
-                        .saturating_sub(runtime_config.reserved_memory_bytes)
-                });
+            let capacity = Self::workload_capacity(node, runtime_config);
             let gpu_specs = if snapshot.gpu_devices.is_empty() {
                 Self::derive_gpu_specs(node)
             } else {
@@ -295,7 +305,7 @@ impl Scheduler {
             };
 
             return self
-                .reconcile_recovered_resources(snapshot.version, gpu_specs, memory_limit)
+                .reconcile_recovered_resources(snapshot.version, gpu_specs, capacity)
                 .await;
         }
 
@@ -321,7 +331,7 @@ impl Scheduler {
         &self,
         expected_version: u64,
         gpu_devices: Vec<GpuDeviceSpec>,
-        memory_limit: Option<u64>,
+        capacity: SlotCapacity,
     ) -> Result<SchedulerSnapshot, SchedulerError> {
         let state_guard = self.lock_recovered_state().await?;
 
@@ -345,9 +355,8 @@ impl Scheduler {
             if new_snapshot.gpu_devices.is_empty() {
                 new_snapshot.gpu_devices = Self::materialize_gpu_devices(gpu_devices.clone());
             }
-            if let Some(limit) = memory_limit {
-                fit_free_slot_memory(&mut new_snapshot.slots, limit)?;
-            }
+
+            fit_free_slots(&mut new_snapshot.slots, capacity)?;
 
             if new_snapshot == current.snapshot {
                 drop(state_guard);
@@ -379,36 +388,45 @@ impl Scheduler {
     }
 }
 
-/// Rebalance only free memory. A running task can still rely on the capacity
-/// promised by its slots, even after the node adopts a larger system reserve.
-fn fit_free_slot_memory(slots: &mut [ResourceSlot], limit: u64) -> Result<(), SchedulerError> {
-    let (free, occupied) = slots.iter().fold((0u64, 0u64), |(free, occupied), slot| {
-        let bytes = slot.capacity.memory_bytes;
-        if slot.state == SlotState::Free {
-            (free.saturating_add(bytes), occupied)
-        } else {
-            (free, occupied.saturating_add(bytes))
-        }
-    });
-    let allowed_free = limit
-        .checked_sub(occupied)
-        .ok_or(SchedulerError::MemoryReserveUnavailable { occupied, limit })?;
-    if free <= allowed_free {
-        return Ok(());
+/// Count the CPU and memory that existing leases and reservations still require.
+fn occupied_capacity(slots: &[ResourceSlot]) -> SlotCapacity {
+    let mut occupied = SlotCapacity::new(0, 0, 0);
+    for slot in slots.iter().filter(|slot| slot.state != SlotState::Free) {
+        occupied.cpu_millis = occupied.cpu_millis.saturating_add(slot.capacity.cpu_millis);
+        occupied.memory_bytes = occupied
+            .memory_bytes
+            .saturating_add(slot.capacity.memory_bytes);
     }
 
-    // Scale a running total so rounding does not lose any bytes from the new
-    // budget. The last free slot gets the remaining bytes.
-    let mut original = 0u64;
-    let mut resized = 0u64;
-    for slot in slots
-        .iter_mut()
+    occupied
+}
+
+/// Redistribute the remaining CPU and memory across free slots when the
+/// daemon starts with a different set of runtimes or a new eBPF map size.
+fn fit_free_slots(
+    slots: &mut [ResourceSlot],
+    capacity: SlotCapacity,
+) -> Result<(), SchedulerError> {
+    let occupied = occupied_capacity(slots);
+    let cpu = capacity.cpu_millis.saturating_sub(occupied.cpu_millis);
+    let memory = capacity
+        .memory_bytes
+        .checked_sub(occupied.memory_bytes)
+        .ok_or(SchedulerError::MemoryReserveUnavailable {
+            occupied: occupied.memory_bytes,
+            limit: capacity.memory_bytes,
+        })?;
+
+    let free = slots
+        .iter()
         .filter(|slot| slot.state == SlotState::Free)
-    {
-        original = original.saturating_add(slot.capacity.memory_bytes);
-        let next = (u128::from(original) * u128::from(allowed_free) / u128::from(free)) as u64;
-        slot.capacity.memory_bytes = next - resized;
-        resized = next;
+        .count() as u64;
+    let available = slots
+        .iter_mut()
+        .filter(|slot| slot.state == SlotState::Free);
+    for (index, slot) in available.enumerate() {
+        slot.capacity.cpu_millis = Scheduler::split_even_capacity(cpu, index as u64, free);
+        slot.capacity.memory_bytes = Scheduler::split_even_capacity(memory, index as u64, free);
     }
 
     Ok(())
@@ -419,9 +437,9 @@ mod tests {
     use super::*;
     use uuid::Uuid;
 
-    /// A restart shrinks the free capacity once and preserves a live lease.
+    /// Adding or removing a worker reserve only changes the free slots.
     #[test]
-    fn map_memory_reserve_preserves_occupied_slots() -> Result<(), SchedulerError> {
+    fn worker_reserve_preserves_occupied_slots() -> Result<(), SchedulerError> {
         let leased = ResourceSlot {
             slot_id: 1,
             capacity: SlotCapacity::new(100, 100, 0),
@@ -447,11 +465,17 @@ mod tests {
             },
         ];
 
-        fit_free_slot_memory(&mut slots, 251)?;
+        let original = slots.clone();
+        let reduced = SlotCapacity::new(229, 251, 0);
+        fit_free_slots(&mut slots, reduced)?;
         let after_first_start = slots.clone();
-        fit_free_slot_memory(&mut slots, 251)?;
+        fit_free_slots(&mut slots, reduced)?;
 
         assert_eq!(slots[0], leased, "a live lease keeps its slot capacity");
+        assert_eq!(
+            slots[1].capacity.cpu_millis + slots[2].capacity.cpu_millis,
+            129
+        );
         assert_eq!(
             slots[1].capacity.memory_bytes + slots[2].capacity.memory_bytes,
             151
@@ -460,6 +484,13 @@ mod tests {
             slots, after_first_start,
             "reapplying the same budget must not shrink slots again"
         );
+
+        fit_free_slots(&mut slots, SlotCapacity::new(300, 300, 0))?;
+        assert_eq!(
+            slots, original,
+            "removing the worker returns its full budget"
+        );
+
         Ok(())
     }
 }

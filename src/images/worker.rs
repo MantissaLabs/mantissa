@@ -39,6 +39,10 @@ impl WorkerPool {
             ));
         }
 
+        let executable = worker_executable()?;
+        let umoci = tool_path(&configuration.umoci)?;
+        let mke2fs = tool_path(&configuration.mke2fs)?;
+
         let name = blake3::hash(cache_root.as_os_str().as_encoded_bytes()).to_hex();
         let group = PathBuf::from(format!("/sys/fs/cgroup/mantissa-images-{}", &name[..16]));
 
@@ -67,10 +71,6 @@ impl WorkerPool {
                 .await
                 .map_err(worker_io)?;
         }
-
-        let executable = worker_executable()?;
-        let umoci = tool_path(&configuration.umoci)?;
-        let mke2fs = tool_path(&configuration.mke2fs)?;
 
         let mut fingerprint = blake3::Hasher::new();
         let mut inputs = vec![umoci.as_path(), mke2fs.as_path()];
@@ -373,23 +373,32 @@ fn worker_executable() -> ImageResult<PathBuf> {
     executable.canonicalize().map_err(worker_io)
 }
 
-/// Resolves operator-selected host tools before the worker's empty environment removes PATH.
-fn tool_path(path: &Path) -> ImageResult<PathBuf> {
-    if path.components().count() > 1 {
-        return path.canonicalize().map_err(worker_io);
+/// Find the executable while the daemon still has a PATH. The image worker
+/// runs with an empty environment and needs an absolute path for each tool.
+pub(super) fn tool_path(path: &Path) -> ImageResult<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+
+    let candidate = if path.components().count() > 1 {
+        path.to_owned()
+    } else {
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .map(|directory| directory.join(path))
+            .find(|candidate| candidate.is_file())
+            .ok_or_else(|| {
+                ImageError::Preparation(format!("missing image tool {}", path.display()))
+            })?
+    };
+
+    let resolved = candidate.canonicalize().map_err(worker_io)?;
+    let metadata = resolved.metadata().map_err(worker_io)?;
+    if !metadata.is_file() || metadata.mode() & 0o111 == 0 {
+        return Err(ImageError::Preparation(format!(
+            "image tool {} is not executable",
+            resolved.display()
+        )));
     }
 
-    for directory in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
-        let candidate = directory.join(path);
-        if candidate.is_file() {
-            return candidate.canonicalize().map_err(worker_io);
-        }
-    }
-
-    Err(ImageError::Preparation(format!(
-        "required image tool {} is unavailable",
-        path.display()
-    )))
+    Ok(resolved)
 }
 
 /// Keeps preparation diagnostics independent of credential-bearing process output.

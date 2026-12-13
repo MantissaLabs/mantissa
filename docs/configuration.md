@@ -24,6 +24,77 @@ override the config for backwards compatibility.
 When Mantissa loads a config file, it watches that file for changes and reloads on updates.
 Some changes require a restart to fully apply (Mantissa logs a warning when those fields change).
 
+## Workload runtimes
+
+Mantissa discovers Docker and Firecracker independently at startup. A node
+can run either, both or neither. You can omit the entire `runtimes` section.
+The scheduler uses each node's advertised capabilities and honors the
+workload's `execution_platform`. A `microvm` request always needs Firecracker.
+
+To prevent new microVM placements on a node, add this override to its
+`config.ron`.
+
+```ron
+(
+    runtimes: (
+        microvm: (enabled: false),
+    ),
+)
+```
+
+Use `runtimes.oci.enabled` to disable Docker in the same way. Restart the
+daemon after changing runtime settings or installing a missing runtime.
+Mantissa rechecks registered runtimes every five seconds and shares changes
+with peers. Disabling a runtime still allows recovery of earlier workloads.
+
+### Docker
+
+Mantissa advertises `oci` while it can reach Docker Engine. It uses the local
+socket by default. To use another endpoint, set `runtimes.oci.host` or
+`DOCKER_HOST`.
+
+### Firecracker
+
+Mantissa starts a Firecracker process for each VM. There is no separate
+service to start. A worker needs the following prerequisites.
+
+- Linux, a daemon running as root, working KVM and writable cgroup v2
+  controllers for CPU, memory and process counts.
+- The supported `firecracker` and `jailer` binaries. Use
+  [the installer](../scripts/install-firecracker.sh) to get the matching pair.
+- `umoci` and `mke2fs` to prepare application disks.
+
+[Lima setup](../examples/README.md#run-a-firecracker-service-in-lima) installs
+the tools on VMs configured for nested virtualization. If the tools are
+outside the daemon's `PATH`, specify their paths in `runtimes.microvm.firecracker`,
+`runtimes.microvm.jailer`, `images.umoci` and `images.mke2fs`.
+
+Once per cluster, [install a signed guest](registry.md#select-a-firecracker-guest).
+Check `mantissa guest status` before submitting work with
+`execution_platform: "microvm"`. Workers fetch the approved guest on demand.
+
+### Firecracker resource settings
+
+Each Firecracker worker reserves CPU and memory once for preparing disks.
+If existing workloads leave too little room for that reserve at startup,
+the node skips new VM placements until the next restart.
+
+The default `overhead` settings allow up to two vCPUs per VM. In addition to
+the workload's request, the scheduler reserves 50 millicores, 64 MiB inside
+the guest and 128 MiB on the host per VM.
+
+| Setting under `runtimes.microvm` | Default |
+| --- | --- |
+| `preparation_cpu_millis`, `preparation_memory_bytes` | 500 millicores, 256 MiB shared across image preparations |
+| `max_parallel_preparations`, `max_parallel_starts` | 2 image preparations, 4 VM starts |
+| `startup_timeout_secs`, `stop_timeout_secs` | 90 seconds to prepare and launch, 10 seconds to stop |
+| `storage_limit_bytes` | 20 GiB shared by cached images, writable disks and saved session disks |
+| `state_root`, `cache_root` | `/var/lib/mantissa/microvm`, `/var/cache/mantissa/microvm` |
+| `uid_start`, `max_instances` | 1024 jailer identities starting at UID 3000000 |
+
+If multiple daemons share a host, give each Firecracker worker separate
+state and cache directories and a distinct UID range.
+
 ## OCI registry
 
 Add `registry: Some(())` to the top-level config to enable the built-in HTTPS listener at
@@ -81,7 +152,7 @@ setup, node maintenance, and outages.
 ```ron
 (
     storage: (
-        local_volume_root: "/var/lib/mantissa/volumes",
+        local_volume_root: Some("/var/lib/mantissa/volumes"),
         local_volume_enforce_capacity: true,
         gc: (
             enabled: true,
@@ -97,20 +168,20 @@ setup, node maintenance, and outages.
         session_ticket_ttl_secs: 86400,
     ),
     network: (
-        advertise_addr: "node-1.example.com:6578",
+        advertise_addr: Some("node-1.example.com:6578"),
         wireguard: (
             enabled: true,
-            port: 51820,
+            port: Some(51820),
             manage_firewall: true,
         ),
         bpf: (
             attach: true,
-            artifact_dir: "/opt/mantissa/bpf",
+            artifact_dir: Some("/opt/mantissa/bpf"),
         ),
         nodeport: (
             enabled: true,
-            iface: "eth0",
-            ip: "192.168.1.10",
+            iface: Some("eth0"),
+            ip: Some("192.168.1.10"),
         ),
     ),
     health: (
@@ -124,11 +195,11 @@ setup, node maintenance, and outages.
     ),
     runtimes: (
         oci: (
-            host: "unix:///var/run/docker.sock",
+            host: Some("unix:///var/run/docker.sock"),
         ),
     ),
     gpu: (
-        device_overrides: "uuid:GPU-abc=id:GPU-abc; pci:0000:81:00.0=disable; index:0=id:0",
+        device_overrides: Some("uuid:GPU-abc=id:GPU-abc"),
     ),
     scheduler: (
         reserved_cpu_millis: 250,
@@ -189,7 +260,10 @@ setup, node maintenance, and outages.
 - `health.down_after_ms`
 - `health.indirect_fanout_min`
 - `health.indirect_fanout_max`
+- [`runtimes.oci.enabled`](#docker) defaults to `true`.
 - `runtimes.oci.host` (env: `MANTISSA_RUNTIME_OCI_HOST`, falls back to `DOCKER_HOST` when unset)
+- [`runtimes.microvm.enabled`](#firecracker) defaults to `true`.
+- [`runtimes.microvm.overhead` and worker limits](#firecracker-resource-settings)
 - `gpu.device_overrides` (legacy: `MANTISSA_GPU_DEVICE_OVERRIDES`)
 - `scheduler.reserved_cpu_millis` (env: `MANTISSA_SCHEDULER_RESERVED_CPU_MILLIS`)
 - `scheduler.reserved_memory_bytes` (env: `MANTISSA_SCHEDULER_RESERVED_MEMORY_BYTES`)
@@ -213,10 +287,11 @@ setup, node maintenance, and outages.
 
 ## Scheduler slot sizing guidance
 
-Mantissa derives scheduler slots from allocatable node CPU and memory after
-subtracting `scheduler.reserved_cpu_millis` and
-`scheduler.reserved_memory_bytes`. The slot count is the larger of the
-CPU-derived and memory-derived counts:
+Mantissa sets aside `scheduler.reserved_cpu_millis` and
+`scheduler.reserved_memory_bytes` for the system. It also reserves memory
+for eBPF maps and, on [Firecracker workers](#firecracker-resource-settings),
+CPU and memory for preparing disks. The remaining resources are available
+to workloads. Mantissa uses the larger of these two initial slot counts.
 
 - `ceil(allocatable_cpu_millis / scheduler.target_slot_cpu_millis)`
 - `ceil(allocatable_memory_bytes / scheduler.target_slot_memory_bytes)`
@@ -224,6 +299,10 @@ CPU-derived and memory-derived counts:
 The result is capped by `scheduler.max_slots`, and CPU and memory are then
 distributed evenly across the chosen slots. This keeps large-memory nodes from
 placing excess memory into one final oversized slot.
+
+On restart, leased and reserved slots keep their IDs and capacity. Mantissa
+distributes the remaining CPU and memory among free slots, so a change in
+runtime availability can change their size.
 
 The default target granularity is `100m` CPU and `128MiB` memory, with a
 `65536` slot safety ceiling. Lower target values increase tiny-task packing
@@ -416,11 +495,11 @@ Recommended production pattern:
 ```ron
 (
     network: (
-        advertise_addr: "node-1.example.com:6578",
+        advertise_addr: Some("node-1.example.com:6578"),
         nodeport: (
             enabled: true,
-            iface: "eth0",
-            ip: "203.0.113.10",
+            iface: Some("eth0"),
+            ip: Some("203.0.113.10"),
             source_mode: snat_publisher,
         ),
     ),

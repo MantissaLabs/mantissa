@@ -6,6 +6,7 @@ use redb::{ReadableTable, TableDefinition};
 use uuid::Uuid;
 
 use crate::runtime::records::RuntimeInstanceRecord;
+use crate::runtime::types::RuntimeSupportProfile;
 use crate::store::tx::{into_io, with_read_tx, with_write_tx};
 
 mod codec;
@@ -87,11 +88,27 @@ impl WorkloadRestart {
     }
 }
 
-/// Advances the local owner's durable publication order before support is advertised.
-/// Malformed or exhausted counters fail startup rather than reviving an older advertisement.
-pub fn next_runtime_publication_generation(db: &Database) -> io::Result<u64> {
+/// Assign a generation before sending this node's runtime support to peers.
+/// Save the backend names in the same transaction so a restart can recover
+/// workloads placed through any earlier advertisement.
+pub fn record_runtime_publication(
+    db: &Database,
+    support: &RuntimeSupportProfile,
+) -> io::Result<u64> {
+    let backends = support
+        .contracts
+        .iter()
+        .map(|contract| contract.backend_kind.as_str())
+        .collect::<std::collections::BTreeSet<_>>();
+
     with_write_tx(db, |tx| {
         let mut table = tx.open_table(GENERATION).map_err(into_io)?;
+        for kind in backends {
+            table
+                .insert(format!("backend:{kind}").as_str(), 1)
+                .map_err(into_io)?;
+        }
+
         let current = table
             .get("generation")
             .map_err(into_io)?
@@ -106,21 +123,16 @@ pub fn next_runtime_publication_generation(db: &Database) -> io::Result<u64> {
     })
 }
 
-/// Records a backend before its first healthy advertisement can admit workloads.
-pub fn remember_runtime_backend(db: &Database, kind: &str) -> io::Result<()> {
-    with_write_tx(db, |tx| {
-        tx.open_table(GENERATION)
-            .map_err(into_io)?
-            .insert(format!("backend:{kind}").as_str(), 1)
-            .map_err(into_io)?;
-        Ok(())
-    })
-}
-
-/// Keeps a previously enabled backend registered for cleanup after configuration disables it.
+/// Check whether this node has ever offered the backend to peers. Even a
+/// disabled backend may still own workloads that the daemon must recover.
 pub fn runtime_backend_known(db: &Database, kind: &str) -> io::Result<bool> {
-    with_write_tx(db, |tx| {
-        let table = tx.open_table(GENERATION).map_err(into_io)?;
+    with_read_tx(db, |tx| {
+        let table = match tx.open_table(GENERATION) {
+            Ok(table) => table,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(false),
+            Err(error) => return Err(into_io(error)),
+        };
+
         Ok(table
             .get(format!("backend:{kind}").as_str())
             .map_err(into_io)?
@@ -219,8 +231,8 @@ impl RuntimeInstanceStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::resources::RuntimeOverhead;
-    use crate::runtime::types::RuntimeInstanceRef;
+    use crate::runtime::types::{RuntimeInstanceRef, RuntimeSupportContract};
+    use crate::workload::model::{ExecutionPlatform, IsolationMode};
 
     /// Local publication order and ownership survive reopening the database.
     /// The shared store preserves each backend's recovery bytes without decoding them.
@@ -229,6 +241,7 @@ mod tests {
         let directory = tempfile::tempdir().expect("runtime store directory");
         let path = directory.path().join("state.redb");
         let workload_id = Uuid::new_v4();
+        let overhead = crate::config::MicrovmRuntimeConfig::default().overhead;
         let record = RuntimeInstanceRecord {
             workload_id,
             task_epoch: 7,
@@ -261,8 +274,8 @@ mod tests {
             ],
             slot_ids: vec![1, 2],
             gpu_device_ids: Vec::new(),
-            resources: RuntimeOverhead::default()
-                .reserve(1000, 1024, false)
+            resources: overhead
+                .reserve(1000, 64 << 20, true)
                 .expect("reserve test resources"),
             reserved_storage_bytes: 4096,
             backend_state: b"first backend's recovery bytes".to_vec(),
@@ -272,22 +285,36 @@ mod tests {
             let database =
                 Arc::new(Database::create(&path).expect("create local runtime database"));
             let store = RuntimeInstanceStore::new(database.clone()).expect("open runtime store");
-            assert_eq!(
-                next_runtime_publication_generation(&database).expect("first publication"),
-                1
+
+            let mut contract = RuntimeSupportContract::new(
+                ExecutionPlatform::MicroVm,
+                IsolationMode::Standard,
+                None,
             );
-            remember_runtime_backend(&database, "firecracker").expect("remember backend");
+            contract.backend_kind = record.runtime.backend_kind.clone();
+            contract.overhead = overhead;
+            let support = RuntimeSupportProfile::from_contracts([contract]);
+
+            assert!(!runtime_backend_known(&database, "firecracker").expect("fresh database"));
+
+            let generation =
+                record_runtime_publication(&database, &support).expect("first publication");
+            assert_eq!(generation, 1);
+
             store.put(&record).expect("save instance ownership");
         }
 
         let database = Arc::new(Database::create(&path).expect("reopen local runtime database"));
         let store = RuntimeInstanceStore::new(database.clone()).expect("reopen runtime store");
 
-        assert_eq!(
-            next_runtime_publication_generation(&database).expect("next publication"),
-            2
-        );
-        assert!(runtime_backend_known(&database, "firecracker").expect("saved backend"));
+        let withdrawn = RuntimeSupportProfile::from_contracts([]);
+        let generation =
+            record_runtime_publication(&database, &withdrawn).expect("withdraw support");
+
+        assert_eq!(generation, 2);
+        assert!(runtime_backend_known(&database, "firecracker").expect("previously advertised"));
+        assert!(!runtime_backend_known(&database, "docker").expect("never advertised"));
+
         assert_eq!(
             store.get(record.launch_id).expect("read instance"),
             Some(record.clone())

@@ -2,53 +2,24 @@
 set -euo pipefail
 set +x
 
-# Enable Firecracker only on VMs with nested KVM and both installed binaries.
-firecracker_is_available() {
-  [[ -c /dev/kvm ]] || return 1
-  command -v firecracker >/dev/null || return 1
-  command -v jailer >/dev/null
-}
-
-# Install the config that plain `mantissa init` reads and preserve local edits on reruns.
+# Enable the local registry on new VMs. Mantissa discovers the runtimes at startup.
 install_mantissa_config() (
   local directory="$1"
-  local profiles="$2"
+  local profile="$2"
   local config="$directory/config.ron"
-  local registry_profile="$profiles/registry.ron"
-  local firecracker_profile="$profiles/firecracker.ron"
-  local profile="$registry_profile"
   local temporary
 
-  if firecracker_is_available
-  then
-    profile="$firecracker_profile"
-  fi
-
-  if [[ -L "$config" ]]
+  if [[ -e "$config" || -L "$config" ]]
   then
     echo "Keeping the existing Mantissa config at $config."
     return
-  fi
-
-  if [[ -e "$config" ]]
-  then
-    if cmp -s "$config" "$profile"
-    then
-      return
-    fi
-
-    if ! cmp -s "$config" "$registry_profile" && ! cmp -s "$config" "$firecracker_profile"
-    then
-      echo "Keeping the existing Mantissa config at $config."
-      return
-    fi
   fi
 
   install -d -m 0755 "$directory"
   temporary="$(mktemp "$directory/.config.XXXXXXXX")"
   trap 'rm -f -- "$temporary"' EXIT
   install -m 0644 "$profile" "$temporary"
-  mv -T "$temporary" "$config"
+  mv -nT "$temporary" "$config"
 )
 
 # Publish a complete TLS identity in one rename so a daemon cannot open half of it.
@@ -132,7 +103,7 @@ stage_release_media() (
 
 script_directory="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 install_registry_tls /var/lib/mantissa/registry /etc/docker/certs.d/127.0.0.1:6581
-install_mantissa_config /etc/mantissa "$script_directory/lima"
+install_mantissa_config /etc/mantissa "$script_directory/lima/registry.ron"
 
 if [[ "${1:-}" == --stage-media ]]
 then

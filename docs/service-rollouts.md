@@ -39,8 +39,9 @@ with safe defaults.
 
 Each task template can choose its execution platform independently. Templates
 default to `oci` with `standard` isolation. Set `execution_platform: "microvm"`
-to run the template on a node with Firecracker and an approved boot bundle. A
-template choosing `isolation_mode: "sandboxed"` must also declare
+to run the template on a [Firecracker worker](configuration.md#firecracker)
+with an [approved guest](registry.md#select-a-firecracker-guest). A template
+choosing `isolation_mode: "sandboxed"` must also declare
 `sandbox_policy`. Changing the platform or sandbox policy replaces the
 template's replicas through the normal rollout.
 

@@ -416,6 +416,40 @@ async fn scheduler_store_reopens_capnp_rows() {
     assert_eq!(reopened.as_slice(), &[snapshot]);
 }
 
+/// Installing Firecracker on a busy node must leave existing reservations intact.
+/// Once the workload finishes, the same node can afford the image preparation pool.
+#[tokio::test]
+async fn firecracker_preparation_respects_existing_reservations() -> Result<(), SchedulerError> {
+    let (scheduler, _directory) = make_scheduler().await;
+    let node = make_test_node(2, 1024 << 20);
+    let config = crate::config::Config::default();
+    let budget = config.scheduler.for_node(0, Some(&config.runtimes.microvm));
+
+    let original = scheduler
+        .initialize_with_node(&node, config.scheduler.for_node(0, None))
+        .await?;
+    let owner = Uuid::new_v4();
+    let requests = original.slots.iter().map(|slot| SlotReservationRequest {
+        slot_id: slot.slot_id,
+        owner,
+        task_id: None,
+        group_id: None,
+    });
+    let busy = scheduler
+        .reserve_slots(original.version, requests.collect())
+        .await?;
+
+    assert!(!scheduler.can_reserve_preparation(&node, budget));
+    assert_eq!(scheduler.snapshot().await?.as_ref(), Some(&busy));
+
+    let slots = busy.slots.iter().map(|slot| slot.slot_id);
+    scheduler.free_slots(busy.version, slots).await?;
+
+    assert!(scheduler.can_reserve_preparation(&node, budget));
+
+    Ok(())
+}
+
 #[test]
 fn derive_slot_specs_applies_scheduler_reserve() {
     let node = make_test_node(4, 512 * 1024 * 1024);

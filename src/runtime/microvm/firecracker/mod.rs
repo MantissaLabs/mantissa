@@ -136,13 +136,16 @@ impl FirecrackerRuntimeBackend {
             .filter(|policy| networks.any(|network| network == policy.network_id))
     }
 
-    /// Restores identities and byte charges before this backend can advertise admission.
+    /// Open the Firecracker runtime and recover surviving VMs. A node that
+    /// previously ran VMs must be able to stop them even if the tools for
+    /// launching new ones have been removed.
     pub async fn register(
         config: MicrovmRuntimeConfig,
         node_id: Uuid,
         store: RuntimeInstanceStore,
         images: Arc<ImageService>,
         volumes: Option<Arc<crate::volumes::replicated::ReplicatedVolumeRuntime>>,
+        recover: bool,
     ) -> Result<Self> {
         ensure!(
             !node_id.is_nil(),
@@ -169,12 +172,21 @@ impl FirecrackerRuntimeBackend {
         let sandbox = SandboxSupport::default();
 
         let checked = config.clone();
+        let image_service = images.clone();
         let (tools, lock) = tokio::task::spawn_blocking(move || {
-            let lock = host::initialize(&checked, node_id)?;
-            let tools = Tools::check(&checked)
-                .map(Arc::new)
-                .map_err(|error| format!("{error:#}"));
+            // On a new node, check all launch tools before host initialization
+            // changes cgroups, takes directory locks or disables core dumps.
+            let tools = match Tools::check(&checked) {
+                Ok(tools) => Ok(Arc::new(tools)),
+                Err(error) if recover => Err(format!("{error:#}")),
+                Err(error) => return Err(error),
+            };
 
+            if !recover {
+                image_service.check_preparation_tools()?;
+            }
+
+            let lock = host::initialize(&checked, node_id)?;
             Ok::<_, anyhow::Error>((tools, lock))
         })
         .await??;
@@ -187,6 +199,10 @@ impl FirecrackerRuntimeBackend {
         }
 
         if let Err(error) = image_health {
+            if !recover {
+                return Err(error.into());
+            }
+
             tracing::warn!(target: "task", "Firecracker image delivery is unavailable, retaining VM cleanup: {error}");
         }
 

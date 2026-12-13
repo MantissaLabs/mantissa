@@ -153,10 +153,11 @@ once and verifies its checksum on the host. To select a different local
 directory, pass `-i /path/to/release-media`.
 [Prepare release media](#prepare-release-media)
 
-Setup installs the default Mantissa configuration in `/etc/mantissa/config.ron`.
-It enables Firecracker on VMs with KVM, Firecracker, and jailer. It preserves
-an existing custom system configuration. Each VM has its own TLS certificate
+Setup enables the local registry in `/etc/mantissa/config.ron` on new VMs
+and preserves existing configurations. Each VM has its own TLS certificate
 and trusts its local registry at `127.0.0.1:6581` for Docker pulls.
+Mantissa [detects Docker and Firecracker](../docs/configuration.md#workload-runtimes)
+at startup. Neither runtime needs a Lima-specific configuration.
 
 Build Mantissa once in a VM. The checkout and build output are shared with
 the other VMs. Start Mantissa on each VM. On existing nodes, keep the
@@ -238,10 +239,10 @@ and remove its signing key from the workers.
 ## Start two Firecracker agents from one snapshot
 
 Use the [signed guest](../docs/registry.md#select-a-firecracker-guest) and
-a cluster of Firecracker workers with the same CPU architecture. These
-examples run Mantissa agent sessions with shell scripts in place of a
-model. The [default script](images/snapshot-agent/review.sh) checks a file
-on each turn without an API key or network access. The
+[Firecracker workers](../docs/configuration.md#firecracker) with the
+same CPU architecture. These examples run Mantissa agent sessions with
+shell scripts in place of a model. The [default script](images/snapshot-agent/review.sh)
+checks a file on each turn without an API key or network access. The
 [image](images/snapshot-agent/Dockerfile) includes `/var/tmp` for the
 writable sandbox and keeps the file in `/review` on the private disk.
 The guest mounts `/tmp` in memory.

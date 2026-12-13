@@ -90,16 +90,14 @@ run continuously on a hot path.
 
 ## Runtimes
 
-Mantissa currently only supports Docker, which was a practical choice to focus
-on the control plane and replication primitives. However it is extensible to other
-runtimes, and the goal is to support Micro-VMs (firecracker, etc.) and enable
-complete workload isolation. The sandboxing for Docker goes through
-[nono](https://nono.sh) as an experimental feature since this was the shortest path
-to get something out (and is a really cool project too!). Use at your own risk.
+Mantissa detects Docker (`oci`) and Firecracker (`microvm`) at startup.
+Sandboxed Docker workloads require the experimental
+[`nono` helper](workloads-and-runtimes.md#sandboxed-agents-with-nono).
 
-The execution model already has names for `oci`, `microvm`, `standard` and
-`sandboxed`, but only the Docker-backed implementation exists today. The
-MicroVM shape is a contract in the model, not a working backend yet.
+[Firecracker workers](configuration.md#firecracker) require Linux with KVM
+and an [approved guest](registry.md#select-a-firecracker-guest).
+Firecracker supports replicated volumes. Local directory mounts and GPU
+requests require Docker. See the [runtime capabilities](workloads-and-runtimes.md#current-runtime-backend-matrix).
 
 ## Linux networking and eBPF
 
@@ -136,9 +134,7 @@ separate cluster boundary for now.
 ## Secrets
 
 The master key is wrapped in an envelope using a password defined when you start
-a mantissa node. There is currently no integration with other KMS providers but
-similarly to the runtime limitation, this could be easily added in the future
-depending on user needs and demand.
+a Mantissa node. There is currently no integration with external key management services.
 
 The local state database is still sensitive. A copied Redb file allows offline
 guessing against the passphrase envelope, and a privileged compromise of a live
