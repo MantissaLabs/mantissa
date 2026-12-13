@@ -13,8 +13,8 @@ use mantissa::services::types::{
 };
 use mantissa::workload::model::{
     ExecutionPlatform, IsolationMode, ServiceGenerationProgressRecord, WorkloadAdmissionGroupPhase,
-    WorkloadAdmissionGroupRecord, WorkloadOwner, WorkloadPhase, WorkloadStoreValue,
-    WorkloadValue, WorkloadValueDraft,
+    WorkloadAdmissionGroupRecord, WorkloadOwner, WorkloadPhase, WorkloadStoreValue, WorkloadValue,
+    WorkloadValueDraft,
 };
 use mantissa::workload::types::{
     ExecutionSpec, ResolvedExecutionSpec, WorkloadAdmissionPolicy, WorkloadDeploymentPolicy,
@@ -116,12 +116,16 @@ fn assert_agents_roundtrip(input: &ControllerInput) {
 fn assert_services_roundtrip(input: &ControllerInput) {
     let template = TaskTemplateSpecValue {
         name: token("web", &input.text),
+        execution_platform: execution_platform(input.flags),
+        isolation_mode: isolation_mode(input.flags),
+        isolation_profile: optional_text(input.flags, 10, "profile", &input.other_text),
         execution: template_execution(input),
         depends_on: Vec::new(),
         replicas: 1 + (input.numbers[0] as u16 % 32),
         readiness: None,
         public_port: None,
         public_protocol: None,
+        public_source_cidrs: Vec::new(),
         public_ingress: PublicIngressPolicy::AllNodes,
         placement_preferences: Vec::new(),
         autoscale: None,
@@ -145,6 +149,9 @@ fn assert_services_roundtrip(input: &ControllerInput) {
 /// Verifies generated workload records and aggregate rows survive their store codec.
 fn assert_workloads_roundtrip(input: &ControllerInput) {
     let workload = WorkloadValue::new(WorkloadValueDraft {
+        resolved_execution: None,
+        sandbox_policy: None,
+        execution_assignment: None,
         id: uuid(input.seed, 30),
         name: token("task", &input.text),
         image: image(input),
@@ -170,6 +177,7 @@ fn assert_workloads_roundtrip(input: &ControllerInput) {
         pre_stop_command: None,
         liveness: None,
         env: Vec::new(),
+        registry_auth: None,
         secret_files: Vec::new(),
         volumes: Vec::new(),
         ports: Vec::new(),
@@ -184,7 +192,8 @@ fn assert_workloads_roundtrip(input: &ControllerInput) {
         task_epoch: input.numbers[0],
         phase_version: input.numbers[1],
         launch_attempt: input.numbers[2],
-        last_terminal_observed_launch: flag(input.flags, 0).then_some(nonzero_u64(input.numbers[3])),
+        last_terminal_observed_launch: flag(input.flags, 0)
+            .then_some(nonzero_u64(input.numbers[3])),
     });
 
     let admission_group = WorkloadAdmissionGroupRecord {
@@ -248,6 +257,8 @@ fn template_execution(input: &ControllerInput) -> ExecutionSpec<TaskTemplateNetw
 /// Builds one execution spec with the provided network reference shape.
 fn execution<N>(input: &ControllerInput, networks: Vec<N>) -> ExecutionSpec<N> {
     ExecutionSpec {
+        resolved_execution: None,
+        sandbox_policy: None,
         image: image(input),
         command: vec!["/bin/sh".to_string(), "-c".to_string(), "true".to_string()],
         tty: flag(input.flags, 3),
@@ -259,6 +270,7 @@ fn execution<N>(input: &ControllerInput, networks: Vec<N>) -> ExecutionSpec<N> {
         pre_stop_command: None,
         liveness: None,
         env: Vec::new(),
+        registry_auth: None,
         secret_files: Vec::new(),
         volumes: Vec::new(),
         networks,

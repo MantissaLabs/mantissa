@@ -18,10 +18,10 @@
           "mount": {
             "oneOf": [
               {
-                "type": "null"
+                "$ref": "#/components/schemas/VolumeMount"
               },
               {
-                "$ref": "#/components/schemas/VolumeMount"
+                "type": "null"
               }
             ]
           }
@@ -114,10 +114,10 @@
           "liveness": {
             "oneOf": [
               {
-                "type": "null"
+                "$ref": "#/components/schemas/LivenessProbe"
               },
               {
-                "$ref": "#/components/schemas/LivenessProbe"
+                "type": "null"
               }
             ]
           },
@@ -142,10 +142,10 @@
           "registry_auth": {
             "oneOf": [
               {
-                "type": "null"
+                "$ref": "#/components/schemas/SecretReference"
               },
               {
-                "$ref": "#/components/schemas/SecretReference"
+                "type": "null"
               }
             ]
           },
@@ -479,10 +479,10 @@
           "checkpoint_mount": {
             "oneOf": [
               {
-                "type": "null"
+                "$ref": "#/components/schemas/AgentVolumeMount"
               },
               {
-                "$ref": "#/components/schemas/AgentVolumeMount"
+                "type": "null"
               }
             ]
           },
@@ -618,10 +618,10 @@
           "workspace_mount": {
             "oneOf": [
               {
-                "type": "null"
+                "$ref": "#/components/schemas/AgentVolumeMount"
               },
               {
-                "$ref": "#/components/schemas/AgentVolumeMount"
+                "type": "null"
               }
             ]
           },
@@ -929,10 +929,10 @@
           "mount": {
             "oneOf": [
               {
-                "type": "null"
+                "$ref": "#/components/schemas/VolumeMount"
               },
               {
-                "$ref": "#/components/schemas/VolumeMount"
+                "type": "null"
               }
             ]
           },
@@ -1168,10 +1168,10 @@
           "secret": {
             "oneOf": [
               {
-                "type": "null"
+                "$ref": "#/components/schemas/SecretReference"
               },
               {
-                "$ref": "#/components/schemas/SecretReference"
+                "type": "null"
               }
             ]
           },
@@ -1515,10 +1515,10 @@
           "spread_by": {
             "oneOf": [
               {
-                "type": "null"
+                "$ref": "#/components/schemas/IngressPoolSpreadKey"
               },
               {
-                "$ref": "#/components/schemas/IngressPoolSpreadKey"
+                "type": "null"
               }
             ]
           }
@@ -1760,10 +1760,10 @@
           "liveness": {
             "oneOf": [
               {
-                "type": "null"
+                "$ref": "#/components/schemas/LivenessProbe"
               },
               {
-                "$ref": "#/components/schemas/LivenessProbe"
+                "type": "null"
               }
             ]
           },
@@ -1794,10 +1794,10 @@
           "registry_auth": {
             "oneOf": [
               {
-                "type": "null"
+                "$ref": "#/components/schemas/SecretReference"
               },
               {
-                "$ref": "#/components/schemas/SecretReference"
+                "type": "null"
               }
             ]
           },
@@ -1807,11 +1807,11 @@
           "sandbox_policy": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/RuntimeSandboxPolicy",
                 "description": "Sandbox restrictions applied to every attempt. Required for sandboxed isolation."
+              },
+              {
+                "type": "null"
               }
             ]
           },
@@ -2283,20 +2283,20 @@
           "driver": {
             "oneOf": [
               {
-                "type": "null"
+                "$ref": "#/components/schemas/NetworkDriver"
               },
               {
-                "$ref": "#/components/schemas/NetworkDriver"
+                "type": "null"
               }
             ]
           },
           "ip_family": {
             "oneOf": [
               {
-                "type": "null"
+                "$ref": "#/components/schemas/NetworkIpFamily"
               },
               {
-                "$ref": "#/components/schemas/NetworkIpFamily"
+                "type": "null"
               }
             ]
           },
@@ -2306,10 +2306,10 @@
           "realization": {
             "oneOf": [
               {
-                "type": "null"
+                "$ref": "#/components/schemas/NetworkRealizationPolicy"
               },
               {
-                "$ref": "#/components/schemas/NetworkRealizationPolicy"
+                "type": "null"
               }
             ]
           }
@@ -2458,10 +2458,10 @@
           "realization": {
             "oneOf": [
               {
-                "type": "null"
+                "$ref": "#/components/schemas/NetworkRealizationPolicy"
               },
               {
-                "$ref": "#/components/schemas/NetworkRealizationPolicy"
+                "type": "null"
               }
             ]
           },
@@ -3941,20 +3941,20 @@
           "admission": {
             "oneOf": [
               {
-                "type": "null"
+                "$ref": "#/components/schemas/WorkloadAdmissionPolicy"
               },
               {
-                "$ref": "#/components/schemas/WorkloadAdmissionPolicy"
+                "type": "null"
               }
             ]
           },
           "deployment": {
             "oneOf": [
               {
-                "type": "null"
+                "$ref": "#/components/schemas/DeploymentPolicySpec"
               },
               {
-                "$ref": "#/components/schemas/DeploymentPolicySpec"
+                "type": "null"
               }
             ]
           },
@@ -3970,10 +3970,10 @@
           "previous_generation": {
             "oneOf": [
               {
-                "type": "null"
+                "$ref": "#/components/schemas/ServicePreviousGeneration"
               },
               {
-                "$ref": "#/components/schemas/ServicePreviousGeneration"
+                "type": "null"
               }
             ]
           },
@@ -3996,10 +3996,10 @@
           "rescheduling": {
             "oneOf": [
               {
-                "type": "null"
+                "$ref": "#/components/schemas/ServiceRescheduling"
               },
               {
-                "$ref": "#/components/schemas/ServiceRescheduling"
+                "type": "null"
               }
             ]
           },
@@ -4041,10 +4041,10 @@
           "update": {
             "oneOf": [
               {
-                "type": "null"
+                "$ref": "#/components/schemas/ServiceUpdateStrategy"
               },
               {
-                "$ref": "#/components/schemas/ServiceUpdateStrategy"
+                "type": "null"
               }
             ]
           },
@@ -4682,10 +4682,10 @@
           "autoscale": {
             "oneOf": [
               {
-                "type": "null"
+                "$ref": "#/components/schemas/TaskTemplateAutoscalePolicy"
               },
               {
-                "$ref": "#/components/schemas/TaskTemplateAutoscalePolicy"
+                "type": "null"
               }
             ]
           },
@@ -4710,10 +4710,10 @@
           "execution_metadata": {
             "oneOf": [
               {
-                "type": "null"
+                "$ref": "#/components/schemas/TaskExecutionMetadata"
               },
               {
-                "$ref": "#/components/schemas/TaskExecutionMetadata"
+                "type": "null"
               }
             ]
           },
@@ -4735,10 +4735,10 @@
           "liveness": {
             "oneOf": [
               {
-                "type": "null"
+                "$ref": "#/components/schemas/LivenessProbe"
               },
               {
-                "$ref": "#/components/schemas/LivenessProbe"
+                "type": "null"
               }
             ]
           },
@@ -4769,10 +4769,10 @@
           "public_ingress": {
             "oneOf": [
               {
-                "type": "null"
+                "$ref": "#/components/schemas/PublicIngressPolicy"
               },
               {
-                "$ref": "#/components/schemas/PublicIngressPolicy"
+                "type": "null"
               }
             ]
           },
@@ -4787,10 +4787,10 @@
           "public_protocol": {
             "oneOf": [
               {
-                "type": "null"
+                "$ref": "#/components/schemas/ServicePublicProtocol"
               },
               {
-                "$ref": "#/components/schemas/ServicePublicProtocol"
+                "type": "null"
               }
             ]
           },
@@ -4803,20 +4803,20 @@
           "readiness": {
             "oneOf": [
               {
-                "type": "null"
+                "$ref": "#/components/schemas/ReadinessProbe"
               },
               {
-                "$ref": "#/components/schemas/ReadinessProbe"
+                "type": "null"
               }
             ]
           },
           "registry_auth": {
             "oneOf": [
               {
-                "type": "null"
+                "$ref": "#/components/schemas/SecretReference"
               },
               {
-                "$ref": "#/components/schemas/SecretReference"
+                "type": "null"
               }
             ]
           },
@@ -4831,10 +4831,10 @@
           "restart_policy": {
             "oneOf": [
               {
-                "type": "null"
+                "$ref": "#/components/schemas/TaskTemplateRestartPolicy"
               },
               {
-                "$ref": "#/components/schemas/TaskTemplateRestartPolicy"
+                "type": "null"
               }
             ]
           },
@@ -5042,10 +5042,10 @@
           "execution_metadata": {
             "oneOf": [
               {
-                "type": "null"
+                "$ref": "#/components/schemas/TaskExecutionMetadata"
               },
               {
-                "$ref": "#/components/schemas/TaskExecutionMetadata"
+                "type": "null"
               }
             ]
           },
@@ -5113,10 +5113,10 @@
           "liveness": {
             "oneOf": [
               {
-                "type": "null"
+                "$ref": "#/components/schemas/LivenessProbe"
               },
               {
-                "$ref": "#/components/schemas/LivenessProbe"
+                "type": "null"
               }
             ]
           },
@@ -5172,20 +5172,20 @@
           "registry_auth": {
             "oneOf": [
               {
-                "type": "null"
+                "$ref": "#/components/schemas/SecretReference"
               },
               {
-                "$ref": "#/components/schemas/SecretReference"
+                "type": "null"
               }
             ]
           },
           "restart_policy": {
             "oneOf": [
               {
-                "type": "null"
+                "$ref": "#/components/schemas/TaskTemplateRestartPolicy"
               },
               {
-                "$ref": "#/components/schemas/TaskTemplateRestartPolicy"
+                "type": "null"
               }
             ]
           },
@@ -5312,10 +5312,10 @@
           "sandbox_policy": {
             "oneOf": [
               {
-                "type": "null"
+                "$ref": "#/components/schemas/RuntimeSandboxPolicy"
               },
               {
-                "$ref": "#/components/schemas/RuntimeSandboxPolicy"
+                "type": "null"
               }
             ]
           }
@@ -5604,20 +5604,20 @@
           "registry_auth": {
             "oneOf": [
               {
-                "type": "null"
+                "$ref": "#/components/schemas/SecretReference"
               },
               {
-                "$ref": "#/components/schemas/SecretReference"
+                "type": "null"
               }
             ]
           },
           "sandbox_policy": {
             "oneOf": [
               {
-                "type": "null"
+                "$ref": "#/components/schemas/RuntimeSandboxPolicy"
               },
               {
-                "$ref": "#/components/schemas/RuntimeSandboxPolicy"
+                "type": "null"
               }
             ]
           },
@@ -5707,10 +5707,10 @@
           "autoscale": {
             "oneOf": [
               {
-                "type": "null"
+                "$ref": "#/components/schemas/TaskTemplateAutoscalePolicy"
               },
               {
-                "$ref": "#/components/schemas/TaskTemplateAutoscalePolicy"
+                "type": "null"
               }
             ]
           },
@@ -5927,10 +5927,10 @@
           "autoscale": {
             "oneOf": [
               {
-                "type": "null"
+                "$ref": "#/components/schemas/TaskTemplateAutoscalePolicy"
               },
               {
-                "$ref": "#/components/schemas/TaskTemplateAutoscalePolicy"
+                "type": "null"
               }
             ]
           },
@@ -5974,10 +5974,10 @@
           "liveness": {
             "oneOf": [
               {
-                "type": "null"
+                "$ref": "#/components/schemas/LivenessProbe"
               },
               {
-                "$ref": "#/components/schemas/LivenessProbe"
+                "type": "null"
               }
             ]
           },
@@ -6033,20 +6033,20 @@
           "readiness": {
             "oneOf": [
               {
-                "type": "null"
+                "$ref": "#/components/schemas/ReadinessProbe"
               },
               {
-                "$ref": "#/components/schemas/ReadinessProbe"
+                "type": "null"
               }
             ]
           },
           "registry_auth": {
             "oneOf": [
               {
-                "type": "null"
+                "$ref": "#/components/schemas/SecretReference"
               },
               {
-                "$ref": "#/components/schemas/SecretReference"
+                "type": "null"
               }
             ]
           },
@@ -6061,21 +6061,21 @@
           "restart_policy": {
             "oneOf": [
               {
-                "type": "null"
+                "$ref": "#/components/schemas/TaskTemplateRestartPolicy"
               },
               {
-                "$ref": "#/components/schemas/TaskTemplateRestartPolicy"
+                "type": "null"
               }
             ]
           },
           "sandbox_policy": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/RuntimeSandboxPolicy",
                 "description": "Filesystem and network grants for replicas using sandboxed isolation."
+              },
+              {
+                "type": "null"
               }
             ]
           },
@@ -6241,10 +6241,10 @@
           "filesystem": {
             "oneOf": [
               {
-                "type": "null"
+                "$ref": "#/components/schemas/ReplicatedVolumeFilesystem"
               },
               {
-                "$ref": "#/components/schemas/ReplicatedVolumeFilesystem"
+                "type": "null"
               }
             ]
           },
@@ -6398,20 +6398,20 @@
           "filesystem_space": {
             "oneOf": [
               {
-                "type": "null"
+                "$ref": "#/components/schemas/VolumeFilesystemSpace"
               },
               {
-                "$ref": "#/components/schemas/VolumeFilesystemSpace"
+                "type": "null"
               }
             ]
           },
           "group_status": {
             "oneOf": [
               {
-                "type": "null"
+                "$ref": "#/components/schemas/ReplicatedVolumeGroupStatus"
               },
               {
-                "$ref": "#/components/schemas/ReplicatedVolumeGroupStatus"
+                "type": "null"
               }
             ]
           },
@@ -6424,10 +6424,10 @@
           "plan": {
             "oneOf": [
               {
-                "type": "null"
+                "$ref": "#/components/schemas/ReplicatedVolumePlan"
               },
               {
-                "$ref": "#/components/schemas/ReplicatedVolumePlan"
+                "type": "null"
               }
             ]
           },
@@ -6710,10 +6710,10 @@
           "filesystem_ownership": {
             "oneOf": [
               {
-                "type": "null"
+                "$ref": "#/components/schemas/FilesystemOwnership"
               },
               {
-                "$ref": "#/components/schemas/FilesystemOwnership"
+                "type": "null"
               }
             ]
           },
@@ -6805,10 +6805,10 @@
           "filesystem_ownership": {
             "oneOf": [
               {
-                "type": "null"
+                "$ref": "#/components/schemas/FilesystemOwnership"
               },
               {
-                "$ref": "#/components/schemas/FilesystemOwnership"
+                "type": "null"
               }
             ]
           },

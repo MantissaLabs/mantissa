@@ -135,6 +135,7 @@ fn network_value(cidr: &str, id: Uuid, salt: u8) -> NetworkSpecValue {
         driver: NetworkDriver::Vxlan,
         subnet_cidr: cidr.to_string(),
         snat_source_cidrs: Vec::new(),
+        snat_owners: Vec::new(),
         vni: 10_000 + u32::from(salt),
         mtu: 1450,
         created_at: "2026-03-25T00:00:00Z".to_string(),

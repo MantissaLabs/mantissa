@@ -458,7 +458,7 @@ impl AttachmentProvisioner {
             let mut dst: Option<IpAddr> = None;
             for attr in msg.attributes {
                 match attr {
-                    NeighbourAttribute::LinkLocalAddress(value) => {
+                    NeighbourAttribute::LinkLayerAddress(value) => {
                         mac = format_mac_bytes(&value);
                     }
                     NeighbourAttribute::Destination(NeighbourAddress::Inet(addr)) => {
@@ -591,7 +591,7 @@ impl AttachmentProvisioner {
 
             message
                 .attributes
-                .push(NeighbourAttribute::LinkLocalAddress(mac.to_vec()));
+                .push(NeighbourAttribute::LinkLayerAddress(mac.to_vec()));
             message
                 .attributes
                 .push(NeighbourAttribute::Destination(match dst {
@@ -617,7 +617,7 @@ impl AttachmentProvisioner {
 
             message
                 .attributes
-                .push(NeighbourAttribute::LinkLocalAddress(mac.to_vec()));
+                .push(NeighbourAttribute::LinkLayerAddress(mac.to_vec()));
             message
                 .attributes
                 .push(NeighbourAttribute::Destination(NeighbourAddress::from(v6)));
@@ -654,7 +654,7 @@ impl AttachmentProvisioner {
 
         message
             .attributes
-            .push(NeighbourAttribute::LinkLocalAddress(mac.to_vec()));
+            .push(NeighbourAttribute::LinkLayerAddress(mac.to_vec()));
         message
             .attributes
             .push(NeighbourAttribute::Destination(match dst {

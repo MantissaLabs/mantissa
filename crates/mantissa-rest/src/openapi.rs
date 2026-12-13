@@ -55,6 +55,7 @@ pub fn base_document() -> OpenApiDocument {
             description: Some(
                 "Required when the REST listener is bound to a non-loopback interface.".to_string(),
             ),
+            deprecated: None,
             extensions: None,
         },
     );

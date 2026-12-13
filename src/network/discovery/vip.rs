@@ -225,7 +225,7 @@ async fn ensure_host_vip_neighbor(network_id: Uuid, vip: IpAddr, vip_mac: [u8; 6
         handle
             .neighbours()
             .add(host_index, vip)
-            .link_local_address(&vip_mac)
+            .link_layer_address(&vip_mac)
             .state(NeighbourState::Permanent)
             .replace()
             .execute()

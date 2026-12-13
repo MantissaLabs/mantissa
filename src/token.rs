@@ -145,7 +145,8 @@ impl TokenStore {
         self.cached_database_generation.store(0, Ordering::Release);
         self.local_store.write(token)?;
         self.in_memory.set(token).await;
-        self.cached_database_generation.store(generation, Ordering::Release);
+        self.cached_database_generation
+            .store(generation, Ordering::Release);
         Ok(())
     }
 
@@ -171,7 +172,8 @@ impl TokenStore {
         }
 
         self.in_memory.set(&token).await;
-        self.cached_database_generation.store(generation, Ordering::Release);
+        self.cached_database_generation
+            .store(generation, Ordering::Release);
         Ok(())
     }
 

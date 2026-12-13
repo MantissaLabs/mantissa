@@ -31,7 +31,11 @@ impl ManifestInput {
 
         Self {
             raw_ron,
-            name_seed: data[..split].iter().copied().take(MAX_TOKEN_BYTES).collect(),
+            name_seed: data[..split]
+                .iter()
+                .copied()
+                .take(MAX_TOKEN_BYTES)
+                .collect(),
             image_seed: data[split..raw_end]
                 .iter()
                 .copied()
@@ -58,9 +62,8 @@ impl ManifestInput {
         let name = token("name", &self.name_seed);
         let image = image_name(&self.image_seed);
 
-        let service_ron = format!(
-            r#"(name:"service-{name}",tasks:[(name:"web-{name}",image:"{image}")])"#
-        );
+        let service_ron =
+            format!(r#"(name:"service-{name}",tasks:[(name:"web-{name}",image:"{image}")])"#);
         let service = ron::from_str::<ServiceManifest>(&service_ron)
             .expect("generated service manifest should parse");
         service

@@ -1,11 +1,8 @@
 use std::cell::RefCell;
 use std::rc::Rc;
-use sysinfo::{CpuRefreshKind, Disks, System};
+use sysinfo::{CpuRefreshKind, Disks, RefreshKind, System};
 
-/// # Description:
-///
-/// This structure contains System wide informations about the machine
-/// such as the operating systems details, hardware components, load, etc.
+/// Caches host measurements used to advertise the node's resources to peers.
 #[derive(Clone, Debug)]
 pub struct NodeInfo {
     sys: Rc<RefCell<System>>,
@@ -13,9 +10,12 @@ pub struct NodeInfo {
 }
 
 impl Default for NodeInfo {
+    /// Loads CPU and memory data without keeping a file open for each process on Linux.
     fn default() -> Self {
+        let system = System::new_with_specifics(RefreshKind::everything().without_processes());
+
         Self {
-            sys: Rc::new(RefCell::new(System::new_all())),
+            sys: Rc::new(RefCell::new(system)),
             info: Info::default(),
         }
     }
@@ -345,4 +345,21 @@ fn collect_nvidia_gpus() -> Option<GpuInfo> {
 #[cfg(not(target_os = "linux"))]
 fn collect_nvidia_gpus() -> Option<GpuInfo> {
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Node inventory must stay independent of the number of processes on the host.
+    #[test]
+    fn collecting_node_resources_skips_process_inventory() {
+        let mut node = NodeInfo::new();
+
+        node.collect();
+
+        assert!(node.info.cpu_info.is_some());
+        assert!(node.info.mem_info.is_some());
+        assert!(node.sys.borrow().processes().is_empty());
+    }
 }

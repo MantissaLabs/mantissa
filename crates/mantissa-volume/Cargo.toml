@@ -30,7 +30,7 @@ uuid = { version = "1", features = ["v4", "serde"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 devicemapper = { version = "=0.34.8", features = ["disable_cargo_metadata"] }
-libublk = "=0.4.6"
+libublk = "=0.4.9"
 
 [dev-dependencies]
 capnp-rpc = { workspace = true }

@@ -474,13 +474,8 @@ async fn resolve_neighbor_mac_on_link(
     ip: IpAddr,
 ) -> Option<[u8; 6]> {
     use futures::TryStreamExt;
-    use rtnetlink::IpVersion;
 
-    let ip_version = match ip {
-        IpAddr::V4(_) => IpVersion::V4,
-        IpAddr::V6(_) => IpVersion::V6,
-    };
-    let mut request = handle.neighbours().get().set_family(ip_version);
+    let mut request = handle.neighbours().get().set_address_family(ip.into());
     request.message_mut().header.ifindex = ifindex;
 
     let mut found_mac = None;
@@ -505,7 +500,7 @@ async fn resolve_neighbor_mac_on_link(
                 {
                     found_ip = true;
                 }
-                NeighbourAttribute::LinkLocalAddress(ll) if ll.len() == 6 => {
+                NeighbourAttribute::LinkLayerAddress(ll) if ll.len() == 6 => {
                     let mut mac = [0u8; 6];
                     mac.copy_from_slice(ll);
                     message_mac = Some(mac);

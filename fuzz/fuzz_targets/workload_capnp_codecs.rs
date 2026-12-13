@@ -13,9 +13,9 @@ use mantissa::workload::capnp_codec::{
     decode_admission_policy, decode_deployment_policy, decode_network_requirement,
     decode_placement_policy, decode_secret_ref, decode_service_liveness_probe,
     decode_service_restart_policy, decode_task_liveness_probe, decode_task_restart_policy,
-    encode_admission_policy, encode_deployment_policy, encode_placement_policy,
-    encode_secret_ref, encode_service_liveness_probe, encode_service_restart_policy,
-    encode_task_liveness_probe, encode_task_restart_policy,
+    encode_admission_policy, encode_deployment_policy, encode_placement_policy, encode_secret_ref,
+    encode_service_liveness_probe, encode_service_restart_policy, encode_task_liveness_probe,
+    encode_task_restart_policy,
 };
 use mantissa::workload::model::WorkloadSecretReference;
 use mantissa::workload::network_prerequisites::{

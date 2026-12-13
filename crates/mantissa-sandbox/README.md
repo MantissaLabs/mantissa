@@ -6,7 +6,7 @@ This crate builds `mantissa-sandbox-init`. The helper reads the sandbox policy
 from `MANTISSA_SANDBOX_POLICY`, applies its restrictions through Nono, and starts
 the workload command.
 
-Building this crate requires Rust 1.95 or newer, as required by Nono 0.80.0.
+The sandbox helper requires Rust 1.95 or newer to build Nono.
 
 ## Binary
 

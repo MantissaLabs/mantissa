@@ -24,8 +24,8 @@ serde_json = { workspace = true }
 sha2 = "0.10"
 tokio = { workspace = true, features = ["macros", "net", "rt", "rt-multi-thread", "sync"] }
 tracing = "0.1"
-utoipa = { version = "5.5.0", features = ["uuid"] }
-utoipa-axum = "0.2.0"
+utoipa = { workspace = true, features = ["uuid"] }
+utoipa-axum = "0.3.0"
 uuid = { version = "1", features = ["serde"] }
 
 [dev-dependencies]

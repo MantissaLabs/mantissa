@@ -856,7 +856,7 @@ pub async fn neighbour_summary(iface: &str, ip: IpAddr) -> String {
             continue;
         }
         let mac = msg.attributes.iter().find_map(|attr| match attr {
-            NeighbourAttribute::LinkLocalAddress(bytes) if bytes.len() == 6 => Some(format!(
+            NeighbourAttribute::LinkLayerAddress(bytes) if bytes.len() == 6 => Some(format!(
                 "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
                 bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5]
             )),

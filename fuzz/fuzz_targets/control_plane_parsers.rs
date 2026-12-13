@@ -32,8 +32,8 @@ impl ParserInput {
     fn from_bytes(data: &[u8]) -> Self {
         let raw_len = data.len().min(MAX_TEXT_BYTES);
         let raw = String::from_utf8_lossy(&data[..raw_len]).to_string();
-        let other = String::from_utf8_lossy(&data[raw_len..data.len().min(MAX_TEXT_BYTES * 2)])
-            .to_string();
+        let other =
+            String::from_utf8_lossy(&data[raw_len..data.len().min(MAX_TEXT_BYTES * 2)]).to_string();
         let number = u64::from_le_bytes(fixed_bytes(data, MAX_TEXT_BYTES * 2));
 
         Self { raw, other, number }
@@ -48,9 +48,15 @@ impl ParserInput {
         assert_eq!(is_valid_format(&valid), expected_token_format(&valid));
 
         assert!(!is_valid_format(TOKEN_PREFIX));
-        assert!(!is_valid_format(&format!("mntisa-1-{}", valid_body(&self.raw))));
+        assert!(!is_valid_format(&format!(
+            "mntisa-1-{}",
+            valid_body(&self.raw)
+        )));
         assert!(!is_valid_format(&format!("{TOKEN_PREFIX}{}", "ABC234")));
-        assert!(!is_valid_format(&format!("{TOKEN_PREFIX}{}=", valid_body(&self.raw))));
+        assert!(!is_valid_format(&format!(
+            "{TOKEN_PREFIX}{}=",
+            valid_body(&self.raw)
+        )));
     }
 
     /// Verifies node address port extraction follows literal and last-colon forms.
@@ -138,7 +144,9 @@ fn valid_token_from_text(text: &str) -> String {
 fn valid_body(text: &str) -> String {
     let mut body = String::new();
     for byte in text.bytes().take(96) {
-        body.push(char::from(BASE32_LOWER_NOPAD[byte as usize % BASE32_LOWER_NOPAD.len()]));
+        body.push(char::from(
+            BASE32_LOWER_NOPAD[byte as usize % BASE32_LOWER_NOPAD.len()],
+        ));
     }
     if body.is_empty() {
         body.push('a');

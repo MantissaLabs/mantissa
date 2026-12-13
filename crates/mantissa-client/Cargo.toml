@@ -22,7 +22,7 @@ uuid = { version = "1", features = ["v4", "serde"] }
 serde = { version = "1", features = ["derive"] }
 ron = "0.10.1"
 blake3 = "1.8.7"
-utoipa = { version = "5.5.0", optional = true, features = ["uuid"] }
+utoipa = { workspace = true, optional = true, features = ["uuid"] }
 
 [features]
 default = []

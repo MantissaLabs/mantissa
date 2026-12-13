@@ -420,7 +420,7 @@ async fn program_test_vip(
     handle
         .neighbours()
         .add(host_index, vip)
-        .link_local_address(&vip_mac)
+        .link_layer_address(&vip_mac)
         .state(NeighbourState::Permanent)
         .execute()
         .await?;

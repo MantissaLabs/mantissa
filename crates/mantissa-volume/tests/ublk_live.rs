@@ -755,8 +755,7 @@ fn live_capacity_report() -> Result<(), Box<dyn Error>> {
     let kernel = command_version("uname", &["-r"]);
     let ext4 = command_version("mkfs.ext4", &["-V"]);
     println!(
-        "ublk qualification: kernel={kernel}; libublk=0.4.6; \
-         features=0x{:x}; ext4_tool={ext4}",
+        "ublk qualification kernel={kernel} libublk=0.4.9 features=0x{:x} ext4_tool={ext4}",
         features.raw()
     );
 

@@ -64,7 +64,11 @@ impl TaskSpecInput {
     /// Builds one valid public task projection within the codec's representable domain.
     fn task_spec(&self) -> TaskSpec {
         let slot_ids = self.slot_ids();
+
         TaskSpec {
+            resolved_execution: None,
+            sandbox_policy: None,
+            execution_assignment: None,
             id: self.uuid(0),
             name: token("task", &self.text, 0),
             image: format!("registry.local/{}:latest", token("image", &self.text, 1)),
@@ -99,10 +103,9 @@ impl TaskSpecInput {
             gpu_count: bounded_u32(self.numbers[3], u32::MAX),
             gpu_device_ids: self.gpu_device_ids(),
             restart_policy: self.flag(6).then(|| self.restart_policy(0)),
-            termination_grace_period_secs: self.flag(7).then_some(nonzero_u32(
-                self.numbers[4],
-                u32::MAX,
-            )),
+            termination_grace_period_secs: self
+                .flag(7)
+                .then_some(nonzero_u32(self.numbers[4], u32::MAX)),
             pre_stop_command: self.flag(8).then(|| {
                 vec![
                     "/bin/sh".to_string(),
@@ -112,6 +115,7 @@ impl TaskSpecInput {
             }),
             liveness: self.flag(9).then(|| self.liveness_probe(0)),
             env: self.env_vars(),
+            registry_auth: self.flag(46).then(|| self.secret_ref(47)),
             secret_files: self.secret_files(),
             volumes: self.volume_mounts(),
             networks: self.network_ids(),
@@ -143,9 +147,7 @@ impl TaskSpecInput {
                 value: self
                     .flag(13 + idx)
                     .then(|| token("value", &self.other_text, 10 + idx as u8)),
-                secret: self
-                    .flag(17 + idx)
-                    .then(|| self.secret_ref(10 + idx as u8)),
+                secret: self.flag(17 + idx).then(|| self.secret_ref(10 + idx as u8)),
             })
             .collect()
     }
@@ -294,7 +296,8 @@ impl TaskSpecInput {
 
     /// Builds a non-empty optional token when the selected flag is present.
     fn optional_token(&self, bit: usize, prefix: &str, salt: u8) -> Option<String> {
-        self.flag(bit).then(|| token(prefix, &self.other_text, salt))
+        self.flag(bit)
+            .then(|| token(prefix, &self.other_text, salt))
     }
 
     /// Returns a deterministic UUID derived from the fuzzed seeds.
@@ -334,6 +337,9 @@ fn roundtrip_task_spec(spec: &TaskSpec) -> TaskSpec {
 
 /// Compares every public field because TaskSpec intentionally does not derive PartialEq.
 fn assert_task_spec_eq(left: &TaskSpec, right: &TaskSpec) {
+    assert_eq!(left.resolved_execution, right.resolved_execution);
+    assert_eq!(left.sandbox_policy, right.sandbox_policy);
+    assert_eq!(left.execution_assignment, right.execution_assignment);
     assert_eq!(left.id, right.id);
     assert_eq!(left.name, right.name);
     assert_eq!(left.image, right.image);
@@ -363,6 +369,7 @@ fn assert_task_spec_eq(left: &TaskSpec, right: &TaskSpec) {
     assert_eq!(left.pre_stop_command, right.pre_stop_command);
     assert_eq!(left.liveness, right.liveness);
     assert_eq!(left.env, right.env);
+    assert_eq!(left.registry_auth, right.registry_auth);
     assert_eq!(left.secret_files, right.secret_files);
     assert_eq!(left.volumes, right.volumes);
     assert_eq!(left.networks, right.networks);

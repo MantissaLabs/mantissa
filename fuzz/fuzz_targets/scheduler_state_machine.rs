@@ -61,14 +61,10 @@ struct LeaseBatch {
 impl SchedulerInput {
     /// Maps arbitrary bytes into a bounded scheduler operation sequence.
     fn from_bytes(data: &[u8]) -> Self {
+        let (operations, _) = data.as_chunks::<4>();
         let mut ops = Vec::new();
-        for chunk in data.chunks_exact(4).take(MAX_OPS) {
-            ops.push(Operation {
-                tag: chunk[0],
-                a: chunk[1],
-                b: chunk[2],
-                c: chunk[3],
-            });
+        for &[tag, a, b, c] in operations.iter().take(MAX_OPS) {
+            ops.push(Operation { tag, a, b, c });
         }
 
         if ops.is_empty() {
@@ -461,6 +457,7 @@ impl SchedulerInput {
         let gpu_count = u32::from(op.c % 3);
 
         TaskLeaseIntent {
+            execution_assignment: None,
             task_id: self.uuid(160 + idx as u8),
             cpu_millis,
             memory_bytes,

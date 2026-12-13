@@ -15,13 +15,12 @@ mod linux {
     use etherparse::{ArpHardwareId, ArpOperation, ArpPacket, EtherType, PacketBuilder};
     use futures::TryStreamExt;
     use libc;
-    use netlink_packet_core::{DefaultNla, Nla};
-    use netlink_packet_utils::nla::{NLA_ALIGNTO, NLA_F_NESTED, NLA_HEADER_SIZE, NlaBuffer};
+    use rtnetlink::packet_core::{DefaultNla, Nla};
     use rtnetlink::packet_route::AddressFamily;
     use rtnetlink::packet_route::address::AddressAttribute;
     use rtnetlink::packet_route::link::{
         InfoBridgePort, InfoData, InfoKind, InfoPortData, InfoVxlan, LinkAttribute, LinkFlags,
-        LinkHeader, LinkInfo, LinkProtoInfoBridge,
+        LinkHeader, LinkInfo, LinkMessage, LinkProtoInfoBridge,
     };
     use rtnetlink::packet_route::route::{RouteAddress, RouteAttribute, RouteHeader};
     use rtnetlink::{
@@ -50,27 +49,29 @@ mod linux {
         underlay: Arc<AsyncMutex<Option<ResolvedUnderlay>>>,
     }
 
-    /// Link attribute containing bridge-port protocol information.
-    const IFLA_PROTINFO: u16 = 12;
-    /// Bridge-port attribute controlling whether frames can egress back out their ingress port.
-    const BRPORT_ATTR_HAIRPIN_MODE: u16 = 4;
-    /// Bridge-port attribute controlling MAC learning on the VXLAN port.
-    const BRPORT_ATTR_LEARNING: u16 = 8;
-    /// Bridge-port attribute controlling unknown unicast flooding.
-    const BRPORT_ATTR_UNICAST_FLOOD: u16 = 9;
-    /// Bridge-port attribute controlling neighbour suppression.
-    const BRPORT_ATTR_NEIGH_SUPPRESS: u16 = 32;
-    /// Bridge-port attribute controlling multicast flooding.
-    const BRPORT_ATTR_MULTICAST_FLOOD: u16 = 27;
-    /// Bridge-port attribute controlling broadcast flooding.
-    const BRPORT_ATTR_BROADCAST_FLOOD: u16 = 30;
+    /// Builds a bridge port update with the nested protocol attributes Linux expects.
+    fn bridge_port_request(index: u32, name: &str, settings: &[InfoBridgePort]) -> LinkMessage {
+        // Netlink defines these settings on InfoBridgePort. For an AF_BRIDGE update,
+        // the kernel expects the same values inside IFLA_PROTINFO.
+        let attributes = settings
+            .iter()
+            .map(|setting| {
+                let mut value = vec![0; setting.value_len()];
+                setting.emit_value(&mut value);
 
-    /// Convert a resolver address into the rtnetlink address family used by interface rows.
-    fn address_family(ip: IpAddr) -> AddressFamily {
-        match ip {
-            IpAddr::V4(_) => AddressFamily::Inet,
-            IpAddr::V6(_) => AddressFamily::Inet6,
-        }
+                LinkProtoInfoBridge::Other(DefaultNla::new(setting.kind(), value))
+            })
+            .collect();
+
+        LinkMessageBuilder::<LinkUnspec>::default()
+            .set_header(LinkHeader {
+                interface_family: AddressFamily::Bridge,
+                index,
+                ..Default::default()
+            })
+            .name(name.to_string())
+            .append_extra_attribute(LinkAttribute::ProtoInfoBridge(attributes))
+            .build()
     }
 
     /// Return the VXLAN encapsulation overhead required by one underlay IP family.
@@ -540,7 +541,7 @@ mod linux {
                     }
                 }
 
-                self.configure_bridge_port(vxlan_index, bridge_index, &plan.vxlan_name)
+                self.configure_bridge_port(vxlan_index, &plan.vxlan_name)
                     .await
                     .with_context(|| {
                         format!(
@@ -829,7 +830,7 @@ mod linux {
             let Some(handle) = self.handle() else {
                 return Ok(());
             };
-            let family = address_family(keep_ip);
+            let family = AddressFamily::from(keep_ip);
 
             let mut stream = handle
                 .address()
@@ -1307,70 +1308,24 @@ mod linux {
         }
 
         /// Configure VXLAN bridge-port attributes used by overlay forwarding.
-        async fn configure_bridge_port(
-            &self,
-            vxlan_index: u32,
-            _bridge_index: u32,
-            name: &str,
-        ) -> Result<()> {
+        async fn configure_bridge_port(&self, vxlan_index: u32, name: &str) -> Result<()> {
             let Some(handle) = self.handle() else {
                 return Ok(());
             };
 
-            // Encode the bridge proto info attributes manually so we can set the
-            // NLA_F_NESTED flag on IFLA_PROTINFO. The kernel rejects the update
-            // if the payload is not marked nested.
-            let payload = {
-                let proto_attrs = [
-                    // Disable hairpin on the VXLAN port to avoid BUM traffic looping back into
-                    // the overlay; we enable hairpin selectively on host-access veths instead.
-                    LinkProtoInfoBridge::Other(DefaultNla::new(BRPORT_ATTR_HAIRPIN_MODE, vec![0])),
-                    LinkProtoInfoBridge::Other(DefaultNla::new(BRPORT_ATTR_LEARNING, vec![0])),
-                    LinkProtoInfoBridge::Other(DefaultNla::new(
-                        BRPORT_ATTR_NEIGH_SUPPRESS,
-                        vec![0],
-                    )),
-                    LinkProtoInfoBridge::Other(DefaultNla::new(BRPORT_ATTR_UNICAST_FLOOD, vec![1])),
-                    LinkProtoInfoBridge::Other(DefaultNla::new(
-                        BRPORT_ATTR_MULTICAST_FLOOD,
-                        vec![1],
-                    )),
-                    LinkProtoInfoBridge::Other(DefaultNla::new(
-                        BRPORT_ATTR_BROADCAST_FLOOD,
-                        vec![1],
-                    )),
-                ];
-
-                let mut buf: Vec<u8> = Vec::with_capacity(64);
-                for attr in &proto_attrs {
-                    let value_len = attr.value_len();
-                    let attr_len = (NLA_HEADER_SIZE + value_len) as u16;
-                    let align = NLA_ALIGNTO;
-                    let aligned_len = ((attr_len as usize) + align - 1) & !(align - 1);
-                    let start = buf.len();
-                    buf.resize(start + aligned_len, 0);
-                    {
-                        let mut nla_buf = NlaBuffer::new(&mut buf[start..start + aligned_len]);
-                        nla_buf.set_kind(attr.kind());
-                        nla_buf.set_length(attr_len);
-                        attr.emit_value(nla_buf.value_mut());
-                    }
-                }
-                buf
-            };
-
-            let request = LinkMessageBuilder::<LinkUnspec>::default()
-                .set_header(LinkHeader {
-                    interface_family: AddressFamily::Bridge,
-                    index: vxlan_index,
-                    ..Default::default()
-                })
-                .name(name.to_string())
-                .append_extra_attribute(LinkAttribute::Other(DefaultNla::new(
-                    IFLA_PROTINFO | NLA_F_NESTED,
-                    payload,
-                )))
-                .build();
+            // Keep flooded frames from looping back through the VXLAN port.
+            let request = bridge_port_request(
+                vxlan_index,
+                name,
+                &[
+                    InfoBridgePort::HairpinMode(false),
+                    InfoBridgePort::Learning(false),
+                    InfoBridgePort::NeighSupress(false),
+                    InfoBridgePort::UnicastFlood(true),
+                    InfoBridgePort::MulticastFlood(true),
+                    InfoBridgePort::BroadcastFlood(true),
+                ],
+            );
 
             handle
                 .link()
@@ -1407,43 +1362,8 @@ mod linux {
                 return Ok(());
             };
 
-            let payload = {
-                let proto_attrs = [LinkProtoInfoBridge::Other(DefaultNla::new(
-                    BRPORT_ATTR_HAIRPIN_MODE,
-                    vec![1],
-                ))];
-
-                let mut buf: Vec<u8> = Vec::with_capacity(32);
-                for attr in &proto_attrs {
-                    let value_len = attr.value_len();
-                    let attr_len = (NLA_HEADER_SIZE + value_len) as u16;
-                    let align = NLA_ALIGNTO;
-                    let aligned_len = ((attr_len as usize) + align - 1) & !(align - 1);
-                    let start = buf.len();
-                    buf.resize(start + aligned_len, 0);
-                    {
-                        let mut nla_buf = NlaBuffer::new(&mut buf[start..start + aligned_len]);
-                        nla_buf.set_kind(attr.kind());
-                        nla_buf.set_length(attr_len);
-                        attr.emit_value(nla_buf.value_mut());
-                    }
-                }
-                buf
-            };
-
-            let request = LinkMessageBuilder::<LinkUnspec>::default()
-                .set_header(LinkHeader {
-                    interface_family: AddressFamily::Bridge,
-                    index: port_index,
-                    ..Default::default()
-                })
-                .name(name.to_string())
-                .append_extra_attribute(LinkAttribute::Other(DefaultNla::new(
-                    IFLA_PROTINFO | NLA_F_NESTED,
-                    payload,
-                )))
-                .build();
-
+            let request =
+                bridge_port_request(port_index, name, &[InfoBridgePort::HairpinMode(true)]);
             handle.link().set(request).execute().await.with_context(|| {
                 format!("enable hairpin mode on bridge port {name} (idx {port_index})")
             })
@@ -2129,7 +2049,7 @@ mod linux {
                 return Err(anyhow!("rtnetlink handle unavailable"));
             };
 
-            let family = address_family(ip);
+            let family = AddressFamily::from(ip);
             let mut links = handle.link().get().execute();
             while let Some(link) = links.try_next().await.context("enumerate link devices")? {
                 let index = link.header.index;
@@ -2528,7 +2448,10 @@ mod linux {
             let Some(index) = self.find_link(ifname).await? else {
                 anyhow::bail!("explicit underlay interface {ifname} is missing");
             };
-            if !self.interface_has_ip(index, address_family(ip), ip).await? {
+            if !self
+                .interface_has_ip(index, AddressFamily::from(ip), ip)
+                .await?
+            {
                 anyhow::bail!(
                     "explicit underlay interface {ifname} no longer owns local address {ip}"
                 );
@@ -2708,6 +2631,42 @@ mod linux {
                     }
                 }
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use rtnetlink::packet_core::{Emitable, NlaBuffer, NlasIterator, Parseable};
+
+        /// Linux rejects bridge settings unless the protocol attribute is marked as nested.
+        #[test]
+        fn bridge_port_request_encodes_nested_settings() {
+            let settings = [
+                InfoBridgePort::HairpinMode(false),
+                InfoBridgePort::UnicastFlood(true),
+            ];
+
+            let request = bridge_port_request(7, "vxlan0", &settings);
+            let protocol = request
+                .attributes
+                .iter()
+                .find(|attribute| matches!(attribute, LinkAttribute::ProtoInfoBridge(_)))
+                .expect("bridge port update needs protocol attributes");
+
+            let mut bytes = vec![0; protocol.buffer_len()];
+            protocol.emit(&mut bytes);
+            let encoded = NlaBuffer::new_checked(bytes.as_slice()).unwrap();
+
+            assert_eq!(request.header.interface_family, AddressFamily::Bridge);
+            assert_eq!(request.header.index, 7);
+            assert!(encoded.nested_flag());
+
+            let decoded = NlasIterator::new(encoded.value())
+                .map(|attribute| InfoBridgePort::parse(&attribute.unwrap()).unwrap())
+                .collect::<Vec<_>>();
+
+            assert_eq!(decoded, settings);
         }
     }
 }

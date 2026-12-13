@@ -71,8 +71,7 @@ where
     let encoded = decoded
         .encode_store_value()
         .expect("decoded store value should encode");
-    let decoded_again =
-        T::decode_store_value(&encoded).expect("encoded store value should decode");
+    let decoded_again = T::decode_store_value(&encoded).expect("encoded store value should decode");
     assert_eq!(decoded_again, decoded);
 }
 

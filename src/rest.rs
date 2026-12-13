@@ -105,7 +105,8 @@ impl RestTokenStore {
         self.cached_database_generation.store(0, Ordering::Release);
         self.local_store.write(&new_token)?;
         self.in_memory.set(Some(new_token.clone())).await;
-        self.cached_database_generation.store(generation, Ordering::Release);
+        self.cached_database_generation
+            .store(generation, Ordering::Release);
         Ok(new_token)
     }
 
@@ -132,7 +133,8 @@ impl RestTokenStore {
         }
 
         self.in_memory.set(token).await;
-        self.cached_database_generation.store(generation, Ordering::Release);
+        self.cached_database_generation
+            .store(generation, Ordering::Release);
         Ok(())
     }
 

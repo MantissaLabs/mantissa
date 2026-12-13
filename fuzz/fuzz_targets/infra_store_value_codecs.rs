@@ -137,7 +137,6 @@ fn assert_secret_value_roundtrips(input: &InfraInput) {
         master_key_generation: input.numbers[0],
         nonce: nonce(input.seed),
         ciphertext: bounded_bytes(&input.secret_bytes, MAX_SECRET_BYTES),
-        digest: digest(input.other_seed),
     };
     let version = SecretVersion::new(
         uuid(input.seed, 11),
@@ -200,8 +199,8 @@ fn assert_volume_values_roundtrip(input: &InfraInput) {
     spec.volume_epoch = input.numbers[2];
     spec.lifecycle.revision = input.numbers[3];
     spec.lifecycle.disposition = volume_disposition(input.flags);
-    spec.lifecycle.remove_data = spec.lifecycle.disposition == DesiredVolumeDisposition::Deleted
-        && flag(input.flags, 2);
+    spec.lifecycle.remove_data =
+        spec.lifecycle.disposition == DesiredVolumeDisposition::Deleted && flag(input.flags, 2);
     spec.created_at = timestamp(input.numbers[4]);
     spec.updated_at = timestamp(input.numbers[5]);
 
@@ -315,14 +314,6 @@ fn nonce(seed: [u8; 16]) -> [u8; 12] {
     let mut nonce = [0u8; 12];
     nonce.copy_from_slice(&seed[..12]);
     nonce
-}
-
-/// Builds one 32-byte digest from a generated seed.
-fn digest(seed: [u8; 16]) -> [u8; 32] {
-    let mut digest = [0u8; 32];
-    digest[..16].copy_from_slice(&seed);
-    digest[16..].copy_from_slice(&seed);
-    digest
 }
 
 /// Maps generated flags to one network status.
