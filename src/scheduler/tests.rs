@@ -116,7 +116,7 @@ async fn scheduler_with_commit_faults() -> (
     Arc<mantissa_store::database::Database>,
     Arc<std::sync::atomic::AtomicBool>,
 ) {
-    use redb::{StorageBackend, backends::InMemoryBackend};
+    use redb::{BackendError, StorageBackend, backends::InMemoryBackend};
     use std::io;
     use std::sync::atomic::AtomicBool;
 
@@ -128,31 +128,31 @@ async fn scheduler_with_commit_faults() -> (
 
     impl StorageBackend for CommitFailureBackend {
         /// Reports the shared database size when Redb reopens after a failed commit.
-        fn len(&self) -> io::Result<u64> {
+        fn len(&self) -> Result<u64, BackendError> {
             self.bytes.len()
         }
 
         /// Lets Redb inspect persisted bytes to resolve a failed commit during recovery.
-        fn read(&self, offset: u64, out: &mut [u8]) -> io::Result<()> {
+        fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), BackendError> {
             self.bytes.read(offset, out)
         }
 
         /// Lets Redb grow the same backing database during setup and recovery.
-        fn set_len(&self, len: u64) -> io::Result<()> {
+        fn set_len(&self, len: u64) -> Result<(), BackendError> {
             self.bytes.set_len(len)
         }
 
         /// Fails one synchronization after retaining the transaction's writes.
-        fn sync_data(&self) -> io::Result<()> {
+        fn sync_data(&self) -> Result<(), BackendError> {
             if self.fail_sync.swap(false, Ordering::AcqRel) {
-                return Err(io::Error::other("injected scheduler commit failure"));
+                return Err(io::Error::other("injected scheduler commit failure").into());
             }
 
             self.bytes.sync_data()
         }
 
         /// Retains writes even when the following synchronization fails.
-        fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+        fn write(&self, offset: u64, data: &[u8]) -> Result<(), BackendError> {
             self.bytes.write(offset, data)
         }
     }

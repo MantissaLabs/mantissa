@@ -3,7 +3,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use openraft::{LogId, NodeId};
-use redb::ReadableDatabase;
+use redb::{ReadableDatabase, ReadableTable};
 
 use super::{
     AEAD_TAG_BYTES, EncryptedLog, LOCATIONS, LOG_STATES, complete_frame_size,

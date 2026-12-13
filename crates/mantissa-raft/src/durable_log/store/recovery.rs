@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use openraft::NodeId;
-use redb::ReadableDatabase;
+use redb::{ReadableDatabase, ReadableTable};
 
 use super::{EncryptedLog, LOCATIONS};
 use crate::catalog::GroupIdAdapter;

@@ -2,14 +2,12 @@
 
 use parking_lot::{RwLock, RwLockReadGuard};
 use redb::{
-    AccessGuard, BackendError, CommitError, Cursor, DatabaseError, Key, Range, ReadableDatabase,
-    ReadableTable, ReadableTableMetadata, StorageBackend, StorageError, Table, TableDefinition,
-    TableError, TableStats, TransactionError, Value,
+    BackendError, CommitError, DatabaseError, Key, ReadableDatabase, ReadableTable, StorageBackend,
+    StorageError, Table, TableDefinition, TableError, TransactionError, Value,
 };
-use std::borrow::Borrow;
 use std::fs::OpenOptions;
 use std::io;
-use std::ops::{Bound, RangeBounds};
+use std::ops::Bound;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -85,7 +83,8 @@ impl Database {
                     .read(true)
                     .write(true)
                     .open(&backend_path)?;
-                redb::backends::FileBackend::new(file)
+
+                Ok(redb::backends::FileBackend::new(file))
             },
             None,
             allow_empty,
@@ -174,7 +173,10 @@ impl Database {
 
     /// Borrows one healthy handle, attempting recovery only when no transaction still uses it.
     fn borrow_handle(&self) -> Result<RwLockReadGuard<'_, DatabaseState>, TransactionError> {
-        let state = self.state.try_read().ok_or_else(database_unavailable_error)?;
+        let state = self
+            .state
+            .try_read()
+            .ok_or_else(database_unavailable_error)?;
         if !self.recovery_required() {
             return Ok(state);
         }
@@ -195,7 +197,10 @@ impl Database {
             self.handle_transaction_error(error);
         })?;
 
-        Ok(ReadTransaction { inner, handle_guard })
+        Ok(ReadTransaction {
+            inner,
+            handle_guard,
+        })
     }
 
     /// Opens a write while keeping the handle borrowed until commit or rollback finishes.
@@ -222,6 +227,7 @@ impl Database {
             error,
             TransactionError::Storage(
                 StorageError::Io(_)
+                    | StorageError::Backend(_)
                     | StorageError::PreviousIo
                     | StorageError::DatabaseClosed
                     | StorageError::LockPoisoned(_)
@@ -248,7 +254,10 @@ impl Database {
             worker_finished.await;
         }
         if self.recovery_required() {
-            let state = self.state.try_read().ok_or_else(database_unavailable_error)?;
+            let state = self
+                .state
+                .try_read()
+                .ok_or_else(database_unavailable_error)?;
             return Err(match &state.last_error {
                 Some(error) => StorageError::Io(io::Error::new(
                     io::ErrorKind::WouldBlock,
@@ -267,7 +276,10 @@ impl Database {
         if self.recovery.worker_running.load(Ordering::Acquire) {
             return Ok(());
         }
-        let mut state = self.state.try_write().ok_or_else(database_unavailable_error)?;
+        let mut state = self
+            .state
+            .try_write()
+            .ok_or_else(database_unavailable_error)?;
         if self.recovery.worker_running.load(Ordering::Acquire) || !self.recovery_required() {
             return Ok(());
         }
@@ -365,77 +377,13 @@ impl ReadTransaction<'_> {
         self.handle_guard.handle_generation
     }
 
-    /// Borrows a table so its pages and iterators cannot outlive the borrowed database handle.
+    /// Returns a table that borrows this transaction. Exposing Redb's owned reads
+    /// would let a row or iterator keep the file locked during recovery.
     pub fn open_table<K: Key + 'static, V: Value + 'static>(
         &self,
         definition: TableDefinition<K, V>,
-    ) -> Result<ReadTable<'_, K, V>, TableError> {
-        Ok(ReadTable {
-            inner: self.inner.open_table(definition)?,
-            _transaction: std::marker::PhantomData,
-        })
-    }
-}
-
-/// Restricts Redb's owned read-table API to the lifetime of its borrowed database handle.
-pub struct ReadTable<'a, K: Key + 'static, V: Value + 'static> {
-    inner: redb::ReadOnlyTable<K, V>,
-    _transaction: std::marker::PhantomData<&'a ReadTransaction<'a>>,
-}
-
-impl<K: Key + 'static, V: Value + 'static> ReadableTableMetadata for ReadTable<'_, K, V> {
-    /// Reads table statistics while its database handle remains borrowed.
-    fn stats(&self) -> redb::Result<TableStats> {
-        self.inner.stats()
-    }
-
-    /// Counts stored rows without allowing the table to escape recovery coordination.
-    fn len(&self) -> redb::Result<u64> {
-        self.inner.len()
-    }
-}
-
-impl<K: Key + 'static, V: Value + 'static> ReadableTable<K, V> for ReadTable<'_, K, V> {
-    /// Borrows a row only while its table and borrowed database handle remain alive.
-    fn get<'a>(
-        &self,
-        key: impl Borrow<K::SelfType<'a>>,
-    ) -> redb::Result<Option<AccessGuard<'_, V>>> {
-        ReadableTable::get(&self.inner, key)
-    }
-
-    /// Keeps range iterators within the transaction that prevents reopening their file.
-    fn range<'a, KR>(&self, range: impl RangeBounds<KR> + 'a) -> redb::Result<Range<'_, K, V>>
-    where
-        KR: Borrow<K::SelfType<'a>> + 'a,
-    {
-        ReadableTable::range(&self.inner, range)
-    }
-
-    /// Borrows the first row without exposing Redb's owned page guards.
-    fn first(&self) -> redb::Result<Option<(AccessGuard<'_, K>, AccessGuard<'_, V>)>> {
-        self.inner.first()
-    }
-
-    /// Borrows the last row without exposing Redb's owned page guards.
-    fn last(&self) -> redb::Result<Option<(AccessGuard<'_, K>, AccessGuard<'_, V>)>> {
-        self.inner.last()
-    }
-
-    /// Borrows forward cursors while the table keeps its database handle alive.
-    fn lower_bound<'a>(
-        &self,
-        bound: Bound<impl Borrow<K::SelfType<'a>>>,
-    ) -> redb::Result<Cursor<'_, K, V>> {
-        self.inner.lower_bound(bound)
-    }
-
-    /// Borrows backward cursors while the table keeps its database handle alive.
-    fn upper_bound<'a>(
-        &self,
-        bound: Bound<impl Borrow<K::SelfType<'a>>>,
-    ) -> redb::Result<Cursor<'_, K, V>> {
-        self.inner.upper_bound(bound)
+    ) -> Result<impl ReadableTable<K, V> + '_, TableError> {
+        self.inner.open_table(definition)
     }
 }
 
@@ -490,7 +438,7 @@ impl WriteTransaction<'_> {
     }
 }
 
-/// Detects I/O faults even when a table scan fails before it reaches commit.
+/// Reports failures that the commit path cannot see, such as a failed table scan.
 struct RecoveryBackend<B> {
     inner: B,
     recovery: Arc<RecoveryState>,
@@ -507,45 +455,41 @@ impl<B: std::fmt::Debug> std::fmt::Debug for RecoveryBackend<B> {
 }
 
 impl<B> RecoveryBackend<B> {
-    /// Invalidates the shared handle when a storage operation reports an I/O failure.
-    fn invalidate_on_io_error<T>(&self, result: io::Result<T>) -> io::Result<T> {
-        if result.is_err() {
-            self.recovery.mark_handle_invalid();
-        }
-
-        result
+    /// Marks the handle invalid so other stores stop serving cached data.
+    fn invalidate_on_error<T>(&self, result: Result<T, BackendError>) -> Result<T, BackendError> {
+        result.inspect_err(|_| self.recovery.mark_handle_invalid())
     }
 }
 
 impl<B: StorageBackend> StorageBackend for RecoveryBackend<B> {
     /// Detects failures while reading the current file length.
-    fn len(&self) -> io::Result<u64> {
-        self.invalidate_on_io_error(self.inner.len())
+    fn len(&self) -> Result<u64, BackendError> {
+        self.invalidate_on_error(self.inner.len())
     }
 
     /// Detects read failures before a cached page could hide them from another domain.
-    fn read(&self, offset: u64, out: &mut [u8]) -> io::Result<()> {
-        self.invalidate_on_io_error(self.inner.read(offset, out))
+    fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), BackendError> {
+        self.invalidate_on_error(self.inner.read(offset, out))
     }
 
     /// Detects failed file growth or truncation before another transaction uses the handle.
-    fn set_len(&self, len: u64) -> io::Result<()> {
-        self.invalidate_on_io_error(self.inner.set_len(len))
+    fn set_len(&self, len: u64) -> Result<(), BackendError> {
+        self.invalidate_on_error(self.inner.set_len(len))
     }
 
     /// Detects failed durability synchronization even when commit's outcome is uncertain.
-    fn sync_data(&self) -> io::Result<()> {
-        self.invalidate_on_io_error(self.inner.sync_data())
+    fn sync_data(&self) -> Result<(), BackendError> {
+        self.invalidate_on_error(self.inner.sync_data())
     }
 
     /// Detects failed writes that may have invalidated Redb's cached pages.
-    fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
-        self.invalidate_on_io_error(self.inner.write(offset, data))
+    fn write(&self, offset: u64, data: &[u8]) -> Result<(), BackendError> {
+        self.invalidate_on_error(self.inner.write(offset, data))
     }
 
     /// Releases backend locks after transactions drain and the old handle is dropped.
-    fn close(&self) -> io::Result<()> {
-        self.invalidate_on_io_error(self.inner.close())
+    fn close(&self) -> Result<(), BackendError> {
+        self.invalidate_on_error(self.inner.close())
     }
 
     /// Preserves Redb's exclusive file-lock protocol through the observer.
@@ -609,35 +553,35 @@ mod tests {
 
     impl StorageBackend for FaultInjectingBackend {
         /// Retains the same bytes across successive Redb handles.
-        fn len(&self) -> io::Result<u64> {
+        fn len(&self) -> Result<u64, BackendError> {
             self.bytes.len()
         }
 
         /// Injects a persistent read failure until the fixture clears it.
-        fn read(&self, offset: u64, out: &mut [u8]) -> io::Result<()> {
+        fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), BackendError> {
             if self.faults.fail_reads.load(Ordering::Acquire) {
-                return Err(io::Error::other("injected read failure"));
+                return Err(BackendError::Other("injected read failure".into()));
             }
 
             self.bytes.read(offset, out)
         }
 
         /// Allows normal database allocation around the injected faults.
-        fn set_len(&self, len: u64) -> io::Result<()> {
+        fn set_len(&self, len: u64) -> Result<(), BackendError> {
             self.bytes.set_len(len)
         }
 
         /// Injects the commit durability failure that requires a new Redb handle.
-        fn sync_data(&self) -> io::Result<()> {
+        fn sync_data(&self) -> Result<(), BackendError> {
             if self.faults.fail_sync.load(Ordering::Acquire) {
-                return Err(io::Error::other("injected commit sync failure"));
+                return Err(io::Error::other("injected commit sync failure").into());
             }
 
             self.bytes.sync_data()
         }
 
         /// Keeps failed-commit bytes available for Redb to resolve during reopening.
-        fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+        fn write(&self, offset: u64, data: &[u8]) -> Result<(), BackendError> {
             self.bytes.write(offset, data)
         }
     }
@@ -850,7 +794,10 @@ mod tests {
     async fn concurrent_callers_share_one_recovery_attempt() {
         let fixture = RecoveryTestFixture::new();
         fixture.inject_commit_failure();
-        fixture.faults.pause_next_open.store(true, Ordering::Release);
+        fixture
+            .faults
+            .pause_next_open
+            .store(true, Ordering::Release);
         assert!(fixture.database.begin_read().is_err());
         fixture
             .reopen_started
@@ -875,7 +822,10 @@ mod tests {
     async fn cancelled_wait_does_not_cancel_background_recovery() {
         let fixture = RecoveryTestFixture::new();
         fixture.inject_commit_failure();
-        fixture.faults.pause_next_open.store(true, Ordering::Release);
+        fixture
+            .faults
+            .pause_next_open
+            .store(true, Ordering::Release);
         let mut recovery = Box::pin(fixture.database.recover());
         let mut context = std::task::Context::from_waker(std::task::Waker::noop());
 
@@ -896,30 +846,38 @@ mod tests {
         assert_eq!(fixture.faults.open_attempts.load(Ordering::Acquire), 2);
     }
 
-    /// Read faults also invalidate Redb's handle and recover after their transaction drains.
+    /// A backend failure without an I/O error must still invalidate the shared handle.
     #[tokio::test]
     async fn read_failure_recovers_through_the_same_database_owner() {
+        const LAST_KEY: u64 = 4096;
         let fixture = RecoveryTestFixture::new();
+
+        // Fill several pages so looking up the last key requires a backend read.
         let write = fixture.database.begin_write().unwrap();
         {
             let mut values = write.open_table(VALUES).unwrap();
-            for key in 2..=4096 {
+            for key in 2..=LAST_KEY {
                 values.insert(key, key * 10).unwrap();
             }
         }
         write.commit().unwrap();
-        let read = fixture.database.begin_read().unwrap();
-        let values = read.open_table(VALUES).unwrap();
-        fixture.faults.fail_reads.store(true, Ordering::Release);
 
-        assert!(values.get(4096).is_err());
-        assert!(fixture.database.recovery_required());
-        drop(values);
-        drop(read);
+        {
+            let read = fixture.database.begin_read().unwrap();
+            let values = read.open_table(VALUES).unwrap();
+            fixture.faults.fail_reads.store(true, Ordering::Release);
+
+            assert!(matches!(
+                values.get(LAST_KEY),
+                Err(StorageError::Backend(_))
+            ));
+            assert!(fixture.database.recovery_required());
+        }
+
         fixture.faults.fail_reads.store(false, Ordering::Release);
-
         fixture.database.recover().await.unwrap();
-        assert_eq!(read_value(&fixture.database, 1), Some(10));
+
+        assert_eq!(read_value(&fixture.database, LAST_KEY), Some(LAST_KEY * 10));
         assert_eq!(fixture.faults.open_attempts.load(Ordering::Acquire), 2);
     }
 
@@ -959,7 +917,7 @@ mod tests {
         assert_eq!(fixture.faults.open_attempts.load(Ordering::Acquire), 1);
     }
 
-    /// File recovery must release Redb's actual file lock and preserve existing rows.
+    /// Recovery must reacquire the exclusive file lock and preserve committed rows.
     #[tokio::test]
     async fn file_recovery_reopens_the_existing_database() {
         let directory = tempfile::tempdir().unwrap();
@@ -970,7 +928,12 @@ mod tests {
         database.recovery.mark_handle_invalid();
         database.recover().await.unwrap();
 
+        assert!(matches!(
+            Database::open(&path),
+            Err(DatabaseError::DatabaseAlreadyOpen)
+        ));
         assert_eq!(read_value(&database, 1), Some(10));
+
         write_value(&database, 2, 20);
         drop(database);
 

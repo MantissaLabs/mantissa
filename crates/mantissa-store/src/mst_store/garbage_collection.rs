@@ -6,7 +6,6 @@
 use super::tombstones::{advance_tombstone_prune_frontier_in_meta, tombstone_index_key};
 use super::{CrdtMstStore, Entry, into_store_error};
 use crate::adapter::RegAdapter;
-use crate::database::ReadTable;
 use crate::error::Error;
 use crate::gc::{GcBarrier, StoreGcPolicy, StoreGcReport};
 use crate::table_set::{TableSet, TombstoneIndexKey};
@@ -23,7 +22,7 @@ struct TombstoneGcCandidate {
 /// Scans one range of origins in deletion order. Later deletions from an origin
 /// must wait if peers still need to keep an earlier deletion from that origin.
 fn scan_tombstone_origins(
-    index: &ReadTable<'_, TombstoneIndexKey<'static>, u64>,
+    index: &impl ReadableTable<TombstoneIndexKey<'static>, u64>,
     start_at_origin: &[u8],
     stop_before_origin: Option<&[u8]>,
     eligible_before_unix_ms: u64,

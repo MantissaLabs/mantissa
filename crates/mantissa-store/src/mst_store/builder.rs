@@ -102,7 +102,7 @@ fn open_tombstone_index<T: TableSet>(w: &WriteTransaction<'_>) -> crate::Result<
     let definition = T::tombstone_index();
     match w.open_table(definition) {
         Ok(_) => return Ok(()),
-        Err(TableError::TableTypeMismatch { .. }) => {}
+        Err(TableError::TableTypeMismatch(_)) => {}
         Err(error) => return Err(into_store_error(error)),
     }
 

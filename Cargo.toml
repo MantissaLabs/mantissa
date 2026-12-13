@@ -79,7 +79,7 @@ sigstore-bundle = { version = "=0.18.0", default-features = false }
 sigstore-types = { version = "=0.18.0", default-features = false }
 
 # Keep one Redb version for node state, Raft, the registry and volumes.
-redb = "4.6.0"
+redb = "5.0.1"
 
 # Consensus stays typed in memory. Serde remains disabled because Mantissa
 # encodes structured Raft wire and durable records with Cap'n Proto.

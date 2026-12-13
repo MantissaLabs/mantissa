@@ -8,7 +8,7 @@ use mantissa::server::headless::{HeadlessConfig, HeadlessKeys, HeadlessNode};
 use mantissa::store::replicated::cluster_views::ClusterNameRecord;
 use mantissa_net::noise::NoiseKeys;
 use mantissa_store::database::Database;
-use redb::{StorageBackend, backends::InMemoryBackend};
+use redb::{BackendError, StorageBackend, backends::InMemoryBackend};
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -23,25 +23,25 @@ struct CommitFailureBackend {
 
 impl StorageBackend for CommitFailureBackend {
     /// Keeps the same persisted fixture bytes available after Redb reopens.
-    fn len(&self) -> io::Result<u64> {
+    fn len(&self) -> Result<u64, BackendError> {
         self.bytes.len()
     }
 
     /// Allows recovery to read the complete outcome of the failed commit.
-    fn read(&self, offset: u64, out: &mut [u8]) -> io::Result<()> {
+    fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), BackendError> {
         self.bytes.read(offset, out)
     }
 
     /// Allows node bootstrap to create all normal state tables.
-    fn set_len(&self, len: u64) -> io::Result<()> {
+    fn set_len(&self, len: u64) -> Result<(), BackendError> {
         self.bytes.set_len(len)
     }
 
     /// Fails after commit writes reach storage, leaving file-growth synchronization intact.
-    fn sync_data(&self) -> io::Result<()> {
+    fn sync_data(&self) -> Result<(), BackendError> {
         let header_written = self.header_written.swap(false, Ordering::AcqRel);
         if header_written && self.fail_next_sync.swap(false, Ordering::AcqRel) {
-            return Err(io::Error::other("injected node commit failure"));
+            return Err(io::Error::other("injected node commit failure").into());
         }
 
         self.bytes.sync_data()
@@ -49,7 +49,7 @@ impl StorageBackend for CommitFailureBackend {
 
     /// Tracks Redb's header at offset zero so file-growth synchronization cannot consume
     /// the fault intended for commit synchronization.
-    fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+    fn write(&self, offset: u64, data: &[u8]) -> Result<(), BackendError> {
         self.bytes.write(offset, data)?;
         if offset == 0 {
             self.header_written.store(true, Ordering::Release);

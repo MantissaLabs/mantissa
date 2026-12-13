@@ -16,7 +16,7 @@ use crate::hash::XXHash128;
 use crate::mvreg::{MvReg, MvRegEntry, MvRegSnapshot, VectorClock};
 use crate::uuid_key::UuidKey;
 use merkle_search_tree::builder::Builder;
-use redb::{StorageBackend, backends::InMemoryBackend};
+use redb::{BackendError, StorageBackend, backends::InMemoryBackend};
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -33,35 +33,35 @@ struct FaultInjectingBackend {
 
 impl StorageBackend for FaultInjectingBackend {
     /// Preserves the backing length while failures are limited to reads.
-    fn len(&self) -> io::Result<u64> {
+    fn len(&self) -> Result<u64, BackendError> {
         self.inner.len()
     }
 
     /// Returns the injected read error once the scan callback enables failures.
-    fn read(&self, offset: u64, out: &mut [u8]) -> io::Result<()> {
+    fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), BackendError> {
         if self.fail_reads.load(Ordering::Relaxed) {
-            return Err(io::Error::other("injected storage read failure"));
+            return Err(io::Error::other("injected storage read failure").into());
         }
 
         self.inner.read(offset, out)
     }
 
     /// Allows fixture setup to resize the backing database.
-    fn set_len(&self, len: u64) -> io::Result<()> {
+    fn set_len(&self, len: u64) -> Result<(), BackendError> {
         self.inner.set_len(len)
     }
 
     /// Fails commit synchronization after the test has populated the database.
-    fn sync_data(&self) -> io::Result<()> {
+    fn sync_data(&self) -> Result<(), BackendError> {
         if self.fail_sync.load(Ordering::Relaxed) {
-            return Err(io::Error::other("injected storage sync failure"));
+            return Err(io::Error::other("injected storage sync failure").into());
         }
 
         self.inner.sync_data()
     }
 
     /// Writes fixture rows without injecting failures.
-    fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+    fn write(&self, offset: u64, data: &[u8]) -> Result<(), BackendError> {
         self.inner.write(offset, data)
     }
 }

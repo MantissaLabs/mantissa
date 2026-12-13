@@ -81,7 +81,7 @@ where
         let read = self.begin_read()?;
         let values = read.open_table(T::values()).map_err(into_store_error)?;
         let rows = values
-            .range::<&[u8]>((
+            .range((
                 start.as_ref().map(|key| key.as_slice()),
                 Bound::Included(end.as_slice()),
             ))
