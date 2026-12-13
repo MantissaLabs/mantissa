@@ -151,6 +151,10 @@ impl ContentStore {
                     }
                 })
             });
+
+            // The caller may reopen the registry as soon as it receives the result.
+            // Drop the worker's store handle first so it cannot keep Redb locked.
+            drop(store);
             drop(transfer);
             let _ = result.send(outcome);
         });
