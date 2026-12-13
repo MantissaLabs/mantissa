@@ -132,7 +132,7 @@ async fn verify_index(
 #[cfg(test)]
 mod tests;
 
-/// Uses the maintained Sigstore verifier with local trust roots and no online verification step.
+/// Check the image signature and its transparency proof against the operator's local trust root.
 async fn verify_bundle(
     manifest: &[u8],
     bundle: &[u8],
@@ -160,50 +160,43 @@ async fn verify_bundle(
     let bundle = Bundle::from_json(bundle)
         .map_err(|_| ImageError::Verification("invalid Sigstore bundle".into()))?;
 
-    let mut keys = Vec::new();
+    let mut keys = Vec::with_capacity(policy.public_keys.len());
 
     for path in &policy.public_keys {
         let pem = super::read_file(path, 64 << 10)
             .await
             .map_err(|_| ImageError::Verification("read image verification key".into()))?;
-        keys.push(
-            DerPublicKey::from_pem(
-                std::str::from_utf8(&pem).map_err(|_| {
-                    ImageError::Verification("image verification key encoding".into())
-                })?,
-            )
-            .map_err(|_| ImageError::Verification("invalid image verification key".into()))?,
-        );
+        let pem = std::str::from_utf8(&pem)
+            .map_err(|_| ImageError::Verification("image verification key encoding".into()))?;
+        let key = DerPublicKey::from_pem(pem)
+            .map_err(|_| ImageError::Verification("invalid image verification key".into()))?;
+        keys.push(key);
     }
 
+    let certificate_policy = policy
+        .identity
+        .as_ref()
+        .zip(policy.issuer.as_ref())
+        .map(|(identity, issuer)| VerificationPolicy::new(identity, issuer));
     let manifest = manifest.to_vec();
-    let policy = policy.clone();
 
     tokio::task::spawn_blocking(move || {
         // A cancelled RPC must not release CPU admission while signature verification still runs.
         let _permit = permit;
+        let verifier = sigstore_verify::Verifier::new(&root)
+            .map_err(|_| ImageError::Verification("invalid signature trust root".into()))?;
 
         for key in keys {
-            if sigstore_verify::verify_with_key(
-                manifest.as_slice(),
-                &bundle,
-                &key,
-                &PublicKeyVerificationPolicy::default(),
-                &root,
-            )
-            .is_ok()
-            {
+            let policy = PublicKeyVerificationPolicy::new(key);
+            if verifier.verify(&manifest, &bundle, &policy).is_ok() {
                 return Ok(());
             }
         }
 
-        if let (Some(identity), Some(issuer)) = (policy.identity, policy.issuer) {
-            let policy = VerificationPolicy::any_identity()
-                .require_identity(identity)
-                .require_issuer(issuer);
-            if sigstore_verify::verify(manifest.as_slice(), &bundle, &policy, &root).is_ok() {
-                return Ok(());
-            }
+        if let Some(policy) = certificate_policy
+            && verifier.verify(&manifest, &bundle, &policy).is_ok()
+        {
+            return Ok(());
         }
 
         Err(ImageError::Verification(

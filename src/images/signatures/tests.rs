@@ -1,40 +1,52 @@
 use super::*;
+use sigstore_verify::crypto::KeyPair;
+use std::path::PathBuf;
 
-/// Uses sigstore-rust 0.14.0's managed-key fixture and published trust root to test real verification.
+/// Locate the sigstore-rust 0.14.0 fixtures so upgrades must verify existing signatures.
+fn fixture(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/images/sigstore")
+        .join(name)
+}
+
+/// Trust the supplied public key for images whose log entries match the published root.
+fn image_policy(public_key: PathBuf) -> SignaturePolicy {
+    SignaturePolicy {
+        required: true,
+        trusted_root: Some(fixture("trusted-root.json")),
+        public_keys: vec![public_key],
+        ..Default::default()
+    }
+}
+
+/// The application verifier must authenticate both the artifact and its transparency proof.
 #[tokio::test]
 async fn image_sigstore_verifies_artifact_and_transparency_proof() {
     let directory = tempfile::tempdir().unwrap();
-    let fixtures =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/images/sigstore");
-    let artifact = std::fs::read(fixtures.join("artifact.txt")).unwrap();
-    let bundle = std::fs::read(fixtures.join("bundle.json")).unwrap();
-    let policy = SignaturePolicy {
-        required: true,
-        trusted_root: Some(fixtures.join("trusted-root.json")),
-        public_keys: vec![fixtures.join("key.pub")],
-        ..Default::default()
-    };
+    let artifact = std::fs::read(fixture("artifact.txt")).unwrap();
+    let bundle = std::fs::read(fixture("bundle.json")).unwrap();
+    let policy = image_policy(fixture("key.pub"));
 
     verify_bundle(&artifact, &bundle, &policy, None)
         .await
-        .unwrap();
+        .expect("accept the published signature and proof");
+
     assert!(
         verify_bundle(b"different artifact", &bundle, &policy, None)
             .await
-            .is_err()
+            .is_err(),
+        "the signature must cover the supplied artifact"
     );
 
     let mut invalid: serde_json::Value = serde_json::from_slice(&bundle).unwrap();
     invalid["verificationMaterial"]["tlogEntries"] = serde_json::json!([]);
+    let missing_proof = serde_json::to_vec(&invalid).unwrap();
+
     assert!(
-        verify_bundle(
-            &artifact,
-            &serde_json::to_vec(&invalid).unwrap(),
-            &policy,
-            None
-        )
-        .await
-        .is_err()
+        verify_bundle(&artifact, &missing_proof, &policy, None)
+            .await
+            .is_err(),
+        "an application signature needs a transparency proof"
     );
 
     let untrusted = directory.path().join("root.json");
@@ -54,6 +66,54 @@ async fn image_sigstore_verifies_artifact_and_transparency_proof() {
     assert!(
         verify_bundle(&artifact, &bundle, &policy, None)
             .await
-            .is_err()
+            .is_err(),
+        "the configured trust root must authenticate the log"
+    );
+}
+
+/// During key rotation, the original signer can appear after the new key in the policy.
+#[tokio::test]
+async fn image_signature_checks_each_configured_key() {
+    let directory = tempfile::tempdir().unwrap();
+    let artifact = std::fs::read(fixture("artifact.txt")).unwrap();
+    let bundle = std::fs::read(fixture("bundle.json")).unwrap();
+    let new_key = KeyPair::generate_ecdsa_p256().unwrap();
+    let public_key = directory.path().join("new.pub");
+    std::fs::write(&public_key, new_key.public_key_der().unwrap().to_pem()).unwrap();
+    let mut policy = image_policy(public_key);
+
+    assert!(
+        verify_bundle(&artifact, &bundle, &policy, None)
+            .await
+            .is_err(),
+        "a valid proof cannot authorize an untrusted signer"
+    );
+
+    policy.public_keys.push(fixture("key.pub"));
+    verify_bundle(&artifact, &bundle, &policy, None)
+        .await
+        .expect("the second key signed this image");
+}
+
+/// An offline signature can authorize a guest index without relaxing image verification.
+#[tokio::test]
+async fn offline_boot_signature_cannot_authorize_an_application_image() {
+    let directory = tempfile::tempdir().unwrap();
+    let key = KeyPair::generate_ecdsa_p256().unwrap();
+    let public_key = directory.path().join("boot.pub");
+    std::fs::write(&public_key, key.public_key_der().unwrap().to_pem()).unwrap();
+    let policy = image_policy(public_key);
+    let trust = BootTrust::load(&policy).await.unwrap();
+    let index = b"published guest index";
+    let bundle = crate::images::fixtures::sign_boot_index(index, &key);
+
+    trust
+        .verify(index, &bundle, None)
+        .await
+        .expect("the configured boot key signed this index");
+
+    assert!(
+        verify_bundle(index, &bundle, &policy, None).await.is_err(),
+        "the same key and bytes still require a transparency proof for application images"
     );
 }

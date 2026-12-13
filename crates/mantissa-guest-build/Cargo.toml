@@ -29,9 +29,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { workspace = true }
 sha2 = "0.10.9"
 oci-client = { workspace = true, features = ["rustls-tls"], optional = true }
-sigstore-crypto = { version = "=0.14.0", default-features = false, optional = true }
-sigstore-bundle = { version = "=0.14.0", default-features = false, optional = true }
-sigstore-types = { version = "=0.14.0", default-features = false, optional = true }
+sigstore-crypto = { workspace = true, optional = true }
+sigstore-bundle = { workspace = true, optional = true }
+sigstore-types = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["rt", "time", "net"], optional = true }
 futures-util = { workspace = true, optional = true }
 tar = { version = "0.4", default-features = false, optional = true }
