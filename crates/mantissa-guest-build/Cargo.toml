@@ -26,7 +26,7 @@ registry = [
 anyhow = "1"
 mantissa-guest = { path = "../mantissa-guest", features = ["artifact"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { workspace = true }
 sha2 = "0.10.9"
 oci-client = { workspace = true, features = ["rustls-tls"], optional = true }
 sigstore-crypto = { version = "=0.14.0", default-features = false, optional = true }
@@ -41,7 +41,7 @@ zeroize = { version = "1.9.1", default-features = false, features = ["alloc"], o
 [dev-dependencies]
 aws-lc-rs = { version = "1", default-features = false }
 cpio = "0.4.2"
-ed25519-dalek = "2"
+ed25519-dalek = { workspace = true }
 mantissa-registry = { path = "../mantissa-registry" }
 tempfile = "3"
 uuid = "1"
