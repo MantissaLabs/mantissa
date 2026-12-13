@@ -3,15 +3,11 @@
 using import "info.capnp".Info;
 
 interface Node {
-  # Node exposes node-local information and control surfaces tied
-  # directly to the host.
-
   info @0 () -> (info :Info);
-  # Returns informations about the node, its resource usage, etc.
+  # Report this host's hardware, resource usage and local network diagnostics.
 }
 
 struct NodeId {
-  # Stable identifier for a node in the cluster.
   bytes @0 :Data;
-  # Exactly 16 bytes (enforce in code).
+  # Stable 16-byte UUID used to identify a node even if its address changes.
 }

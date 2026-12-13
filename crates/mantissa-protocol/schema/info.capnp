@@ -2,22 +2,22 @@
 
 struct Info {
   cpu @0 :Cpu;
-  # cores describes the number of CPU cores available on the machine.
+  # Processor model and core counts visible to the node.
 
   load @1 :Load;
-  # load average.
+  # Host load averages over one, five and fifteen minutes.
 
   os @2 :OperatingSystem;
-  # operating system of the host.
+  # Host operating system and kernel versions.
 
   hostname @3 :Text;
-  # hostname of the host.
+  # Host name for display. Use NodeId to identify the node across renames.
 
   memory @4 :Memory;
-  # memory describes the stats related to RAM usage.
+  # Physical memory and swap reported by the host.
 
   disk @5 :Filesystem;
-  # Filesystem contains informations about fs/inode usage on the machine.
+  # Combined capacity and available space across the disks the node detected.
 
   gpu @6 :GpuInfo;
   # GPU inventory and capabilities (empty when no GPU is detected).
@@ -79,33 +79,31 @@ struct OperatingSystem {
 }
 
 struct Memory {
-  # Statistics about memory usage (in Kilobytes).
+  # Node.info reports memory and swap in bytes.
 
   total @0 :UInt64;
-  # Total RAM size in KB.
+  # Total physical memory on the host.
 
   free @1 :UInt64;
-  # Free (unused) RAM in KB.
+  # Unused physical memory, excluding reclaimable pages.
 
   avail @2 :UInt64;
-  # Available RAM in KB (free + reclaimable).
+  # Memory available to applications, including pages the OS can reclaim.
 
   buffers @3 :UInt64;
-  # Memory used for buffers in KB.
+  # The node leaves this at zero because it does not measure buffers separately.
 
   cached @4 :UInt64;
-  # Memory used for page cache in KB.
+  # The node also leaves page cache usage at zero.
 
   swapTotal @5 :UInt64;
-  # Total swap size in KB.
+  # Total swap space configured on the host.
 
   swapFree @6 :UInt64;
-  # Free swap in KB.
+  # Swap space still available to the host.
 }
 
 struct Load {
-  # Load average.
-
   one @0 :Float64;
   # 1-minute load average.
 
@@ -118,10 +116,10 @@ struct Load {
 
 struct Filesystem {
   total @0 :UInt64;
-  # Total filesystem capacity in KB.
+  # Sum of the reported disk capacities in bytes.
 
   free @1 :UInt64;
-  # Free filesystem capacity in KB.
+  # Sum of the available bytes across those disks.
 }
 
 struct GpuInfo {

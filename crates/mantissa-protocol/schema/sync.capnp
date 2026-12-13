@@ -4,27 +4,23 @@ using import "topology.capnp".ClusterViewId;
 
 interface Sync {
   getRootsForView @0 (req :ViewRequest) -> (roots :List(DomainRoot));
-  # Phase 1 of anti-entropy: fetch per-domain MST roots for one explicit view.
+  # Compare MST roots for the requested view using the agreed root schema version.
 
   getRangesForView @1 (req :ViewRangesRequest) -> (ranges :List(DomainRangeSummary));
-  # Phase 2 of anti-entropy: fetch digest summaries only for domains whose roots differ.
+  # Request page digests for domains whose roots differ to locate the changed ranges.
 
   openDeltaForView @2 (req :ViewOpenDeltaRequest);
-  # Phase 3 of anti-entropy: stream only rows the requester is missing.
-  # Client passes mismatched ranges, semantic digests for rows it already has,
-  # and a DeltaSink it implements locally. Server streams domain-tagged chunks
-  # containing only missing or different rows, then calls end() when done.
+  # Supply the ranges that differ, digests of rows already held and a local
+  # DeltaSink. The peer streams missing or changed rows to that sink.
 }
 
 interface DeltaSink {
   pushChunk @0 (chunk :DeltaChunk) -> stream;
-  # Server pushes chunks to this sink, library enforces backpressure.
-  # Reconstructs or merges the stream into the local CRDT/MST structure.
+  # Check the view and root schema version before merging the chunk's
+  # registers and tombstones into the local store for its domain.
 
   end @1 ();
-  # Indicates that no more chunks will be written.
-  # Once end() is received, it rehashes that subtree and re-evaluates
-  # its cluster root.
+  # Signal completion even when the requested ranges produced no chunks.
 }
 
 enum Domain {
@@ -41,7 +37,8 @@ enum Domain {
   # Job registry domain.
 
   agents @12;
-  # Agent session/run registry domain.
+  # Session and run records with their causal clocks. Agent gossip tells
+  # peers which node to ask for these updates.
 
   secrets @3;
   # Secret registry domain.
@@ -89,7 +86,8 @@ enum Domain {
   # Issued service and resolver addresses survive partitions and reconcile through this domain.
 
   registryCatalog @19;
-  # Registry metadata and grants scoped to the active cluster view.
+  # Tags, grants, guest approvals and image holder assignments for this view.
+  # Workers fetch image contents separately from the holders.
 }
 
 struct PageRange {

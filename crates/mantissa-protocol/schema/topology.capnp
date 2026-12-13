@@ -156,15 +156,14 @@ struct NodeDrainStatus {
 }
 
 struct TopologyEvent {
-  # A TopologyEvent to be performed on remote peers, it is
-  # gossiped to other nodes to add/remove peers, update liveness, and
-  # propagate cluster-level metadata updates.
+  # Gossip carries node changes directly. For a split or merge, it identifies
+  # the operation and a peer that can serve the metadata through sync.
 
   event @0 :EventType;
-  # Type of event performed on the topology for a given node.
+  # Selects which fields the receiver reads for this update.
 
   node @1 :NodeInfo;
-  # Node information linked to the action.
+  # The node's incarnation lets peers reject stale membership reports.
 
   clusterId @2 :ClusterId;
   # Cluster lineage id used by `clusterNameUpdated`.
@@ -185,18 +184,35 @@ struct TopologyEvent {
   # Node that can immediately serve the advertised cluster metadata through Sync.
 
   enum EventType {
-      # Enumerates actions possible on the topology.
-
       add @0;
+      # A node joined. Verify its identity before saving its peer information.
+
       remove @1;
+      # The node left the cluster. Record the departure for this incarnation.
+
       suspect @2;
+      # Probes failed. The node can still refute the report with a newer incarnation.
+
       alive @3;
+      # The node is reachable. A newer incarnation clears an earlier suspicion.
+
       down @4;
+      # The suspicion deadline elapsed. The unreachable node remains a cluster member.
+
       clusterNameUpdated @5;
+      # Apply the newest name for clusterId. The actor breaks timestamp ties.
+
       nodeSchedulingUpdated @6;
+      # Update whether the node accepts new placements or is draining for maintenance.
+
       nodeLabelsUpdated @7;
+      # Merge the node's labels with local changes before evaluating placement rules.
+
       nodeReadinessUpdated @8;
+      # Report whether the node has finished the initial sync required for scheduling.
+
       clusterMetadataChanged @9;
+      # Fetch metadata for operationId from metadataSourceNodeId through sync.
   }
 }
 
@@ -499,7 +515,7 @@ struct SplitCandidate {
   # Physical core count.
 
   memoryTotalKb @9 :UInt64;
-  # Total memory in KiB.
+  # Currently carries the byte count from Memory.total. Zero means unknown.
 
   gpuVendor @10 :Text;
   # GPU vendor string when available.
@@ -519,7 +535,10 @@ struct SplitCandidate {
 
 enum ClusterOperationKind {
   merge @0;
+  # Bring the source and destination views together in one target view.
+
   split @1;
+  # Assign each member of the source view to one of the target views.
 }
 
 enum SplitServicePolicy {
@@ -549,11 +568,23 @@ enum MergeServicePolicy {
 }
 
 enum ClusterOperationStage {
+  # Members learn the latest stage through sync and may still need to apply
+  # the transition locally after another member has finished it.
+
   proposed @0;
+  # The request describes the intended views. A dry run stops at validation.
+
   prepared @1;
+  # Preparation checks passed. Recheck the local view before committing.
+
   committed @2;
+  # A member applied the transition. A concurrent abort cannot undo that decision.
+
   finalized @3;
+  # Dependent operations can proceed. A returning member can replay the transition.
+
   aborted @4;
+  # A check prevented the transition. See details for the reason.
 }
 
 struct ClusterOperation {
@@ -647,11 +678,22 @@ struct SplitSelectorClause {
 
   enum Operator {
     eq @0;
+    # Match the requested value. For GPU models, any device can match.
+
     ne @1;
+    # Match when no value equals the requested one, including an absent label.
+
     gt @2;
+    # Require a numeric resource value strictly above the threshold.
+
     gte @3;
+    # Accept nodes with at least the requested amount of the resource.
+
     lt @4;
+    # Require a numeric resource value strictly below the threshold.
+
     lte @5;
+    # Accept nodes with at most the requested amount of the resource.
   }
 }
 

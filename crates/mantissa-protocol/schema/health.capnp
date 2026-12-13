@@ -1,28 +1,30 @@
 @0x8ddfac9670d583d3;
 
-# Lightweight health RPC for liveness/diagnostics.
 interface Health {
+  # Peers use indirect probes to check whether a failure is local to one path.
+
   ping @0 () -> (ok :Bool, now :UInt64, rootDigest :Data);
-  # Returns a quick heartbeat with current time and the 16-byte MST root digest (Peers domain).
+  # A successful reply includes the peer's Unix time in seconds and the 16-byte
+  # root digest of its membership tree so the caller can detect divergence.
 
   indirectPing @1 (targetId :Data, timeoutMs :UInt64) -> (ok :Bool);
-  # Ask this node to probe another peer and report whether it appears reachable.
+  # Ask this node to probe the peer identified by a 16-byte UUID on the caller's
+  # behalf. A zero timeout still allows one millisecond for the probe.
 }
 
 enum NodeStatus {
   unknown @0;
-  # default before any heartbeat observed
+  # The local health monitor has no observation for this peer.
 
   alive @1;
-  # heartbeats within expected window
+  # A successful probe or a new liveness report confirmed reachability.
 
   suspect @2;
-  # consecutive misses over threshold (e.g., >= 3), not yet declared down
+  # Probes have failed long enough to start the suspicion timer.
 
   down @3;
-  # unreachable beyond failure timeout / reconnection budget
+  # The suspicion timer expired without evidence that the peer recovered.
 
   degraded @4;
-  # reachable but persistent digest/root mismatch beyond grace window
-  # (useful to signal "needs anti-entropy" without marking it down)
+  # Reserved for a reachable peer whose replicated state needs repair.
 }

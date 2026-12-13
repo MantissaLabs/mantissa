@@ -220,7 +220,8 @@ interface ClusterSession {
   # the existing MST sync path.
 
   getRegistryAdmin @19 () -> (registryAdmin :RegistryAdmin);
-  # Access the local registry grant administration interface.
+  # Only local admin sessions can obtain this capability to manage grants,
+  # import images, reclaim retired digests and select the Firecracker guest.
 }
 
 struct Capabilities {

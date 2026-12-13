@@ -13,68 +13,63 @@ using import "scheduling.capnp".SchedulerDigestEvent;
 using import "volumes.capnp".VolumeEvent;
 
 interface Gossip {
-  # Gossip defines operations or event notifications to
-  # be spread along the network of nodes.
-
   gossip @0 (messages :MessageList) -> ();
-  # Gossip actions to the cluster.
+  # Deliver a batch of changes to a peer. Periodic sync repairs missed updates.
 }
 
 struct MessageList {
   messages @0 :List(GossipMessage);
-  # Contains a list of actions or updates to apply.
+  # The receiver checks the view and message ID separately for each entry.
 }
 
 struct GossipMessage {
-  # A message defines an event happening in the cluster.
-  # This can impact topology management, scheduling
-  # updates, etc.
-
   id @0 :Data;
-  # Unique identifier for de-duplication and ordering hints.
+  # Relays preserve this 16-byte UUID so a peer can discard duplicate deliveries.
 
   view @7 :ClusterViewId;
-  # Cluster view identifier associated with this gossip message.
+  # Ignore updates from other views except for cluster names, transition notices,
+  # workload removals and secret master key records.
 
   union {
     void @1 :Void;
-    # No-op payload used for keepalive or testing.
+    # Exercise delivery without changing cluster state.
 
     topology @2 :TopologyEvent;
-    # Topology membership event.
+    # Announce a membership change, a node update or new cluster metadata.
 
     workload @3 :Workload.WorkloadEvent;
-    # Workload upsert/remove event.
+    # Carry workload changes, group admission decisions or service progress.
 
     service @4 :ServiceEvent;
-    # Service upsert/remove event.
+    # Merge service versions using their vector clocks to keep concurrent writes.
 
     job @10 :JobEvent;
-    # Job upsert/remove event.
+    # Deliver a job record or identify the record to remove.
 
     agent @11 :AgentEvent;
-    # Agent session/run upsert/remove event.
+    # Identify the node that committed the change. Even after a relay, peers
+    # request session and run records from that node through MST sync.
 
     network @5 :NetworkEvent;
-    # Network upsert/remove event.
+    # Update a network definition or a peer's state on that network.
 
     secret @6 :SecretEvent;
-    # Secret upsert/remove event.
+    # Carry an encrypted secret record or the UUID of a removed secret.
 
     volume @8 :VolumeEvent;
-    # Volume upsert/remove event.
+    # Update a volume definition, replica plan, capacity request or status report.
 
     schedulerDigest @9 :SchedulerDigestEvent;
-    # Compact per-node scheduler digest event.
+    # Update or remove one node's resource summary for placement decisions.
 
     secretMasterKey @12 :SecretMasterKeySyncRecord;
-    # Secret master-key descriptor/grant/current row.
+    # Distribute a key descriptor, an encrypted grant or the view's current key ID.
 
     registryCatalogChanged @13 :Void;
-    # Wakes catalog repair within the sender's view.
+    # Trigger catalog repair within the sender's view. Sync transfers the rows.
   }
 }
 
 struct Void {
-  # This is a void event, it could be used as a placeholder.
+  # Empty payload for messages that carry only an ID and a view.
 }

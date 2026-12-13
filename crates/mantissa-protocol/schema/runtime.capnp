@@ -67,6 +67,9 @@ struct Attachment {
   # Volume-layer grant identity.
 
   source :union {
+    # Keep the original Linux path bytes so recovery can reopen the same
+    # directory, file or device even when its name is not valid UTF-8.
+
     hostPath @1 :Data;
     # Host directory or staged OCI secret file.
 

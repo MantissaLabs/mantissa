@@ -172,9 +172,16 @@ struct TaskExecOptions {
 }
 
 enum TaskLogStream {
+  # A pseudo-terminal combines both output streams before the runtime sends frames.
+
   stdout @0;
+  # Forward these bytes to the caller's standard output.
+
   stderr @1;
+  # Keep diagnostics separate from the command's standard output.
+
   console @2;
+  # Display the combined terminal output, including any terminal control sequences.
 }
 
 struct TaskLogFrame {

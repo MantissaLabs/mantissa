@@ -128,17 +128,45 @@ struct InstanceLabel {
 }
 
 enum FirecrackerStage {
+  # The host saves these stages so recovery can inspect a surviving VM before
+  # starting an application, releasing its devices or keeping its disk.
+
   created @0;
+  # The host has reserved the instance identity and disk. The VMM has yet to start.
+
   preparing @1;
+  # The host is preparing drives and starting Firecracker in its jail.
+  # If the host crashed before saving the process identity, recovery must
+  # locate the VMM before releasing any devices.
+
   prepared @2;
+  # The host verified the running VMM and its API. The guest has yet to boot.
+
   booting @3;
+  # The host is starting the guest and waiting for its supervisor.
+
   configured @4;
+  # The supervisor accepted the workload configuration and awaits a start request.
+
   starting @5;
+  # The start request may have reached the supervisor. Inspect it before retrying.
+
   running @6;
+  # The supervisor has started the application. Check hasExitCode because
+  # the application can exit while the VMM is still running.
+
   stopping @7;
+  # Finish stopping the VMM without saving this launch's private disk.
+
   stopped @8;
+  # The VMM has exited. The host can now release the remaining resources.
+
   removing @9;
+  # Resume cleanup of the jail, drives and disk lease before deleting the record.
+
   conflict @10;
+  # Recovery could not safely resume the instance. The error field explains why.
+
   configuring @11;
   # The verified supervisor is ready and is applying workload configuration.
 
