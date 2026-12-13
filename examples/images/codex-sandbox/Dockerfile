@@ -1,6 +1,6 @@
 FROM node:26.12.1-trixie-slim
 
-ARG CODEX_VERSION=0.163.0
+ARG CODEX_VERSION=0.177.1
 
 ENV DEBIAN_FRONTEND=noninteractive
 
