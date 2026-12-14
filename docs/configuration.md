@@ -97,16 +97,39 @@ state and cache directories and a distinct UID range.
 
 ## OCI registry
 
-Add `registry: Some(())` to the top-level config to enable the built-in HTTPS listener at
-`127.0.0.1:6581`. On first start Mantissa creates a persistent TLS identity under
-`<state-dir>/registry/tls/`. For local Docker access, host setup installs that CA as
-`/etc/docker/certs.d/127.0.0.1:6581/ca.crt` on the Docker Engine host. OCI tools that accept a CA
-file can use `<state-dir>/registry/tls/ca.crt` directly.
+Add `registry: Some(())` to the top-level config on each node that needs
+local Docker access to the cluster registry. The HTTPS listener binds to
+`127.0.0.1:6581`. Use `registry.mantissa.localhost:6581` on every node,
+regardless of the machine's hostname. If the host cannot resolve names
+under `.localhost`, use `localhost:6581` or `127.0.0.1:6581`.
+
+On first start, Mantissa creates one certificate covering all three addresses
+under `<state-dir>/registry/tls/`. Each node has its own certificate authority
+(CA). Lima setup installs the local CA for Docker automatically.
+
+On other Linux hosts running the system Docker Engine, install each node's
+own CA under all three addresses on that node. This example uses the default
+state directory for a root daemon.
 
 ```sh
-sudo install -D -m 0644 /var/lib/mantissa/registry/tls/ca.crt \
-    /etc/docker/certs.d/127.0.0.1:6581/ca.crt
+for host in registry.mantissa.localhost localhost 127.0.0.1
+do
+    sudo install -D -m 0644 /var/lib/mantissa/registry/tls/ca.crt \
+        "/etc/docker/certs.d/$host:6581/ca.crt"
+done
 ```
+
+OCI clients that accept a CA file can use `<state-dir>/registry/tls/ca.crt`
+directly. See [registry credentials](cli.md#registry-credentials) for login.
+
+If the generated certificate predates `registry.mantissa.localhost`, stop
+Mantissa before replacing it.
+
+- On Lima, rerun [VM setup](../examples/README.md#run-a-firecracker-service-in-lima)
+  to back up the old certificate and update Docker trust. Start Mantissa again.
+- On other hosts, move only `<state-dir>/registry/tls/` to a private backup
+  location. Start Mantissa to generate a new certificate, then install the
+  new CA as shown above.
 
 For clients on other hosts, provide a certificate for the advertised address and its key.
 
@@ -121,8 +144,8 @@ For clients on other hosts, provide a certificate for the advertised address and
 )
 ```
 
-The advertised URL is used for token challenges and upload locations. Restart the daemon when
-changing the listener settings. See [registry credentials](cli.md#registry-credentials) for login.
+Mantissa uses the advertised URL for token challenges and upload locations.
+Restart the daemon after changing the listener settings.
 
 To require three durable copies for newly allocated repositories, set this policy on each member.
 

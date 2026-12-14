@@ -22,52 +22,90 @@ install_mantissa_config() (
   mv -nT "$temporary" "$config"
 )
 
-# Publish a complete TLS identity in one rename so a daemon cannot open half of it.
+# Create a certificate authority (CA) for this VM and use it to sign a
+# registry certificate that Docker can verify at each local address.
+create_registry_identity() {
+  local directory="$1"
+  local registry_name="$2"
+
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc \
+    -sha256 -days 3650 -subj '/CN=Mantissa Lima registry CA' \
+    -addext 'basicConstraints=critical,CA:TRUE,pathlen:0' \
+    -addext 'keyUsage=critical,keyCertSign' \
+    -keyout "$directory/ca-key.pem" -out "$directory/ca.crt" 2>/dev/null
+
+  openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc \
+    -subj '/CN=localhost' -keyout "$directory/server-key.pem" \
+    -out "$directory/server.csr" 2>/dev/null
+  cat > "$directory/server.conf" <<CONFIG
+basicConstraints=critical,CA:FALSE
+keyUsage=critical,digitalSignature
+extendedKeyUsage=serverAuth
+subjectAltName=DNS:$registry_name,DNS:localhost,IP:127.0.0.1,IP:::1
+CONFIG
+  openssl x509 -req -sha256 -days 825 -in "$directory/server.csr" \
+    -CA "$directory/ca.crt" -CAkey "$directory/ca-key.pem" \
+    -set_serial "0x$(openssl rand -hex 16)" -extfile "$directory/server.conf" \
+    -out "$directory/server.pem" 2>/dev/null
+
+  # The registry uses server-key.pem for HTTPS. Keeping the CA signing key
+  # would let anyone who obtained it issue other certificates Docker trusts.
+  unlink "$directory/ca-key.pem"
+  unlink "$directory/server.csr"
+  unlink "$directory/server.conf"
+
+  openssl verify -purpose sslserver -verify_hostname "$registry_name" -verify_ip 127.0.0.1 \
+    -CAfile "$directory/ca.crt" "$directory/server.pem" >/dev/null
+}
+
+# Set up HTTPS for the local registry and install its CA certificate for Docker.
 install_registry_tls() (
   local registry_root="$1"
   local docker_trust="$2"
   local identity="$registry_root/tls"
-  local temporary
+  local registry_name=registry.mantissa.localhost
+  local temporary host
 
   umask 077
   install -d -m 0700 "$registry_root"
   exec 9>"$registry_root/.tls.lock"
   flock 9
 
-  if [[ ! -d "$identity" ]]
+  # All registry certificates cover 127.0.0.1. Check it first so we don't
+  # mistake an expired certificate or a missing CA for a missing hostname.
+  if [[ -d "$identity" ]]
+  then
+    openssl verify -verify_ip 127.0.0.1 -purpose sslserver \
+      -CAfile "$identity/ca.crt" "$identity/server.pem" >/dev/null
+  fi
+
+  if [[ ! -d "$identity" ]] || ! openssl verify -verify_hostname "$registry_name" \
+      -CAfile "$identity/ca.crt" "$identity/server.pem" >/dev/null 2>&1
   then
     temporary="$(mktemp -d "$registry_root/.tls.XXXXXXXX")"
     trap 'rm -rf -- "$temporary"' EXIT
+    create_registry_identity "$temporary" "$registry_name"
 
-    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc \
-      -sha256 -days 3650 -subj '/CN=Mantissa Lima registry CA' \
-      -addext 'basicConstraints=critical,CA:TRUE,pathlen:0' \
-      -addext 'keyUsage=critical,keyCertSign' \
-      -keyout "$temporary/ca-key.pem" -out "$temporary/ca.crt" 2>/dev/null
-    openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc \
-      -subj '/CN=localhost' -keyout "$temporary/server-key.pem" \
-      -out "$temporary/server.csr" 2>/dev/null
-    cat > "$temporary/server.conf" <<'CONFIG'
-basicConstraints=critical,CA:FALSE
-keyUsage=critical,digitalSignature
-extendedKeyUsage=serverAuth
-subjectAltName=DNS:localhost,IP:127.0.0.1,IP:::1
-CONFIG
-    openssl x509 -req -sha256 -days 825 -in "$temporary/server.csr" \
-      -CA "$temporary/ca.crt" -CAkey "$temporary/ca-key.pem" \
-      -set_serial "0x$(openssl rand -hex 16)" -extfile "$temporary/server.conf" \
-      -out "$temporary/server.pem" 2>/dev/null
-
-    unlink "$temporary/ca-key.pem"
-    unlink "$temporary/server.csr"
-    unlink "$temporary/server.conf"
-    mv -T "$temporary" "$identity"
+    # Adding a hostname requires a new certificate. Since the original CA
+    # signing key was discarded, we also need to replace the CA.
+    if [[ -d "$identity" ]]
+    then
+      mv -T --exchange --no-copy "$temporary" "$identity"
+      trap - EXIT
+      echo "Saved the previous registry certificates in $temporary."
+      echo "Restart Mantissa to load the new registry certificate."
+    else
+      mv -T "$temporary" "$identity"
+    fi
   fi
 
-  openssl verify -verify_ip 127.0.0.1 -purpose sslserver \
-    -CAfile "$identity/ca.crt" "$identity/server.pem" >/dev/null
-  install -d -m 0755 "$docker_trust"
-  install -m 0644 "$identity/ca.crt" "$docker_trust/ca.crt"
+  # Docker looks up CA certificates by host and port, even when several
+  # names point to the same registry.
+  for host in "$registry_name" localhost 127.0.0.1
+  do
+    install -d -m 0755 "$docker_trust/$host:6581"
+    install -m 0644 "$identity/ca.crt" "$docker_trust/$host:6581/ca.crt"
+  done
 )
 
 # Check the staged files before making them available to the cluster seed script.
@@ -102,7 +140,7 @@ stage_release_media() (
 )
 
 script_directory="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-install_registry_tls /var/lib/mantissa/registry /etc/docker/certs.d/127.0.0.1:6581
+install_registry_tls /var/lib/mantissa/registry /etc/docker/certs.d
 install_mantissa_config /etc/mantissa "$script_directory/lima/registry.ron"
 
 if [[ "${1:-}" == --stage-media ]]

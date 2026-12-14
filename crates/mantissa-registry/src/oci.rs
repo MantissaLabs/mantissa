@@ -56,6 +56,7 @@ struct Registry {
     store: ContentStore,
     access: Access,
     cluster: Option<cluster::ClusterHandler>,
+    advertised_origin: Option<Arc<str>>,
 }
 
 #[derive(Clone)]
@@ -92,6 +93,7 @@ pub async fn serve_loopback(
         store,
         access: Access::Loopback(Arc::new(authorize)),
         cluster: None,
+        advertised_origin: None,
     };
 
     axum::serve(listener, router().with_state(registry))
@@ -99,11 +101,13 @@ pub async fn serve_loopback(
         .await
 }
 
-/// Enables the token exchange only on the TLS listener and uses its advertised origin.
+/// Adds the token endpoint to the HTTPS listener and routes repository
+/// requests to the cluster when a handler is available.
 pub(super) fn authenticated_router(
     store: ContentStore,
     auth: RegistryAuth,
     cluster: Option<cluster::ClusterHandler>,
+    advertised_origin: Option<String>,
 ) -> Router {
     router()
         .route("/token", get(auth::token))
@@ -111,6 +115,7 @@ pub(super) fn authenticated_router(
             store,
             access: Access::Tls(auth),
             cluster,
+            advertised_origin: advertised_origin.map(Arc::from),
         })
 }
 
@@ -199,13 +204,14 @@ impl Registry {
         Ok(response)
     }
 
-    /// Keeps continuation requests on the advertised registry origin.
+    /// Prefixes upload paths only when the operator advertised an address.
+    /// Relative paths let local clients keep the name they used to log in.
     fn set_location(&self, response: &mut Response) -> ApiResult<()> {
-        if let Access::Tls(auth) = &self.access
+        if let Some(origin) = &self.advertised_origin
             && let Some(location) = response.headers().get(header::LOCATION)
         {
             let location = location.to_str().map_err(ApiError::worker)?;
-            let url = format!("{}{location}", auth.origin());
+            let url = format!("{origin}{location}");
             set_header(response, header::LOCATION, &url)?;
         }
 

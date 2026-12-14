@@ -154,8 +154,10 @@ directory, pass `-i /path/to/release-media`.
 [Prepare release media](#prepare-release-media)
 
 Setup enables the local registry in `/etc/mantissa/config.ron` on new VMs
-and preserves existing configurations. Each VM has its own TLS certificate
-and trusts its local registry at `127.0.0.1:6581` for Docker pulls.
+and preserves existing configurations. Each VM trusts its own registry
+certificate for Docker pushes and pulls through `registry.mantissa.localhost:6581`,
+`localhost:6581` and `127.0.0.1:6581`. If setup replaces an older certificate,
+restart Mantissa on that VM to load the new one.
 Mantissa [detects Docker and Firecracker](../docs/configuration.md#workload-runtimes)
 at startup. Neither runtime needs a Lima-specific configuration.
 

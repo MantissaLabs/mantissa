@@ -76,9 +76,16 @@ impl Default for ListenerConfig {
 /// Holds a validated HTTPS listener before it is exposed to registry clients.
 pub struct BoundRegistry {
     listener: TcpListener,
-    origin: String,
-    ca_certificate: Option<PathBuf>,
+    endpoint: Endpoint,
     tls: RustlsConfig,
+}
+
+enum Endpoint {
+    Local {
+        origin: String,
+        ca_certificate: PathBuf,
+    },
+    Advertised(String),
 }
 
 struct CloseConnections(axum_server::Handle<SocketAddr>);
@@ -98,14 +105,15 @@ impl BoundRegistry {
         listener.set_nonblocking(true)?;
         let addr = listener.local_addr()?;
 
-        let (origin, tls, ca_certificate) = match source {
+        let (endpoint, tls) = match source {
             TlsSource::Configured {
                 origin,
                 certificate,
                 private_key,
             } => {
                 let tls = RustlsConfig::from_pem_file(certificate, private_key).await?;
-                (origin, tls, None)
+
+                (Endpoint::Advertised(origin), tls)
             }
             TlsSource::Local => {
                 let root = store.0.root.clone();
@@ -120,25 +128,28 @@ impl BoundRegistry {
                 )
                 .await?;
 
-                (
-                    format!("https://{addr}"),
-                    tls,
-                    Some(directory.join("ca.crt")),
-                )
+                let endpoint = Endpoint::Local {
+                    origin: format!("https://{addr}"),
+                    ca_certificate: directory.join("ca.crt"),
+                };
+
+                (endpoint, tls)
             }
         };
 
         Ok(Self {
             listener,
-            origin,
-            ca_certificate,
+            endpoint,
             tls,
         })
     }
 
-    /// Returns the stable registry origin used in token challenges and upload locations.
+    /// Returns the HTTPS address for token requests and managed Docker pulls.
+    /// Local aliases share the same token service on the bound address.
     pub fn origin(&self) -> &str {
-        &self.origin
+        match &self.endpoint {
+            Endpoint::Local { origin, .. } | Endpoint::Advertised(origin) => origin,
+        }
     }
 
     /// Reports the bound address even when clients normally use an advertised name.
@@ -148,7 +159,10 @@ impl BoundRegistry {
 
     /// Identifies the generated CA so host setup can install trust for local OCI clients.
     pub fn ca_certificate(&self) -> Option<&Path> {
-        self.ca_certificate.as_deref()
+        match &self.endpoint {
+            Endpoint::Local { ca_certificate, .. } => Some(ca_certificate),
+            Endpoint::Advertised(_) => None,
+        }
     }
 
     /// Serves only TLS requests while the daemon owns the listener task.
@@ -173,14 +187,19 @@ impl BoundRegistry {
         auth: RegistryAuth,
         handler: Option<crate::ClusterHandler>,
     ) -> io::Result<()> {
-        if auth.origin() != self.origin {
+        if auth.origin() != self.origin() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "registry token audience must match the advertised HTTPS origin",
             ));
         }
 
-        let router = oci::authenticated_router(store, auth, handler);
+        let advertised_origin = match self.endpoint {
+            Endpoint::Local { .. } => None,
+            Endpoint::Advertised(origin) => Some(origin),
+        };
+        let router = oci::authenticated_router(store, auth, handler, advertised_origin);
+
         let connections = CloseConnections(axum_server::Handle::new());
         axum_server::from_tcp_rustls(self.listener, self.tls)?
             .handle(connections.0.clone())
@@ -230,6 +249,7 @@ fn provision_local(root: &Path, host: String) -> io::Result<PathBuf> {
     let issuer = Issuer::new(params, key);
 
     let mut names = vec![
+        "registry.mantissa.localhost".into(),
         "localhost".into(),
         Ipv4Addr::LOCALHOST.to_string(),
         "::1".into(),

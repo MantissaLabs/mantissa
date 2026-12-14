@@ -42,13 +42,7 @@ The system needs to be:
 - Naming: modules/files `snake_case`; types/traits `CamelCase`; functions `snake_case`; constants `SCREAMING_SNAKE_CASE`.
 - Errors: prefer `thiserror` for library errors and `anyhow::Result` at the application edges.
 - Logging: use `tracing` (`info!`, `warn!`, `debug!`); enable via `RUST_LOG=mantissa=debug`.
-- All methods need to have a header comment describing what it does and its role in a larger context.
 - Code needs to be well-structured and maintainable, following best practices for Rust programming.
-- Write comments for first-time readers. Explain why the code exists, how it fits into the
-  larger flow, and any correctness or safety rule it protects. Never merely restate names,
-  signatures, or types. Avoid unexplained internal jargon and keep the wording short, concrete,
-  and plain.
-- Lines that are ambiguous need to be commented profusely to avoid later confusion.
 - Use variables directly inside print statements, ie. instead of `print!("{}", output);` use `print!("{output}");`.
 - unwrap() is allowed only in tests. Never use in production code.
 - The source code needs to _breathe_. In new and modified code, use blank lines to separate logical steps within methods, such as validation, data transformation, policy handling, and response construction. Readers should be able to locate these groups while reviewing the method.
@@ -61,6 +55,27 @@ The system needs to be:
   apply. Return early when a check determines the result. Keep parts of a
   condition together when they express one rule that reads clearly.
 - Apply the same grouping to tests: separate fixture setup, execution, and related assertion groups. Expand dense expected values, such as nested JSON objects, across multiple lines so their structure is easy to review.
+
+## Writing comments for first-time readers
+
+- Give every function and method a header comment, including script functions
+  and test helpers. Start with the purpose of the whole operation. Explain
+  what it accomplishes and why the caller needs it. For tests, describe the
+  behavior the test protects.
+- Assume the reader has no knowledge of the task, the discussion, or the
+  implementation history. Name the relevant components and data directly.
+  Use short, plain sentences. Avoid restating the signature or narrating
+  the steps you took to write the code.
+- Put the reason for a particular check, ordering decision, or cleanup step
+  beside the code it explains. If the step protects correctness or safety,
+  say what could go wrong without it. Include a constraint in the header
+  when callers need to know it to use the function correctly.
+- If code is hard to follow, first improve the names or structure. Use an
+  inline comment for context the reader still cannot infer from the code.
+
+For example, the header for `create_registry_identity` should explain that
+it creates a certificate Docker can verify at each local registry address.
+The reason for deleting the signing key belongs beside the deletion.
 
 ## Naming, wording and commit messages
 
@@ -91,7 +106,14 @@ The system needs to be:
 
 - Read each changed condition alongside the code it controls. A reader should be
   able to identify when the rule applies and what happens next from one reading.
-- Before finishing a patch, review every new or modified comment. A method comment must explain what the method does and why it exists in the surrounding code. Name the relevant data and components directly. When it protects correctness, explain the specific failure it prevents. Use well-written comments from the repository as references. Rewrite comments that merely restate the method name or rely on vague terms that require reading the implementation to understand.
+- Before finishing a patch, read each new or changed header with the function
+  body hidden. What does the function accomplish? Why does its caller need it?
+  Rewrite the header if a first-time reader needs the body or the history of
+  the change to answer either question. Use clear examples from the repository
+  as a guide.
+- Then read each new or changed inline comment alongside the code it explains.
+  Check that it connects the local decision to the function's purpose. Remove
+  comments that only repeat the code.
 
 ## Commit & Pull Request Guidelines
 

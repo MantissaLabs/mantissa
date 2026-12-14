@@ -146,10 +146,17 @@ lets Docker read and publish the `apps/demo` repository.
 
 ```sh
 mantissa registry token create --repository apps/demo --action pull --action push --expires-in 3600 |
-    docker login --username mantissa --password-stdin 127.0.0.1:6581
-docker tag demo:1 127.0.0.1:6581/apps/demo:1
-docker push 127.0.0.1:6581/apps/demo:1
+    docker login --username mantissa --password-stdin registry.mantissa.localhost:6581
+docker tag demo:1 registry.mantissa.localhost:6581/apps/demo:1
+docker push registry.mantissa.localhost:6581/apps/demo:1
+docker pull registry.mantissa.localhost:6581/apps/demo:1
 ```
+
+The same commands work with `localhost:6581` or `127.0.0.1:6581`. Docker saves
+credentials by registry address, so use the same address for login, push and pull.
+Each node serves the cluster registry through its own listener. To pull on
+another node, wait for the grant to appear in `mantissa registry token list`
+there and log in on that node. In Mantissa manifests, use `cluster://apps/demo:1`.
 
 The create command prints the login secret once on stdout and its grant ID on stderr. Use
 `mantissa registry token list` to find the ID later and `mantissa registry token revoke <id>` to

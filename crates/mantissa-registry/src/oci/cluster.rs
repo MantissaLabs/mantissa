@@ -148,6 +148,7 @@ pub fn local_router(store: ContentStore) -> Router {
         store,
         access: Access::Loopback(Arc::new(|_, _, _| true)),
         cluster: None,
+        advertised_origin: None,
     })
 }
 

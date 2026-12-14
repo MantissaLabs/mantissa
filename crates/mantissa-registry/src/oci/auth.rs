@@ -96,7 +96,7 @@ impl RegistryAuth {
         })))
     }
 
-    /// Shares the advertised HTTPS origin between token validation and upload locations.
+    /// Lets the listener check that it serves the address named in its login challenges.
     pub(crate) fn origin(&self) -> &str {
         &self.0.audience
     }

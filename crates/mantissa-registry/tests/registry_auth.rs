@@ -29,6 +29,27 @@ struct Registry {
 }
 
 impl Registry {
+    /// Starts a single member that both issues and verifies its own registry tokens.
+    async fn standalone(
+        store: &ContentStore,
+        root: &Path,
+        config: ListenerConfig,
+        view: Arc<RwLock<&'static str>>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let signing_key = SigningKey::from_bytes(&[1; 32]);
+        let issuer = Uuid::new_v4();
+
+        Self::start(
+            store.clone(),
+            config,
+            &root.join("tls/ca.crt"),
+            (issuer, &signing_key),
+            view,
+            vec![(issuer, signing_key.verifying_key().to_bytes())],
+        )
+        .await
+    }
+
     /// Starts an HTTPS server with only its fixture CA trusted by the client.
     async fn start(
         store: ContentStore,
@@ -39,7 +60,8 @@ impl Registry {
         trusted_keys: Vec<(Uuid, [u8; 32])>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let server = BoundRegistry::bind(config, &store).await?;
-        let url = format!("https://{}", server.local_addr()?);
+        let address = server.local_addr()?;
+        let url = format!("https://{address}");
         let origin = server.origin().to_owned();
         let auth = RegistryAuth::new(
             store.clone(),
@@ -54,8 +76,15 @@ impl Registry {
                     .map(|(_, key)| *key)
             },
         )?;
+
+        // Keep TLS hostname verification independent of the test host's DNS and proxy settings.
         let certificate = reqwest::Certificate::from_pem(&fs::read(ca)?)?;
-        let client = Client::builder().tls_certs_only([certificate]).build()?;
+        let client = Client::builder()
+            .no_proxy()
+            .resolve("registry.mantissa.localhost", address)
+            .resolve("localhost", address)
+            .tls_certs_only([certificate])
+            .build()?;
         let task = tokio::spawn(server.serve(store, auth));
 
         Ok(Self {
@@ -137,25 +166,99 @@ fn access_token(response: &Value) -> &str {
         .expect("exchange returns an access token")
 }
 
-/// Exercises TLS, requested scope, cross-repository mounts, and revocation after a successful read.
+/// Docker must be able to finish an upload under the name it used to log in.
+#[tokio::test]
+async fn local_registry_preserves_the_hostname_used_to_start_an_upload() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().join("registry");
+    let store = ContentStore::open(&root, Limits::default())?;
+    let view = Arc::new(RwLock::new(VIEW));
+    let registry = Registry::standalone(&store, &root, loopback(), view).await?;
+
+    let (_, password) = store.create_grant(VIEW, publisher())?;
+    let response = registry
+        .access(&password, &["repository:apps/demo:pull,push"])
+        .await?;
+    let token = access_token(&response);
+
+    let mut origin = reqwest::Url::parse(&registry.url)?;
+    for host in ["registry.mantissa.localhost", "localhost", "127.0.0.1"] {
+        origin.set_host(Some(host))?;
+        let uploads = origin.join(&format!("/v2/{REPOSITORY}/blobs/uploads/"))?;
+        let start = registry
+            .client
+            .post(uploads)
+            .bearer_auth(token)
+            .send()
+            .await?;
+
+        assert_eq!(
+            start.status(),
+            StatusCode::ACCEPTED,
+            "start upload through {host}"
+        );
+        let upload = origin.join(start.headers()[header::LOCATION].to_str()?)?;
+        assert_eq!(
+            upload.origin(),
+            origin.origin(),
+            "upload changed the origin for {host}"
+        );
+
+        // Distinct content forces each name to exercise a fresh upload.
+        let digest = Digest::of(host.as_bytes());
+        let finish = registry
+            .client
+            .put(upload)
+            .query(&[("digest", digest.to_string())])
+            .bearer_auth(token)
+            .body(host)
+            .send()
+            .await?;
+
+        assert_eq!(
+            finish.status(),
+            StatusCode::CREATED,
+            "finish upload through {host}"
+        );
+        let blob = origin.join(finish.headers()[header::LOCATION].to_str()?)?;
+        assert_eq!(
+            blob.origin(),
+            origin.origin(),
+            "blob location changed the origin for {host}"
+        );
+
+        let pull = registry.client.get(blob).bearer_auth(token).send().await?;
+        assert_eq!(pull.status(), StatusCode::OK, "pull through {host}");
+        assert_eq!(
+            pull.text().await?,
+            host,
+            "read the blob uploaded through {host}"
+        );
+    }
+
+    Ok(())
+}
+
+/// Exercises the advertised URL, repository permissions and revocation on a configured listener.
 #[tokio::test]
 async fn registry_enforces_grants_on_every_oci_operation() -> TestResult {
     let directory = tempfile::tempdir()?;
     let root = directory.path().join("registry");
     let store = ContentStore::open(&root, Limits::default())?;
+
+    // Generate a test certificate, then advertise a different address from
+    // the one the client connects to. Login and upload URLs must use it.
+    drop(BoundRegistry::bind(loopback(), &store).await?);
+
+    let advertised = "https://registry.example.org:6581";
+    let config = ListenerConfig {
+        advertised_url: Some(advertised.into()),
+        certificate: Some(root.join("tls/server.pem")),
+        private_key: Some(root.join("tls/server-key.pem")),
+        ..loopback()
+    };
     let view = Arc::new(RwLock::new(VIEW));
-    let signing_key = SigningKey::from_bytes(&[1; 32]);
-    let issuer = Uuid::new_v4();
-    let trusted = vec![(issuer, signing_key.verifying_key().to_bytes())];
-    let registry = Registry::start(
-        store.clone(),
-        loopback(),
-        &root.join("tls/ca.crt"),
-        (issuer, &signing_key),
-        view.clone(),
-        trusted,
-    )
-    .await?;
+    let registry = Registry::standalone(&store, &root, config, view.clone()).await?;
 
     let (grant, password) = store.create_grant(VIEW, publisher())?;
     let ping = registry
@@ -169,7 +272,10 @@ async fn registry_enforces_grants_on_every_oci_operation() -> TestResult {
         "ping challenges unauthenticated clients"
     );
     let challenge = ping.headers()[header::WWW_AUTHENTICATE].to_str()?;
-    assert!(challenge.contains(&format!("\"{}/token\"", registry.origin)));
+    assert!(
+        challenge.contains(&format!("realm=\"{advertised}/token\"")),
+        "login must use the advertised URL"
+    );
 
     let response = registry
         .access(
@@ -202,7 +308,8 @@ async fn registry_enforces_grants_on_every_oci_operation() -> TestResult {
     );
     assert_eq!(
         publish.headers()[header::LOCATION].to_str()?,
-        format!("{}/v2/{REPOSITORY}/blobs/{digest}", registry.origin)
+        format!("{advertised}/v2/{REPOSITORY}/blobs/{digest}"),
+        "the published blob must use the advertised URL"
     );
 
     let pull = registry.pull_blob(token, digest).await?;
