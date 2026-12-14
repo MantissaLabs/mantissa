@@ -1,4 +1,6 @@
-# Check the files on the host before copying the same guest to every VM.
+RELEASE_FILES=(guest.oci.tar guest-verification-key.pem)
+
+# Verify the guest files on the host before transfer and again inside each VM.
 check_release_media() {
   local directory="$1"
   local file expected actual
@@ -30,6 +32,37 @@ check_release_media() {
     fi
   done
 }
+
+# Replace the VM's guest files only after verifying the complete transfer from the host.
+stage_release_media() (
+  local destination="$1"
+  local busybox_option="${2:-}"
+  local temporary file
+
+  if [[ "$busybox_option" == --with-busybox ]]
+  then
+    RELEASE_FILES+=(busybox.oci.tar)
+  fi
+
+  install -d -m 0755 "$destination"
+  temporary="$(mktemp -d "$destination/.stage.XXXXXXXX")"
+  trap 'rm -rf -- "$temporary"' EXIT
+
+  tar -xf - -C "$temporary" -- SHA256SUMS "${RELEASE_FILES[@]}"
+  check_release_media "$temporary"
+
+  for file in "${RELEASE_FILES[@]}"
+  do
+    chmod 0644 "$temporary/$file"
+    mv "$temporary/$file" "$destination/"
+  done
+
+  # The seed script uses Docker Hub only when the VM has no local BusyBox archive.
+  if [[ "$busybox_option" != --with-busybox ]]
+  then
+    rm -f -- "$destination/busybox.oci.tar"
+  fi
+)
 
 # Cache the guest and its public key together so later setup runs can work offline.
 download_release_media() (
@@ -80,19 +113,15 @@ download_release_media() (
 
 # Use the guest version selected by this checkout unless the developer supplies local files.
 prepare_release_media() {
-  local prepared_media="$REPO/.lima/firecracker-media"
   local version
-
-  if [[ -z "$RELEASE_MEDIA" && -d "$prepared_media" ]]
-  then
-    RELEASE_MEDIA="$prepared_media"
-  fi
+  STAGE_MEDIA_ARGS=(--stage-media)
 
   if [[ -n "$RELEASE_MEDIA" ]]
   then
     if [[ -f "$RELEASE_MEDIA/busybox.oci.tar" ]]
     then
       RELEASE_FILES+=(busybox.oci.tar)
+      STAGE_MEDIA_ARGS+=(--with-busybox)
     fi
 
     check_release_media "$RELEASE_MEDIA"
@@ -128,12 +157,6 @@ provision_mantissa() {
     return
   fi
 
-  provision+=(--stage-media)
-  if [[ -f "$RELEASE_MEDIA/busybox.oci.tar" ]]
-  then
-    provision+=(--with-busybox)
-  fi
-
   COPYFILE_DISABLE=1 tar --format=ustar -C "$RELEASE_MEDIA" -cf - SHA256SUMS "${RELEASE_FILES[@]}" | \
-    limactl shell --workdir /mantissa "$name" "${provision[@]}"
+    limactl shell --workdir /mantissa "$name" "${provision[@]}" "${STAGE_MEDIA_ARGS[@]}"
 }

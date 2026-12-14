@@ -198,10 +198,9 @@ mantissa services exec firecracker-demo --template client --no-stdin \
 
 ### Use local guest files
 
-For offline development, put `guest.oci.tar` and `guest-verification-key.pem`
-from a trusted release in `.lima/firecracker-media/`. Save the release's
-`guest.sha256` there as `SHA256SUMS`. Setup uses this directory automatically.
-Pass `-i /path/to/files` to select another directory.
+Put `guest.oci.tar` and `guest-verification-key.pem` from a trusted release
+in a directory of your choice. Save the release's `guest.sha256` there as
+`SHA256SUMS`.
 
 To run the service example offline, add a BusyBox 1.37.0 OCI archive for
 ARM64 and AMD64 named `busybox.oci.tar`. Keep using the same archive for
@@ -211,6 +210,16 @@ From the same directory, append its checksum before running setup.
 ```sh
 shasum -a 256 busybox.oci.tar >> SHA256SUMS
 ```
+
+From the checkout, pass the directory to setup with `-i` or set
+`MANTISSA_FIRECRACKER_MEDIA` on the host. The `-i` flag takes precedence.
+
+```sh
+./setup-dev-cluster.sh -n 3 -r "$PWD" -i /path/to/files
+```
+
+Installing a guest without `busybox.oci.tar` removes the previous copy of
+that archive from the VM. The next seed run imports BusyBox from Docker Hub.
 
 ### Run the Firecracker tests in Lima
 

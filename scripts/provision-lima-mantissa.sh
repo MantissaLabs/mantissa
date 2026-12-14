@@ -108,47 +108,13 @@ install_registry_tls() (
   done
 )
 
-# Verify each file transferred by Lima before installing it for the tests and example.
-stage_release_media() (
-  local destination=/usr/share/mantissa/images
-  local temporary
-  local file
-  local checksum
-  local files=(guest.oci.tar guest-verification-key.pem)
-
-  if [[ "${1:-}" == --with-busybox ]]
-  then
-    files+=(busybox.oci.tar)
-  fi
-
-  install -d -m 0755 "$destination"
-  temporary="$(mktemp -d "$destination/.stage.XXXXXXXX")"
-  trap 'rm -rf -- "$temporary"' EXIT
-  tar -xf - -C "$temporary" -- SHA256SUMS "${files[@]}"
-  for file in "${files[@]}"
-  do
-    checksum="$(awk -v name="$file" '$2 == name { print $1 }' "$temporary/SHA256SUMS")"
-    if [[ ! "$checksum" =~ ^[a-fA-F0-9]{64}$ ]]
-    then
-      echo "Release media is missing a valid checksum for $file." >&2
-      exit 1
-    fi
-
-    (cd "$temporary" && printf '%s  %s\n' "$checksum" "$file" | sha256sum --check --strict)
-  done
-
-  for file in "${files[@]}"
-  do
-    chmod 0644 "$temporary/$file"
-    mv -T "$temporary/$file" "$destination/$file"
-  done
-)
-
 script_directory="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 install_registry_tls /var/lib/mantissa/registry /etc/docker/certs.d
 install_mantissa_config /etc/mantissa "$script_directory/lima/registry.ron"
 
 if [[ "${1:-}" == --stage-media ]]
 then
-  stage_release_media "${2:-}"
+  # shellcheck source=scripts/lima/release-media.sh
+  source "$script_directory/lima/release-media.sh"
+  stage_release_media /usr/share/mantissa/images "${2:-}"
 fi

@@ -35,17 +35,21 @@ fn setup_command(root: &Path) -> Result<Command> {
         fs::set_permissions(&command, fs::Permissions::from_mode(0o755))?;
     }
 
-    let setup = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../setup-dev-cluster.sh");
+    let repository = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let path = format!("{}:{}", binaries.display(), std::env::var("PATH")?);
     let mut command = Command::new("bash");
     command
-        .arg(setup)
+        .arg(repository.join("setup-dev-cluster.sh"))
         .args(["-n", "2", "-r"])
         .arg(checkout)
         .env_remove("MANTISSA_FIRECRACKER_MEDIA")
         .env("PATH", path)
         .env("XDG_CACHE_HOME", root.join("cache"))
         .env("LIMA_HOME", root.join("lima"))
+        .env(
+            "MANTISSA_TEST_LIMA_SCRIPTS",
+            repository.join("scripts/lima"),
+        )
         .env("MANTISSA_TEST_LIMA_DOWNLOADS", root.join("downloads"))
         .env("MANTISSA_TEST_LIMA_MEDIA", root.join("release"))
         .env("MANTISSA_TEST_LIMA_RECORDS", root.join("provisioned"))
@@ -67,19 +71,34 @@ fn run_setup(command: &mut Command) -> Result<Output> {
     Ok(result)
 }
 
-/// Write distinct file contents so substituting the archive for the key fails verification.
+/// Include the source directory in each file so tests can tell which guest Lima installed.
 fn write_media(directory: &Path, files: &[&str], checksums: &str) -> Result<()> {
     fs::create_dir_all(directory)?;
 
     let mut manifest = String::new();
     for file in files {
         let path = directory.join(file);
-        fs::write(&path, file)?;
+        fs::write(&path, format!("{file} from {}", directory.display()))?;
         let digest = mantissa_guest_build::sha256(&path)?;
         manifest.push_str(&format!("{digest}  {file}\n"));
     }
 
     fs::write(directory.join(checksums), manifest)?;
+    Ok(())
+}
+
+/// Check that the VM received both the archive and the public key from the selected source.
+fn assert_installed_guest(installed: &Path, source: &Path) -> Result<()> {
+    for file in GUEST_FILES {
+        assert_eq!(
+            fs::read_to_string(installed.join(file))?,
+            fs::read_to_string(source.join(file))?,
+            "expected {file} from {} in {}",
+            source.display(),
+            installed.display()
+        );
+    }
+
     Ok(())
 }
 
@@ -95,28 +114,18 @@ fn lima_reuses_the_verified_guest_across_vms_and_setup_runs() -> Result<()> {
 
     run_setup(setup.env("MANTISSA_TEST_FIRST_VM_RUNNING", "0"))?;
 
-    let first_files = root.join("provisioned-mantissa-1-files");
-    let second_files = root.join("provisioned-mantissa-2-files");
+    let first_vm = root.join("lima/mantissa-1/images");
+    let second_vm = root.join("lima/mantissa-2/images");
     assert!(
-        !first_files.exists(),
+        !first_vm.exists(),
         "setup attempted to provision a stopped VM"
     );
-    assert_eq!(
-        fs::read_to_string(&second_files)?
-            .lines()
-            .collect::<Vec<_>>(),
-        ["SHA256SUMS", "guest.oci.tar", "guest-verification-key.pem"],
-        "setup must stage the signed guest and its key for release testing"
-    );
+    assert_installed_guest(&second_vm, &release)?;
 
     fs::remove_dir_all(&release)?;
     let running = run_setup(setup.env("MANTISSA_TEST_FIRST_VM_RUNNING", "1"))?;
 
-    assert_eq!(
-        fs::read_to_string(first_files)?,
-        fs::read_to_string(second_files)?,
-        "the later VM must receive the same release files"
-    );
+    assert_installed_guest(&first_vm, &second_vm)?;
 
     let url = "https://github.com/MantissaLabs/mantissa/releases/download/v1.2.3";
     assert_eq!(
@@ -200,30 +209,56 @@ fn lima_offers_local_guest_tests_without_a_release() -> Result<()> {
     Ok(())
 }
 
-/// Developers can keep an offline guest and BusyBox in the checkout or select another guest.
+/// Upgrading a checkout must select the published guest even if an old archive is still present.
 #[test]
-fn lima_finds_local_files_without_a_flag_and_respects_an_explicit_directory() -> Result<()> {
+fn lima_ignores_local_files_unless_requested() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let root = directory.path();
     let mut setup = setup_command(root)?;
     let local = root.join("checkout/.lima/firecracker-media");
+    let release = root.join("release");
+    write_media(&local, &GUEST_FILES, "SHA256SUMS")?;
+    write_media(&release, &GUEST_FILES, "guest.sha256")?;
+
+    run_setup(&mut setup)?;
+
+    assert_installed_guest(&root.join("lima/mantissa-1/images"), &release)
+}
+
+/// The service example must return to Docker Hub when the next setup omits BusyBox.
+#[test]
+fn lima_removes_stale_busybox_from_existing_vms() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let mut setup = setup_command(root)?;
+    let offline = root.join("offline");
+    let guest_only = root.join("guest-only");
+    let installed = root.join("lima/mantissa-1/images");
+    let busybox = installed.join("busybox.oci.tar");
+
     let files = [
         "guest.oci.tar",
         "guest-verification-key.pem",
         "busybox.oci.tar",
     ];
-    write_media(&local, &files, "SHA256SUMS")?;
+    write_media(&offline, &files, "SHA256SUMS")?;
+    write_media(&guest_only, &GUEST_FILES, "SHA256SUMS")?;
 
-    run_setup(&mut setup)?;
+    run_setup(setup.env("MANTISSA_FIRECRACKER_MEDIA", &offline))?;
 
-    let staged = root.join("provisioned-mantissa-1-files");
-    assert!(fs::read_to_string(&staged)?.contains("busybox.oci.tar"));
+    assert_installed_guest(&installed, &offline)?;
+    assert!(
+        busybox.is_file(),
+        "the offline VM needs a local BusyBox image"
+    );
 
-    let explicit = root.join("explicit");
-    write_media(&explicit, &GUEST_FILES, "SHA256SUMS")?;
-    run_setup(setup.arg("-i").arg(explicit))?;
+    run_setup(setup.arg("-i").arg(&guest_only))?;
 
-    assert!(!fs::read_to_string(staged)?.contains("busybox.oci.tar"));
+    assert_installed_guest(&installed, &guest_only)?;
+    assert!(
+        !busybox.exists(),
+        "the seed script would still use the old BusyBox archive"
+    );
     assert!(
         !root.join("downloads").exists(),
         "local files must bypass GitHub"

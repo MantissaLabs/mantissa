@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Records the YAML and public files each Lima VM would receive.
+# Keep each simulated VM's configuration and installed files across setup runs.
 case "$1" in
   create|validate)
     exit 0
@@ -36,7 +36,10 @@ case "$1" in
     fi
 
     [[ "$4" == --stage-media ]]
-    tar -tf - > "$MANTISSA_TEST_LIMA_RECORDS-$name-files"
+
+    # shellcheck source=scripts/lima/release-media.sh
+    source "$MANTISSA_TEST_LIMA_SCRIPTS/release-media.sh"
+    stage_release_media "$LIMA_HOME/$name/images" "${5:-}"
     ;;
   *)
     echo "unexpected Lima fixture command: $1" >&2
