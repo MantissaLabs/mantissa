@@ -57,8 +57,11 @@ On Linux, blocked network access denies TCP and UDP through Landlock and seccomp
 Landlock ABI V3 or newer is required to stop workloads from emptying read-only
 files. Each later `docker exec` command reapplies the policy saved at launch.
 
-The image's program loader and libraries run before the helper applies the
-sandbox. Use images whose loader and libraries you trust.
+Official Linux releases include a statically linked `mantissa-sandbox-init`
+so the helper can start in minimal container images. If you build a dynamically
+linked helper locally, the image must provide a compatible loader and shared
+libraries. Use only images you trust in that case, since the loader and
+libraries run before the helper applies the sandbox.
 
 ## Enforcement Tests
 
