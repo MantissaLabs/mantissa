@@ -29,6 +29,12 @@ case "$1" in
     fi
 
     [[ "$1" == sudo && "$2" == bash && "$3" == /mantissa/scripts/provision-lima-mantissa.sh ]]
+    if [[ $# -eq 3 ]]
+    then
+      touch "$MANTISSA_TEST_LIMA_RECORDS-$name-configured"
+      exit 0
+    fi
+
     [[ "$4" == --stage-media ]]
     tar -tf - > "$MANTISSA_TEST_LIMA_RECORDS-$name-files"
     ;;

@@ -137,21 +137,19 @@ should also show repeated successful curls against
 
 ## Run a Firecracker service in Lima
 
-If the checkout includes `guest/lima-images.release`, setup downloads the
-example files once and verifies the checksum on the host. Otherwise,
-[prepare the example files locally](#prepare-local-example-files) before
-running setup.
-
 Run setup from the checkout on a Lima host with nested virtualization.
-Pass `-i /path/to/files` to use a specific directory.
 
 ```sh
 ./setup-dev-cluster.sh -n 3 -r "$PWD"
 ```
 
-Each running VM gets BusyBox, the signed guest for ARM64 and AMD64, and the
-verification key under `/usr/share/mantissa/images/`. If a VM is stopped
-during setup, start it and rerun setup to copy the files to that VM.
+Setup downloads the signed guest and its public key from the GitHub release
+specified in `guest/release.json`. It checks both files, caches them on the
+host and copies them to `/usr/share/mantissa/images/` in each running VM.
+If a VM is stopped, start it and rerun the same command.
+
+If that version is unreleased, setup continues without the guest. You can
+[use local files](#use-local-guest-files) or rerun setup after the release.
 
 Setup enables the local registry in `/etc/mantissa/config.ron` on new VMs
 and preserves existing configurations. Each VM trusts its own registry
@@ -174,8 +172,9 @@ Join the other VMs to the cluster before seeding the example.
 [Lima cluster setup](../README.md#local-cluster-experimentation-dev-cluster)
 
 Run the seed script once from any joined node with the staged files. It
-imports BusyBox and selects the signed guest if the cluster has no guest.
-Rerunning the script preserves a guest already selected by an operator.
+imports BusyBox from Docker Hub unless you supplied a local archive. It
+selects the signed guest if the cluster has no guest. Rerunning the script
+preserves a guest already selected by an operator.
 
 ```sh
 ./scripts/seed-firecracker-example.sh
@@ -196,22 +195,27 @@ mantissa services exec firecracker-demo --template client --no-stdin \
   wget -qO- http://<REPLICA_IP>:8000/
 ```
 
-### Prepare local example files
+### Use local guest files
 
-Download `guest.oci.tar` and `guest-verification-key.pem` from the same
-Mantissa release into `.lima/firecracker-media/`. Add a BusyBox 1.37.0 OCI
-archive for ARM64 and AMD64 named `busybox.oci.tar`. From that directory,
-record the checksums so each VM can verify the files after copying them.
+For offline development, put `guest.oci.tar` and `guest-verification-key.pem`
+from a trusted release in `.lima/firecracker-media/`. Save the release's
+`guest.sha256` there as `SHA256SUMS`. Setup uses this directory automatically.
+Pass `-i /path/to/files` to select another directory.
+
+To run the service example offline, add a BusyBox 1.37.0 OCI archive for
+ARM64 and AMD64 named `busybox.oci.tar`. Keep using the same archive for
+that cluster. Mantissa rejects a different image index for an existing tag.
+From the same directory, append its checksum before running setup.
 
 ```sh
-shasum -a 256 busybox.oci.tar guest.oci.tar guest-verification-key.pem > SHA256SUMS
+shasum -a 256 busybox.oci.tar >> SHA256SUMS
 ```
 
 ### Run the Firecracker tests in Lima
 
-Run the tests from the checkout in a VM. If the guest archive and public
-key are outside `/usr/share/mantissa/images/`, set
-`MANTISSA_FIRECRACKER_MEDIA` to the directory that contains both files.
+After setup, run the tests from `/mantissa` in a VM with KVM and Docker.
+The test script verifies the guest signature before starting a microVM.
+The tests do not require a running cluster or the example's BusyBox archive.
 
 ```sh
 ./scripts/run-firecracker-tests.sh

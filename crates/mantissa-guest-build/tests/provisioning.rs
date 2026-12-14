@@ -3,89 +3,100 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Output};
 
 use anyhow::Result;
 
-/// Downloads one verified bundle and stages it as VMs come online, including on later setup runs.
-#[test]
-fn lima_stages_verified_release_when_vms_start_at_different_times() -> Result<()> {
-    let directory = tempfile::tempdir()?;
-    let lima = directory.path().join("lima");
-    let binaries = directory.path().join("bin");
-    let checkout = directory.path().join("checkout");
-    let media = directory.path().join("media");
-    let records = directory.path().join("provisioned");
-    let downloads = directory.path().join("downloads");
-    let archive = directory.path().join("release.tar");
-    let release_url = "https://releases.example.test/mantissa-lima-images.tar";
+const GUEST_FILES: [&str; 2] = ["guest.oci.tar", "guest-verification-key.pem"];
 
-    fs::create_dir_all(lima.join("mantissa-1"))?;
+/// Prepare the cluster setup command with a temporary checkout and local substitutes
+/// for GitHub Releases and Lima so the tests can inspect each VM's files.
+fn setup_command(root: &Path) -> Result<Command> {
+    let binaries = root.join("bin");
+    let checkout = root.join("checkout");
     fs::create_dir(&binaries)?;
     fs::create_dir_all(checkout.join("guest"))?;
-    fs::create_dir(&media)?;
-    let command = binaries.join("limactl");
-    fs::write(&command, include_bytes!("fixtures/limactl.sh"))?;
-    fs::set_permissions(&command, fs::Permissions::from_mode(0o755))?;
-    let curl = binaries.join("curl");
-    fs::write(&curl, include_bytes!("fixtures/curl-release.sh"))?;
-    fs::set_permissions(&curl, fs::Permissions::from_mode(0o755))?;
-
-    let release_files = [
-        "SHA256SUMS",
-        "busybox.oci.tar",
-        "guest.oci.tar",
-        "guest-verification-key.pem",
-    ];
-    for file in release_files {
-        fs::write(media.join(file), b"release fixture")?;
-    }
-    let packaged = Command::new("tar")
-        .arg("-cf")
-        .arg(&archive)
-        .arg("-C")
-        .arg(&media)
-        .args(release_files)
-        .status()?;
-    assert!(packaged.success(), "package the release fixture");
-    let digest = mantissa_guest_build::sha256(&archive)?;
     fs::write(
-        checkout.join("guest/lima-images.release"),
-        format!("{digest} {release_url}\n"),
+        checkout.join("guest/release.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "version": "1.2.3",
+            "kernel": {
+                "version": "6.18.0"
+            }
+        }))?,
     )?;
+
+    for (name, script) in [
+        ("limactl", include_str!("fixtures/limactl.sh")),
+        ("curl", include_str!("fixtures/curl-release.sh")),
+    ] {
+        let command = binaries.join(name);
+        fs::write(&command, script)?;
+        fs::set_permissions(&command, fs::Permissions::from_mode(0o755))?;
+    }
 
     let setup = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../setup-dev-cluster.sh");
     let path = format!("{}:{}", binaries.display(), std::env::var("PATH")?);
-    let setup_command = |first_vm_running: bool, cache: &Path| {
-        let mut command = Command::new("bash");
-        command
-            .arg(&setup)
-            .args(["-n", "2", "-r"])
-            .arg(&checkout)
-            .env_remove("MANTISSA_FIRECRACKER_MEDIA")
-            .env("PATH", &path)
-            .env("XDG_CACHE_HOME", cache)
-            .env("LIMA_HOME", &lima)
-            .env("MANTISSA_TEST_LIMA_DOWNLOADS", &downloads)
-            .env("MANTISSA_TEST_LIMA_ARCHIVE", &archive)
-            .env("MANTISSA_TEST_LIMA_RECORDS", &records)
-            .env(
-                "MANTISSA_TEST_FIRST_VM_RUNNING",
-                if first_vm_running { "1" } else { "0" },
-            );
+    let mut command = Command::new("bash");
+    command
+        .arg(setup)
+        .args(["-n", "2", "-r"])
+        .arg(checkout)
+        .env_remove("MANTISSA_FIRECRACKER_MEDIA")
+        .env("PATH", path)
+        .env("XDG_CACHE_HOME", root.join("cache"))
+        .env("LIMA_HOME", root.join("lima"))
+        .env("MANTISSA_TEST_LIMA_DOWNLOADS", root.join("downloads"))
+        .env("MANTISSA_TEST_LIMA_MEDIA", root.join("release"))
+        .env("MANTISSA_TEST_LIMA_RECORDS", root.join("provisioned"))
+        .env("MANTISSA_TEST_FIRST_VM_RUNNING", "1");
 
-        command
-    };
-    let first_files = records.with_file_name("provisioned-mantissa-1-files");
-    let second_files = records.with_file_name("provisioned-mantissa-2-files");
-    let cache = directory.path().join("cache");
+    Ok(command)
+}
 
-    let stopped = setup_command(false, &cache).output()?;
+/// Report the setup script's error before checking what it installed on each VM.
+fn run_setup(command: &mut Command) -> Result<Output> {
+    let result = command.output()?;
     assert!(
-        stopped.status.success(),
-        "{}",
-        String::from_utf8_lossy(&stopped.stderr)
+        result.status.success(),
+        "Lima setup failed with {}\n{}",
+        result.status,
+        String::from_utf8_lossy(&result.stderr)
     );
+
+    Ok(result)
+}
+
+/// Write distinct file contents so substituting the archive for the key fails verification.
+fn write_media(directory: &Path, files: &[&str], checksums: &str) -> Result<()> {
+    fs::create_dir_all(directory)?;
+
+    let mut manifest = String::new();
+    for file in files {
+        let path = directory.join(file);
+        fs::write(&path, file)?;
+        let digest = mantissa_guest_build::sha256(&path)?;
+        manifest.push_str(&format!("{digest}  {file}\n"));
+    }
+
+    fs::write(directory.join(checksums), manifest)?;
+    Ok(())
+}
+
+/// A VM that starts later must receive the same guest even if GitHub is unreachable.
+#[test]
+fn lima_reuses_the_verified_guest_across_vms_and_setup_runs() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let mut setup = setup_command(root)?;
+    let release = root.join("release");
+    write_media(&release, &GUEST_FILES, "guest.sha256")?;
+    fs::create_dir_all(root.join("lima/mantissa-1"))?;
+
+    run_setup(setup.env("MANTISSA_TEST_FIRST_VM_RUNNING", "0"))?;
+
+    let first_files = root.join("provisioned-mantissa-1-files");
+    let second_files = root.join("provisioned-mantissa-2-files");
     assert!(
         !first_files.exists(),
         "setup attempted to provision a stopped VM"
@@ -94,19 +105,34 @@ fn lima_stages_verified_release_when_vms_start_at_different_times() -> Result<()
         fs::read_to_string(&second_files)?
             .lines()
             .collect::<Vec<_>>(),
-        release_files,
-        "setup must stage the public release files on the running VM"
+        ["SHA256SUMS", "guest.oci.tar", "guest-verification-key.pem"],
+        "a fresh checkout needs only the guest files for the Firecracker suite"
     );
 
-    // Starting another VM must reuse the verified archive even if the download has changed.
-    fs::write(&archive, b"unverified download")?;
-    let running = setup_command(true, &cache).output()?;
-    assert!(
-        running.status.success(),
-        "{}",
-        String::from_utf8_lossy(&running.stderr)
+    fs::remove_dir_all(&release)?;
+    let running = run_setup(setup.env("MANTISSA_TEST_FIRST_VM_RUNNING", "1"))?;
+
+    assert_eq!(
+        fs::read_to_string(first_files)?,
+        fs::read_to_string(second_files)?,
+        "the later VM must receive the same release files"
     );
+
+    let url = "https://github.com/MantissaLabs/mantissa/releases/download/v1.2.3";
+    assert_eq!(
+        fs::read_to_string(root.join("downloads"))?
+            .lines()
+            .collect::<Vec<_>>(),
+        [
+            format!("{url}/guest.sha256"),
+            format!("{url}/guest.oci.tar"),
+            format!("{url}/guest-verification-key.pem"),
+        ],
+        "all VMs and both setup runs must share one download of each asset"
+    );
+
     let instructions = String::from_utf8_lossy(&running.stdout);
+    assert!(instructions.contains("./scripts/run-firecracker-tests.sh"));
     assert!(
         instructions
             .lines()
@@ -114,45 +140,87 @@ fn lima_stages_verified_release_when_vms_start_at_different_times() -> Result<()
         "setup must tell developers to start Mantissa with its default config"
     );
 
-    assert_eq!(
-        fs::read_to_string(first_files)?,
-        fs::read_to_string(second_files)?,
-        "the later VM must receive the same release files"
-    );
-    assert_eq!(
-        fs::read_to_string(&downloads)?.lines().collect::<Vec<_>>(),
-        [release_url],
-        "all VMs and both setup runs must share one download"
-    );
-
-    let yaml = fs::read_to_string(records.with_file_name("provisioned-mantissa-2-config"))?;
+    let yaml = fs::read_to_string(root.join("provisioned-mantissa-2-config"))?;
     assert!(
         yaml.contains("  - guestPort: 6581\n    ignore: true"),
         "the registry must stay on the VM's loopback address"
     );
 
-    let empty_cache = directory.path().join("empty-cache");
-    let bad_download = setup_command(true, &empty_cache).output()?;
-    assert!(!bad_download.status.success(), "reject a changed archive");
-    assert!(
-        String::from_utf8_lossy(&bad_download.stderr).contains("does not match the checksum"),
-        "setup must report the failed archive verification"
-    );
+    Ok(())
+}
 
-    let downloads_before_override = fs::read_to_string(&downloads)?;
-    let local = setup_command(true, &empty_cache)
-        .arg("-i")
-        .arg(&media)
-        .output()?;
+/// A damaged download must never be copied to a VM or reused on the next attempt.
+#[test]
+fn lima_checks_the_archive_and_key_before_caching_them() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let mut setup = setup_command(root)?;
+    let release = root.join("release");
+
+    for file in GUEST_FILES {
+        write_media(&release, &GUEST_FILES, "guest.sha256")?;
+        fs::write(release.join(file), "unexpected content")?;
+
+        let result = setup.output()?;
+        assert!(!result.status.success(), "accepted a damaged {file}");
+        assert!(
+            String::from_utf8_lossy(&result.stderr)
+                .contains(&format!("{file} does not match the checksum")),
+            "setup must identify the damaged {file}"
+        );
+        assert!(
+            !root.join("lima").exists(),
+            "started a VM with a damaged {file}"
+        );
+    }
+
+    Ok(())
+}
+
+/// A checkout ahead of the latest release can still provision Docker and the registry.
+#[test]
+fn lima_warns_when_the_guest_has_yet_to_be_released() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let result = run_setup(&mut setup_command(root)?)?;
+
+    assert!(String::from_utf8_lossy(&result.stderr).contains("Guest v1.2.3 is unavailable"));
+    assert!(root.join("provisioned-mantissa-1-configured").exists());
+
+    let instructions = String::from_utf8_lossy(&result.stdout);
+    assert!(!instructions.contains("run-firecracker-tests.sh"));
+    assert!(!instructions.contains("seed-firecracker-example.sh"));
+
+    Ok(())
+}
+
+/// Developers can keep an offline guest and BusyBox in the checkout or select another guest.
+#[test]
+fn lima_finds_local_files_without_a_flag_and_respects_an_explicit_directory() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let mut setup = setup_command(root)?;
+    let local = root.join("checkout/.lima/firecracker-media");
+    let files = [
+        "guest.oci.tar",
+        "guest-verification-key.pem",
+        "busybox.oci.tar",
+    ];
+    write_media(&local, &files, "SHA256SUMS")?;
+
+    run_setup(&mut setup)?;
+
+    let staged = root.join("provisioned-mantissa-1-files");
+    assert!(fs::read_to_string(&staged)?.contains("busybox.oci.tar"));
+
+    let explicit = root.join("explicit");
+    write_media(&explicit, &GUEST_FILES, "SHA256SUMS")?;
+    run_setup(setup.arg("-i").arg(explicit))?;
+
+    assert!(!fs::read_to_string(staged)?.contains("busybox.oci.tar"));
     assert!(
-        local.status.success(),
-        "{}",
-        String::from_utf8_lossy(&local.stderr)
-    );
-    assert_eq!(
-        fs::read_to_string(downloads)?,
-        downloads_before_override,
-        "explicit offline media must bypass the download"
+        !root.join("downloads").exists(),
+        "local files must bypass GitHub"
     );
 
     Ok(())

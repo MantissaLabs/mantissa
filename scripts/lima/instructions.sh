@@ -40,8 +40,11 @@ JOIN
   fi
 
   echo
-  if [[ -n "$RELEASE_MEDIA" || -n "$RELEASE_ARCHIVE" ]]
+  if [[ -n "$RELEASE_MEDIA" ]]
   then
+    echo "Run the Firecracker tests inside a VM with KVM and Docker:"
+    echo "  ./scripts/run-firecracker-tests.sh"
+    echo
     echo "After forming the cluster, run once on any node with the staged release files:"
     echo "  ./scripts/seed-firecracker-example.sh"
     echo "  mantissa services run examples/firecracker_service.ron"
@@ -49,6 +52,6 @@ JOIN
 
   echo
   echo "Stop & delete all later with:"
-  echo "  limactl stop $(printf 'mantissa-%s ' $(seq 1 ${COUNT}))"
-  echo "  limactl delete $(printf 'mantissa-%s ' $(seq 1 ${COUNT}))"
+  echo "  limactl stop $(printf 'mantissa-%s ' $(seq 1 "${COUNT}"))"
+  echo "  limactl delete $(printf 'mantissa-%s ' $(seq 1 "${COUNT}"))"
 }

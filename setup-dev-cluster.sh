@@ -15,8 +15,7 @@ SKIPPED_COUNT=0
 LIMA_ENABLE_VZNAT="${LIMA_ENABLE_VZNAT:-0}"
 HOST_SUPPORTS_VZ_NESTED=0
 RELEASE_MEDIA="${MANTISSA_FIRECRACKER_MEDIA:-}"
-RELEASE_ARCHIVE=""
-RELEASE_FILES=(SHA256SUMS busybox.oci.tar guest.oci.tar guest-verification-key.pem)
+RELEASE_FILES=(guest.oci.tar guest-verification-key.pem)
 
 # Explains how to size Lima VMs and locate the checkout and release files.
 usage() {
@@ -30,8 +29,8 @@ Notes:
   - Installs the pinned Firecracker and jailer when nested virtualization is enabled.
   - Configures Mantissa for Firecracker on VMs with KVM and both binaries.
   - Gives each VM its own TLS identity for Mantissa's loopback registry.
-  - Stages Firecracker example files on running VMs from a published bundle or local release files.
-  - Pass -i to stage local files for an offline or private release.
+  - Downloads the signed Firecracker guest once and copies it to each running VM.
+  - Uses .lima/firecracker-media/ when present. Pass -i to use a different local directory.
   - Mounts only the repo at /mantissa inside each VM.
   - Use "limactl shell --workdir /mantissa mantissa-N" to enter a VM.
   - Enables shared VM <-> VM network (user-v2) so VMs can ping each other.

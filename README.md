@@ -56,8 +56,14 @@ See the [docs/limits.md](docs/limits.md) for more details on the ongoing challen
 Install lima, clone the mantissa repository and navigate to the project directory, then:
 
 ```bash
-./setup-dev-cluster.sh -n 3 -r $(pwd)
+./setup-dev-cluster.sh -n 3 -r "$PWD"
 ```
+
+Setup downloads the signed Firecracker guest for this checkout and copies it
+to each running VM. On hosts with nested virtualization, you can then
+[run the Firecracker tests in Lima](examples/README.md#run-the-firecracker-tests-in-lima).
+If the guest version is still unreleased, setup warns you and continues
+with Docker.
 
 2. Open a shell into each VM with the repo as the working directory:
 

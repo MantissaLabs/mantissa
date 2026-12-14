@@ -108,13 +108,18 @@ install_registry_tls() (
   done
 )
 
-# Check the staged files before making them available to the cluster seed script.
+# Verify each file transferred by Lima before installing it for the tests and example.
 stage_release_media() (
   local destination=/usr/share/mantissa/images
   local temporary
   local file
   local checksum
-  local files=(busybox.oci.tar guest.oci.tar guest-verification-key.pem)
+  local files=(guest.oci.tar guest-verification-key.pem)
+
+  if [[ "${1:-}" == --with-busybox ]]
+  then
+    files+=(busybox.oci.tar)
+  fi
 
   install -d -m 0755 "$destination"
   temporary="$(mktemp -d "$destination/.stage.XXXXXXXX")"
@@ -145,5 +150,5 @@ install_mantissa_config /etc/mantissa "$script_directory/lima/registry.ron"
 
 if [[ "${1:-}" == --stage-media ]]
 then
-  stage_release_media
+  stage_release_media "${2:-}"
 fi
