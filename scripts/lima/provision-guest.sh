@@ -5,7 +5,7 @@ install_development_packages() {
   sudo apt-get install -y \
     bpftool bc bison build-essential ca-certificates capnproto curl \
     dmsetup e2fsprogs flex xfsprogs xz-utils git htop iputils-ping kmod \
-    libcapnp-dev libclang-dev libdevmapper-dev libssl-dev linux-image-cloud-arm64 \
+    libcapnp-dev libclang-dev libdevmapper-dev libelf-dev libssl-dev linux-image-cloud-arm64 \
     linux-perf openssl pkg-config ripgrep util-linux wireguard gpg
 }
 

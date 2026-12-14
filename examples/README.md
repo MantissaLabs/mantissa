@@ -148,8 +148,9 @@ specified in `guest/release.json`. It checks both files, caches them on the
 host and copies them to `/usr/share/mantissa/images/` in each running VM.
 If a VM is stopped, start it and rerun the same command.
 
-If that version is unreleased, setup continues without the guest. You can
-[use local files](#use-local-guest-files) or rerun setup after the release.
+If that version is unreleased, [use local files](#use-local-guest-files)
+for the service example or rerun setup after the release. You can still
+[test the guest from your checkout](#run-the-firecracker-tests-in-lima).
 
 Setup enables the local registry in `/etc/mantissa/config.ron` on new VMs
 and preserves existing configurations. Each VM trusts its own registry
@@ -213,12 +214,29 @@ shasum -a 256 busybox.oci.tar >> SHA256SUMS
 
 ### Run the Firecracker tests in Lima
 
-After setup, run the tests from `/mantissa` in a VM with KVM and Docker.
-The test script verifies the guest signature before starting a microVM.
-The tests do not require a running cluster or the example's BusyBox archive.
+Run the following command from `/mantissa` in a VM with KVM and Docker.
+It builds the guest and sandbox helper for the VM's architecture from
+your checkout. Rerun the same command after editing either program.
 
 ```sh
 ./scripts/run-firecracker-tests.sh
+```
+
+The first build downloads and compiles the guest kernel. Later runs reuse
+the cached kernel until its build inputs change. If the guest requires a
+different Rust version, the script uses rustup to install it for this build
+and leaves your default toolchain unchanged.
+
+The tests use temporary signing keys for local builds. They run without a
+cluster and leave the cluster's selected guest unchanged.
+
+To test the signed guest that Lima copied into the VM, run the same suite
+with `--release-guest`. It verifies the archive with its public key before
+booting. Set `MANTISSA_FIRECRACKER_MEDIA` to use a different directory
+containing `guest.oci.tar` and `guest-verification-key.pem`.
+
+```sh
+./scripts/run-firecracker-tests.sh --release-guest
 ```
 
 ### Move an existing development cluster

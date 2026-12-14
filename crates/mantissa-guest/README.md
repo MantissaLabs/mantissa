@@ -35,8 +35,13 @@ Run the guest crate tests on Linux from the repository root.
 cargo test -p mantissa-guest --features artifact
 ```
 
-Tests that boot a real VM require a Linux host with KVM and signed guest
-media. [Local Firecracker test runner](../../scripts/run-firecracker-tests.sh)
+On Linux with KVM, Docker and Firecracker, the
+[local Firecracker tests](../../examples/README.md#run-the-firecracker-tests-in-lima)
+build and boot the guest from the current checkout.
+
+```sh
+./scripts/run-firecracker-tests.sh
+```
 
 For a complete service you can run in a microVM, see the
 [Firecracker example](../../examples/README.md#run-a-firecracker-service-in-lima).

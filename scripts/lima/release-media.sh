@@ -58,7 +58,7 @@ download_release_media() (
   status="$("${fetch[@]}" --write-out '%{http_code}' --output "$temporary/SHA256SUMS" "$url/guest.sha256")"
   if [[ "$status" == 404 ]]
   then
-    echo "Guest v$version is unavailable. Continuing without Firecracker tests and examples." >&2
+    echo "Guest v$version is unavailable. You can still build and test the guest from this checkout." >&2
     return
   fi
 

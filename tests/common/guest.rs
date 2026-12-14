@@ -89,13 +89,13 @@ pub(crate) fn configuration(vm: &Vm) -> Configuration {
     }
 }
 
-/// Boots explicitly built guest artifacts with a separate kernel and workload disk.
+/// Boot the guest selected by the test runner with a disposable workload disk.
 pub(crate) fn boot(tap: Option<&Tap>, application: Option<&Path>) -> Result<(Vm, Identity)> {
     boot_with_disks(tap, application, &[])
 }
 
-/// Attaches persistent disks before the application disk to exercise stable serial
-/// selection.
+/// Boot the verified guest with the test workload. Attach persistent disks first
+/// so the guest must identify the application disk by its serial number.
 pub(crate) fn boot_with_disks(
     tap: Option<&Tap>,
     application: Option<&Path>,
@@ -103,26 +103,26 @@ pub(crate) fn boot_with_disks(
 ) -> Result<(Vm, Identity)> {
     let artifacts = PathBuf::from(
         std::env::var_os("MANTISSA_GUEST_ARTIFACTS")
-            .context("signed guest fixture is missing. Run scripts/run-firecracker-tests.sh")?,
+            .context("missing guest files. Run scripts/run-firecracker-tests.sh")?,
     );
-    boot_with_bundle(tap, application, disks, &artifacts)
-}
 
-/// Boots a verified downloaded bundle through the same fixture used for local build
-/// outputs.
-pub(crate) fn boot_with_bundle(
-    tap: Option<&Tap>,
-    application: Option<&Path>,
-    disks: &[(&str, &Path)],
-    artifacts: &Path,
-) -> Result<(Vm, Identity)> {
     check_tool(
         Command::new("firecracker").arg("--version"),
         &format!("v{}", release()?.firecracker),
     )?;
 
-    let configuration = mantissa_guest_build::bundle::verify(artifacts)?;
+    let configuration = mantissa_guest_build::bundle::verify(&artifacts)?;
     let manifest = configuration.programs;
+
+    // Local tests must catch a stale guest even when its protocol still matches.
+    // A signed release can legitimately come from a different checkout.
+    if std::env::var("MANTISSA_GUEST_SOURCE")? == "checkout" {
+        ensure!(
+            manifest.build == mantissa_guest::BUILD,
+            "the guest was built from different sources than the test binary"
+        );
+    }
+
     let kernel = artifacts.join("kernel").canonicalize()?;
     let initramfs = artifacts.join("initramfs.cpio").canonicalize()?;
 

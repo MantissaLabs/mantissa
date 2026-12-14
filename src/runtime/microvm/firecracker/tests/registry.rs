@@ -1,10 +1,14 @@
+use std::path::{Path, PathBuf};
+
 use base64::{Engine, engine::general_purpose::STANDARD};
 use mantissa_client::{config::ClientConfig, jobs};
+use mantissa_guest::artifact::BootIndex;
+use mantissa_guest_build::bundle;
 use tokio::task::LocalSet;
 
 use super::*;
 use crate::images::ImageError;
-use crate::images::fixtures::digest;
+use crate::images::fixtures::{digest, sign_boot_index};
 use crate::runtime::testing::new_in_memory_runtime_backend;
 use crate::server::headless::{HeadlessConfig, HeadlessNode};
 use crate::workload::types::ExecutionSpec;
@@ -324,32 +328,69 @@ async fn submit_on_oci_node(
         .await
 }
 
-/// Gives one test its own registry for signed files from the archive or boot cache.
-pub(super) async fn serve_signed_boot_files(
-    directory: &std::path::Path,
-) -> Result<(Registry, String)> {
+/// Serve the guest chosen by the test runner. Only a local build gets a temporary
+/// signing key. A release must pass the worker's checks with its original signature.
+pub(super) async fn serve_test_guest(verification_key: &Path) -> Result<(Registry, String)> {
+    let directory = PathBuf::from(
+        std::env::var_os("MANTISSA_GUEST_ARTIFACTS")
+            .context("missing guest files. Run scripts/run-firecracker-tests.sh")?,
+    );
+
+    match std::env::var("MANTISSA_GUEST_SOURCE")?.as_str() {
+        "release" => {
+            std::fs::copy(directory.join("verification-key.pem"), verification_key)?;
+            serve_signed_boot_files(&directory).await
+        }
+        "checkout" => {
+            // The native build's manifest.json describes the init binaries. The
+            // registry needs the platform manifest referenced by the OCI index.
+            let layout = directory.join("oci");
+            let index = std::fs::read(layout.join("index.json"))?;
+            let boot: BootIndex = serde_json::from_slice(&index)?;
+            let platform = boot.select(std::env::consts::ARCH)?;
+            let manifest = bundle::blob_path(&layout, &platform.descriptor())?;
+            let signature = sign_boot_index(&index, verification_key);
+
+            serve_boot_files(&directory, manifest, index, signature).await
+        }
+        source => anyhow::bail!("unknown Firecracker guest source {source}"),
+    }
+}
+
+/// Reuse the signature saved with an unpacked release or a worker's boot cache.
+async fn serve_signed_boot_files(directory: &Path) -> Result<(Registry, String)> {
     let index = std::fs::read(directory.join("index.json"))?;
     let signature = std::fs::read(directory.join("signature.json"))?;
 
     serve_boot_files_with_signature(directory, index, signature).await
 }
 
-/// Serves a signed test index with the same platform manifests and files as the prepared guest.
+/// Serve a cached guest under a specific signature so tests can model a change of signer.
 pub(super) async fn serve_boot_files_with_signature(
-    directory: &std::path::Path,
+    directory: &Path,
+    index: Vec<u8>,
+    signature: Vec<u8>,
+) -> Result<(Registry, String)> {
+    serve_boot_files(directory, directory.join("manifest.json"), index, signature).await
+}
+
+/// Publish the native platform's boot files in the test registry under their OCI digests.
+async fn serve_boot_files(
+    directory: &Path,
+    manifest: PathBuf,
     index: Vec<u8>,
     signature: Vec<u8>,
 ) -> Result<(Registry, String)> {
     let mut blobs = BTreeMap::new();
 
-    for name in [
-        "manifest.json",
-        "boot.json",
-        "kernel",
-        "kernel.config",
-        "initramfs.cpio",
+    for path in [
+        manifest,
+        directory.join("boot.json"),
+        directory.join("kernel"),
+        directory.join("kernel.config"),
+        directory.join("initramfs.cpio"),
     ] {
-        let bytes = std::fs::read(directory.join(name))?;
+        let bytes = std::fs::read(path)?;
         blobs.insert(digest(&bytes), bytes);
     }
 

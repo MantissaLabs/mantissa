@@ -106,7 +106,7 @@ fn lima_reuses_the_verified_guest_across_vms_and_setup_runs() -> Result<()> {
             .lines()
             .collect::<Vec<_>>(),
         ["SHA256SUMS", "guest.oci.tar", "guest-verification-key.pem"],
-        "a fresh checkout needs only the guest files for the Firecracker suite"
+        "setup must stage the signed guest and its key for release testing"
     );
 
     fs::remove_dir_all(&release)?;
@@ -132,7 +132,7 @@ fn lima_reuses_the_verified_guest_across_vms_and_setup_runs() -> Result<()> {
     );
 
     let instructions = String::from_utf8_lossy(&running.stdout);
-    assert!(instructions.contains("./scripts/run-firecracker-tests.sh"));
+    assert!(instructions.contains("./scripts/run-firecracker-tests.sh --release-guest"));
     assert!(
         instructions
             .lines()
@@ -177,9 +177,9 @@ fn lima_checks_the_archive_and_key_before_caching_them() -> Result<()> {
     Ok(())
 }
 
-/// A checkout ahead of the latest release can still provision Docker and the registry.
+/// Guest development must work before the matching release is available to Lima.
 #[test]
-fn lima_warns_when_the_guest_has_yet_to_be_released() -> Result<()> {
+fn lima_offers_local_guest_tests_without_a_release() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let root = directory.path();
     let result = run_setup(&mut setup_command(root)?)?;
@@ -188,7 +188,13 @@ fn lima_warns_when_the_guest_has_yet_to_be_released() -> Result<()> {
     assert!(root.join("provisioned-mantissa-1-configured").exists());
 
     let instructions = String::from_utf8_lossy(&result.stdout);
-    assert!(!instructions.contains("run-firecracker-tests.sh"));
+    assert!(
+        instructions
+            .lines()
+            .any(|line| line.trim() == "./scripts/run-firecracker-tests.sh"),
+        "the default suite must be available without a guest archive"
+    );
+    assert!(!instructions.contains("--release-guest"));
     assert!(!instructions.contains("seed-firecracker-example.sh"));
 
     Ok(())

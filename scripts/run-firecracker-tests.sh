@@ -16,12 +16,46 @@ then
     CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" \
     DOCKER_CONFIG="$DOCKER_CONFIG" \
     MANTISSA_GUEST_ARTIFACTS="$MANTISSA_GUEST_ARTIFACTS" \
+    MANTISSA_GUEST_SOURCE="$MANTISSA_GUEST_SOURCE" \
     MANTISSA_RUN_GUEST_TESTS=1 \
     MANTISSA_RUN_GUEST_NETWORK_TESTS=1 \
     MANTISSA_RUN_IMAGE_TESTS=1 \
     MANTISSA_RUN_IMAGE_DOCKER_TESTS=1 \
     "${volume_tests[@]}" \
     "$@"
+fi
+
+# Build the native guest with the compiler specified by this checkout. Lima
+# installs stable Rust, which can move ahead of the version the guest requires.
+build_local_guest() {
+  local rust_version
+  local build=(bash scripts/build-guest.sh build "$MANTISSA_GUEST_ARTIFACTS")
+
+  rust_version="$(sed -n 's/^[[:space:]]*"rust":[[:space:]]*"\([^"]*\)".*/\1/p' guest/release.json)"
+  if [[ ! "$rust_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+  then
+    echo "Expected a Rust version in guest/release.json." >&2
+    return 1
+  fi
+
+  if command -v rustup >/dev/null && [[ "$(rustc --version)" != "rustc $rust_version "* ]]
+  then
+    rustup run --install "$rust_version" "${build[@]}"
+    return
+  fi
+
+  "${build[@]}"
+}
+
+if [[ $# -eq 0 ]]
+then
+  export MANTISSA_GUEST_SOURCE=checkout
+elif [[ $# -eq 1 && "$1" == --release-guest ]]
+then
+  export MANTISSA_GUEST_SOURCE=release
+else
+  echo "Usage: $0 [--release-guest]" >&2
+  exit 2
 fi
 
 script_directory="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -31,16 +65,6 @@ cd "$repository"
 if [[ "$(uname -s)" != Linux || ! -c /dev/kvm ]]
 then
   echo 'Firecracker tests require a Linux development VM with working KVM.' >&2
-  exit 1
-fi
-
-media="${MANTISSA_FIRECRACKER_MEDIA:-/usr/share/mantissa/images}"
-guest_archive="$media/guest.oci.tar"
-guest_key="$media/guest-verification-key.pem"
-
-if [[ ! -r "$guest_archive" || ! -r "$guest_key" ]]
-then
-  echo "The Firecracker suite needs guest.oci.tar and guest-verification-key.pem in $media." >&2
   exit 1
 fi
 
@@ -55,7 +79,26 @@ export CARGO_PROFILE_TEST_DEBUG=0
 
 install -d -m 0700 "$DOCKER_CONFIG"
 sudo -n true
-bash scripts/build-guest.sh unpack "$guest_archive" "$MANTISSA_GUEST_ARTIFACTS" "$guest_key"
+
+if [[ "$MANTISSA_GUEST_SOURCE" == checkout ]]
+then
+  echo "Building the Firecracker guest from $repository"
+  build_local_guest
+else
+  media="${MANTISSA_FIRECRACKER_MEDIA:-/usr/share/mantissa/images}"
+  guest_archive="$media/guest.oci.tar"
+  guest_key="$media/guest-verification-key.pem"
+
+  if [[ ! -r "$guest_archive" || ! -r "$guest_key" ]]
+  then
+    echo "Release tests need guest.oci.tar and guest-verification-key.pem in $media." >&2
+    exit 1
+  fi
+
+  echo "Testing the signed guest from $guest_archive"
+  bash scripts/build-guest.sh unpack "$guest_archive" "$MANTISSA_GUEST_ARTIFACTS" "$guest_key"
+fi
+
 cargo test --locked -p mantissa-guest -p mantissa-guest-build --features mantissa-guest-build/registry
 cargo build --locked -p mantissa-cli --bin mantissa --features mantissa/testkit
 

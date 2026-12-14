@@ -1,5 +1,4 @@
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
 
 use anyhow::Context;
 use futures::FutureExt;
@@ -58,14 +57,12 @@ struct Fixture {
 }
 
 impl Fixture {
-    /// Serves the verified archive through a private OCI server for this test's downloads.
+    /// Gives each test a private registry and a worker that trusts the selected guest.
     async fn new() -> Result<Self> {
         let directory = tempfile::tempdir_in("/var/tmp")?;
-        let artifacts = PathBuf::from(
-            std::env::var_os("MANTISSA_GUEST_ARTIFACTS")
-                .context("signed guest fixture is missing. Run scripts/run-firecracker-tests.sh")?,
-        );
-        let (boot_registry, reference) = registry::serve_signed_boot_files(&artifacts).await?;
+        let verification_key = directory.path().join("verification-key.pem");
+        let (boot_registry, reference) = registry::serve_test_guest(&verification_key).await?;
+
         let payload = directory.path().join("payload");
         let status = std::process::Command::new("rustc")
             .args([
@@ -102,7 +99,7 @@ impl Fixture {
             boot_bundle: Some(reference),
             boot_signatures: SignaturePolicy {
                 required: true,
-                public_keys: vec![artifacts.join("verification-key.pem")],
+                public_keys: vec![verification_key],
                 ..Default::default()
             },
             max_instances: 2,

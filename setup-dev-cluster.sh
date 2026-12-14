@@ -29,7 +29,8 @@ Notes:
   - Installs the pinned Firecracker and jailer when nested virtualization is enabled.
   - Configures Mantissa for Firecracker on VMs with KVM and both binaries.
   - Gives each VM its own TLS identity for Mantissa's loopback registry.
-  - Downloads the signed Firecracker guest once and copies it to each running VM.
+  - Builds the guest from your checkout when you run the Firecracker tests.
+  - Copies the signed guest to each running VM for the service example and release tests.
   - Uses .lima/firecracker-media/ when present. Pass -i to use a different local directory.
   - Mounts only the repo at /mantissa inside each VM.
   - Use "limactl shell --workdir /mantissa mantissa-N" to enter a VM.

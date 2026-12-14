@@ -40,10 +40,14 @@ JOIN
   fi
 
   echo
+  echo "Build and test the guest from this checkout inside a VM with KVM and Docker:"
+  echo "  ./scripts/run-firecracker-tests.sh"
+
   if [[ -n "$RELEASE_MEDIA" ]]
   then
-    echo "Run the Firecracker tests inside a VM with KVM and Docker:"
-    echo "  ./scripts/run-firecracker-tests.sh"
+    echo
+    echo "Test the signed guest copied to the VM during setup:"
+    echo "  ./scripts/run-firecracker-tests.sh --release-guest"
     echo
     echo "After forming the cluster, run once on any node with the staged release files:"
     echo "  ./scripts/seed-firecracker-example.sh"

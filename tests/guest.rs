@@ -19,10 +19,9 @@ const INITIALIZED_GUEST_CLOCK_NANOS: u64 = 1_700_000_000_000_000_000;
 #[path = "guest/configuration.rs"]
 mod configuration;
 
-/// Exercises the packaged supervisor across host reconnects and child exits.
-/// The runner verifies and unpacks the signed guest archive before this test.
+/// The guest must keep supervising the workload across host reconnects and child exits.
 #[tokio::test(flavor = "current_thread")]
-async fn guest_boots_from_signed_release_files() -> Result<()> {
+async fn guest_supervises_workload_across_host_reconnects() -> Result<()> {
     if std::env::var_os("MANTISSA_RUN_GUEST_TESTS").is_none() {
         eprintln!(
             "skipping Firecracker guest boot test because MANTISSA_RUN_GUEST_TESTS is not set"
