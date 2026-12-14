@@ -235,7 +235,8 @@ existing selection in place when setting up a cluster.
 
 Official binaries include the guest verification key. A daemon built from
 source needs a trusted public key or an operator signing policy. Use
-`--verify-with` to supply a trusted PEM key for a single installation.
+`--verify-with` to supply a trusted ML-DSA-65 public key in PEM format
+for a single installation.
 
 ```sh
 mantissa guest install ./guest.oci.tar --verify-with ./guest-verification-key.pem

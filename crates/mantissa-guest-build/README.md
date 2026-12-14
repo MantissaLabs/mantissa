@@ -29,7 +29,7 @@ different directory outside the checkout.
 
 ## Package Both Architectures
 
-Combine both builds and sign the OCI index with your own P-256 key.
+Combine both builds and sign the OCI index with your own ML-DSA-65 key.
 Use a PKCS#8 private key in DER format and its public key in PEM format.
 
 ```sh

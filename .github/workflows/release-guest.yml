@@ -58,8 +58,10 @@ jobs:
           umask 077
           key="$(mktemp "$RUNNER_TEMP/guest-signing-key.XXXXXXXX")"
           trap 'rm -f -- "$key"' EXIT
-          printf '%s\n' "${GUEST_SIGNING_KEY:?Set the guest-release signing key}" |
-            openssl pkcs8 -topk8 -nocrypt -outform DER -out "$key"
+
+          # Decode the PKCS#8 file without depending on the runner's OpenSSL version.
+          printf '%s' "${GUEST_SIGNING_KEY:?Set the Base64-encoded ML-DSA-65 signing key}" |
+            base64 --decode > "$key"
           unset GUEST_SIGNING_KEY
 
           target/debug/mantissa-guest-build archive target/guest-layout guest.oci.tar \

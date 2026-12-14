@@ -13,6 +13,12 @@ use mantissa_guest_build::sha256;
 mod guest_release_build;
 use guest_release_build::fixture_for_architecture;
 
+#[cfg(feature = "registry")]
+#[path = "../../../tests/common/guest_signer.rs"]
+mod guest_signer;
+#[cfg(feature = "registry")]
+use guest_signer::GuestSigner;
+
 // ELF64 places its machine identifier after the magic, class, ABI, and type fields.
 const ELF_MACHINE_FIELD: std::ops::Range<usize> = 18..20;
 const ELF64_HEADER_BYTES: usize = 64;
@@ -397,20 +403,12 @@ fn boot_index_binds_both_architectures_and_survives_an_exact_layout_copy() {
 struct SignedReleaseFixture {
     layout: std::path::PathBuf,
     index: mantissa_guest::artifact::Descriptor,
-    signing_key: std::path::PathBuf,
-    verification_key: std::path::PathBuf,
-    public_key: sigstore_types::DerPublicKey,
+    signer: GuestSigner,
 }
 
 /// Builds a two-platform release and a temporary signer for publisher and archive tests.
 #[cfg(feature = "registry")]
 fn signed_release_fixture(directory: &Path) -> anyhow::Result<SignedReleaseFixture> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-
-    use aws_lc_rs::rand::SystemRandom;
-    use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair};
-
     let arm64 = directory.join("arm64");
     let amd64 = directory.join("amd64");
     fs::create_dir(&arm64)?;
@@ -420,25 +418,10 @@ fn signed_release_fixture(directory: &Path) -> anyhow::Result<SignedReleaseFixtu
     let layout = directory.join("layout");
     let index = mantissa_guest_build::bundle::index(&layout, &[&arm64, &amd64])?;
 
-    let key = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &SystemRandom::new())
-        .expect("generate a temporary signing key");
-    let signing_key = directory.join("signing-key.der");
-    fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&signing_key)?
-        .write_all(key.as_ref())?;
-    let public_key = sigstore_crypto::KeyPair::from_pkcs8_der(key.as_ref())?.public_key_der()?;
-    let verification_key = directory.join("verification-key.pem");
-    fs::write(&verification_key, public_key.to_pem())?;
-
     Ok(SignedReleaseFixture {
         layout,
         index,
-        signing_key,
-        verification_key,
-        public_key,
+        signer: GuestSigner::create(directory)?,
     })
 }
 
@@ -472,8 +455,8 @@ fn archive_members(
 fn offline_archive_names_the_guest_and_keeps_its_signature_with_the_index() -> anyhow::Result<()> {
     use oci_client::manifest::{OciImageIndex, OciImageManifest};
     use sigstore_crypto::SigningScheme;
-    use sigstore_types::Bundle;
     use sigstore_types::bundle::SignatureContent;
+    use sigstore_types::{Bundle, DerPublicKey};
 
     let directory = tempfile::tempdir()?;
     let release = signed_release_fixture(directory.path())?;
@@ -482,8 +465,8 @@ fn offline_archive_names_the_guest_and_keeps_its_signature_with_the_index() -> a
     let digest = mantissa_guest_build::registry::write_signed_archive(
         &release.layout,
         &destination,
-        &release.signing_key,
-        &release.verification_key,
+        &release.signer.signing_key,
+        &release.signer.verification_key,
     )?;
     assert_eq!(digest, release.index.digest);
 
@@ -491,15 +474,14 @@ fn offline_archive_names_the_guest_and_keeps_its_signature_with_the_index() -> a
     mantissa_guest_build::registry::unpack_signed_archive(
         &destination,
         &unpacked,
-        &release.verification_key,
+        &release.signer.verification_key,
     )?;
     let configuration = mantissa_guest_build::bundle::verify(&unpacked)?;
     assert_eq!(configuration.programs.architecture, std::env::consts::ARCH);
     assert_eq!(fs::read(unpacked.join("index.json"))?, index_bytes);
 
-    let wrong_key = directory.path().join("wrong-key.pem");
-    let unrelated = sigstore_crypto::KeyPair::generate_ecdsa_p256()?;
-    fs::write(&wrong_key, unrelated.public_key_der()?.to_pem())?;
+    let other = tempfile::tempdir()?;
+    let wrong_key = GuestSigner::create(other.path())?.verification_key;
     let rejected = directory.path().join("rejected-guest");
     assert!(
         mantissa_guest_build::registry::unpack_signed_archive(&destination, &rejected, &wrong_key)
@@ -534,11 +516,12 @@ fn offline_archive_names_the_guest_and_keeps_its_signature_with_the_index() -> a
     let SignatureContent::MessageSignature(signature) = bundle.content else {
         panic!("expected a signature over the complete index");
     };
+    let public_key = fs::read_to_string(release.signer.verification_key)?;
     sigstore_crypto::verify_signature(
-        &release.public_key,
+        &DerPublicKey::from_pem(&public_key)?,
         &index_bytes,
         &signature.signature,
-        SigningScheme::EcdsaP256Sha256,
+        SigningScheme::MlDsa65,
     )?;
 
     Ok(())
@@ -560,12 +543,12 @@ fn publisher_exposes_the_signed_release_through_the_mantissa_registry() -> anyho
     mantissa_guest_build::registry::write_signed_archive(
         &release.layout,
         &archive,
-        &release.signing_key,
-        &release.verification_key,
+        &release.signer.signing_key,
+        &release.signer.verification_key,
     )?;
 
     // A publisher needs only the public key and the finished archive.
-    fs::remove_file(&release.signing_key)?;
+    fs::remove_file(&release.signer.signing_key)?;
     let members = archive_members(&archive)?;
     let root: oci_client::manifest::OciImageIndex =
         serde_json::from_slice(&members[Path::new("index.json")])?;
@@ -613,7 +596,7 @@ fn publisher_exposes_the_signed_release_through_the_mantissa_registry() -> anyho
             certificate_authority: listener.ca_certificate().map(Path::to_owned),
             username: Some("mantissa".to_owned()),
             password: Some(password.to_string()),
-            verification_key: release.verification_key,
+            verification_key: release.signer.verification_key,
         };
         let server = tokio::spawn(listener.serve(store.clone(), auth));
 

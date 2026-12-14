@@ -3,14 +3,16 @@
 mod common;
 #[path = "common/guest_release_build.rs"]
 mod guest_release_build;
+#[path = "common/guest_signer.rs"]
+mod guest_signer;
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::time::Duration;
 
 use common::convergence::wait_until;
+use guest_signer::GuestSigner;
 use mantissa::server::headless::HeadlessNode;
 use mantissa::store::replicated::registry_catalog::StorageCandidate;
 use mantissa_client::config::ClientConfig;
@@ -32,26 +34,6 @@ fn guest_layout(directory: &Path) -> std::path::PathBuf {
         .expect("combine verified platform artifacts");
 
     layout
-}
-
-/// Provides the publisher with a private fixture key and the daemon with its public half.
-fn signer(directory: &Path) -> (String, std::path::PathBuf, std::path::PathBuf) {
-    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
-        .expect("generate test signing key");
-    let public = key.public_key_pem();
-    let verification = directory.join("signer.pem");
-    fs::write(&verification, &public).expect("save public key for the archive writer");
-    let signing = directory.join("signer.der");
-    OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(&signing)
-        .expect("create protected fixture signing key")
-        .write_all(&key.serialize_der())
-        .expect("save the fixture signing key");
-
-    (public, signing, verification)
 }
 
 /// Uses the local admin socket so guest verification follows the same RPC as Lima seeding.
@@ -120,13 +102,16 @@ local_test!(
     {
         let directory = tempfile::tempdir().expect("create guest test storage");
         let layout = guest_layout(directory.path());
-        let (public_key, signing_key, verification_key) = signer(directory.path());
+        let signer = GuestSigner::create(directory.path()).expect("create guest signing keys");
+        let public_key =
+            fs::read_to_string(&signer.verification_key).expect("read guest public key");
+
         let initial = directory.path().join("initial.oci.tar");
         let digest = mantissa_guest_build::registry::write_signed_archive(
             &layout,
             &initial,
-            &signing_key,
-            &verification_key,
+            &signer.signing_key,
+            &signer.verification_key,
         )
         .expect("sign the initial release");
 
@@ -142,8 +127,8 @@ local_test!(
         let updated_digest = mantissa_guest_build::registry::write_signed_archive(
             &layout,
             &updated,
-            &signing_key,
-            &verification_key,
+            &signer.signing_key,
+            &signer.verification_key,
         )
         .expect("sign the updated release");
         assert_ne!(digest, updated_digest);
@@ -228,9 +213,16 @@ local_test!(
             );
         }
 
-        let wrong_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
-            .expect("generate an unrelated public key")
-            .public_key_pem();
+        // The build embeds the key without the final newline from the PEM file.
+        let embedded_key = public_key.trim_end();
+        let repeated = install_guest(&observing, &initial, Some(embedded_key), false)
+            .await
+            .expect("the same guest and key must agree across nodes and PEM encodings");
+        assert_eq!(repeated.digest, digest);
+
+        let other = tempfile::tempdir().expect("create separate signer directory");
+        let unrelated = GuestSigner::create(other.path()).expect("create unrelated signing keys");
+        let wrong_key = fs::read_to_string(unrelated.verification_key).expect("read unrelated key");
         let error = install_guest(&submitting, &updated, Some(&wrong_key), false)
             .await
             .expect_err("reject a guest whose signature does not match the supplied key");

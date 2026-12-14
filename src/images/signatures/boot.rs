@@ -85,7 +85,8 @@ impl BootTrust {
                 let bytes = crate::images::read_file(path, 64 << 10)
                     .await
                     .map_err(|_| ImageError::Verification("read boot verification key".into()))?;
-                keys.push(read_key(&bytes)?);
+                let key = Self::parse_public_key(&bytes)?;
+                keys.push(trusted_key(&key)?);
                 fingerprint.update(Sha256::digest(&bytes));
             }
 
@@ -99,10 +100,19 @@ impl BootTrust {
         })
     }
 
-    /// Creates a verifier for the public key supplied with this guest release.
-    /// Other releases continue to use their own signing policy.
-    pub(in crate::images) fn from_public_key(key: &str) -> ImageResult<Self> {
-        let key = read_key(key.as_bytes())?;
+    /// Reads the same public key format from an operator file, a release binary,
+    /// or a guest approval received from another node.
+    pub(in crate::images) fn parse_public_key(pem: impl AsRef<[u8]>) -> ImageResult<DerPublicKey> {
+        std::str::from_utf8(pem.as_ref())
+            .ok()
+            .and_then(|pem| DerPublicKey::from_pem(pem).ok())
+            .ok_or_else(|| ImageError::Verification("invalid boot verification key".into()))
+    }
+
+    /// Restricts verification to the public key supplied for this guest release.
+    pub(in crate::images) fn from_public_key(key: &DerPublicKey) -> ImageResult<Self> {
+        let key = trusted_key(key)?;
+
         Ok(Self {
             fingerprint: Sha256::digest(key.signer.as_bytes()).into(),
             verifier: Arc::new(BootVerifier::Keys(vec![key])),
@@ -182,13 +192,9 @@ impl BootTrust {
 }
 
 /// Identifies a public key by its DER bytes so PEM formatting cannot change signer identity.
-fn read_key(bytes: &[u8]) -> ImageResult<TrustedKey> {
-    let key = std::str::from_utf8(bytes)
-        .ok()
-        .and_then(|pem| DerPublicKey::from_pem(pem).ok())
-        .ok_or_else(|| ImageError::Verification("invalid boot verification key".into()))?;
-    let verifier = VerificationKey::from_spki_with_scheme(&key, SigningScheme::EcdsaP256Sha256)
-        .map_err(|_| ImageError::Verification("unsupported boot verification key".into()))?;
+fn trusted_key(key: &DerPublicKey) -> ImageResult<TrustedKey> {
+    let verifier = VerificationKey::from_spki_with_scheme(key, SigningScheme::MlDsa65)
+        .map_err(|_| ImageError::Verification("expected an ML-DSA-65 guest public key".into()))?;
     let signer = format!("sha256:{:x}", Sha256::digest(key.as_bytes()));
 
     Ok(TrustedKey { signer, verifier })

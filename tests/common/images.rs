@@ -502,12 +502,25 @@ impl Registry {
     }
 }
 
-/// Signs the exact boot index bytes with an isolated test key.
-pub fn sign_boot_index(index: &[u8], key: &sigstore_verify::crypto::KeyPair) -> Vec<u8> {
+/// Gives a test registry a signed guest index and writes the matching
+/// public key where the worker will load its boot policy.
+pub fn sign_boot_index(index: &[u8], public_key: &std::path::Path) -> Vec<u8> {
+    use aws_lc_rs::encoding::{AsDer, PublicKeyX509Der};
+    use aws_lc_rs::signature::{KeyPair, ML_DSA_65_SIGNING, PqdsaKeyPair};
+    use sigstore_types::{DerPublicKey, SignatureBytes};
     use sigstore_verify::bundle::{BundleV03, VerificationMaterialV03};
     use sigstore_verify::types::bundle::{MessageSignature, SignatureContent};
 
-    let signature = key.sign(index).expect("sign boot fixture");
+    let key = PqdsaKeyPair::generate(&ML_DSA_65_SIGNING).expect("generate guest signing key");
+    let der: PublicKeyX509Der = key.public_key().as_der().expect("encode guest public key");
+    let pem = DerPublicKey::new(der.as_ref().to_vec()).to_pem();
+    std::fs::write(public_key, pem).expect("write guest public key");
+
+    let mut signature = vec![0; ML_DSA_65_SIGNING.signature_len()];
+    let written = key.sign(index, &mut signature).expect("sign guest index");
+    signature.truncate(written);
+    let signature = SignatureBytes::new(signature);
+
     BundleV03::new(
         VerificationMaterialV03::PublicKey {
             hint: String::new(),

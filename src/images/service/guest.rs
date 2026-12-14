@@ -1,4 +1,5 @@
 use mantissa_registry::ManifestReference;
+use sigstore_verify::types::DerPublicKey;
 
 use super::{
     BootTrust, ImageError, ImageResult, ImageService, RegistrySession, RegistryUse,
@@ -49,19 +50,23 @@ impl ImageService {
     pub(crate) async fn verify_guest_release(
         &self,
         source: &str,
-        key: Option<String>,
+        explicit_key: Option<String>,
     ) -> ImageResult<GuestRelease> {
-        // Save the release key with the approval so other nodes can verify
-        // this digest even after a later Mantissa release changes its key.
-        let key = installation_key(
+        let public_key = installation_key(
             &self.runtime.boot_signatures,
-            key,
+            explicit_key.as_deref(),
             option_env!("MANTISSA_GUEST_VERIFICATION_KEY"),
-        );
-        let trust = self.guest_trust(key.as_deref()).await?;
+        )
+        .map(BootTrust::parse_public_key)
+        .transpose()?;
+
+        let trust = self.guest_trust(public_key.as_ref()).await?;
         let session = self.boot_session(source, RegistryUse::Admission).await?;
 
-        crate::images::boot::verify_guest_release(&session, &trust, key).await
+        // Nodes compare the entire approval. Store one PEM encoding so a trailing
+        // newline in a key file cannot conflict with the same key in the binary.
+        let approval_key = public_key.map(|key| key.to_pem());
+        crate::images::boot::verify_guest_release(&session, &trust, approval_key).await
     }
 
     /// Gets the approved guest to save with a new microVM workload. Accepted
@@ -136,15 +141,18 @@ impl ImageService {
 
     /// Requires the approved signer even when the node also trusts other keys.
     async fn trust_for_release(&self, release: &GuestRelease) -> ImageResult<BootTrust> {
-        let trust = self
-            .guest_trust(release.verification_key.as_deref())
-            .await?;
+        let key = release
+            .verification_key
+            .as_deref()
+            .map(BootTrust::parse_public_key)
+            .transpose()?;
+        let trust = self.guest_trust(key.as_ref()).await?;
 
         Ok(trust.restrict_to_signer(&release.signer))
     }
 
     /// Uses the key supplied for this guest, or loads the configured boot signing policy.
-    async fn guest_trust(&self, key: Option<&str>) -> ImageResult<BootTrust> {
+    async fn guest_trust(&self, key: Option<&DerPublicKey>) -> ImageResult<BootTrust> {
         if let Some(key) = key {
             return BootTrust::from_public_key(key);
         }
@@ -155,11 +163,11 @@ impl ImageService {
 
 /// Gives an explicit install key priority over the node's signing policy.
 /// The bundled key is only a default for nodes without an operator trust policy.
-fn installation_key(
+fn installation_key<'a>(
     policy: &SignaturePolicy,
-    explicit: Option<String>,
-    bundled: Option<&str>,
-) -> Option<String> {
+    explicit: Option<&'a str>,
+    bundled: Option<&'a str>,
+) -> Option<&'a str> {
     if explicit.is_some() {
         return explicit;
     }
@@ -172,7 +180,7 @@ fn installation_key(
         return None;
     }
 
-    bundled.map(str::to_owned)
+    bundled
 }
 
 /// Reports guest approval failures during image preparation.
@@ -191,13 +199,13 @@ mod tests {
         let mut policy = crate::config::MicrovmRuntimeConfig::default().boot_signatures;
         let bundled = Some("release key");
 
-        assert_eq!(installation_key(&policy, None, bundled).as_deref(), bundled);
+        assert_eq!(installation_key(&policy, None, bundled), bundled);
         assert_eq!(installation_key(&policy, None, None), None);
 
         policy.public_keys.push("operator.pem".into());
         assert_eq!(installation_key(&policy, None, bundled), None);
 
-        let selected = installation_key(&policy, Some("custom key".into()), bundled);
-        assert_eq!(selected.as_deref(), Some("custom key"));
+        let selected = installation_key(&policy, Some("custom key"), bundled);
+        assert_eq!(selected, Some("custom key"));
     }
 }

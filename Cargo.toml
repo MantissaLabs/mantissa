@@ -77,8 +77,8 @@ parking_lot = "0.12"
 # Share the pinned OCI client revision between node delivery and explicit boot publication.
 oci-client = { git = "https://github.com/oras-project/rust-oci-client", rev = "014c445fdf9dee55680bb19de5d04eae5e4c127a", default-features = false }
 
-# Keep the guest publisher and node verifier on the same Sigstore release.
-# Both use AWS-LC locally. The node reads trust roots from operator files.
+# AWS-LC signs guest indexes. The publisher and nodes verify the same Sigstore bundle.
+aws-lc-rs = { version = "1.18.2", default-features = false }
 sigstore-verify = { version = "=0.18.0", default-features = false, features = ["aws-lc-rs"] }
 sigstore-crypto = { version = "=0.18.0", default-features = false, features = ["aws-lc-rs"] }
 sigstore-bundle = { version = "=0.18.0", default-features = false }
@@ -230,6 +230,8 @@ mantissa = { path = ".", features = ["testkit"] }
 
 # Test harness support
 anyhow = "1"
+aws-lc-rs = { workspace = true }
+sigstore-types = { workspace = true }
 snow = { workspace = true }
 tempfile = "3"
 tokio = { workspace = true, features = ["rt", "macros", "net", "time"] }

@@ -1,5 +1,3 @@
-use sigstore_verify::crypto::KeyPair;
-
 use super::*;
 use crate::images::fixtures::sign_boot_index;
 
@@ -41,21 +39,17 @@ async fn check_boot_cache_recovery(failure: CacheFailure) -> Result<()> {
         &original_key,
     )?;
 
-    let key = KeyPair::generate_ecdsa_p256()?;
-    let new_public_key = key.public_key_der()?.to_pem();
-    let new_key = fixture._directory.path().join("replacement.pub");
-    std::fs::write(&new_key, &new_public_key)?;
-
     // A fresh signature covers a distinct OCI index for the same guest files.
     let mut index = std::fs::read(original_cache.join("index.json"))?;
     index.push(b'\n');
-    let signature = sign_boot_index(&index, &key);
+    let new_key = fixture._directory.path().join("replacement.pub");
+    let signature = sign_boot_index(&index, &new_key);
     let (registry, replacement) =
         registry::serve_boot_files_with_signature(&original.files.directory, index, signature)
             .await?;
     drop(original);
 
-    fixture.config.boot_signatures.public_keys = vec![original_key.clone(), new_key];
+    fixture.config.boot_signatures.public_keys = vec![original_key.clone(), new_key.clone()];
     fixture.image_config.registries.insert(
         registry.host.clone(),
         RegistryConfig {
@@ -94,7 +88,7 @@ async fn check_boot_cache_recovery(failure: CacheFailure) -> Result<()> {
                         "the guest accepted a malformed verification key"
                     );
 
-                    std::fs::write(&original_key, &new_public_key)?;
+                    std::fs::copy(&new_key, &original_key)?;
 
                     ensure!(
                         fixture.boot().await.is_err_and(|error| {

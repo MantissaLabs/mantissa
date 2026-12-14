@@ -95,18 +95,28 @@ async fn image_signature_checks_each_configured_key() {
         .expect("the second key signed this image");
 }
 
+/// Guest approval must reject P-256 keys even when they are valid for application images.
+#[test]
+fn guest_verifier_rejects_p256_keys() {
+    let key = KeyPair::generate_ecdsa_p256().unwrap();
+    let public = key.public_key_der().unwrap();
+
+    assert!(
+        BootTrust::from_public_key(&public).is_err(),
+        "guest approval requires an ML-DSA-65 key"
+    );
+}
+
 /// An offline signature can authorize a guest index without relaxing image verification.
 #[tokio::test]
 async fn offline_boot_signature_cannot_authorize_an_application_image() {
     let directory = tempfile::tempdir().unwrap();
-    let key = KeyPair::generate_ecdsa_p256().unwrap();
     let public_key = directory.path().join("boot.pub");
-    std::fs::write(&public_key, key.public_key_der().unwrap().to_pem()).unwrap();
+    let index = b"published guest index";
+    let bundle = crate::images::fixtures::sign_boot_index(index, &public_key);
+
     let policy = image_policy(public_key);
     let trust = BootTrust::load(&policy).await.unwrap();
-    let index = b"published guest index";
-    let bundle = crate::images::fixtures::sign_boot_index(index, &key);
-
     trust
         .verify(index, &bundle, None)
         .await

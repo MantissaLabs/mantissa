@@ -11,7 +11,8 @@ use mantissa_guest::artifact::{
 use oci_client::manifest::{ImageIndexEntry, OciImageIndex, OciImageManifest};
 
 use super::{
-    BootSignature, SIGNATURE_MEDIA_TYPE, digest, index_entry, sign_index, verify_index_signature,
+    BootSignature, SIGNATURE_MEDIA_TYPE, digest, index_entry, signature_artifact,
+    verify_index_signature,
 };
 use crate::bundle;
 
@@ -32,7 +33,7 @@ pub fn write_signed_archive(
     index.select("x86_64")?;
     index.select("aarch64")?;
 
-    let signature = sign_index(&raw, signing_key, verification_key)?;
+    let signature = signature_artifact(&raw, signing_key, verification_key)?;
     let mut guest = index_entry(&raw, INDEX_MEDIA_TYPE, ARTIFACT_TYPE)?;
     guest.annotations = Some(BTreeMap::from([(
         "org.opencontainers.image.ref.name".to_owned(),

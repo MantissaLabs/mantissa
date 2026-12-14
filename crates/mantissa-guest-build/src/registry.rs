@@ -4,6 +4,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
+use aws_lc_rs::signature::{ML_DSA_65_SIGNING, PqdsaKeyPair};
+use der::Decode;
 use futures_util::TryStreamExt;
 use mantissa_guest::artifact::{
     BootConfiguration, BootIndex, BootManifest, Descriptor, INDEX_MEDIA_TYPE, MANIFEST_MEDIA_TYPE,
@@ -15,9 +17,9 @@ use oci_client::{Client, Reference, RegistryOperation};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use sigstore_bundle::{BundleV03, VerificationMaterialV03};
-use sigstore_crypto::{KeyPair, SigningScheme};
+use sigstore_crypto::SigningScheme;
 use sigstore_types::bundle::{MessageSignature, SignatureContent, VerificationMaterialContent};
-use sigstore_types::{Bundle, DerPublicKey};
+use sigstore_types::{Bundle, DerPublicKey, SignatureBytes};
 use zeroize::Zeroizing;
 
 const SIGNATURE_MEDIA_TYPE: &str = "application/vnd.dev.sigstore.bundle.v0.3+json";
@@ -99,7 +101,7 @@ impl Settings {
     }
 }
 
-/// Checks the complete index bytes against the publisher's nominated public key.
+/// Authenticates the original guest index before accepting its boot files.
 fn verify_index_signature(key_path: &Path, bytes: &[u8], signature: &[u8]) -> Result<()> {
     let key = DerPublicKey::from_pem(&fs::read_to_string(key_path)?)?;
     let bundle = Bundle::from_json(std::str::from_utf8(signature)?)?;
@@ -122,16 +124,8 @@ fn verify_index_signature(key_path: &Path, bytes: &[u8], signature: &[u8]) -> Re
         "guest signature must cover the complete index bytes"
     );
 
-    // Local keys have no transparency-log entry. The maintained crypto library
-    // verifies the signature over the exact index using the configured public key.
-    sigstore_crypto::verify_signature(
-        &key,
-        bytes,
-        &signature.signature,
-        SigningScheme::EcdsaP256Sha256,
-    )?;
-
-    Ok(())
+    sigstore_crypto::verify_signature(&key, bytes, &signature.signature, SigningScheme::MlDsa65)
+        .context("guest index does not match the trusted ML-DSA-65 key")
 }
 
 /// Stores a single signature as an OCI artifact whose subject is the exact signed index.
@@ -141,20 +135,45 @@ struct BootSignature {
     layer: Vec<u8>,
 }
 
-/// Signs the original index bytes and checks the supplied public key before producing an artifact.
-fn sign_index(bytes: &[u8], signing_key: &Path, verification_key: &Path) -> Result<BootSignature> {
-    let key = KeyPair::from_pkcs8_der(&private_file(signing_key)?)?;
+/// Signs the exact OCI index bytes that workers will receive from the registry or archive.
+fn sign_index(bytes: &[u8], signing_key: &Path) -> Result<SignatureBytes> {
+    let pkcs8 = private_file(signing_key)?;
+
+    // AWS-LC reads the first key and ignores trailing data. Check the entire
+    // file so two concatenated keys cannot silently select the wrong signer.
+    der::asn1::AnyRef::from_der(&pkcs8).context("expected a single DER signing key")?;
+    let key = PqdsaKeyPair::from_pkcs8(&ML_DSA_65_SIGNING, &pkcs8)
+        .context("expected an ML-DSA-65 signing key in PKCS#8 DER format")?;
+
+    let mut signature = vec![0; ML_DSA_65_SIGNING.signature_len()];
+    let written = key
+        .sign(bytes, &mut signature)
+        .context("sign guest index")?;
+    signature.truncate(written);
+
+    Ok(SignatureBytes::new(signature))
+}
+
+/// Builds the OCI signature artifact for a guest index. Verify the signature
+/// first so a mismatched key pair cannot produce an archive that no worker can use.
+fn signature_artifact(
+    bytes: &[u8],
+    signing_key: &Path,
+    verification_key: &Path,
+) -> Result<BootSignature> {
+    let signature = sign_index(bytes, signing_key)?;
     let bundle = BundleV03::new(
         VerificationMaterialV03::PublicKey {
             hint: String::new(),
         },
-        SignatureContent::MessageSignature(MessageSignature::new(key.sign(bytes)?)),
+        SignatureContent::MessageSignature(MessageSignature::new(signature)),
     )
-    .into_bundle();
-    let signature = bundle.to_json()?.into_bytes();
-    verify_index_signature(verification_key, bytes, &signature)?;
+    .into_bundle()
+    .to_json()?
+    .into_bytes();
+    verify_index_signature(verification_key, bytes, &bundle)?;
 
-    let layer = ImageLayer::new(signature, SIGNATURE_MEDIA_TYPE.into(), None);
+    let layer = ImageLayer::new(bundle, SIGNATURE_MEDIA_TYPE.into(), None);
     let config = Config::new(
         b"{}".to_vec(),
         "application/vnd.oci.empty.v1+json".into(),
@@ -572,13 +591,18 @@ fn private_file(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
 }
 
 #[cfg(test)]
+#[path = "../../../tests/common/guest_signer.rs"]
+mod guest_signer;
+
+#[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use guest_signer::GuestSigner;
 
-    /// Settings without a login support Lima, while private registries require both fields.
+    /// Allow anonymous pulls, but never send incomplete credentials or use them at another registry.
     #[test]
-    fn registry_login_is_optional_but_must_be_complete() {
+    fn registry_login_requires_both_credentials_and_a_matching_host() {
         let mut settings: Settings = serde_json::from_value(serde_json::json!({
             "registry": "registry.invalid:5000",
             "certificate_authority": "ca.crt",
@@ -605,6 +629,12 @@ mod tests {
             settings.basic_credentials().unwrap(),
             Some(("publisher", "test-password"))
         );
+        assert!(
+            settings
+                .connection("other.invalid:5000/boot/example:dev")
+                .is_err(),
+            "registry settings must only apply to the configured registry"
+        );
 
         settings.username = None;
         assert!(
@@ -613,21 +643,39 @@ mod tests {
         );
     }
 
-    /// Development verification must depend on the configured key and exact bytes,
-    /// without online proof.
+    /// A signed guest must fail verification if either the index or the trusted key changes.
     #[test]
-    fn development_signature_requires_the_configured_key_and_unchanged_index() {
+    fn guest_signature_requires_the_configured_key_and_unchanged_index() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let signer = GuestSigner::create(directory.path())?;
+        let index = b"exact boot index";
+        let artifact = signature_artifact(index, &signer.signing_key, &signer.verification_key)?;
+
+        verify_index_signature(&signer.verification_key, index, &artifact.layer)?;
+        assert!(
+            verify_index_signature(&signer.verification_key, b"altered index", &artifact.layer)
+                .is_err(),
+            "the signature must cover the original index bytes"
+        );
+
+        let other = tempfile::tempdir()?;
+        let unrelated = GuestSigner::create(other.path())?;
+        assert!(
+            signature_artifact(index, &signer.signing_key, &unrelated.verification_key).is_err(),
+            "packaging must fail if workers would receive the wrong public key"
+        );
+
+        Ok(())
+    }
+
+    /// A valid signature from a different algorithm must never authorize a guest.
+    #[test]
+    fn guest_verification_rejects_p256_signatures() {
         let directory = tempfile::tempdir().unwrap();
-        let key = KeyPair::generate_ecdsa_p256().unwrap();
+        let key = sigstore_crypto::KeyPair::generate_ecdsa_p256().unwrap();
         let public = directory.path().join("key.pub");
         fs::write(&public, key.public_key_der().unwrap().to_pem()).unwrap();
-        let settings = Settings {
-            registry: "registry.invalid:5000".into(),
-            certificate_authority: None,
-            username: None,
-            password: None,
-            verification_key: public,
-        };
+
         let bytes = b"exact boot index";
         let signature = BundleV03::new(
             VerificationMaterialV03::PublicKey {
@@ -639,31 +687,31 @@ mod tests {
         .to_json()
         .unwrap();
 
-        let public = &settings.verification_key;
-        verify_index_signature(public, bytes, signature.as_bytes()).unwrap();
-        assert!(verify_index_signature(public, b"altered index", signature.as_bytes()).is_err());
         assert!(
-            settings
-                .connection("other.invalid:5000/boot/example:dev")
-                .is_err()
+            verify_index_signature(&public, bytes, signature.as_bytes()).is_err(),
+            "the publisher accepted a P-256 guest"
         );
-
-        let other = directory.path().join("other.pub");
-        fs::write(
-            &other,
-            KeyPair::generate_ecdsa_p256()
-                .unwrap()
-                .public_key_der()
-                .unwrap()
-                .to_pem(),
-        )
-        .unwrap();
-        assert!(verify_index_signature(&other, bytes, signature.as_bytes()).is_err());
     }
 
-    /// Rejects development signing material exposed to other users on the machine.
+    /// A second key appended by mistake must stop signing before an archive is created.
     #[test]
-    fn development_signing_requires_private_file_permissions() {
+    fn guest_signing_rejects_multiple_private_keys() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let signer = GuestSigner::create(directory.path())?;
+        let key = private_file(&signer.signing_key)?;
+        fs::write(&signer.signing_key, key.repeat(2))?;
+
+        assert!(
+            sign_index(b"guest index", &signer.signing_key).is_err(),
+            "signing must reject a file with two PKCS#8 keys"
+        );
+
+        Ok(())
+    }
+
+    /// Rejects guest signing material exposed to other users on the machine.
+    #[test]
+    fn guest_signing_requires_private_file_permissions() {
         use std::os::unix::fs::PermissionsExt;
 
         let directory = tempfile::tempdir().unwrap();
