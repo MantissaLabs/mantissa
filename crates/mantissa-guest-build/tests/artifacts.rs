@@ -442,13 +442,34 @@ fn signed_release_fixture(directory: &Path) -> anyhow::Result<SignedReleaseFixtu
     })
 }
 
+/// Reads each archived blob by name so tests can compare it with its registry digest.
+#[cfg(feature = "registry")]
+fn archive_members(
+    archive: &Path,
+) -> anyhow::Result<std::collections::BTreeMap<std::path::PathBuf, Vec<u8>>> {
+    use std::collections::BTreeMap;
+    use std::io::Read;
+
+    let mut members = BTreeMap::new();
+    let mut archive = tar::Archive::new(fs::File::open(archive)?);
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        let path = entry.path()?.into_owned();
+        let mut bytes = Vec::new();
+        entry.read_to_end(&mut bytes)?;
+        assert!(
+            members.insert(path, bytes).is_none(),
+            "duplicate archive entry"
+        );
+    }
+
+    Ok(members)
+}
+
 /// Opens the actual archive to check that its signed release remains an unchanged OCI blob.
 #[cfg(feature = "registry")]
 #[test]
 fn offline_archive_names_the_guest_and_keeps_its_signature_with_the_index() -> anyhow::Result<()> {
-    use std::collections::BTreeMap;
-    use std::io::Read;
-
     use oci_client::manifest::{OciImageIndex, OciImageManifest};
     use sigstore_crypto::SigningScheme;
     use sigstore_types::Bundle;
@@ -487,19 +508,7 @@ fn offline_archive_names_the_guest_and_keeps_its_signature_with_the_index() -> a
     );
     assert!(!rejected.exists(), "failed verification left boot files");
 
-    let mut members = BTreeMap::new();
-    let mut archive = tar::Archive::new(fs::File::open(destination)?);
-    for entry in archive.entries()? {
-        let mut entry = entry?;
-        let path = entry.path()?.into_owned();
-        let mut bytes = Vec::new();
-        entry.read_to_end(&mut bytes)?;
-        assert!(
-            members.insert(path, bytes).is_none(),
-            "duplicate archive entry"
-        );
-    }
-
+    let members = archive_members(&destination)?;
     let root: OciImageIndex = serde_json::from_slice(&members[Path::new("index.json")])?;
     let [guest, signature] = root.manifests.as_slice() else {
         panic!("expected one guest and one signature in the archive index");
@@ -547,6 +556,23 @@ fn publisher_exposes_the_signed_release_through_the_mantissa_registry() -> anyho
 
     let directory = tempfile::tempdir()?;
     let release = signed_release_fixture(directory.path())?;
+    let archive = directory.path().join("guest.oci.tar");
+    mantissa_guest_build::registry::write_signed_archive(
+        &release.layout,
+        &archive,
+        &release.signing_key,
+        &release.verification_key,
+    )?;
+
+    // A publisher needs only the public key and the finished archive.
+    fs::remove_file(&release.signing_key)?;
+    let members = archive_members(&archive)?;
+    let root: oci_client::manifest::OciImageIndex =
+        serde_json::from_slice(&members[Path::new("index.json")])?;
+    let [_, signature] = root.manifests.as_slice() else {
+        panic!("expected one guest and its signature");
+    };
+
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -584,25 +610,40 @@ fn publisher_exposes_the_signed_release_through_the_mantissa_registry() -> anyho
         )?;
         let settings = Settings {
             registry: listener.local_addr()?.to_string(),
-            certificate_authority: listener.ca_certificate().expect("loopback CA").to_owned(),
+            certificate_authority: listener.ca_certificate().map(Path::to_owned),
             username: Some("mantissa".to_owned()),
             password: Some(password.to_string()),
             verification_key: release.verification_key,
-            signing_key: Some(release.signing_key),
         };
         let server = tokio::spawn(listener.serve(store.clone(), auth));
 
         let destination = format!("{}/{repository}:v1", settings.registry);
-        let published = publish(&release.layout, &destination, &settings).await?;
+        let published = publish(&archive, &destination, &settings).await?;
         let expected = format!(
             "{}/{repository}@{}",
             settings.registry, release.index.digest
         );
         assert_eq!(published, expected);
+
         let (tagged, _, _) = store
             .manifest_info(repository, ManifestReference::Tag("v1"))?
             .expect("verified release tag exists");
         assert_eq!(tagged.to_string(), release.index.digest);
+
+        let attachments = store.referrers(repository, tagged, None, None, 2)?;
+        let [published_signature] = attachments.entries.as_slice() else {
+            panic!("expected exactly one signature on the published guest");
+        };
+        assert_eq!(published_signature.digest.to_string(), signature.digest);
+
+        let fallback = release.index.digest.replace(':', "-");
+        assert!(
+            store
+                .manifest_info(repository, ManifestReference::Tag(&fallback))?
+                .is_none(),
+            "a registry that lists signatures directly needs no fallback tag"
+        );
+
         fetch(&published, &directory.path().join("download"), &settings).await?;
 
         // Denying reads lets the publisher upload all blobs but prevents destination verification.
@@ -620,11 +661,7 @@ fn publisher_exposes_the_signed_release_through_the_mantissa_registry() -> anyho
             ..settings
         };
         let destination = format!("{}/{unverified}:v1", push_only.registry);
-        assert!(
-            publish(&release.layout, &destination, &push_only)
-                .await
-                .is_err()
-        );
+        assert!(publish(&archive, &destination, &push_only).await.is_err());
 
         let digest = ManifestReference::Digest(release.index.digest.parse()?);
         assert!(

@@ -147,6 +147,7 @@ jobs:
             lld \
             llvm \
             pkg-config \
+            xz-utils \
             zstd
         shell: "bash"
       - name: "Install Rust stable for release binaries"
@@ -162,6 +163,17 @@ jobs:
       - name: "Install bpf-linker"
         run: "bash scripts/install-bpf-linker.sh"
         shell: "bash"
+      - name: "Build the native Firecracker guest"
+        run: "bash .github/scripts/build-release-guest.sh"
+        shell: "bash"
+        env:
+          "GUEST_VERIFICATION_KEY": "${{ vars.GUEST_VERIFICATION_KEY }}"
+      - name: "Save the native guest for the signed multi-architecture release"
+        uses: "actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a"
+        with:
+          "if-no-files-found": "error"
+          "name": "guest-${{ runner.arch }}"
+          "path": "target/guest-release"
       - name: Install dist
         run: ${{ matrix.install_dist.run }}
       # Get the dist-manifest
@@ -250,14 +262,27 @@ jobs:
           path: |
             ${{ steps.cargo-dist.outputs.paths }}
             ${{ env.BUILD_MANIFEST_NAME }}
+
+  custom-release-guest:
+    needs:
+      - plan
+      - build-local-artifacts
+    uses: ./.github/workflows/release-guest.yml
+    with:
+      plan: ${{ needs.plan.outputs.val }}
+    secrets: inherit
+    permissions:
+      "contents": "read"
+      "packages": "write"
   # Determines if we should publish/announce
   host:
     needs:
       - plan
       - build-local-artifacts
       - build-global-artifacts
+      - custom-release-guest
     # Only run if we're "publishing", and only if plan, local and global didn't fail (skipped is fine)
-    if: ${{ always() && needs.plan.result == 'success' && needs.plan.outputs.publishing == 'true' && (needs.build-global-artifacts.result == 'skipped' || needs.build-global-artifacts.result == 'success') && (needs.build-local-artifacts.result == 'skipped' || needs.build-local-artifacts.result == 'success') }}
+    if: ${{ always() && needs.plan.result == 'success' && needs.plan.outputs.publishing == 'true' && (needs.build-global-artifacts.result == 'skipped' || needs.build-global-artifacts.result == 'success') && (needs.custom-release-guest.result == 'skipped' || needs.custom-release-guest.result == 'success') && (needs.build-local-artifacts.result == 'skipped' || needs.build-local-artifacts.result == 'success') }}
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     runs-on: "mantissa-linux-x64-8-core"

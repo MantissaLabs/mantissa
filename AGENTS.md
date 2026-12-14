@@ -98,9 +98,11 @@ The reason for deleting the signing key belongs beside the deletion.
   binary formats, hexadecimal strings, or unnamed field positions. Prefer format
   libraries, named fields, and focused helpers. Give table cases clear names and
   include the failed expectation in assertion messages.
-- Keep Firecracker guest builds, registry publication, and privileged VM tests local
-  while the backend is under development. Do not add these to GitHub CI. Use
-  `scripts/run-firecracker-tests.sh` for the local suite.
+- Only release tags may build, sign, and publish Firecracker guests in GitHub
+  Actions. Keep the signing key in the protected release environment. Ordinary
+  pushes and pull requests must never publish a guest or access the key.
+- Run privileged VM tests locally with `scripts/run-firecracker-tests.sh`.
+  Never run them in GitHub Actions.
 
 ## Review
 

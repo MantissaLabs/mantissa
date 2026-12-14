@@ -14,6 +14,8 @@ unix-archive = ".tar.xz"
 checksum = "sha256"
 github-attestations = true
 github-build-setup = "../dist-build-setup.yml"
+global-artifacts-jobs = ["./release-guest"]
+github-custom-job-permissions = { release-guest = { contents = "read", packages = "write" } }
 
 [dist.github-custom-runners]
 global = "mantissa-linux-x64-8-core"

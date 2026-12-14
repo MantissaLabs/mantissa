@@ -209,39 +209,46 @@ current deletion records before it serves images. Mantissa verifies its
 local image copies and rebuilds missing repository indexes from surviving
 image holders. [Backup and disaster recovery](disaster-recovery.md)
 
-## Package a signed Firecracker guest
-
-Build the ARM64 and AMD64 guest outputs from the same checkout. The guest
-release version comes from `guest/release.json`. On the publisher, combine
-the build outputs and sign the combined OCI index with the release key.
-
-```sh
-./scripts/build-guest.sh index ./guest-layout ./arm64-build ./amd64-build
-./scripts/build-guest.sh archive ./guest-layout ./guest.oci.tar \
-  ./signing-key.der ./verification-key.pem
-```
-
-The archive includes both platforms, the original signed index, and its
-signature as an OCI artifact. The command prints the digest of the signed
-index. [OCI image layout](https://github.com/opencontainers/image-spec/blob/v1.1.1/image-layout.md)
-
 ## Select a Firecracker guest
 
-Mantissa [detects Firecracker](configuration.md#firecracker) on each worker.
-Guest selection applies to the whole cluster.
-
-Run the install once from a cluster member. It verifies the signed release
-for ARM64 and AMD64, confirms the approval on the image holders, and selects
-it for new submissions. Workloads already accepted keep their saved guest.
+[Mantissa detects Firecracker](configuration.md#firecracker) on each worker.
+Install a guest once for the cluster. With the official Mantissa release,
+choose a version to download from `ghcr.io/mantissalabs/guest`.
 
 ```sh
-mantissa guest install ./guest.oci.tar --verify-with ./verification-key.pem
+mantissa guest install 0.7.0
 mantissa guest status
 ```
 
-Pass `--if-unset` when seeding a new cluster. An explicit install can change
-an existing selection. The public key supplied with `--verify-with` applies
-to that release. To install by version, configure
-`runtimes.microvm.boot_release_repository` with the release OCI repository
-and configure `runtimes.microvm.boot_signatures` for the release signer.
-An explicit OCI source must be pinned by digest.
+For offline installation, download `guest.oci.tar` from the GitHub release
+and run the following command on a cluster member.
+
+```sh
+mantissa guest install ./guest.oci.tar
+```
+
+Both sources carry the same signed index, kernel and boot files for AMD64
+and ARM64. The daemon checks the signature and both platforms, then confirms
+the approval on the image holders. New workloads use the selected guest.
+Existing workloads keep their saved guest. Pass `--if-unset` to leave an
+existing selection in place when setting up a cluster.
+
+Official binaries include the guest verification key. A daemon built from
+source needs a trusted public key or an operator signing policy. Use
+`--verify-with` to supply a trusted PEM key for a single installation.
+
+```sh
+mantissa guest install ./guest.oci.tar --verify-with ./guest-verification-key.pem
+```
+
+To use your own registry for version lookups, set
+`runtimes.microvm.boot_release_repository`. An explicit OCI reference must
+be pinned by digest. Configuring `runtimes.microvm.boot_signatures` replaces
+the bundled trust policy. A key passed with `--verify-with` takes precedence
+for that installation.
+
+Each platform archive also includes the standalone `mantissa-guest` program
+for custom images. It is the same static executable that the build tool
+names `mantissa-guest-init` and installs as the guest's init process. A
+bootable guest also needs the kernel, initramfs and signed OCI metadata.
+See [building a custom guest](../crates/mantissa-guest-build/README.md).

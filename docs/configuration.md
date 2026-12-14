@@ -70,6 +70,8 @@ outside the daemon's `PATH`, specify their paths in `runtimes.microvm.firecracke
 `runtimes.microvm.jailer`, `images.umoci` and `images.mke2fs`.
 
 Once per cluster, [install a signed guest](registry.md#select-a-firecracker-guest).
+The default release repository is `ghcr.io/mantissalabs/guest`. Official
+builds include the public key for verifying these releases.
 Check `mantissa guest status` before submitting work with
 `execution_platform: "microvm"`. Workers fetch the approved guest on demand.
 

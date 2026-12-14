@@ -1,12 +1,12 @@
 [package]
 name = "mantissa"
-version = "0.6.0"
+version = "0.7.0"
 description = "Distributed scheduler and cluster management"
 license = "Apache-2.0"
 repository = "https://github.com/MantissaLabs/mantissa"
 homepage = "https://mantissa.io"
 readme = "README.md"
 license-files = ["LICENSE"]
-binaries = ["mantissa", "mantissa-sandbox-init"]
+binaries = ["mantissa", "mantissa-sandbox-init", "mantissa-guest"]
 out-dir = "../../target/dist/mantissa"
 build-command = ["../../scripts/dist-build.sh"]

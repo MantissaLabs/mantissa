@@ -137,21 +137,21 @@ should also show repeated successful curls against
 
 ## Run a Firecracker service in Lima
 
+If the checkout includes `guest/lima-images.release`, setup downloads the
+example files once and verifies the checksum on the host. Otherwise,
+[prepare the example files locally](#prepare-local-example-files) before
+running setup.
+
 Run setup from the checkout on a Lima host with nested virtualization.
+Pass `-i /path/to/files` to use a specific directory.
 
 ```sh
 ./setup-dev-cluster.sh -n 3 -r "$PWD"
 ```
 
-Setup stages prepared release files from `.lima/firecracker-media/` in the
-shared checkout. Each running VM gets BusyBox, the signed guest for ARM64 and
-AMD64, and the verification key under `/usr/share/mantissa/images/`. If a VM is
-stopped during setup, start it and rerun setup to stage the files on that VM.
-
-If `guest/lima-images.release` is present, setup downloads the listed bundle
-once and verifies its checksum on the host. To select a different local
-directory, pass `-i /path/to/release-media`.
-[Prepare release media](#prepare-release-media)
+Each running VM gets BusyBox, the signed guest for ARM64 and AMD64, and the
+verification key under `/usr/share/mantissa/images/`. If a VM is stopped
+during setup, start it and rerun setup to copy the files to that VM.
 
 Setup enables the local registry in `/etc/mantissa/config.ron` on new VMs
 and preserves existing configurations. Each VM trusts its own registry
@@ -196,35 +196,22 @@ mantissa services exec firecracker-demo --template client --no-stdin \
   wget -qO- http://<REPLICA_IP>:8000/
 ```
 
-### Prepare release media
+### Prepare local example files
 
-The publisher builds the guest once on each native architecture, combines the
-outputs, and signs the index. Use a new signing key for development releases
-if the previous key was copied to worker VMs. Keep the private key on the
-publisher. [Guest packaging](../docs/registry.md#package-a-signed-firecracker-guest)
-
-Place `busybox.oci.tar`, `guest.oci.tar`, and `guest-verification-key.pem`
-in the release directory. Use the pinned BusyBox 1.37.0 image and include
-both architectures in each archive. Record the checksums on the publisher.
+Download `guest.oci.tar` and `guest-verification-key.pem` from the same
+Mantissa release into `.lima/firecracker-media/`. Add a BusyBox 1.37.0 OCI
+archive for ARM64 and AMD64 named `busybox.oci.tar`. From that directory,
+record the checksums so each VM can verify the files after copying them.
 
 ```sh
-sha256sum busybox.oci.tar guest.oci.tar guest-verification-key.pem > SHA256SUMS
+shasum -a 256 busybox.oci.tar guest.oci.tar guest-verification-key.pem > SHA256SUMS
 ```
 
-To distribute the bundle with a release, publish the four files in one
-`mantissa-lima-images.tar` asset. Record its SHA-256 checksum and HTTPS URL
-on one line in `guest/lima-images.release` in the checkout that uses this
-release. The checksum also covers the public key in the archive.
+### Run the Firecracker tests in Lima
 
-```sh
-tar --format=ustar -cf mantissa-lima-images.tar \
-  SHA256SUMS busybox.oci.tar guest.oci.tar guest-verification-key.pem
-sha256sum mantissa-lima-images.tar
-```
-
-The local test runner uses the same guest archive and public key. Set
-`MANTISSA_FIRECRACKER_MEDIA` when they are in a directory other than the
-one provisioned by setup.
+Run the tests from the checkout in a VM. If the guest archive and public
+key are outside `/usr/share/mantissa/images/`, set
+`MANTISSA_FIRECRACKER_MEDIA` to the directory that contains both files.
 
 ```sh
 ./scripts/run-firecracker-tests.sh

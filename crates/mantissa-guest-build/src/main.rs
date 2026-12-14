@@ -17,11 +17,11 @@ fn main() -> Result<()> {
             bundle::build(Path::new(directory), &kernel::image()?)
         }
         #[cfg(feature = "registry")]
-        [command, directory, reference, settings] if command == "publish" => {
+        [command, archive, reference, settings] if command == "publish" => {
             registry_command(async {
                 let settings = mantissa_guest_build::registry::Settings::load(Path::new(settings))?;
                 let reference = mantissa_guest_build::registry::publish(
-                    Path::new(directory),
+                    Path::new(archive),
                     reference,
                     &settings,
                 )
@@ -71,7 +71,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         _ => anyhow::bail!(
-            "usage: mantissa-guest-build build <directory> | verify <directory> | bundle <directory> | index <output> <arm64> <amd64> | archive <layout> <output> <signing-key> <verification-key> | unpack <archive> <output> <verification-key> | publish <layout> <reference> <settings> | fetch <reference> <directory> <settings> | kernel"
+            "usage: mantissa-guest-build build <directory> | verify <directory> | bundle <directory> | index <output> <arm64> <amd64> | archive <layout> <output> <signing-key> <verification-key> | unpack <archive> <output> <verification-key> | publish <archive> <reference> <settings> | fetch <reference> <directory> <settings> | kernel"
         ),
     }
 }

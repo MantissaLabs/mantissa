@@ -1,6 +1,6 @@
 # mantissa-guest-build
 
-Local build and packaging tool for Firecracker guest releases.
+Build and package a custom Firecracker guest for your cluster.
 
 The tool builds `mantissa-guest-init` and `mantissa-sandbox-init` as
 statically linked executables and puts them in the initramfs. It downloads
@@ -29,9 +29,8 @@ different directory outside the checkout.
 
 ## Package Both Architectures
 
-On the publisher, combine the two outputs and sign the resulting OCI
-index. Use the publisher's private signing key and its matching public
-verification key.
+Combine both builds and sign the OCI index with your own P-256 key.
+Use a PKCS#8 private key in DER format and its public key in PEM format.
 
 ```sh
 ./scripts/build-guest.sh index ./guest-layout ./arm64-build ./amd64-build
@@ -40,13 +39,13 @@ verification key.
 ```
 
 The archive includes both architectures, the signed index, and its
-signature. Keep the private key on the publisher. The operator uses
-the archive and public key to install the guest once for the cluster.
-[Install a signed guest](../../docs/registry.md#select-a-firecracker-guest)
+signature. Use the archive and public key to
+[install the guest](../../docs/registry.md#select-a-firecracker-guest)
+once for the cluster.
 
 ## Verify and Test
 
-Use `unpack` with the publisher's public key to verify a signed archive
+Use `unpack` with a trusted public key to verify a signed archive
 and extract the boot files for the local architecture. The output
 directory must be new. Use `verify` for trusted native build output
 because it runs the packaged init binary to check its build identity.
@@ -56,7 +55,3 @@ because it runs the packaged init binary to check its build identity.
     ./verification-key.pem
 cargo test -p mantissa-guest-build --features registry
 ```
-
-The wrapper enables the `registry` feature for signing, unpacking, and
-the explicit `publish` and `fetch` commands. Ordinary Mantissa builds
-leave guest preparation to this tool.

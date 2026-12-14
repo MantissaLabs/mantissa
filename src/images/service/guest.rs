@@ -4,6 +4,7 @@ use super::{
     BootTrust, ImageError, ImageResult, ImageService, RegistrySession, RegistryUse,
     managed_reference, normalize_boot_reference,
 };
+use crate::images::config::SignaturePolicy;
 use crate::store::replicated::registry_catalog::{
     CatalogError, GuestRelease, MANAGED_GUEST_REPOSITORY,
 };
@@ -50,6 +51,13 @@ impl ImageService {
         source: &str,
         key: Option<String>,
     ) -> ImageResult<GuestRelease> {
+        // Save the release key with the approval so other nodes can verify
+        // this digest even after a later Mantissa release changes its key.
+        let key = installation_key(
+            &self.runtime.boot_signatures,
+            key,
+            option_env!("MANTISSA_GUEST_VERIFICATION_KEY"),
+        );
         let trust = self.guest_trust(key.as_deref()).await?;
         let session = self.boot_session(source, RegistryUse::Admission).await?;
 
@@ -145,7 +153,51 @@ impl ImageService {
     }
 }
 
+/// Gives an explicit install key priority over the node's signing policy.
+/// The bundled key is only a default for nodes without an operator trust policy.
+fn installation_key(
+    policy: &SignaturePolicy,
+    explicit: Option<String>,
+    bundled: Option<&str>,
+) -> Option<String> {
+    if explicit.is_some() {
+        return explicit;
+    }
+
+    let default_policy = SignaturePolicy {
+        required: true,
+        ..Default::default()
+    };
+    if policy != &default_policy {
+        return None;
+    }
+
+    bundled.map(str::to_owned)
+}
+
 /// Reports guest approval failures during image preparation.
 fn approval_error(error: impl std::fmt::Display) -> ImageError {
     ImageError::Verification(error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An official release must respect a cluster's custom signer just as a
+    /// source build does. An explicit key applies to this installation alone.
+    #[test]
+    fn bundled_guest_key_never_overrides_operator_trust() {
+        let mut policy = crate::config::MicrovmRuntimeConfig::default().boot_signatures;
+        let bundled = Some("release key");
+
+        assert_eq!(installation_key(&policy, None, bundled).as_deref(), bundled);
+        assert_eq!(installation_key(&policy, None, None), None);
+
+        policy.public_keys.push("operator.pem".into());
+        assert_eq!(installation_key(&policy, None, bundled), None);
+
+        let selected = installation_key(&policy, Some("custom key".into()), bundled);
+        assert_eq!(selected.as_deref(), Some("custom key"));
+    }
 }

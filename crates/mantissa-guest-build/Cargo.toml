@@ -1,6 +1,6 @@
 [package]
 name = "mantissa-guest-build"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 publish = false
 license.workspace = true
@@ -42,6 +42,11 @@ zeroize = { version = "1.9.1", default-features = false, features = ["alloc"], o
 aws-lc-rs = { version = "1", default-features = false }
 cpio = "0.4.2"
 ed25519-dalek = { workspace = true }
+http = "1"
+http-body-util = "0.1"
 mantissa-registry = { path = "../mantissa-registry" }
+parking_lot = { workspace = true }
 tempfile = "3"
+tokio = { workspace = true, features = ["macros", "rt"] }
+tower = { version = "0.5", default-features = false, features = ["util"] }
 uuid = "1"

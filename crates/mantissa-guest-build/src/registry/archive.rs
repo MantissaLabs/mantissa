@@ -5,12 +5,14 @@ use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
 use mantissa_guest::artifact::{
-    ARTIFACT_TYPE, BootManifest, INDEX_MEDIA_TYPE, MANIFEST_MEDIA_TYPE, MAX_INITRAMFS_BYTES,
-    MAX_KERNEL_BYTES,
+    ARTIFACT_TYPE, BootIndex, BootManifest, INDEX_MEDIA_TYPE, MANIFEST_MEDIA_TYPE,
+    MAX_INITRAMFS_BYTES, MAX_KERNEL_BYTES,
 };
 use oci_client::manifest::{ImageIndexEntry, OciImageIndex, OciImageManifest};
 
-use super::{SIGNATURE_MEDIA_TYPE, digest, sign_index, verify_index_signature};
+use super::{
+    BootSignature, SIGNATURE_MEDIA_TYPE, digest, index_entry, sign_index, verify_index_signature,
+};
 use crate::bundle;
 
 const MAX_ARCHIVE_FILES: usize = 32;
@@ -31,8 +33,7 @@ pub fn write_signed_archive(
     index.select("aarch64")?;
 
     let signature = sign_index(&raw, signing_key, verification_key)?;
-    let signature_manifest = serde_json::to_vec(&signature.manifest)?;
-    let mut guest = archive_entry(&raw, INDEX_MEDIA_TYPE, ARTIFACT_TYPE)?;
+    let mut guest = index_entry(&raw, INDEX_MEDIA_TYPE, ARTIFACT_TYPE)?;
     guest.annotations = Some(BTreeMap::from([(
         "org.opencontainers.image.ref.name".to_owned(),
         "guest".to_owned(),
@@ -43,8 +44,8 @@ pub fn write_signed_archive(
         media_type: Some(INDEX_MEDIA_TYPE.to_owned()),
         manifests: vec![
             guest,
-            archive_entry(
-                &signature_manifest,
+            index_entry(
+                &signature.manifest,
                 MANIFEST_MEDIA_TYPE,
                 SIGNATURE_MEDIA_TYPE,
             )?,
@@ -69,9 +70,9 @@ pub fn write_signed_archive(
     let mut saved = BTreeSet::new();
     for bytes in [
         raw.as_slice(),
-        signature_manifest.as_slice(),
-        signature.config.data.as_ref(),
-        signature.layer.data.as_ref(),
+        signature.manifest.as_slice(),
+        signature.config.as_slice(),
+        signature.layer.as_slice(),
     ] {
         let identity = digest(bytes);
         if saved.insert(identity.clone()) {
@@ -109,6 +110,46 @@ pub fn write_signed_archive(
     Ok(guest_digest)
 }
 
+/// Retains the original OCI bytes so re-encoding JSON cannot change a published digest.
+pub(super) struct SignedGuest {
+    pub index: BootIndex,
+    pub raw_index: Vec<u8>,
+    pub signature: BootSignature,
+}
+
+/// Verifies both architectures and their signed index before an offline
+/// installation or a registry upload can use any files from the archive.
+pub(super) fn read_signed_archive(
+    source: &Path,
+    directory: &Path,
+    key: &Path,
+) -> Result<SignedGuest> {
+    unpack_files(source, directory)?;
+
+    let envelope: OciImageIndex =
+        serde_json::from_reader(File::open(directory.join("index.json"))?)?;
+    let [guest, attachment] = envelope.manifests.as_slice() else {
+        anyhow::bail!("guest archive must contain a guest index and its signature");
+    };
+    ensure!(
+        guest.artifact_type.as_deref() == Some(ARTIFACT_TYPE),
+        "guest archive does not name a boot index"
+    );
+    let raw_index = read_metadata(directory, &guest.digest, guest.size.try_into()?)?;
+    let signature = read_archive_signature(directory, guest, attachment)?;
+    verify_index_signature(key, &raw_index, &signature.layer)?;
+
+    let index = bundle::verify_index(directory, &raw_index)?;
+    index.select("aarch64")?;
+    index.select("x86_64")?;
+
+    Ok(SignedGuest {
+        index,
+        raw_index,
+        signature,
+    })
+}
+
 /// Verifies the signed release offline and prepares its native files for local VM tests.
 pub fn unpack_signed_archive(source: &Path, destination: &Path, key: &Path) -> Result<()> {
     ensure!(
@@ -120,24 +161,12 @@ pub fn unpack_signed_archive(source: &Path, destination: &Path, key: &Path) -> R
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let archive = tempfile::tempdir_in(parent)?;
-    unpack_files(source, archive.path())?;
+    let SignedGuest {
+        index,
+        raw_index,
+        signature,
+    } = read_signed_archive(source, archive.path(), key)?;
 
-    let envelope: OciImageIndex =
-        serde_json::from_reader(File::open(archive.path().join("index.json"))?)?;
-    let [guest, attachment] = envelope.manifests.as_slice() else {
-        anyhow::bail!("guest archive must contain a guest index and its signature");
-    };
-    ensure!(
-        guest.artifact_type.as_deref() == Some(ARTIFACT_TYPE),
-        "guest archive does not name a boot index"
-    );
-    let raw_index = read_metadata(archive.path(), &guest.digest, guest.size.try_into()?)?;
-    let signature = read_archive_signature(archive.path(), guest, attachment)?;
-    verify_index_signature(key, &raw_index, &signature)?;
-
-    let index = bundle::verify_index(archive.path(), &raw_index)?;
-    index.select("aarch64")?;
-    index.select("x86_64")?;
     let platform = index.select(std::env::consts::ARCH)?.descriptor();
     let manifest_path = bundle::blob_path(archive.path(), &platform)?;
     let manifest: BootManifest = serde_json::from_reader(File::open(&manifest_path)?)?;
@@ -147,7 +176,7 @@ pub fn unpack_signed_archive(source: &Path, destination: &Path, key: &Path) -> R
     fs::create_dir_all(layout.join("blobs/sha256"))?;
     fs::write(layout.join("index.json"), &raw_index)?;
     fs::write(output.path().join("index.json"), &raw_index)?;
-    fs::write(output.path().join("signature.json"), signature)?;
+    fs::write(output.path().join("signature.json"), signature.layer)?;
     fs::copy(key, output.path().join("verification-key.pem"))?;
     fs::hard_link(&manifest_path, layout.join(blob_name(&platform.digest)?))?;
     fs::hard_link(&manifest_path, output.path().join("manifest.json"))?;
@@ -225,7 +254,7 @@ fn read_archive_signature(
     layout: &Path,
     guest: &ImageIndexEntry,
     attachment: &ImageIndexEntry,
-) -> Result<Vec<u8>> {
+) -> Result<BootSignature> {
     let raw = read_metadata(layout, &attachment.digest, attachment.size.try_into()?)?;
     let signature: OciImageManifest = serde_json::from_slice(&raw)?;
     let subject = signature
@@ -243,7 +272,17 @@ fn read_archive_signature(
         anyhow::bail!("guest signature must contain a single bundle");
     };
 
-    read_metadata(layout, &layer.digest, layer.size.try_into()?)
+    ensure!(
+        layer.media_type == SIGNATURE_MEDIA_TYPE,
+        "invalid guest signature layer"
+    );
+    let config = signature.config;
+
+    Ok(BootSignature {
+        manifest: raw,
+        config: read_metadata(layout, &config.digest, config.size.try_into()?)?,
+        layer: read_metadata(layout, &layer.digest, layer.size.try_into()?)?,
+    })
 }
 
 /// Checks metadata against its archive descriptor before parsing it or using its bytes.
@@ -261,18 +300,6 @@ fn read_metadata(layout: &Path, expected: &str, size: u64) -> Result<Vec<u8>> {
     ensure!(digest(&bytes) == expected, "guest metadata digest mismatch");
 
     Ok(bytes)
-}
-
-/// Describes an archive entry without changing or reserializing the bytes it names.
-fn archive_entry(bytes: &[u8], media_type: &str, artifact_type: &str) -> Result<ImageIndexEntry> {
-    Ok(ImageIndexEntry {
-        media_type: media_type.to_owned(),
-        digest: digest(bytes),
-        size: bytes.len().try_into()?,
-        platform: None,
-        annotations: None,
-        artifact_type: Some(artifact_type.to_owned()),
-    })
 }
 
 /// Maps a verified or locally computed digest to its canonical OCI archive path.

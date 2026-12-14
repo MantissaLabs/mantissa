@@ -985,7 +985,7 @@ impl Default for MicrovmRuntimeConfig {
         Self {
             enabled: true,
             boot_bundle: None,
-            boot_release_repository: None,
+            boot_release_repository: Some("ghcr.io/mantissalabs/guest".into()),
             boot_signatures: crate::images::config::SignaturePolicy {
                 required: true,
                 ..Default::default()
@@ -2949,6 +2949,10 @@ mod tests {
         let worker = &config.runtimes.microvm;
         assert!(worker.enabled);
         assert!(worker.boot_bundle.is_none());
+        assert_eq!(
+            worker.boot_release_repository.as_deref(),
+            Some("ghcr.io/mantissalabs/guest")
+        );
 
         let reservation = worker.overhead.reserve(1000, 64 << 20, true)?;
 

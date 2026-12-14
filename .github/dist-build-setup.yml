@@ -34,3 +34,16 @@
 - name: Install bpf-linker
   shell: bash
   run: bash scripts/install-bpf-linker.sh
+
+- name: Build the native Firecracker guest
+  shell: bash
+  env:
+    GUEST_VERIFICATION_KEY: ${{ vars.GUEST_VERIFICATION_KEY }}
+  run: bash .github/scripts/build-release-guest.sh
+
+- name: Save the native guest for the signed multi-architecture release
+  uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+  with:
+    name: guest-${{ runner.arch }}
+    path: target/guest-release
+    if-no-files-found: error
