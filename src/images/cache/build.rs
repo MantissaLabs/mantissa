@@ -80,7 +80,7 @@ impl DiskCache {
             .await;
 
         if tokio::fs::remove_dir_all(&staging.path).await.is_err() {
-            self.failed_cleanup.lock().push(staging);
+            self.pending_cleanup.lock().push(staging);
         }
 
         result
@@ -181,7 +181,7 @@ impl DiskCache {
             let reservation = staging.reservations.pop().ok_or_else(|| {
                 ImageError::Preparation("missing published disk reservation".into())
             })?;
-            self.failed_cleanup.lock().push(Staging {
+            self.pending_cleanup.lock().push(Staging {
                 path: published,
                 reservations: vec![reservation],
                 _evicted_image: None,
@@ -209,6 +209,7 @@ impl DiskCache {
             Entry {
                 image: result.clone(),
                 used: Instant::now(),
+                verification: None,
             },
         );
 

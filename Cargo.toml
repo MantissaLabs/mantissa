@@ -104,6 +104,11 @@ disallowed_types = "warn"
 [profile.dev.package.blake3]
 opt-level = 3
 
+# Firecracker verifies entire application disks with SHA-256. Keep those
+# checks fast on development nodes that use the software implementation.
+[profile.dev.package.sha2]
+opt-level = 3
+
 [lints]
 workspace = true
 

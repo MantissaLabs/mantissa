@@ -357,7 +357,9 @@ impl ImageService {
             .platform(std::env::consts::ARCH)
             .map_err(|_| ImageError::Unsupported("accepted image architecture".into()))?;
 
-        Ok(cache.cached(&platform.manifest_digest, &platform.architecture))
+        cache
+            .cached(&platform.manifest_digest, &platform.architecture)
+            .await
     }
 
     /// Fetches only the saved platform manifest and builds its application disk on the executing node.
@@ -372,7 +374,10 @@ impl ImageService {
             .platform(std::env::consts::ARCH)
             .map_err(|_| ImageError::Unsupported("accepted image architecture".into()))?;
         let cache = self.disk_cache().await?;
-        if let Some(image) = cache.cached(&platform.manifest_digest, &platform.architecture) {
+        if let Some(image) = cache
+            .cached(&platform.manifest_digest, &platform.architecture)
+            .await?
+        {
             return Ok(image);
         }
 
@@ -418,6 +423,7 @@ impl ImageService {
         let cache = self.disk_cache().await?;
         let base = cache
             .cached(&offered.manifest_digest, &offered.architecture)
+            .await?
             .filter(|base| !offered.is_private() && base.disk_path == offered.disk_path)
             .ok_or_else(|| {
                 ImageError::Verification(

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
@@ -9,7 +9,7 @@ use mantissa_store::database::Database;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::{OnceCell, Semaphore, watch};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -70,6 +70,13 @@ struct Metadata {
 struct Entry {
     image: PreparedImage,
     used: Instant,
+    verification: Option<Arc<DiskVerification>>,
+}
+
+/// Concurrent launches share one digest check when they first reuse an idle disk after restart.
+struct DiskVerification {
+    expected: String,
+    valid: OnceCell<bool>,
 }
 
 struct Job {
@@ -95,7 +102,7 @@ pub struct DiskCache {
     saved: Mutex<HashMap<Uuid, (LeaseRecord, saved::SavedImage)>>,
     copy_locks: Mutex<HashMap<ImageOwner, Weak<tokio::sync::Mutex<()>>>>,
     store: ImageLeaseStore,
-    failed_cleanup: Mutex<Vec<Staging>>,
+    pending_cleanup: Mutex<Vec<Staging>>,
     _lock: std::fs::File,
 }
 
@@ -204,7 +211,7 @@ impl DiskCache {
             saved: Mutex::new(HashMap::new()),
             copy_locks: Mutex::new(HashMap::new()),
             store: ImageLeaseStore::new(database).map_err(cache_io)?,
-            failed_cleanup: Mutex::new(Vec::new()),
+            pending_cleanup: Mutex::new(Vec::new()),
             _lock: lock,
         });
         cache.restore().await?;
@@ -224,7 +231,11 @@ impl DiskCache {
         }
 
         records.retain(|record| record.state != LeaseState::Preparing);
-        let required_by_vms: std::collections::HashSet<_> = records
+        let leased: HashSet<_> = records
+            .iter()
+            .map(|record| record.cache_key.as_str())
+            .collect();
+        let required_by_vms: HashSet<_> = records
             .iter()
             .filter(|record| record.state == LeaseState::Writable)
             .map(|record| record.cache_key.as_str())
@@ -237,8 +248,10 @@ impl DiskCache {
         while let Some(directory) = directories.next_entry().await.map_err(cache_io)? {
             let key = directory.file_name().to_string_lossy().into_owned();
             validate_key(&key)?;
-            let image = match self.restore_base(&directory.path(), &key).await {
-                Ok(image) => image,
+
+            let in_use = leased.contains(key.as_str());
+            let entry = match self.restore_base(&directory.path(), &key, in_use).await {
+                Ok(entry) => entry,
                 Err(error) if required_by_vms.contains(key.as_str()) => return Err(error),
                 Err(error) => {
                     tracing::warn!(cache_key = %key, %error, "discarding an invalid prepared disk with no VM owner");
@@ -249,13 +262,7 @@ impl DiskCache {
                 }
             };
 
-            self.entries.lock().insert(
-                key,
-                Entry {
-                    image,
-                    used: Instant::now(),
-                },
-            );
+            self.entries.lock().insert(key, entry);
         }
 
         for record in records {
@@ -322,8 +329,9 @@ impl DiskCache {
         Ok(())
     }
 
-    /// Validates a completion marker and disk before restoring its immutable cache ownership.
-    async fn restore_base(&self, directory: &Path, key: &str) -> ImageResult<PreparedImage> {
+    /// Account for every cached disk at startup. Only a VM or saved session needs
+    /// its base verified before recovery can finish.
+    async fn restore_base(&self, directory: &Path, key: &str, in_use: bool) -> ImageResult<Entry> {
         if !tokio::fs::symlink_metadata(directory)
             .await
             .map_err(cache_io)?
@@ -351,11 +359,21 @@ impl DiskCache {
         }
 
         let path = directory.join("application.ext4");
-        if file_digest(&path, metadata.disk_bytes).await? != metadata.disk_digest {
-            return Err(ImageError::Verification(
-                "prepared disk changed after publication".into(),
-            ));
-        }
+        let verification = if in_use {
+            verify_base_disk(&path, metadata.disk_bytes, &metadata.disk_digest).await?;
+            None
+        } else {
+            // Check the file type and length before charging storage. Reading all
+            // the contents here would make startup slower as the cache grows.
+            open_disk(&path, metadata.disk_bytes).await?;
+            crate::workload::execution::validate_digest(&metadata.disk_digest)
+                .map_err(|_| ImageError::Verification("prepared disk digest".into()))?;
+
+            Some(Arc::new(DiskVerification {
+                expected: metadata.disk_digest,
+                valid: OnceCell::new(),
+            }))
+        };
 
         let reservation = self.budget.restore(metadata.disk_bytes).map_err(|_| {
             ImageError::Verification("restored base disk accounting overflow".into())
@@ -371,16 +389,74 @@ impl DiskCache {
         image.process = metadata.process.into();
         image.filesystem_uuid = metadata.filesystem_uuid;
 
-        Ok(image)
+        Ok(Entry {
+            image,
+            used: Instant::now(),
+            verification,
+        })
     }
 
-    /// Returns a verified cached base without consulting credentials or contacting a registry.
-    pub(crate) fn cached(&self, manifest: &str, architecture: &str) -> Option<PreparedImage> {
+    /// Return a verified base without contacting the registry, even after a restart.
+    pub(crate) async fn cached(
+        &self,
+        manifest: &str,
+        architecture: &str,
+    ) -> ImageResult<Option<PreparedImage>> {
         let key = self.key(manifest, architecture);
-        self.entries.lock().get_mut(&key).map(|entry| {
+        let (image, verification) = {
+            let mut entries = self.entries.lock();
+            let Some(entry) = entries.get_mut(&key) else {
+                return Ok(None);
+            };
+
+            // Hold the storage reservation across verification so eviction
+            // cannot replace the disk while we read it.
             entry.used = Instant::now();
-            entry.image.clone()
-        })
+            (entry.image.clone(), entry.verification.clone())
+        };
+
+        let Some(check) = verification else {
+            return Ok(Some(image));
+        };
+
+        let valid = check
+            .valid
+            .get_or_try_init(|| self.verify_idle_base(&image, &check.expected))
+            .await?;
+
+        Ok(valid.then_some(image))
+    }
+
+    /// Check an idle disk before its first use. A damaged disk becomes a cache
+    /// miss so the caller can rebuild it from the accepted manifest.
+    async fn verify_idle_base(&self, image: &PreparedImage, expected: &str) -> ImageResult<bool> {
+        let _permit = self
+            .workers
+            .permits
+            .acquire()
+            .await
+            .map_err(|_| ImageError::Cancelled)?;
+
+        let key = &image.cache_entry;
+        match verify_base_disk(&image.disk_path, image.allocated_bytes, expected).await {
+            Ok(()) => return Ok(true),
+            Err(error) => {
+                tracing::warn!(cache_key = %key, %error, "discarding an invalid idle disk")
+            }
+        }
+
+        // Keep the storage charge until the next reservation removes the old
+        // directory. A rebuild must clear that path before publishing a new disk.
+        let mut entries = self.entries.lock();
+        if let Some(entry) = entries.remove(key) {
+            self.pending_cleanup.lock().push(Staging {
+                path: self.root.join("entries").join(key),
+                reservations: Vec::new(),
+                _evicted_image: Some(entry.image),
+            });
+        }
+
+        Ok(false)
     }
 
     /// Shares one preparation per source key while retaining independent caller cancellation.
@@ -400,7 +476,7 @@ impl DiskCache {
         let mut session = Some(session);
 
         loop {
-            if let Some(image) = self.cached(&manifest, &architecture) {
+            if let Some(image) = self.cached(&manifest, &architecture).await? {
                 return Ok(image);
             }
 
@@ -414,8 +490,10 @@ impl DiskCache {
 
                     (job.clone(), false, cancelled)
                 } else {
-                    if let Some(image) = self.cached(&manifest, &architecture) {
-                        return Ok(image);
+                    // A preparation may have finished between the lookup and
+                    // taking the jobs lock. Retry without holding it across I/O.
+                    if self.entries.lock().contains_key(&key) {
+                        continue;
                     }
 
                     let (result, _) = watch::channel(None);
@@ -548,22 +626,28 @@ impl DiskCache {
         })
     }
 
-    /// Removes only unreferenced cache entries and keeps their charge if physical cleanup fails.
-    fn reserve_after_cleanup(&self, bytes: u64) -> ImageResult<RuntimeStorageReservation> {
-        self.failed_cleanup
-            .lock()
-            .retain(|staging| match std::fs::remove_dir_all(&staging.path) {
-                Ok(()) => false,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-                Err(_) => true,
-            });
+    /// Remove rejected disks and unfinished builds before another preparation
+    /// can publish to the same path. Keep charging storage until removal succeeds.
+    fn cleanup_pending_disks(&self) -> ImageResult<()> {
+        let mut pending = self.pending_cleanup.lock();
+        pending.retain(|staging| match std::fs::remove_dir_all(&staging.path) {
+            Ok(()) => false,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(_) => true,
+        });
 
-        // A failed publication can still occupy its final path. Clear it before allowing reuse.
-        if !self.failed_cleanup.lock().is_empty() {
+        if !pending.is_empty() {
             return Err(ImageError::Capacity(
                 "image files awaiting cleanup still occupy storage".into(),
             ));
         }
+
+        Ok(())
+    }
+
+    /// Evict the least recently used unreferenced disks until a new allocation fits.
+    fn reserve_after_cleanup(&self, bytes: u64) -> ImageResult<RuntimeStorageReservation> {
+        self.cleanup_pending_disks()?;
 
         loop {
             if let Ok(reservation) = self.budget.reserve(bytes) {
@@ -591,7 +675,7 @@ impl DiskCache {
                 _evicted_image: Some(entry.image),
             };
             if let Err(error) = std::fs::remove_dir_all(&staging.path) {
-                self.failed_cleanup.lock().push(staging);
+                self.pending_cleanup.lock().push(staging);
                 return Err(cache_io(error));
             }
         }
@@ -682,6 +766,17 @@ async fn open_disk(path: &Path, expected_bytes: u64) -> ImageResult<tokio::fs::F
     }
 
     Ok(file)
+}
+
+/// A recovered base must still match the digest recorded when preparation finished.
+async fn verify_base_disk(path: &Path, bytes: u64, expected: &str) -> ImageResult<()> {
+    if file_digest(path, bytes).await? != expected {
+        return Err(ImageError::Verification(
+            "prepared disk changed after publication".into(),
+        ));
+    }
+
+    Ok(())
 }
 
 /// Hashes the entire disk before trusting its contents as a copy source.

@@ -90,7 +90,16 @@ async fn wait_for_cache_release(cache: Arc<DiskCache>) {
     .unwrap();
 }
 
-/// Real tool preparation publishes immutable bases and independent writable disks that survive restart.
+/// Change the contents without changing the length so only a digest check can detect the damage.
+fn damage_disk(path: &Path) {
+    use std::io::Write;
+
+    let mut file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+    file.write_all(b"changed").unwrap();
+    file.sync_all().unwrap();
+}
+
+/// Recover a cached base offline and keep each VM's private disk across restarts.
 #[tokio::test]
 async fn image_cache_prepares_private_disks_and_recovers_owners() {
     if !enabled() {
@@ -131,6 +140,18 @@ async fn image_cache_prepares_private_disks_and_recovers_owners() {
     assert_eq!(base.manifest_digest, artifact.digest);
     assert_eq!((base.process.uid, base.process.gid), (1234, 5678));
     assert_eq!(base.process.supplementary_gids, [42]);
+
+    drop((base, registry));
+    wait_for_cache_release(cache).await;
+
+    let cache = DiskCache::open(config.clone(), &runtime, database.clone())
+        .await
+        .unwrap();
+    let base = cache
+        .cached(&artifact.digest, std::env::consts::ARCH)
+        .await
+        .expect("verify the idle disk")
+        .expect("reuse the cached disk without the registry");
 
     let owner = ImageOwner {
         workload_id: Uuid::new_v4(),
@@ -205,12 +226,15 @@ async fn image_cache_prepares_private_disks_and_recovers_owners() {
 
     drop((base, first, repeated, second));
     wait_for_cache_release(cache).await;
-    drop(registry);
 
-    let cache = DiskCache::open(config, &runtime, database).await.unwrap();
+    let cache = DiskCache::open(config.clone(), &runtime, database.clone())
+        .await
+        .unwrap();
     let base = cache
         .cached(&artifact.digest, std::env::consts::ARCH)
-        .unwrap();
+        .await
+        .expect("look up the recovered base")
+        .expect("the running VMs still own their base");
 
     {
         let leases = cache.leases.lock();
@@ -229,6 +253,18 @@ async fn image_cache_prepares_private_disks_and_recovers_owners() {
     cache.release(id).await.unwrap();
 
     assert!(!private_path.exists());
+
+    // The second VM still owns the base. Recovery must detect damage before
+    // accepting work and leave the disk in place for the owner.
+    let disk = base.disk_path.clone();
+    drop(base);
+    wait_for_cache_release(cache).await;
+    damage_disk(&disk);
+
+    let recovery = DiskCache::open(config, &runtime, database).await;
+
+    assert!(matches!(recovery, Err(ImageError::Verification(_))));
+    assert!(disk.exists(), "discarded a base still owned by a VM");
 }
 
 /// One dropped waiter cannot cancel another caller, while the final waiter cancels and reaps work.
@@ -740,6 +776,8 @@ async fn image_cache_recovers_after_physical_disk_exhaustion() {
     assert!(
         cache
             .cached(&artifact.digest, std::env::consts::ARCH)
+            .await
+            .unwrap()
             .is_some()
     );
 
@@ -773,7 +811,8 @@ async fn image_cache_recovers_after_physical_disk_exhaustion() {
     wait_for_cache_release(cache).await;
 }
 
-/// A changed completed disk fails verification before it can be handed to a new VM.
+/// Startup charges an idle disk without reading its contents. The first callers
+/// must reject damaged bytes and allow a fresh copy to replace them.
 #[tokio::test]
 async fn image_cache_rebuilds_corrupt_unowned_completed_disks() {
     if !enabled() {
@@ -805,28 +844,31 @@ async fn image_cache_rebuilds_corrupt_unowned_completed_disks() {
         .await
         .unwrap();
     let disk = base.disk_path.clone();
+    let bytes = base.allocated_bytes;
     drop(base);
     wait_for_cache_release(cache).await;
-    {
-        use tokio::io::AsyncWriteExt;
-        let mut file = tokio::fs::OpenOptions::new()
-            .write(true)
-            .open(&disk)
-            .await
-            .unwrap();
-        file.write_all(b"changed").await.unwrap();
-        file.flush().await.unwrap();
-        file.sync_all().await.unwrap();
-    }
+
+    damage_disk(&disk);
 
     let cache = DiskCache::open(config.clone(), &runtime, database)
         .await
         .unwrap();
-    assert!(
-        cache
-            .cached(&artifact.digest, std::env::consts::ARCH)
-            .is_none()
+
+    assert!(disk.exists(), "startup eagerly discarded the idle disk");
+    assert_eq!(cache.budget.reserved_bytes(), bytes);
+
+    let (first, second) = tokio::join!(
+        cache.cached(&artifact.digest, std::env::consts::ARCH),
+        cache.cached(&artifact.digest, std::env::consts::ARCH),
     );
+
+    assert!(first.unwrap().is_none(), "returned a damaged disk");
+    assert!(
+        second.unwrap().is_none(),
+        "a second caller bypassed verification"
+    );
+    assert_eq!(cache.budget.reserved_bytes(), bytes);
+
     let rebuilt = cache
         .prepare(
             artifact.digest.clone(),
@@ -836,7 +878,9 @@ async fn image_cache_rebuilds_corrupt_unowned_completed_disks() {
         )
         .await
         .unwrap();
+
     assert_eq!(rebuilt.manifest_digest, artifact.digest);
+    assert_eq!(cache.budget.reserved_bytes(), rebuilt.allocated_bytes);
 }
 
 /// Cancelling the final caller kills the complete tool process tree before staging and charges disappear.
@@ -1109,16 +1153,18 @@ async fn image_cache_keeps_failed_evictions_unavailable_and_charged() {
     assert!(
         cache
             .cached(&artifact.digest, std::env::consts::ARCH)
+            .await
+            .unwrap()
             .is_none()
     );
     assert_eq!(cache.budget.reserved_bytes(), bytes);
-    let retired = cache.failed_cleanup.lock()[0].path.clone();
+    let retired = cache.pending_cleanup.lock()[0].path.clone();
     assert!(retired.is_file());
     assert!(!directory.exists());
 
     std::fs::remove_file(retired).unwrap();
     let reservation = cache.reserve(runtime.storage_limit_bytes).await.unwrap();
-    assert!(cache.failed_cleanup.lock().is_empty());
+    assert!(cache.pending_cleanup.lock().is_empty());
     drop(reservation);
     assert_eq!(cache.budget.reserved_bytes(), 0);
 
@@ -1346,6 +1392,7 @@ async fn firecracker_session_rejects_unverified_foreign_and_damaged_disks() -> a
     cache.verify(session_id, first).await?;
     let base = cache
         .cached(&artifact.digest, std::env::consts::ARCH)
+        .await?
         .expect("retained base");
     let charged = 2 * base.allocated_bytes;
     assert_eq!(cache.budget.reserved_bytes(), charged);
