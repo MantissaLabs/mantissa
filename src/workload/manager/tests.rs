@@ -84,6 +84,7 @@ use ed25519_dalek::SigningKey;
 use mantissa_net::noise::NoiseKeys;
 use mantissa_protocol::server::cluster_session;
 use mantissa_store::gc::StoreGcPolicy;
+use mantissa_volume::catalog::{ReplicaKey, SavedGuestVolume};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::convert::TryFrom;
@@ -233,9 +234,11 @@ struct MockRuntimeBackend {
     pull_delay: Arc<AsyncMutex<Option<std::time::Duration>>>,
 }
 
+#[derive(Default)]
 struct FakeReplicatedVolumeAccess {
     ready: AtomicBool,
     ready_calls: AtomicUsize,
+    guest: parking_lot::Mutex<Option<SavedGuestVolume>>,
     mounted: AtomicBool,
     fail_mount: AtomicBool,
     fail_unmount: AtomicBool,
@@ -255,24 +258,25 @@ impl super::volumes::ReplicatedVolumeAccess for FakeReplicatedVolumeAccess {
     }
 
     /// Returns the readiness selected by the test.
-    async fn is_ready(
-        &self,
-        _key: mantissa_volume::catalog::ReplicaKey,
-        _required_capacity_bytes: u64,
-    ) -> Result<bool> {
+    async fn is_ready(&self, _key: ReplicaKey, _required_capacity_bytes: u64) -> Result<bool> {
         self.ready_calls.fetch_add(1, Ordering::AcqRel);
         Ok(self.ready.load(Ordering::Acquire))
     }
 
     /// Returns whether the fake kernel inventory still contains the mount.
-    async fn is_mounted(&self, _key: mantissa_volume::catalog::ReplicaKey) -> Result<bool> {
+    async fn is_mounted(&self, _key: ReplicaKey) -> Result<bool> {
         Ok(self.mounted.load(Ordering::Acquire))
+    }
+
+    /// Keep the guest's drive claim visible to cleanup after its application exits.
+    fn guest_claim(&self, _key: ReplicaKey) -> Result<Option<SavedGuestVolume>> {
+        Ok(*self.guest.lock())
     }
 
     /// Records one mount request and returns the fixed test path.
     async fn mount(
         &self,
-        _key: mantissa_volume::catalog::ReplicaKey,
+        _key: ReplicaKey,
         _ownership: FilesystemOwnership,
         _filesystem: crate::volumes::types::ReplicatedVolumeFilesystem,
     ) -> Result<std::path::PathBuf> {
@@ -290,7 +294,7 @@ impl super::volumes::ReplicatedVolumeAccess for FakeReplicatedVolumeAccess {
     }
 
     /// Records one unmount request.
-    async fn unmount(&self, _key: mantissa_volume::catalog::ReplicaKey) -> Result<()> {
+    async fn unmount(&self, _key: ReplicaKey) -> Result<()> {
         self.unmount_calls.fetch_add(1, Ordering::AcqRel);
         if self.fail_unmount.load(Ordering::Acquire) {
             anyhow::bail!("test unmount failure");
@@ -12718,14 +12722,8 @@ async fn replicated_volume_detaches_after_its_last_local_task() {
     let mount_root = tempdir().expect("create replicated mount path");
     let runtime = Arc::new(FakeReplicatedVolumeAccess {
         ready: AtomicBool::new(true),
-        ready_calls: AtomicUsize::new(0),
-        mounted: AtomicBool::new(false),
-        fail_mount: AtomicBool::new(false),
-        fail_unmount: AtomicBool::new(false),
         mount_path: mount_root.path().to_path_buf(),
-        mount_calls: AtomicUsize::new(0),
-        unmount_calls: AtomicUsize::new(0),
-        lifecycle_barrier: parking_lot::Mutex::new(None),
+        ..Default::default()
     });
     let runtime_access: Arc<dyn super::volumes::ReplicatedVolumeAccess> = runtime.clone();
     manager.volumes.replicated = Some(Arc::downgrade(&runtime_access));
@@ -12866,14 +12864,8 @@ async fn late_task_detach_does_not_replace_retention_status() {
     let mount_root = tempdir().expect("create retained mount path");
     let runtime = Arc::new(FakeReplicatedVolumeAccess {
         ready: AtomicBool::new(true),
-        ready_calls: AtomicUsize::new(0),
-        mounted: AtomicBool::new(false),
-        fail_mount: AtomicBool::new(false),
-        fail_unmount: AtomicBool::new(false),
         mount_path: mount_root.path().to_path_buf(),
-        mount_calls: AtomicUsize::new(0),
-        unmount_calls: AtomicUsize::new(0),
-        lifecycle_barrier: parking_lot::Mutex::new(None),
+        ..Default::default()
     });
     let runtime_access: Arc<dyn super::volumes::ReplicatedVolumeAccess> = runtime.clone();
     manager.volumes.replicated = Some(Arc::downgrade(&runtime_access));
@@ -12976,14 +12968,8 @@ async fn setup_replicated_shutdown_test(
     let mount_root = tempdir().expect("create replicated mount path");
     let replicated = Arc::new(FakeReplicatedVolumeAccess {
         ready: AtomicBool::new(true),
-        ready_calls: AtomicUsize::new(0),
-        mounted: AtomicBool::new(false),
-        fail_mount: AtomicBool::new(false),
-        fail_unmount: AtomicBool::new(false),
         mount_path: mount_root.path().to_path_buf(),
-        mount_calls: AtomicUsize::new(0),
-        unmount_calls: AtomicUsize::new(0),
-        lifecycle_barrier: parking_lot::Mutex::new(None),
+        ..Default::default()
     });
     let replicated_access: Arc<dyn super::volumes::ReplicatedVolumeAccess> = replicated.clone();
     manager.volumes.replicated = Some(Arc::downgrade(&replicated_access));
@@ -13308,6 +13294,67 @@ async fn stale_replicated_publication_converges_after_task_metadata_is_gone() {
     assert_eq!(replicated.unmount_calls.load(Ordering::Acquire), 1);
 }
 
+/// Verify that cleanup waits quietly for a guest to finish flushing its drive
+/// and that shutdown keeps storage available until the guest releases it.
+#[tokio::test]
+async fn stale_publication_waits_for_guest_drive_release() -> Result<()> {
+    let (manager, _runtime, storage, _root, volume) =
+        setup_replicated_shutdown_test(1, "guest-drive").await;
+    let guest = SavedGuestVolume {
+        workload_id: Uuid::new_v4(),
+        launch_id: Uuid::new_v4(),
+        device_number: 1,
+    };
+    *storage.guest.lock() = Some(guest);
+
+    let registry = &manager.volumes.volume_registry;
+    let node_state = || {
+        registry
+            .get_node_state(volume.id, manager.local_node_id)
+            .expect("read local volume state")
+            .expect("local volume state")
+    };
+    registry
+        .update_node_state(node_state(), |state| {
+            state.state = VolumeNodeState::Published;
+            state.published_task_ids = vec![guest.workload_id];
+        })
+        .await?;
+
+    let errors = manager
+        .reconcile_stale_replicated_volume_publications()
+        .await;
+
+    assert!(
+        errors.is_empty(),
+        "cleanup reported a guest in use: {errors:?}"
+    );
+    assert_eq!(storage.unmount_calls.load(Ordering::Acquire), 0);
+    assert_eq!(node_state().published_task_ids, vec![guest.workload_id]);
+
+    manager.begin_shutdown().await;
+    let error = manager
+        .quiesce_replicated_volume_tasks_for_shutdown()
+        .await
+        .expect_err("storage must stay available until the guest releases its drive");
+
+    assert!(
+        error.to_string().contains("still owns the drive"),
+        "{error}"
+    );
+    assert_eq!(storage.unmount_calls.load(Ordering::Acquire), 0);
+
+    *storage.guest.lock() = None;
+    manager
+        .quiesce_replicated_volume_tasks_for_shutdown()
+        .await?;
+
+    assert_eq!(storage.unmount_calls.load(Ordering::Acquire), 1);
+    assert!(node_state().published_task_ids.is_empty());
+
+    Ok(())
+}
+
 #[tokio::test]
 async fn stale_publication_waits_for_an_orphan_container_using_its_mount() {
     let (manager, mock_runtime, replicated, mount_root, volume) =
@@ -13570,14 +13617,9 @@ async fn replicated_mount_failure_returns_one_blocked_task_and_keeps_its_slots_f
     let mount_root = tempdir().expect("create replicated mount path");
     let runtime = Arc::new(FakeReplicatedVolumeAccess {
         ready: AtomicBool::new(true),
-        ready_calls: AtomicUsize::new(0),
-        mounted: AtomicBool::new(false),
         fail_mount: AtomicBool::new(true),
-        fail_unmount: AtomicBool::new(false),
         mount_path: mount_root.path().to_path_buf(),
-        mount_calls: AtomicUsize::new(0),
-        unmount_calls: AtomicUsize::new(0),
-        lifecycle_barrier: parking_lot::Mutex::new(None),
+        ..Default::default()
     });
     let runtime_access: Arc<dyn super::volumes::ReplicatedVolumeAccess> = runtime.clone();
     manager.volumes.replicated = Some(Arc::downgrade(&runtime_access));

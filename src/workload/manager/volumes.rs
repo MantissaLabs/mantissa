@@ -2,6 +2,7 @@ use crate::runtime::records::{RuntimeAttachment, RuntimeAttachmentSource, Runtim
 use crate::runtime::types::RuntimeListScope;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 
 use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
@@ -810,12 +811,8 @@ impl WorkloadManager {
             .await
     }
 
-    /// Removes replicated-volume consumers that no longer have a local runtime instance.
-    ///
-    /// Public node state is only an observation, but it is the durable retry cursor for a detach
-    /// that may have lost its final update. The container runtime decides whether the consumer is
-    /// still live. A per-task reconcile guard closes the race with a new launch using the same id;
-    /// failures leave the published id intact for the next periodic or shutdown pass.
+    /// Retry detaching replicated volumes left behind by a failed launch or shutdown.
+    /// Keep the task listed until both the runtime and storage have released the volume.
     pub(super) async fn reconcile_stale_replicated_volume_publications(&self) -> Vec<String> {
         let states = match self.volumes.volume_registry.list_node_states() {
             Ok(states) => states,
@@ -842,21 +839,21 @@ impl WorkloadManager {
                     continue;
                 }
             };
-            let published_path = state.local_path.clone();
 
             for task_id in state.published_task_ids {
                 let Some(_reconcile_guard) = self.try_begin_reconcile(task_id).await else {
                     continue;
                 };
+
                 match self
-                    .local_runtime_task_is_active(task_id, volume.id, published_path.as_deref())
+                    .volume_is_in_use(task_id, &volume, state.local_path.as_deref())
                     .await
                 {
                     Ok(true) => continue,
                     Ok(false) => {}
                     Err(error) => {
                         errors.push(format!(
-                            "could not inspect runtime consumer {task_id} for replicated volume '{}': {error:#}",
+                            "cannot detach replicated volume '{}' from task {task_id}: {error:#}",
                             volume.name
                         ));
                         continue;
@@ -901,13 +898,30 @@ impl WorkloadManager {
         errors
     }
 
-    /// Returns whether any possibly running instance still owns the task or its published path.
-    async fn local_runtime_task_is_active(
+    /// Check whether a local workload still needs the replicated volume before detaching it.
+    async fn volume_is_in_use(
         &self,
         task_id: Uuid,
-        volume_id: Uuid,
+        volume: &VolumeSpecValue,
         published_path: Option<&str>,
     ) -> Result<bool> {
+        // Guest drives have no host mount path. Firecracker keeps the drive
+        // claimed while it flushes writes after the application exits.
+        if published_path.is_none() {
+            let key = self.replicated_volume_key(volume)?;
+            let runtime = self.replicated_volume_runtime()?;
+
+            if let Some(guest) = runtime.guest_claim(key)? {
+                // Routine cleanup can wait. Shutdown must keep storage running
+                // until the guest releases the drive.
+                if self.local_state.shutdown_started.load(Ordering::Acquire) {
+                    anyhow::bail!("guest {} still owns the drive", guest.launch_id);
+                }
+
+                return Ok(true);
+            }
+        }
+
         let instances = self
             .runtime
             .runtime_set
@@ -915,10 +929,13 @@ impl WorkloadManager {
             .await
             .map_err(anyhow::Error::from)
             .context("list runtime instances while reconciling volume publications")?;
+
         Ok(instances.into_iter().any(|instance| {
+            // An unknown running state cannot rule out a live consumer.
             if instance.info.state.running == Some(false) {
                 return false;
             }
+
             let owns_task = instance
                 .info
                 .labels
@@ -932,9 +949,8 @@ impl WorkloadManager {
                     source == published_path || source.starts_with(published_path)
                 })
             });
-            // Unknown running state fails closed. A later concrete stopped observation will allow
-            // the same level reconciliation to detach the stale publication.
-            owns_task || instance.info.block_volume_ids.contains(&volume_id) || uses_path
+
+            owns_task || instance.info.block_volume_ids.contains(&volume.id) || uses_path
         }))
     }
 
