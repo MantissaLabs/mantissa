@@ -59,7 +59,7 @@ mod port_pressure;
 use port_pressure::PortPressure;
 pub(super) mod source_policies;
 use super::source_keys::{SOURCE_PREFIXES_MAP, SOURCE_RULES_MAP};
-use source_policies::{SourcePolicies, check_selected_manifest};
+use source_policies::{ServiceStopped, SourcePolicies, check_selected_manifest};
 
 #[cfg(test)]
 mod source_policy_tests;
@@ -455,7 +455,7 @@ struct NodePortAttachment {
 impl NodePortAttachment {
     /// Close the socket before retiring its flows. Both packet hooks check socket
     /// ownership, so they stop forwarding even if a map removal fails.
-    fn withdraw_failed_publication(
+    fn withdraw_publication(
         &mut self,
         network_id: Uuid,
         selector: NodePortSelector,
@@ -768,11 +768,15 @@ impl PlatformNodePortManager {
             .unwrap_or_default();
 
         if self.attachment.is_none() && !requested.is_empty() {
-            // Discovery may have queued this request before the service was removed.
-            // Confirm it still owns the public port before attaching the classifiers.
+            // Avoid attaching packet hooks for a service that stopped while discovery
+            // was preparing its first publication.
             requested.retain(|selector, entry| {
                 match check_selected_manifest(services, &entry.manifest) {
                     Ok(()) => true,
+                    Err(error) if error.is::<ServiceStopped>() => {
+                        publications.insert(*selector, Ok(NodePortPublication::ServiceStopped));
+                        false
+                    }
                     Err(error) => {
                         publications.insert(*selector, Err(format!("{error:#}")));
                         false
@@ -901,6 +905,13 @@ impl PlatformNodePortManager {
                     forwarding_error,
                 ) {
                     Ok(publication) => Ok(publication),
+                    Err(error) if error.is::<ServiceStopped>() => {
+                        attachment.withdraw_publication(
+                            network_id, selector, *mapping, &mut maps, reclaimer,
+                        );
+                        desired_mappings.remove(&selector);
+                        Ok(NodePortPublication::ServiceStopped)
+                    }
                     Err(error) => {
                         let address = std::net::SocketAddr::new(mapping.node_ip, selector.port);
                         if let Err(revoke_error) =
@@ -939,9 +950,8 @@ impl PlatformNodePortManager {
                 );
                 publications.insert(selector, Err(message));
 
-                attachment.withdraw_failed_publication(
-                    network_id, selector, *mapping, &mut maps, reclaimer,
-                );
+                attachment
+                    .withdraw_publication(network_id, selector, *mapping, &mut maps, reclaimer);
                 false
             });
 
@@ -949,8 +959,7 @@ impl PlatformNodePortManager {
                 .public_sockets
                 .commit(network_id, &desired_mappings, update);
 
-            // If every socket failed publication, the overlay no longer needs the
-            // shared source table and reply path prepared for this refresh.
+            // Only published sockets need the overlay's shared source table and reply path.
             if desired_mappings.is_empty()
                 && let Some(index) = prepared_overlay
             {
@@ -1015,7 +1024,8 @@ impl PlatformNodePortManager {
             .iter()
             .filter_map(|(selector, result)| {
                 let error = match result {
-                    Ok(NodePortPublication::AwaitingSource) => None,
+                    Ok(NodePortPublication::ServiceStopped)
+                    | Ok(NodePortPublication::AwaitingSource) => None,
                     Ok(NodePortPublication::Installed {
                         external_access_error,
                         ..

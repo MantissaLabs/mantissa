@@ -331,12 +331,13 @@ async fn replace_public_endpoint_snapshots(
     }
 }
 
-/// Report the address and policy from NodePort so discovery intent cannot appear as applied.
+/// Report the address and policy NodePort actually installed. Omit an endpoint if
+/// the service stopped after discovery selected it for publication.
 fn public_endpoint_snapshot_for_protocol(
     observation: &PublicEndpointObservation,
     protocol: NodePortProtocol,
     publications: &Result<NodePortPublications, String>,
-) -> PublicEndpointSnapshot {
+) -> Option<PublicEndpointSnapshot> {
     let mut snapshot = PublicEndpointSnapshot {
         key: PublicEndpointKey {
             service_id: observation.service_id,
@@ -353,8 +354,9 @@ fn public_endpoint_snapshot_for_protocol(
         detail: observation.detail.clone(),
         applied_source_policy: None,
     };
+
     if !observation.requested {
-        return snapshot;
+        return Some(snapshot);
     }
 
     let selector = NodePortSelector::new(observation.port, protocol);
@@ -368,6 +370,7 @@ fn public_endpoint_snapshot_for_protocol(
     };
 
     match result {
+        Ok(NodePortPublication::ServiceStopped) => return None,
         Ok(NodePortPublication::AwaitingSource) => {
             snapshot.detail = Some(format!(
                 "template '{}' public port {} {protocol} is waiting for a private NodePort source address",
@@ -401,7 +404,7 @@ fn public_endpoint_snapshot_for_protocol(
         }
     }
 
-    snapshot
+    Some(snapshot)
 }
 
 /// Order public endpoint snapshots deterministically for stable API and diagnostic output.
@@ -1743,11 +1746,11 @@ async fn publish_network_services(
     let mut snapshots = Vec::new();
     for observation in &public_endpoint_observations {
         for protocol in observation.protocols.iter().copied() {
-            snapshots.push(public_endpoint_snapshot_for_protocol(
-                observation,
-                protocol,
-                &publications,
-            ));
+            if let Some(snapshot) =
+                public_endpoint_snapshot_for_protocol(observation, protocol, &publications)
+            {
+                snapshots.push(snapshot);
+            }
         }
     }
 

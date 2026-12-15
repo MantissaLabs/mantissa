@@ -130,8 +130,8 @@ fn public_ingress_nodeport_publication_requires_public_port() {
     assert!(!should_publish_nodeport(&service, &[local]));
 }
 
-/// Keep a socket unready while its address is pending, then report the installed policy
-/// and any failure independently for each protocol.
+/// Discovery reports readiness for each protocol and omits the endpoint if
+/// the service stops during the refresh.
 #[test]
 fn public_endpoint_snapshot_carries_lb_target_identity() {
     let service_id = Uuid::new_v4();
@@ -156,12 +156,16 @@ fn public_endpoint_snapshot_carries_lb_target_identity() {
         requested: true,
         detail: None,
     };
+
+    let tcp = NodePortSelector::new(observation.port, NodePortProtocol::Tcp);
+    let udp = NodePortSelector::new(observation.port, NodePortProtocol::Udp);
+
     let pending = Ok(HashMap::from([(
-        NodePortSelector::new(8443, NodePortProtocol::Udp),
+        udp,
         Ok(NodePortPublication::AwaitingSource),
     )]));
-    let waiting =
-        public_endpoint_snapshot_for_protocol(&observation, NodePortProtocol::Udp, &pending);
+    let waiting = public_endpoint_snapshot_for_protocol(&observation, udp.protocol, &pending)
+        .expect("discovery should report a pending socket");
 
     assert!(!waiting.ready, "a pending socket cannot serve traffic");
     assert_eq!(waiting.node_ip, None);
@@ -175,7 +179,7 @@ fn public_endpoint_snapshot_carries_lb_target_identity() {
 
     let publications = Ok(HashMap::from([
         (
-            NodePortSelector::new(8443, NodePortProtocol::Udp),
+            udp,
             Ok(NodePortPublication::Installed {
                 node_ip,
                 generation: 8,
@@ -183,14 +187,11 @@ fn public_endpoint_snapshot_carries_lb_target_identity() {
                 external_access_error: None,
             }),
         ),
-        (
-            NodePortSelector::new(8443, NodePortProtocol::Tcp),
-            Err("address already in use".to_string()),
-        ),
+        (tcp, Err("address already in use".to_string())),
     ]));
 
-    let snapshot =
-        public_endpoint_snapshot_for_protocol(&observation, NodePortProtocol::Udp, &publications);
+    let snapshot = public_endpoint_snapshot_for_protocol(&observation, udp.protocol, &publications)
+        .expect("discovery should report the installed UDP socket");
 
     assert_eq!(snapshot.key.service_id, service_id);
     assert_eq!(snapshot.key.template_name, "api");
@@ -209,8 +210,9 @@ fn public_endpoint_snapshot_carries_lb_target_identity() {
         }
     );
 
-    let failed =
-        public_endpoint_snapshot_for_protocol(&observation, NodePortProtocol::Tcp, &publications);
+    let failed = public_endpoint_snapshot_for_protocol(&observation, tcp.protocol, &publications)
+        .expect("discovery should report the failed TCP socket");
+
     assert!(!failed.ready, "the failed TCP socket should be unready");
     assert_eq!(failed.node_ip, None, "TCP should have no installed address");
     assert!(
@@ -222,6 +224,16 @@ fn public_endpoint_snapshot_carries_lb_target_identity() {
             .detail
             .is_some_and(|detail| detail.contains("address already in use")),
         "the TCP endpoint should report the bind error"
+    );
+
+    let stopped = Ok(HashMap::from([(
+        udp,
+        Ok(NodePortPublication::ServiceStopped),
+    )]));
+
+    assert!(
+        public_endpoint_snapshot_for_protocol(&observation, udp.protocol, &stopped).is_none(),
+        "a queued refresh must not restore a stopped service's endpoint"
     );
 }
 

@@ -70,9 +70,11 @@ pub struct AppliedSourcePolicy {
     pub source_cidrs: Arc<[String]>,
 }
 
-/// Tell discovery which sockets are installed and which still need a private source address.
+/// Tell discovery whether each requested socket can serve traffic.
 #[derive(Clone, Debug)]
 pub enum NodePortPublication {
+    /// The service stopped after discovery selected its public port.
+    ServiceStopped,
     /// The node needs a private address on this network to receive backend replies.
     AwaitingSource,
     /// The socket can serve local clients even if its external access rule failed.

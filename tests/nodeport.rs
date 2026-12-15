@@ -38,7 +38,7 @@ use flow_keys::{FLOW_RETIRED, FlowRecord, TranslatedPort};
 use mantissa::config::NodePortSourceMode;
 use mantissa::network::nodeport::{
     NodePortIdentitySource, NodePortManifest, NodePortMapping, NodePortProtocol,
-    NodePortRuntimeState, NodePortSelector,
+    NodePortPublication, NodePortRuntimeState, NodePortSelector,
 };
 use mantissa::server::headless::{HeadlessKeys, HeadlessNode};
 use mantissa::services::ServiceController;
@@ -598,6 +598,8 @@ fn privileged_nodeport_loopback_v6() -> Ipv6Addr {
     )
 }
 
+// A public port must serve the backend until the service stops. A delayed discovery
+// refresh must leave the port free after NodePort has detached.
 local_test!(nodeport_public_service_reaches_backend_and_cleans_up, {
     let Some(artifact_dir) = privileged_nodeport_artifact_dir() else {
         return;
@@ -794,8 +796,7 @@ local_test!(nodeport_public_service_reaches_backend_and_cleans_up, {
         nodeport.status().await
     );
 
-    // Submit the old deployment after withdrawal to model a delayed discovery refresh.
-    // The closed publication must stay withdrawn even while its translated tuples are reserved.
+    // Replay the old request after cleanup to verify that it cannot reattach NodePort.
     let protocol = NodePortProtocol::Tcp;
     let stale_request = NodePortMapping {
         port: NODEPORT_HTTP_PORT,
@@ -817,8 +818,11 @@ local_test!(nodeport_public_service_reaches_backend_and_cleans_up, {
     let selector = NodePortSelector::new(NODEPORT_HTTP_PORT, protocol);
 
     assert!(
-        publications.get(&selector).is_some_and(Result::is_err),
-        "the queued deployment was removed"
+        matches!(
+            publications[&selector],
+            Ok(NodePortPublication::ServiceStopped)
+        ),
+        "the delayed request should report that the service stopped: {publications:?}"
     );
     assert_eq!(
         status.state,

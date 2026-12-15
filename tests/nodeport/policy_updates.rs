@@ -14,10 +14,11 @@ use crate::{
     remove_service_via_rpc, wait_for_service_status,
 };
 use aya::maps::MapData;
-use mantissa::network::claims::AddressRegistry;
+use mantissa::network::claims::{AddressRegistry, ServiceVip};
 use mantissa::network::lb::BpfLoadBalancer;
 use mantissa::network::nodeport::{
-    NodePortManifest, NodePortMapping, NodePortProtocol, NodePortPublication, NodePortSelector,
+    NodePortManifest, NodePortMapping, NodePortProtocol, NodePortPublication, NodePortRuntimeState,
+    NodePortSelector,
 };
 use mantissa::network::types::{NetworkSpecValue, NetworkStatus};
 use mantissa::server::headless::HeadlessNode;
@@ -333,6 +334,19 @@ local_test!(nodeport_releases_the_socket_if_revocation_fails, {
     .await;
 });
 
+/// Use the same virtual address as discovery when replaying a publication request.
+async fn service_vip(
+    addresses: &AddressRegistry,
+    network: &NetworkSpecValue,
+    name: &str,
+) -> ServiceVip {
+    addresses
+        .service(network, name)
+        .await
+        .expect("read the VIP registry")
+        .expect("the published service should have a VIP")
+}
+
 /// Build the request that discovery would send for the service's selected deployment.
 fn publication_request(
     node: &HeadlessNode,
@@ -419,6 +433,66 @@ local_test!(nodeport_reports_pending_source_per_socket, {
     assert_eq!(publisher.status().await.active_ports, 0);
 });
 
+// If the service stops during discovery, the queued refresh must withdraw the
+// active socket without marking NodePort as degraded.
+local_test!(nodeport_withdraws_a_service_stopped_during_refresh, {
+    let Some(artifacts) = privileged_nodeport_artifact_dir() else {
+        return;
+    };
+    if std::env::var_os(TEST_CHILD).is_none() {
+        run_isolated_privileged_test(
+            "forwarding::policy_updates::nodeport_withdraws_a_service_stopped_during_refresh",
+            TEST_CHILD,
+        );
+        return;
+    }
+
+    isolate_publisher().await.expect("isolate the publisher");
+    let client = connect_external_client()
+        .await
+        .expect("connect the client namespace");
+    let (_config, node) = start_ipv4_publisher(&artifacts, |_| {}).await;
+    let network = create_service_network(&node).await;
+    let (payments, _) =
+        deploy_service(&node, &client, network.id, "payments", NODEPORT_HTTP_PORT).await;
+
+    // Keep background discovery from withdrawing the port before the queued refresh runs.
+    let guard = node
+        .controllers
+        .networks
+        .pause_publication(network.id)
+        .await
+        .expect("pause discovery publication");
+    let addresses = AddressRegistry::new(node.stores.network_addresses.clone());
+    let vip = service_vip(&addresses, &network, "echo.payments").await;
+    let request = publication_request(&node, payments, NODEPORT_HTTP_PORT, vip.address);
+
+    remove_service_via_rpc(&node.clients.cluster.services, payments).await;
+
+    let publisher = node.controllers.networks.nodeport_manager();
+    let outcomes = publisher
+        .sync_ports(network.id, &[request], &node.registries.services)
+        .await
+        .expect("refresh the port after payments stopped");
+
+    let selector = NodePortSelector::new(NODEPORT_HTTP_PORT, NodePortProtocol::Tcp);
+    assert!(
+        matches!(outcomes[&selector], Ok(NodePortPublication::ServiceStopped)),
+        "the queued request should be cancelled after the stop: {outcomes:?}"
+    );
+
+    let status = publisher.status().await;
+    assert_eq!(status.state, NodePortRuntimeState::Pending);
+    assert_eq!(status.last_error, None);
+    assert_eq!(status.active_ports, 0);
+
+    TcpListener::bind((PUBLIC_IP, NODEPORT_HTTP_PORT))
+        .expect("the stopped service must release its public port");
+
+    drop(guard);
+    delete_privileged_network(&node, network.id).await;
+});
+
 // Keep a client connected to payments while the publisher loses the reports backend table.
 local_test!(nodeport_isolates_a_missing_backend_table, {
     let Some(artifacts) = privileged_nodeport_artifact_dir() else {
@@ -462,15 +536,8 @@ local_test!(nodeport_isolates_a_missing_backend_table, {
         .expect("establish the payments connection before the refresh");
 
     let addresses = AddressRegistry::new(node.stores.network_addresses.clone());
-    let service_vip = async |name: &str| {
-        addresses
-            .service(&network, name)
-            .await
-            .expect("read the VIP registry")
-            .expect("the published service should have a VIP")
-    };
-    let payments_vip = service_vip("echo.payments").await;
-    let reports_vip = service_vip("echo.reports").await;
+    let payments_vip = service_vip(&addresses, &network, "echo.payments").await;
+    let reports_vip = service_vip(&addresses, &network, "echo.reports").await;
     let requests = [
         publication_request(&node, payments, NODEPORT_HTTP_PORT, payments_vip.address),
         publication_request(

@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::io;
 use std::net::IpAddr;
 use std::sync::Arc;
-use tracing::warn;
+use tracing::{debug, warn};
 
 type SourcePrefixKey = lpm_trie::Key<SourcePrefix>;
 
@@ -252,9 +252,13 @@ impl SourcePolicies {
     }
 }
 
-/// Check the deployment immediately before attachment or a source rule update so queued
-/// discovery work cannot reopen a stopped service or restore a replaced policy. Match the
-/// manifest ID as well as the epoch because different manifests can share an epoch.
+/// A stop cancels queued publications even when the service still owns the same manifest.
+#[derive(Debug, thiserror::Error)]
+#[error("NodePort service is stopping or stopped")]
+pub(super) struct ServiceStopped;
+
+/// Prevent a queued discovery refresh from reopening a stopped service or
+/// restoring an old source rule after a deployment changed.
 pub(super) fn check_selected_manifest(
     services: &ServiceRegistry,
     manifest: &NodePortManifest,
@@ -262,13 +266,20 @@ pub(super) fn check_selected_manifest(
     let current = services
         .get(manifest.service_id)?
         .context("NodePort service is no longer in the registry")?;
-    ensure!(
-        !matches!(
-            current.status(),
-            ServiceStatus::Stopping | ServiceStatus::Stopped
-        ),
-        "NodePort service is stopping or stopped",
-    );
+
+    if matches!(
+        current.status(),
+        ServiceStatus::Stopping | ServiceStatus::Stopped
+    ) {
+        debug!(
+            target: "network",
+            service_id = %manifest.service_id,
+            "skipping NodePort publication because the service is shutting down"
+        );
+        return Err(ServiceStopped.into());
+    }
+
+    // Different manifests can share an epoch, so check both identifiers.
     ensure!(
         current.manifest_id == manifest.id && current.service_epoch == manifest.generation,
         "NodePort discovery no longer matches the selected deployment",
