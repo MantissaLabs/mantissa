@@ -15,6 +15,10 @@ use nlink::netlink::{
     Connection, Nftables,
     nftables::{BaseChain, Chain, Family, FilterHook, Priority, Rule},
 };
+#[cfg(target_os = "linux")]
+use rtnetlink::packet_route::link::{InfoKind, LinkAttribute, LinkFlags, LinkHeader, LinkInfo};
+#[cfg(target_os = "linux")]
+use rtnetlink::{Handle, LinkUnspec, LinkWireguard};
 use std::collections::HashSet;
 #[cfg(target_os = "linux")]
 use std::collections::hash_map::DefaultHasher;
@@ -166,7 +170,8 @@ fn compute_wireguard_config_hash(
     hasher.finish()
 }
 
-/// Decide whether the WireGuard interface should be reconfigured to reduce churn while correcting drift.
+/// Decide when to reapply the tunnel settings. The periodic refresh corrects changes
+/// made outside Mantissa without rewriting the keys and peers on every pass.
 #[cfg(target_os = "linux")]
 fn should_reconfigure_wireguard(
     previous: Option<&WireGuardUnderlayState>,
@@ -323,10 +328,45 @@ fn build_kernel_wireguard_peers(
     Ok(peers)
 }
 
-/// Applies WireGuard keys, peer endpoints, interface addresses, and VXLAN firewall access.
-///
-/// Tunnel routes are reconciled separately on every pass. This expensive device setup
-/// runs only when configuration changes or a periodic refresh is due.
+/// Find or create the WireGuard interface that will carry VXLAN traffic.
+/// Check the interface type before configuration can replace its addresses.
+#[cfg(target_os = "linux")]
+async fn ensure_wireguard_link(handle: &Handle, ifname: &str) -> Result<LinkHeader> {
+    use futures::TryStreamExt;
+
+    let lookup = || handle.link().get().match_name(ifname).execute();
+    let link = match lookup().try_next().await {
+        Err(rtnetlink::Error::NetlinkError(error)) if error.raw_code() == -libc::ENODEV => {
+            // Keep the new interface down until its keys and tunnel address are in place.
+            handle
+                .link()
+                .add(LinkWireguard::new(ifname).down().build())
+                .execute()
+                .await
+                .with_context(|| format!("create WireGuard interface {ifname}"))?;
+
+            lookup().try_next().await
+        }
+        result => result,
+    }
+    .with_context(|| format!("look up WireGuard interface {ifname}"))?
+    .with_context(|| format!("WireGuard interface {ifname} is missing"))?;
+
+    let is_wireguard = link.attributes.iter().any(|attribute| match attribute {
+        LinkAttribute::LinkInfo(info) => info.contains(&LinkInfo::Kind(InfoKind::Wireguard)),
+        _ => false,
+    });
+
+    anyhow::ensure!(
+        is_wireguard,
+        "{ifname} exists but is not a WireGuard interface"
+    );
+
+    Ok(link.header)
+}
+
+/// Configure the tunnel address, keys, peer endpoints and firewall access that VXLAN
+/// needs to send encrypted traffic.
 #[cfg(target_os = "linux")]
 async fn apply_wireguard_interface_config(
     local: &LocalWireGuardConfig,
@@ -344,19 +384,15 @@ async fn apply_wireguard_interface_config(
         mtu: Some(MANTISSA_WIREGUARD_MTU),
         fwmark: None,
     };
-    let ifname_for_blocking = local.ifname.clone();
 
     tokio::task::spawn_blocking(move || -> Result<()> {
         use defguard_wireguard_rs::{Kernel, WGApi, WireguardInterfaceApi};
 
-        let mut wgapi =
-            WGApi::<Kernel>::new(ifname_for_blocking).context("create WGApi<Kernel>")?;
-        wgapi
-            .create_interface()
-            .context("create wireguard interface")?;
+        let wgapi = WGApi::<Kernel>::new(&interface_config.name).context("open WireGuard API")?;
         wgapi
             .configure_interface(&interface_config)
             .context("configure wireguard interface")?;
+
         ensure_vxlan_firewall_accept(&interface_config.name)?;
         Ok(())
     })
@@ -366,10 +402,8 @@ async fn apply_wireguard_interface_config(
     Ok(())
 }
 
-/// Reconcile the kernel WireGuard device when the computed configuration differs from the last apply.
-///
-/// The returned hash/timestamp pair is persisted in controller state so later reconciliations can
-/// skip expensive rewrites while still forcing a periodic refresh for external drift.
+/// Restore the WireGuard interface and its tunnel routes before advertising this node
+/// to peers. A healthy interface can reuse its configuration between periodic refreshes.
 #[cfg(target_os = "linux")]
 async fn reconcile_wireguard_kernel_state(
     local: &LocalWireGuardConfig,
@@ -377,18 +411,35 @@ async fn reconcile_wireguard_kernel_state(
     previous: Option<&WireGuardUnderlayState>,
     now: Instant,
 ) -> Result<(u64, Option<Instant>)> {
+    let (connection, handle, _) =
+        rtnetlink::new_connection().context("open rtnetlink connection for WireGuard")?;
+    tokio::spawn(connection);
+
+    let link = ensure_wireguard_link(&handle, &local.ifname).await?;
+    let link_down = !link.flags.contains(LinkFlags::Up);
     let config_hash =
         compute_wireguard_config_hash(local.listen_port, local.tunnel_ip, &peer_plan.peer_configs);
 
-    if should_reconfigure_wireguard(previous, config_hash, now) {
+    // Linux can remove the tunnel's IPv6 address when the link goes down.
+    // Restore it immediately even if the cached configuration still matches.
+    let mut last_configured_at = previous.and_then(|state| state.last_configured_at);
+    if link_down || should_reconfigure_wireguard(previous, config_hash, now) {
         apply_wireguard_interface_config(local, peer_plan).await?;
-        return Ok((config_hash, Some(now)));
+        last_configured_at = Some(now);
     }
 
-    Ok((
-        config_hash,
-        previous.and_then(|state| state.last_configured_at),
-    ))
+    if link_down {
+        handle
+            .link()
+            .set(LinkUnspec::new_with_index(link.index).up().build())
+            .execute()
+            .await
+            .with_context(|| format!("bring up WireGuard interface {}", local.ifname))?;
+    }
+
+    reconcile_wireguard_routes(&handle, link.index, local, peer_plan).await?;
+
+    Ok((config_hash, last_configured_at))
 }
 
 /// Publish this node's WireGuard advertisement back into the Peers CRDT.
@@ -414,22 +465,6 @@ async fn publish_local_wireguard_state(
 #[cfg(target_os = "linux")]
 fn scoped_wireguard_peers_ready(peer_plan: &WireGuardPeerPlan) -> bool {
     peer_plan.all_desired_peers_advertised && peer_plan.all_desired_peers_enabled
-}
-
-/// Reconcile the tunnel routes for this node and the peers currently sharing its networks.
-///
-/// Physical endpoint routing belongs to the host, including any existing VPN policy.
-/// Only Mantissa's tunnel addresses should select the WireGuard interface.
-#[cfg(target_os = "linux")]
-async fn reconcile_wireguard_tunnel_routes(
-    local: &LocalWireGuardConfig,
-    peer_plan: &WireGuardPeerPlan,
-) -> Result<()> {
-    let mut desired_tunnel_routes = HashSet::with_capacity(peer_plan.peer_configs.len() + 1);
-    desired_tunnel_routes.insert(local.tunnel_v6);
-    desired_tunnel_routes.extend(peer_plan.peer_configs.iter().map(|peer| peer.allowed_ip));
-
-    reconcile_wireguard_routes(&local.ifname, &desired_tunnel_routes).await
 }
 
 /// Prepare the local WireGuard device and report which remote peers can carry VXLAN traffic.
@@ -477,10 +512,6 @@ pub async fn ensure_wireguard_underlay(
     let peer_plan = load_wireguard_peer_plan(registry, self_id, desired_peer_ids)?;
     let (config_hash, last_configured_at) =
         reconcile_wireguard_kernel_state(&local, &peer_plan, previous.as_ref(), now).await?;
-
-    // The library's combined routing helper also rewrites physical endpoint routes.
-    // Install only our tunnel routes, and require them before publishing readiness.
-    reconcile_wireguard_tunnel_routes(&local, &peer_plan).await?;
 
     let published = match publish_local_wireguard_state(registry, &local).await {
         Ok(()) => true,
@@ -711,37 +742,22 @@ fn ensure_vxlan_firewall_accept(ifname: &str) -> Result<()> {
 /// default gateways, policy rules, and unrelated routes remain owned by the host.
 #[cfg(target_os = "linux")]
 async fn reconcile_wireguard_routes(
-    ifname: &str,
-    desired_routes: &HashSet<Ipv6Addr>,
+    handle: &Handle,
+    ifindex: u32,
+    local: &LocalWireGuardConfig,
+    peer_plan: &WireGuardPeerPlan,
 ) -> Result<()> {
     use futures::TryStreamExt;
+    use rtnetlink::RouteMessageBuilder;
     use rtnetlink::packet_route::route::{
         RouteAddress, RouteAttribute, RouteHeader, RouteProtocol,
     };
-    use rtnetlink::{RouteMessageBuilder, new_connection};
 
-    let (connection, handle, _) =
-        new_connection().context("open rtnetlink connection for wireguard routes")?;
-    tokio::spawn(connection);
+    let mut desired_routes = HashSet::with_capacity(peer_plan.peer_configs.len() + 1);
+    desired_routes.insert(local.tunnel_v6);
+    desired_routes.extend(peer_plan.peer_configs.iter().map(|peer| peer.allowed_ip));
 
-    // Rtnetlink link lookups are dump streams. Keep the first match but drain the
-    // stream to completion so the connection task has a receiver for every kernel
-    // response and does not emit "failed to forward response back to the handle".
-    let mut links = handle.link().get().match_name(ifname.to_string()).execute();
-    let mut ifindex = None;
-    while let Some(link) = links
-        .try_next()
-        .await
-        .with_context(|| format!("lookup link index for {ifname}"))?
-    {
-        if ifindex.is_none() {
-            ifindex = Some(link.header.index);
-        }
-    }
-    let ifindex = ifindex.ok_or_else(|| {
-        anyhow::anyhow!("link {ifname} missing while reconciling wireguard routes")
-    })?;
-
+    let ifname = &local.ifname;
     let mut routes = handle
         .route()
         .get(RouteMessageBuilder::<Ipv6Addr>::new().build())

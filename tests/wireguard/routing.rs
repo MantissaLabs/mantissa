@@ -2,13 +2,15 @@
 
 use crate::common;
 use crate::common::privileged_networking::{
-    PrivilegedTestGuard, create_privileged_node, privileged_networking_enabled,
+    PrivilegedTestGuard, add_interface_address, create_privileged_node, delete_interface_address,
+    interface_ipv6, privileged_networking_enabled,
 };
 use crate::{cleanup_wireguard_interface, require_wireguard_kernel_support, test_peer_value};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use defguard_wireguard_rs::{InterfaceConfiguration, Kernel, WGApi, WireguardInterfaceApi};
 use futures::TryStreamExt;
 use mantissa::network::wireguard::{MANTISSA_WIREGUARD_IFNAME, ensure_wireguard_underlay};
+use mantissa::server::headless::HeadlessNode;
 use mantissa::topology::peers::WireGuardPeerValue;
 use mantissa_net::wireguard::{WireGuardKeys, wireguard_tunnel_ipv6};
 use mantissa_store::uuid_key::UuidKey;
@@ -16,10 +18,13 @@ use nlink::netlink::{Connection, Nftables, nftables::Family};
 use rtnetlink::packet_route::{
     AddressFamily,
     address::AddressHeaderFlags,
+    link::{LinkFlags, LinkMessage},
     route::{RouteAttribute, RouteHeader, RouteMessage, RouteProtocol, RouteType},
     rule::RuleMessage,
 };
-use rtnetlink::{Handle, IpVersion, LinkUnspec, LinkVeth, RouteMessageBuilder};
+use rtnetlink::{
+    Handle, IpVersion, LinkDummy, LinkUnspec, LinkVeth, LinkWireguard, RouteMessageBuilder,
+};
 use std::collections::HashSet;
 use std::fs::File;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -304,6 +309,138 @@ async fn assert_endpoint_connects(listener: &TcpListener) {
     .expect("fresh peer TCP connection should survive WireGuard reconciliation");
 }
 
+/// Start a node with background reconciliation stopped so each test controls when
+/// Mantissa sees changes to the WireGuard interface and its routes.
+async fn wireguard_routing_node() -> (PrivilegedTestGuard, Box<HeadlessNode>) {
+    let guard = PrivilegedTestGuard::apply(|config| {
+        config.network.wireguard.enabled = true;
+        config.network.wireguard.manage_firewall = false;
+        config.network.bpf.attach = false;
+        config.network.nodeport.enabled = false;
+        config.network.advertise_addr = Some("127.0.0.1:6578".to_string());
+    });
+    require_wireguard_kernel_support().await;
+
+    let mut node = create_privileged_node().await;
+    node.stop_runtime_background_tasks_for_test().await;
+    cleanup_wireguard_interface().await;
+
+    (guard, node)
+}
+
+/// Create the interface Mantissa will find at startup and keep its index for later checks.
+async fn create_initial_interface(handle: &Handle, link: LinkMessage) -> u32 {
+    handle
+        .link()
+        .add(link)
+        .execute()
+        .await
+        .expect("create mnwg0");
+
+    link_index(handle, MANTISSA_WIREGUARD_IFNAME)
+        .await
+        .expect("look up mnwg0")
+        .expect("find the newly created interface")
+}
+
+/// Read the administrative state by index so the test detects a replaced interface.
+async fn link_is_up(handle: &Handle, index: u32) -> bool {
+    let link = handle
+        .link()
+        .get()
+        .match_index(index)
+        .execute()
+        .try_next()
+        .await
+        .expect("look up the original interface")
+        .expect("reconciliation should preserve the existing interface");
+
+    link.header.flags.contains(LinkFlags::Up)
+}
+
+/// Check the local address and host route that VXLAN needs to use the tunnel.
+async fn assert_wireguard_interface_restored(handle: &Handle, index: u32, tunnel: Ipv6Addr) {
+    assert!(link_is_up(handle, index).await, "mnwg0 is down");
+    assert_eq!(
+        interface_ipv6(MANTISSA_WIREGUARD_IFNAME).await,
+        Some(tunnel),
+        "mnwg0 should have the local tunnel address"
+    );
+    assert!(
+        has_interface_route(handle, tunnel, index).await,
+        "missing route to {tunnel}/128"
+    );
+}
+
+local_test!(wireguard_recovers_a_down_interface, {
+    if !privileged_networking_enabled("WireGuard interface recovery") {
+        return;
+    }
+
+    let (_config, node) = wireguard_routing_node().await;
+    let handle = netlink_handle().expect("open a netlink socket for the recovery test");
+    let link = LinkWireguard::new(MANTISSA_WIREGUARD_IFNAME).down().build();
+    let index = create_initial_interface(&handle, link).await;
+    let tunnel = wireguard_tunnel_ipv6(node.id);
+    let peers = HashSet::new();
+
+    let state = ensure_wireguard_underlay(&node.registries.peers, node.id, &peers, None)
+        .await
+        .expect("bring up the existing interface at startup");
+    assert_wireguard_interface_restored(&handle, index, tunnel).await;
+
+    handle
+        .link()
+        .set(LinkUnspec::new_with_index(index).down().build())
+        .execute()
+        .await
+        .expect("bring the configured interface down while Mantissa is running");
+
+    // Reproduce address loss even on hosts that keep IPv6 addresses when a link goes down.
+    delete_interface_address(MANTISSA_WIREGUARD_IFNAME, tunnel.into(), 128)
+        .await
+        .expect("remove the tunnel address if Linux retained it");
+
+    ensure_wireguard_underlay(&node.registries.peers, node.id, &peers, Some(state))
+        .await
+        .expect("restore the tunnel even when the configuration is unchanged");
+    assert_wireguard_interface_restored(&handle, index, tunnel).await;
+
+    cleanup_wireguard_interface().await;
+});
+
+local_test!(wireguard_leaves_an_unrelated_interface_untouched, {
+    if !privileged_networking_enabled("WireGuard interface name conflict") {
+        return;
+    }
+
+    let (_config, node) = wireguard_routing_node().await;
+    let handle = netlink_handle().expect("open a netlink socket for the name conflict test");
+    let link = LinkDummy::new(MANTISSA_WIREGUARD_IFNAME).down().build();
+    let index = create_initial_interface(&handle, link).await;
+
+    let address: Ipv6Addr = "2001:db8::1".parse().unwrap();
+    add_interface_address(MANTISSA_WIREGUARD_IFNAME, address.into(), 128)
+        .await
+        .expect("assign an address to the dummy interface");
+
+    ensure_wireguard_underlay(&node.registries.peers, node.id, &HashSet::new(), None)
+        .await
+        .expect_err("a dummy interface cannot carry the WireGuard tunnel");
+
+    assert!(
+        !link_is_up(&handle, index).await,
+        "the dummy interface should stay down"
+    );
+    assert_eq!(
+        interface_ipv6(MANTISSA_WIREGUARD_IFNAME).await,
+        Some(address),
+        "the dummy interface should keep its address"
+    );
+
+    cleanup_wireguard_interface().await;
+});
+
 local_test!(
     wireguard_preserves_endpoint_routes_and_repairs_tunnel_routes,
     {
@@ -311,18 +448,7 @@ local_test!(
             return;
         }
 
-        let _config = PrivilegedTestGuard::apply(|config| {
-            config.network.wireguard.enabled = true;
-            config.network.wireguard.manage_firewall = false;
-            config.network.bpf.attach = false;
-            config.network.nodeport.enabled = false;
-            config.network.advertise_addr = Some("127.0.0.1:6578".to_string());
-        });
-        require_wireguard_kernel_support().await;
-        cleanup_wireguard_interface().await;
-
-        let mut node = create_privileged_node().await;
-        node.stop_runtime_background_tasks_for_test().await;
+        let (_config, node) = wireguard_routing_node().await;
         let handle = netlink_handle().unwrap();
         let (_underlay, listeners) = underlay_listeners(&handle).await;
         let remote_peer_id = Uuid::new_v4();
