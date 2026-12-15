@@ -96,22 +96,32 @@ impl ImageService {
         ))
     }
 
-    /// Loads the approved signer for the guest digest that a workload saved.
-    /// External boot references use the node's configured verification policy.
+    /// Find the signer approved for a workload's saved guest digest.
+    /// External guests use the node's configured verification policy.
     pub(super) async fn trust_for_boot(&self, source: &str) -> ImageResult<BootTrust> {
         let Some(reference) = managed_reference(source)? else {
             return self.guest_trust(None).await;
         };
+
         if reference.repository != MANAGED_GUEST_REPOSITORY {
             return Err(ImageError::Verification(
                 "guest is outside the managed guest repository".into(),
             ));
         }
+
+        // Firecracker recovers running VMs before the registry can serve pulls.
+        // The local catalog already holds the approvals for cached guests.
+        let catalog = self
+            .guest_approval_catalog
+            .get()
+            .ok_or_else(|| ImageError::Transport("guest approval catalog is unavailable".into()))?;
+        if catalog.recovery_pending() {
+            return Err(approval_error(CatalogError::Recovering));
+        }
+
         let digest = reference.digest().map_err(approval_error)?;
-        let release = self
-            .managed_registry()?
-            .registry
-            .approved_guest(digest)
+        let release = catalog
+            .guest_approval_in_active_view(digest)
             .map_err(approval_error)?
             .ok_or_else(|| {
                 ImageError::Verification("guest release is not approved in this view".into())
@@ -191,6 +201,64 @@ fn approval_error(error: impl std::fmt::Display) -> ImageError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cluster::{ClusterViewId, ClusterViewState};
+    use crate::images::fixtures::sign_boot_index;
+    use crate::store::replicated::registry_catalog::RegistryCatalog;
+    use mantissa_registry::Digest;
+    use mantissa_store::database::Database;
+    use uuid::Uuid;
+
+    /// A surviving VM needs its saved guest approval before the registry starts.
+    /// The signed index alone must never authorize a managed guest.
+    #[tokio::test]
+    async fn guest_approval_is_available_before_registry_startup() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let database = Database::create(directory.path().join("state.redb"))?;
+        let view = ClusterViewId::legacy_default();
+        let catalog = RegistryCatalog::new(
+            &database,
+            ClusterViewState::new(view),
+            Uuid::new_v4(),
+            Default::default(),
+        )?;
+        let images = ImageService::new(Default::default(), Default::default(), None);
+        images.set_guest_approval_catalog(catalog.clone());
+
+        let index = b"cached guest index";
+        let key_path = directory.path().join("guest.pub");
+        let signature = sign_boot_index(index, &key_path);
+        let key = std::fs::read_to_string(key_path)?;
+        let public_key = BootTrust::parse_public_key(&key)?;
+        let trust = BootTrust::from_public_key(&public_key)?;
+        let signer = trust
+            .verify_and_identify_signer(index, &signature, None)
+            .await?;
+        let release = GuestRelease {
+            digest: Digest::of(index),
+            version: "1.0.0".into(),
+            kernel_version: "6.18".into(),
+            signer,
+            verification_key: Some(key),
+        };
+
+        let reference = release.reference();
+        catalog.record_guest_release(view, release).await?;
+
+        let approved = images.trust_for_boot(&reference).await?;
+        approved.verify(index, &signature, None).await?;
+
+        let other_digest = Digest::of(b"another guest index");
+        let unapproved = format!("cluster://{MANAGED_GUEST_REPOSITORY}@{other_digest}");
+        assert!(
+            matches!(
+                images.trust_for_boot(&unapproved).await,
+                Err(ImageError::Verification(_))
+            ),
+            "the saved approval must only authorize its own digest"
+        );
+
+        Ok(())
+    }
 
     /// An official release must respect a cluster's custom signer just as a
     /// source build does. An explicit key applies to this installation alone.

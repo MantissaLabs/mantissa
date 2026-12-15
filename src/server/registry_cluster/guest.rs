@@ -36,19 +36,6 @@ impl RegistryCluster {
         self.state.catalog.selected_guest_in_active_view()
     }
 
-    /// Looks up the signer approved for a workload's saved guest digest.
-    /// This works even after a different guest has been selected.
-    pub(crate) fn approved_guest(
-        &self,
-        digest: Digest,
-    ) -> Result<Option<GuestRelease>, CatalogError> {
-        if self.state.catalog.recovery_pending() {
-            return Err(CatalogError::Recovering);
-        }
-
-        self.state.catalog.guest_approval_in_active_view(digest)
-    }
-
     /// Verifies and selects a guest for new microVM workloads. Waits for its
     /// image holders to save both the approval and the selected digest.
     pub(in crate::server) async fn install_guest(
