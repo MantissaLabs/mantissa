@@ -106,8 +106,8 @@ async fn stop_guests(node: &HeadlessNode) -> Result<()> {
     Ok(())
 }
 
-/// Let the normal bootstrap register Firecracker against its local volume
-/// runtime. Only the worker needs the signed boot and application registries.
+/// Start a replica for the workspace. Only the worker has the verification
+/// key and image registries needed to start a guest.
 async fn storage_node(root: &Path, worker: Option<&Fixture>) -> Result<Box<HeadlessNode>> {
     std::fs::create_dir_all(root.join("replicas"))?;
     let listener = TcpListener::bind("127.0.0.1:0")?;
@@ -130,14 +130,18 @@ async fn storage_node(root: &Path, worker: Option<&Fixture>) -> Result<Box<Headl
 
     let id = worker.map_or_else(Uuid::new_v4, |fixture| fixture.node_id);
     let keys = agent_keys(id);
+
+    // An empty runtime set keeps storage peers from discovering Firecracker
+    // on the test host and accepting a child that has no volume binding.
     let config = HeadlessConfig {
+        runtime_set: worker.is_none().then(RuntimeSet::default),
+        images: worker.map(|fixture| fixture.images.clone()),
         transport: HeadlessTransport::Tcp {
             addr: "127.0.0.1:0".into(),
         },
         sync_tick: Some(Duration::from_millis(100)),
         gossip_tick: Some(Duration::from_millis(100)),
         global_metadata_sync_tick: Some(Duration::from_millis(100)),
-        images: worker.map(|fixture| fixture.images.clone()),
         local_volume_root: Some(root.join("volumes")),
         replicated_volumes: Some(storage),
         ..Default::default()

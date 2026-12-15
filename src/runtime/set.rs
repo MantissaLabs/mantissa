@@ -54,7 +54,7 @@ pub struct RuntimeInventorySnapshot {
 }
 
 /// Node-local runtime registry used to expose and route multiple backend implementations.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct RuntimeSet {
     entries: Arc<Vec<RuntimeSetEntry>>,
     slot_releases: Arc<tokio::sync::Mutex<()>>,
