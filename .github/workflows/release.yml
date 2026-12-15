@@ -274,6 +274,19 @@ jobs:
     permissions:
       "contents": "read"
       "packages": "write"
+
+  custom-release-deb:
+    needs:
+      - plan
+      - build-local-artifacts
+    uses: ./.github/workflows/release-deb.yml
+    with:
+      plan: ${{ needs.plan.outputs.val }}
+    secrets: inherit
+    permissions:
+      "attestations": "write"
+      "contents": "read"
+      "id-token": "write"
   # Determines if we should publish/announce
   host:
     needs:
@@ -281,8 +294,9 @@ jobs:
       - build-local-artifacts
       - build-global-artifacts
       - custom-release-guest
+      - custom-release-deb
     # Only run if we're "publishing", and only if plan, local and global didn't fail (skipped is fine)
-    if: ${{ always() && needs.plan.result == 'success' && needs.plan.outputs.publishing == 'true' && (needs.build-global-artifacts.result == 'skipped' || needs.build-global-artifacts.result == 'success') && (needs.custom-release-guest.result == 'skipped' || needs.custom-release-guest.result == 'success') && (needs.build-local-artifacts.result == 'skipped' || needs.build-local-artifacts.result == 'success') }}
+    if: ${{ always() && needs.plan.result == 'success' && needs.plan.outputs.publishing == 'true' && (needs.build-global-artifacts.result == 'skipped' || needs.build-global-artifacts.result == 'success') && (needs.custom-release-guest.result == 'skipped' || needs.custom-release-guest.result == 'success') && (needs.custom-release-deb.result == 'skipped' || needs.custom-release-deb.result == 'success') && (needs.build-local-artifacts.result == 'skipped' || needs.build-local-artifacts.result == 'success') }}
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     runs-on: "mantissa-linux-x64-8-core"

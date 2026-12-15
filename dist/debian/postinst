@@ -1,0 +1,20 @@
+#!/bin/sh
+set -eu
+
+if [ "$1" != configure ]
+then
+  exit 0
+fi
+
+# The group grants access to the cluster admin socket. Administrators
+# choose who can join it after installation.
+if ! getent group mantissa >/dev/null
+then
+  addgroup --system mantissa
+fi
+
+# Preserve the permissions of an existing node's state directory on upgrade.
+if [ ! -d /var/lib/mantissa ]
+then
+  install -d -m 0750 -o root -g mantissa /var/lib/mantissa
+fi

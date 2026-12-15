@@ -1,0 +1,23 @@
+Source: mantissa
+Section: admin
+Priority: optional
+Maintainer: Mantissa maintainers <packages@mantissa.io>
+Homepage: https://mantissa.io
+
+Package: mantissa
+Architecture: amd64 arm64
+Depends: ${shlibs:Depends},
+         adduser,
+         ca-certificates,
+         dmsetup,
+         e2fsprogs,
+         iproute2,
+         iptables,
+         kmod,
+         udev,
+         util-linux,
+         xfsprogs
+Description: Distributed scheduler and cluster management
+ Mantissa schedules services, jobs and agents across a cluster of Linux
+ nodes. Each node discovers the Docker and Firecracker runtimes available
+ on its host.
