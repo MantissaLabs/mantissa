@@ -518,6 +518,8 @@ impl Registry {
             .await
     }
 
+    /// Reconnect to a peer allowed by the caller's cluster view. Concurrent
+    /// callers for the same peer share the refreshed handle or the retry deadline.
     async fn refresh_peer_handle_inner(
         &self,
         peer_id: Uuid,
@@ -567,27 +569,35 @@ impl Registry {
                 self.record_reconnect_success(peer_id, now).await;
                 Some(client)
             }
-            Err(e) => {
+            Err(error) => {
                 let (delay, streak) = self.record_reconnect_failure(peer_id, now).await;
-                error!(target: "connect", "reconnect {addr} failed: {e}");
-                debug!(
-                    target: "connect",
-                    peer = %peer_id,
-                    addr = %addr,
-                    delay_ms = delay.as_millis() as u64,
-                    "scheduled reconnect backoff"
-                );
-                if Self::should_emit_diag_sample(streak as u64) {
+                let delay_ms = delay.as_millis() as u64;
+
+                // A peer may try to connect before its Noise key reaches the other node.
+                // Backoff gives membership at least 20 seconds to converge before the
+                // eighth attempt. Warn again only when the failure count doubles.
+                if streak >= 8 && streak.is_power_of_two() {
                     warn!(
                         target: "diag.connect.reconnect",
                         peer = %peer_id,
                         addr = %addr,
                         streak,
-                        delay_ms = delay.as_millis() as u64,
-                        error = %e,
-                        "peer reconnect failure"
+                        delay_ms,
+                        %error,
+                        "still unable to reconnect to peer"
+                    );
+                } else {
+                    debug!(
+                        target: "connect",
+                        peer = %peer_id,
+                        addr = %addr,
+                        streak,
+                        delay_ms,
+                        %error,
+                        "peer reconnect failed"
                     );
                 }
+
                 None
             }
         }
@@ -1045,6 +1055,8 @@ impl Registry {
         Some(session)
     }
 
+    /// Reopen sessions with known peers when a node resumes cluster participation.
+    /// Background tasks retry connections to peers that are still starting up.
     pub async fn connect_known_peers(&self, allow_credentials: bool) -> Result<(), capnp::Error> {
         if !self.local_allows_outbound_peer_connections() {
             self.clear().await;
@@ -1100,9 +1112,15 @@ impl Registry {
             }
 
             let client = match self.connect_to_peer(&addr, &val.noise_static_pub).await {
-                Ok(c) => c,
-                Err(e) => {
-                    error!(target: "connect", "dial {addr} failed: {e}");
+                Ok(client) => client,
+                Err(error) => {
+                    debug!(
+                        target: "connect",
+                        peer = %peer_id,
+                        addr = %addr,
+                        %error,
+                        "initial peer connection failed"
+                    );
                     continue;
                 }
             };
@@ -2412,6 +2430,31 @@ mod tests {
     use crate::store::replicated::peers::open_peers_store;
     use crate::topology::peers::{NodeReadiness, PeerMembership, PeerSchedulingState};
     use tempfile::tempdir;
+    use tracing::Level;
+    use tracing_subscriber::layer::{Context, SubscriberExt};
+
+    /// Capture connection log levels so tests can detect duplicate events for one attempt.
+    #[derive(Clone, Default)]
+    struct ConnectionLog {
+        levels: Arc<parking_lot::Mutex<Vec<Level>>>,
+    }
+
+    impl ConnectionLog {
+        /// Isolate the events from one attempt before the next retry runs.
+        fn take_levels(&self) -> Vec<Level> {
+            std::mem::take(&mut *self.levels.lock())
+        }
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for ConnectionLog {
+        /// Ignore unrelated events from the peer store while the registry attempts a connection.
+        fn on_event(&self, event: &tracing::Event<'_>, _context: Context<'_, S>) {
+            let metadata = event.metadata();
+            if matches!(metadata.target(), "connect" | "diag.connect.reconnect") {
+                self.levels.lock().push(*metadata.level());
+            }
+        }
+    }
 
     /// Builds one synthetic peer value for registry projection tests.
     fn peer_value(peer_id: Uuid, membership: PeerMembership) -> PeerValue {
@@ -2457,6 +2500,62 @@ mod tests {
             ),
             dir,
         )
+    }
+
+    /// A short outage during membership propagation should stay quiet. A longer
+    /// outage should produce increasingly sparse warnings until the peer reconnects.
+    #[tokio::test]
+    async fn reconnect_warns_only_for_persistent_failures() {
+        let (registry, _dir) = registry_for_test(1);
+        let peer_id = Uuid::new_v4();
+        let mut peer = peer_value(peer_id, PeerMembership::active(1));
+
+        // An unregistered in-process address fails every dial without depending on TCP timing.
+        peer.address = format!("inproc://{peer_id}");
+        registry
+            .peers
+            .upsert(&UuidKey::from(peer_id), peer)
+            .await
+            .unwrap();
+
+        let log = ConnectionLog::default();
+        let subscriber = tracing_subscriber::registry().with(log.clone());
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        registry.connect_known_peers(true).await.unwrap();
+
+        assert_eq!(log.take_levels(), [Level::DEBUG], "initial connection");
+
+        for attempt in 1..=31 {
+            assert!(registry.refresh_peer_handle(peer_id).await.is_none());
+
+            let expected = match attempt {
+                8 | 16 => Level::WARN,
+                _ => Level::DEBUG,
+            };
+            assert_eq!(log.take_levels(), [expected], "attempt {attempt}");
+
+            // Let the next attempt proceed without sleeping through the backoff.
+            let mut states = registry.reconnect_state.lock().await;
+            states.get_mut(&peer_id).unwrap().next_attempt_at = Instant::now();
+        }
+
+        // A successful connection breaks the streak before the next warning at 32.
+        let connected_at = Instant::now() - RECONNECT_SUCCESS_REUSE_WINDOW;
+        registry
+            .record_reconnect_success(peer_id, connected_at)
+            .await;
+        assert!(registry.refresh_peer_handle(peer_id).await.is_none());
+
+        assert_eq!(
+            log.take_levels(),
+            [Level::DEBUG],
+            "first failure after recovery"
+        );
+        assert_eq!(
+            registry.reconnect_state.lock().await[&peer_id].consecutive_failures,
+            1
+        );
     }
 
     /// The cluster-wide metadata population must include nodes outside the local view.
