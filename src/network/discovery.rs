@@ -9,7 +9,7 @@ use crate::network::claims::ServiceVip;
 use crate::network::lb::{BackendAddress, BpfLoadBalancer};
 use crate::network::nodeport::{
     AppliedSourcePolicy, NodePortManager, NodePortManifest, NodePortMapping, NodePortProtocol,
-    NodePortPublications, NodePortSelector,
+    NodePortPublication, NodePortPublications, NodePortSelector,
 };
 use crate::network::registry::NetworkRegistry;
 use crate::network::types::{
@@ -366,13 +366,25 @@ fn public_endpoint_snapshot_for_protocol(
         },
         Err(error) => Err(error.as_str()),
     };
-    match result {
-        Ok(publication) => {
-            snapshot.node_ip = Some(publication.node_ip);
-            snapshot.generation = publication.generation;
-            snapshot.applied_source_policy = Some(publication.source_policy.clone());
 
-            if let Some(error) = publication.external_access_error.as_deref() {
+    match result {
+        Ok(NodePortPublication::AwaitingSource) => {
+            snapshot.detail = Some(format!(
+                "template '{}' public port {} {protocol} is waiting for a private NodePort source address",
+                observation.template_name, observation.port
+            ));
+        }
+        Ok(NodePortPublication::Installed {
+            node_ip,
+            generation,
+            source_policy,
+            external_access_error,
+        }) => {
+            snapshot.node_ip = Some(*node_ip);
+            snapshot.generation = *generation;
+            snapshot.applied_source_policy = Some(source_policy.clone());
+
+            if let Some(error) = external_access_error {
                 snapshot.detail = Some(format!(
                     "template '{}' public port {} {protocol} only accepts local clients: {error}",
                     observation.template_name, observation.port

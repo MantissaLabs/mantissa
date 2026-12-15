@@ -70,17 +70,21 @@ pub struct AppliedSourcePolicy {
     pub source_cidrs: Arc<[String]>,
 }
 
-/// Reports the installed socket and source rule from the same publication update.
-/// A socket can serve local clients while the publisher has disabled external access.
+/// Tell discovery which sockets are installed and which still need a private source address.
 #[derive(Clone, Debug)]
-pub struct NodePortPublication {
-    pub node_ip: IpAddr,
-    pub generation: u64,
-    pub source_policy: AppliedSourcePolicy,
-    pub external_access_error: Option<String>,
+pub enum NodePortPublication {
+    /// The node needs a private address on this network to receive backend replies.
+    AwaitingSource,
+    /// The socket can serve local clients even if its external access rule failed.
+    Installed {
+        node_ip: IpAddr,
+        generation: u64,
+        source_policy: AppliedSourcePolicy,
+        external_access_error: Option<String>,
+    },
 }
 
-/// Gives discovery the installed publication or error for each requested public socket.
+/// Keep publication progress and failures separate for each public socket.
 pub type NodePortPublications = HashMap<NodePortSelector, Result<NodePortPublication, String>>;
 
 /// Supported nodeport transport protocols for VIP exposure.

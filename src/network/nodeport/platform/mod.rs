@@ -3,8 +3,9 @@
 use super::{
     NODEPORT_INGRESS_DROP_REASON_COUNT, NodePortFlowDiagnostics, NodePortIdentitySource,
     NodePortIngressDropReasons, NodePortMapping, NodePortPacketCounters, NodePortProtocol,
-    NodePortPublications, NodePortRuntimeState, NodePortSelector, NodePortStatus, SourceEndpoint,
-    configured_node_ip_from_sources, configured_node_ip_source, flow_events,
+    NodePortPublication, NodePortPublications, NodePortRuntimeState, NodePortSelector,
+    NodePortStatus, SourceEndpoint, configured_node_ip_from_sources, configured_node_ip_source,
+    flow_events,
     flow_keys::{
         PORT_PAGES_MAP, PORT_PRESSURE_MAP, ReplyPath, SOURCE_TABLE_FLAGS, SOURCE_TABLES_MAP,
         SourceHeader, SourceSlot,
@@ -15,6 +16,7 @@ use super::{
 };
 use crate::config;
 use crate::ip_family::{IpFamily, infer_default_ip_family};
+use crate::network::addressing::interface_index;
 use crate::network::attachment::host_access_host_iface_name;
 use crate::network::embedded_bpf::{BpfObject, BpfObjectResolver};
 use crate::network::lb::{BackendTable, service_backend_table};
@@ -31,14 +33,12 @@ use aya::programs::tc::{
 };
 use aya::{Ebpf, EbpfLoader};
 use futures::TryStreamExt;
-use libc::if_nametoindex;
 use nix::mount::{MsFlags, mount};
 use nix::sys::statfs::{BPF_FS_MAGIC, statfs};
 use rtnetlink::new_connection;
 use rtnetlink::packet_route::address::AddressAttribute;
 use rtnetlink::packet_route::link::{LinkAttribute, LinkFlags};
 use std::collections::{HashMap, HashSet, hash_map::Entry};
-use std::ffi::CString;
 use std::fs;
 use std::io;
 use std::mem;
@@ -798,8 +798,18 @@ impl PlatformNodePortManager {
         let mut desired_mappings = if requested.is_empty() {
             HashMap::new()
         } else {
-            self.prepare_publication(network_id).await?;
-            let overlay_index = ifindex(&crate::network::snat::bridge_interface(network_id))?;
+            let Some(overlay_index) = self.prepare_publication(network_id).await? else {
+                // Withdraw stale access rules even while new sockets wait for an address.
+                self.revoke_unconfirmed_source_rules(network_id, services, Some(requested));
+                self.report_publication_errors(publications);
+
+                for &selector in requested.keys() {
+                    publications.insert(selector, Ok(NodePortPublication::AwaitingSource));
+                }
+
+                return Ok(());
+            };
+
             self.resolve_publications(requested, overlay_index, publications)
                 .await
         };
@@ -1005,7 +1015,11 @@ impl PlatformNodePortManager {
             .iter()
             .filter_map(|(selector, result)| {
                 let error = match result {
-                    Ok(publication) => publication.external_access_error.as_deref(),
+                    Ok(NodePortPublication::AwaitingSource) => None,
+                    Ok(NodePortPublication::Installed {
+                        external_access_error,
+                        ..
+                    }) => external_access_error.as_deref(),
                     Err(error) => Some(error.as_str()),
                 };
                 error.map(|error| (selector, error))
@@ -1019,8 +1033,9 @@ impl PlatformNodePortManager {
         true
     }
 
-    /// Prepare the public and private packet hooks before offering a service socket.
-    async fn prepare_publication(&mut self, network_id: Uuid) -> Result<()> {
+    /// Prepare the packet hooks and return the interface that carries backend replies.
+    /// Return `None` while the controller prepares the first private source address.
+    async fn prepare_publication(&mut self, network_id: Uuid) -> Result<Option<u32>> {
         if !self.ensure_runtime_capable().await? {
             let message = self
                 .last_error
@@ -1031,22 +1046,23 @@ impl PlatformNodePortManager {
 
         if !self.source_endpoints.contains_key(&network_id) {
             self.pending_source_endpoints.insert(network_id);
-            return Err(anyhow!(
-                "waiting for a private NodePort source address on network {network_id}"
-            ));
+            return Ok(None);
         }
+
         if let Err(err) = self.ensure_attached().await {
             let message = format!("nodeport attach failed: {err:#}");
             self.degrade_runtime(message.clone(), "nodeport runtime degraded");
             return Err(anyhow!("{message}"));
         }
+
         if let Err(err) = self.ensure_reply_hook(network_id).await {
             let message = format!("attach private NodePort reply hook for {network_id}: {err:#}");
             self.degrade_runtime(message.clone(), "nodeport runtime degraded");
             return Err(anyhow!("{message}"));
         }
 
-        Ok(())
+        let interface = crate::network::snat::bridge_interface(network_id);
+        Ok(Some(ifindex(&interface)?))
     }
 
     /// Reject duplicate claims and ports owned by another network without blocking other sockets.
@@ -1992,14 +2008,9 @@ async fn detect_default_iface(
     Ok(selected)
 }
 
-/// Resolve a kernel ifindex for a given interface name so tc programs can attach.
+/// Require a live interface before NodePort can attach a packet hook or forward traffic.
 fn ifindex(ifname: &str) -> Result<u32> {
-    let cstr = CString::new(ifname).context("convert interface name")?;
-    let idx = unsafe { if_nametoindex(cstr.as_ptr()) };
-    if idx == 0 {
-        return Err(anyhow!("interface {ifname} not found"));
-    }
-    Ok(idx)
+    interface_index(ifname)?.with_context(|| format!("interface {ifname} not found"))
 }
 
 /// Read the host-access MAC so a local reply can enter the host as an addressed frame.

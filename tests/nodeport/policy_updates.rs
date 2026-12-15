@@ -6,22 +6,22 @@ use super::{
 use crate::common;
 use crate::common::convergence::wait_until;
 use crate::common::privileged_networking::{
-    create_nodeport_network, delete_privileged_network, privileged_test_network,
-    privileged_test_subnet, run_isolated_privileged_test,
+    create_nodeport_network, create_privileged_node, delete_privileged_network,
+    privileged_test_network, privileged_test_subnet, run_isolated_privileged_test,
 };
 use crate::{
-    privileged_nodeport_artifact_dir, privileged_nodeport_task_template, remove_service_via_rpc,
-    wait_for_service_status,
+    enable_forwarding, privileged_nodeport_artifact_dir, privileged_nodeport_task_template,
+    remove_service_via_rpc, wait_for_service_status,
 };
 use aya::maps::MapData;
 use mantissa::network::claims::AddressRegistry;
 use mantissa::network::lb::BpfLoadBalancer;
 use mantissa::network::nodeport::{
-    NodePortManifest, NodePortMapping, NodePortProtocol, NodePortSelector,
+    NodePortManifest, NodePortMapping, NodePortProtocol, NodePortPublication, NodePortSelector,
 };
 use mantissa::network::types::{NetworkSpecValue, NetworkStatus};
 use mantissa::server::headless::HeadlessNode;
-use mantissa::services::types::{ServiceStatus, TaskTemplateSpecValue};
+use mantissa::services::types::{ServiceSpecValue, ServiceStatus, TaskTemplateSpecValue};
 use nlink::netlink::namespace::Netns;
 use std::io;
 use std::net::{IpAddr, SocketAddr, TcpListener};
@@ -361,6 +361,64 @@ fn publication_request(
     }
 }
 
+// A first publication can wait for an address without hiding an invalid request
+// for another socket on the same network.
+local_test!(nodeport_reports_pending_source_per_socket, {
+    let Some(_config) = enable_forwarding() else {
+        return;
+    };
+
+    let mut node = create_privileged_node().await;
+    node.stop_runtime_background_tasks_for_test().await;
+
+    let network = Uuid::new_v4();
+    let backend = privileged_nodeport_task_template(
+        network,
+        "echo",
+        "echo",
+        NODEPORT_HTTP_PORT,
+        NODEPORT_HTTP_PORT,
+    );
+    let service = ServiceSpecValue::new(
+        Uuid::new_v4(),
+        "echo",
+        "echo",
+        vec![backend],
+        vec![Uuid::new_v4()],
+    );
+    let service_id = service.id;
+    let services = &node.registries.services;
+    services
+        .upsert(service)
+        .await
+        .expect("select the echo manifest");
+
+    let request = publication_request(
+        &node,
+        service_id,
+        NODEPORT_HTTP_PORT,
+        [10, 42, 0, 10].into(),
+    );
+    let mut stale = request.clone();
+    stale.port = NODEPORT_HTTP_REMAP_PORT;
+    stale.manifest.id = Uuid::new_v4();
+
+    let publisher = node.controllers.networks.nodeport_manager();
+    let outcomes = publisher
+        .sync_ports(network, &[request, stale], services)
+        .await
+        .expect("waiting for a source address should not fail the refresh");
+
+    let current = NodePortSelector::new(NODEPORT_HTTP_PORT, NodePortProtocol::Tcp);
+    let rejected = NodePortSelector::new(NODEPORT_HTTP_REMAP_PORT, NodePortProtocol::Tcp);
+    assert!(
+        matches!(outcomes[&current], Ok(NodePortPublication::AwaitingSource)),
+        "the selected deployment should be waiting for its private address"
+    );
+    assert!(outcomes[&rejected].is_err(), "reject the stale manifest");
+    assert_eq!(publisher.status().await.active_ports, 0);
+});
+
 // Keep a client connected to payments while the publisher loses the reports backend table.
 local_test!(nodeport_isolates_a_missing_backend_table, {
     let Some(artifacts) = privileged_nodeport_artifact_dir() else {
@@ -448,7 +506,10 @@ local_test!(nodeport_isolates_a_missing_backend_table, {
             .expect("the refresh should report a result for each socket");
 
         assert!(
-            publications[&payments_selector].is_ok(),
+            matches!(
+                publications[&payments_selector],
+                Ok(NodePortPublication::Installed { .. })
+            ),
             "payments should remain published: {publications:?}"
         );
         let error = publications[&reports_selector]

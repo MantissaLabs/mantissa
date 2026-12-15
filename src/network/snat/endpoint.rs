@@ -1,5 +1,6 @@
 use std::net::IpAddr;
 
+use crate::network::addressing::interface_index;
 use anyhow::{Context, Result};
 use nlink::netlink::link::VethLink;
 use nlink::netlink::namespace::{CreateOptions, Netns};
@@ -34,10 +35,12 @@ pub(crate) async fn prepare_link(
     let port = super::bridge_interface(network_id);
     let root = Connection::<Route>::new()?;
     let private = Connection::<Route>::new_in(&namespace)?;
-    if root.get_link_by_name(port.as_str()).await?.is_none() {
+
+    if interface_index(&port)?.is_none() {
         root.add_link(VethLink::new(&port, PEER).peer_netns_fd(&namespace))
             .await?;
     }
+
     private.set_link_address(PEER, mac).await?;
     private.set_link_mtu(PEER, mtu).await?;
     root.set_link_mtu(port.as_str(), mtu).await?;
@@ -58,11 +61,7 @@ pub(crate) async fn prepare_link(
     private.set_link_up(PEER).await?;
     root.set_link_up(port.as_str()).await?;
 
-    Ok(root
-        .get_link_by_name(port.as_str())
-        .await?
-        .context("private SNAT link disappeared")?
-        .ifindex())
+    interface_index(&port)?.context("private SNAT link disappeared")
 }
 
 /// Add addresses to the existing endpoint without rebuilding its link or filter.

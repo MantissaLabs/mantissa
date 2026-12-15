@@ -130,7 +130,8 @@ fn public_ingress_nodeport_publication_requires_public_port() {
     assert!(!should_publish_nodeport(&service, &[local]));
 }
 
-/// Preserve the manager's installed policy and keep a failure specific to its protocol.
+/// Keep a socket unready while its address is pending, then report the installed policy
+/// and any failure independently for each protocol.
 #[test]
 fn public_endpoint_snapshot_carries_lb_target_identity() {
     let service_id = Uuid::new_v4();
@@ -155,10 +156,27 @@ fn public_endpoint_snapshot_carries_lb_target_identity() {
         requested: true,
         detail: None,
     };
+    let pending = Ok(HashMap::from([(
+        NodePortSelector::new(8443, NodePortProtocol::Udp),
+        Ok(NodePortPublication::AwaitingSource),
+    )]));
+    let waiting =
+        public_endpoint_snapshot_for_protocol(&observation, NodePortProtocol::Udp, &pending);
+
+    assert!(!waiting.ready, "a pending socket cannot serve traffic");
+    assert_eq!(waiting.node_ip, None);
+    assert_eq!(waiting.applied_source_policy, None);
+    assert_eq!(
+        waiting.detail.as_deref(),
+        Some(
+            "template 'api' public port 8443 udp is waiting for a private NodePort source address"
+        )
+    );
+
     let publications = Ok(HashMap::from([
         (
             NodePortSelector::new(8443, NodePortProtocol::Udp),
-            Ok(crate::network::nodeport::NodePortPublication {
+            Ok(NodePortPublication::Installed {
                 node_ip,
                 generation: 8,
                 source_policy: applied.clone(),

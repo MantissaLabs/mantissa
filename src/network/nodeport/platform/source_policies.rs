@@ -86,7 +86,7 @@ impl SourcePolicies {
             (applied, None)
         };
 
-        Ok(NodePortPublication {
+        Ok(NodePortPublication::Installed {
             node_ip: address,
             generation: manifest.generation,
             source_policy: AppliedSourcePolicy {
