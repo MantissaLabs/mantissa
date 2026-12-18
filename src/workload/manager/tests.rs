@@ -1086,57 +1086,162 @@ async fn setup_manager() -> (
     setup_manager_with_forwarding(None, None).await
 }
 
-/// Deleted task rows cannot release slots still owned by a VM awaiting cleanup.
+const TEST_VM_GPU: &str = "vfio:0000:01:00.0";
+
+/// Give a saved VM task a single slot and GPU, both initially free, so tests
+/// can exercise recovery and release independently of host hardware.
+async fn saved_gpu_task(manager: &WorkloadManager) -> Result<(WorkloadSpec, u64)> {
+    use crate::scheduler::GpuDeviceSpec;
+
+    let initial = manager
+        .core
+        .scheduler
+        .init_resources(
+            [SlotSpec::new(1, SlotCapacity::new(1000, 64 << 20, 0))],
+            [GpuDeviceSpec::new(
+                TEST_VM_GPU,
+                0,
+                None,
+                None,
+                "VFIO GPU",
+                0,
+            )],
+        )
+        .await?;
+
+    let mut task = test_task_spec(manager, "saved-vm");
+    task.execution_platform = ExecutionPlatform::MicroVm;
+    task.slot_ids = vec![1];
+    task.gpu_count = 1;
+    task.gpu_device_ids = vec![TEST_VM_GPU.into()];
+
+    Ok((task, initial.version))
+}
+
+/// Recovery must acquire the saved GPU and slots together, even after a
+/// different task has temporarily reserved the GPU.
 #[tokio::test]
-async fn runtime_ownership_survives_workload_slot_reconciliation() {
+async fn recovered_task_requires_its_exact_gpu_before_reclaiming_slots() -> Result<()> {
+    use crate::scheduler::{GpuDeviceState, GpuReservationRequest};
+
+    let (manager, scheduler, _runtime, _networks) = setup_manager().await;
+    let (mut task, version) = saved_gpu_task(&manager).await?;
+    task.admission_group_id = Some(Uuid::new_v4());
+    let busy = scheduler
+        .reserve_resources(
+            version,
+            Vec::new(),
+            vec![GpuReservationRequest {
+                device_id: TEST_VM_GPU.into(),
+                owner: manager.local_node_id,
+                task_id: Some(Uuid::new_v4()),
+                group_id: None,
+            }],
+        )
+        .await
+        .expect("reserve the GPU for a different task");
+
+    let error = manager.ensure_task_reservations(&task).await.unwrap_err();
+    assert!(error.to_string().contains(TEST_VM_GPU));
+    assert_eq!(scheduler.snapshot().await?.as_ref(), Some(&busy));
+
+    let available = scheduler
+        .free_resources(busy.version, Vec::new(), vec![TEST_VM_GPU.into()])
+        .await
+        .expect("release the other task's GPU");
+    manager.ensure_task_reservations(&task).await?;
+    manager.ensure_task_reservations(&task).await?;
+
+    let recovered = scheduler.snapshot().await?.expect("initialized scheduler");
+    assert_eq!(recovered.version, available.version + 1);
+    assert!(matches!(
+        &recovered.slots[0].state,
+        SlotState::Reserved(owner) if owner.task_id == Some(task.id)
+    ));
+    assert!(matches!(
+        &recovered.gpu_devices[0].state,
+        GpuDeviceState::Reserved(owner)
+            if owner.task_id == Some(task.id) && owner.group_id == task.admission_group_id
+    ));
+
+    Ok(())
+}
+
+/// A delayed remote failure must never release the local slot and GPU
+/// that a different task has since reserved.
+#[tokio::test]
+async fn stale_batch_rollback_preserves_reassigned_gpu_and_slot() -> Result<()> {
+    use crate::scheduler::GpuDeviceState;
+
+    let (manager, scheduler, _runtime, _networks) = setup_manager().await;
+    let (task, _) = saved_gpu_task(&manager).await?;
+    manager.ensure_task_reservations(&task).await?;
+    let reserved = scheduler.snapshot().await?;
+
+    let rollback = |id| ReservedResources {
+        slots: HashMap::from([(1, id)]),
+        gpus: HashMap::from([(TEST_VM_GPU.to_owned(), id)]),
+    };
+    manager
+        .release_local_resources(&rollback(Uuid::new_v4()))
+        .await;
+    assert_eq!(scheduler.snapshot().await?, reserved);
+
+    manager.release_local_resources(&rollback(task.id)).await;
+    let released = scheduler.snapshot().await?.expect("initialized scheduler");
+    assert_eq!(released.slots[0].state, SlotState::Free);
+    assert_eq!(released.gpu_devices[0].state, GpuDeviceState::Free);
+
+    Ok(())
+}
+
+/// A deleted task cannot release a surviving VM's resources. Once the VM
+/// is gone, even a retained exit record must allow another task to use the GPU.
+#[tokio::test]
+async fn runtime_ownership_survives_workload_slot_reconciliation() -> Result<()> {
     use crate::runtime::testing::InMemoryRuntimeBackend;
+    use crate::scheduler::GpuDeviceState;
+    use std::collections::BTreeMap;
 
     let (mut manager, scheduler, _runtime, _networks) = setup_manager().await;
     let backend = Arc::new(InMemoryRuntimeBackend::default());
     let runtimes = RuntimeSet::singleton("in-memory", backend.clone());
     manager.runtime.runtime_set = runtimes.clone();
     scheduler.set_runtime_set(runtimes);
-    scheduler
-        .init_slots([SlotSpec::new(1, SlotCapacity::new(1000, 64 << 20, 0))])
-        .await
-        .expect("initialize scheduler");
-    let task = Uuid::new_v4();
-    let reserved = scheduler
-        .reserve_slots(
-            0,
-            vec![SlotReservationRequest {
-                slot_id: 1,
-                owner: manager.local_node_id,
-                task_id: Some(task),
-                group_id: None,
-            }],
-        )
-        .await
-        .expect("reserve orphaned VM capacity");
-    backend.set_owned_slots(std::collections::BTreeMap::from([(1, task)]));
+
+    let (mut task, _) = saved_gpu_task(&manager).await?;
+    manager.ensure_task_reservations(&task).await?;
+    let reserved = scheduler.snapshot().await?;
+    backend.set_owned_slots(BTreeMap::from([(1, task.id)]));
+    backend.set_owned_gpus(BTreeMap::from([(TEST_VM_GPU.into(), task.id)]));
 
     manager.cleanup_orphaned_slots().await;
-    manager
-        .reconcile_local_slot_reservations()
-        .await
-        .expect("retain VM capacity without its task row");
-    let retained = scheduler
-        .snapshot()
-        .await
-        .expect("read retained reservations")
-        .expect("scheduler snapshot");
+    manager.reconcile_local_slot_reservations().await?;
+    assert_eq!(
+        scheduler.snapshot().await?,
+        reserved,
+        "workload repair freed a VM's capacity"
+    );
 
-    assert_eq!(retained, reserved, "workload repair freed a VM's capacity");
-
-    backend.set_owned_slots(Default::default());
+    task.state = WorkloadPhase::Exited(0);
+    task.slot_ids.clear();
+    manager.persist_spec(&task).await?;
     manager.cleanup_orphaned_slots().await;
-    let released = scheduler
-        .snapshot()
-        .await
-        .expect("read released reservations")
-        .expect("scheduler snapshot");
+    assert_eq!(
+        scheduler.snapshot().await?,
+        reserved,
+        "a terminal row released a live VM's GPU"
+    );
 
-    assert!(matches!(released.slots[0].state, SlotState::Free));
+    backend.set_owned_slots(BTreeMap::new());
+    backend.set_owned_gpus(BTreeMap::new());
+    manager.cleanup_orphaned_slots().await;
+
+    let released = scheduler.snapshot().await?.expect("initialized scheduler");
+    assert_eq!(released.slots[0].state, SlotState::Free);
+    assert_eq!(released.gpu_devices[0].state, GpuDeviceState::Free);
+
+    Ok(())
 }
 
 /// Persists one admission group record for tests that exercise crash recovery gates.
@@ -1437,7 +1542,6 @@ async fn local_agent_launch_preserves_typed_sandbox_policy() {
             memory_bytes: 128 * 1024 * 1024,
             gpu_count: 0,
             gpu_device_ids: &gpu_device_ids,
-            truncate_gpu_device_ids: false,
             env: &env,
             secret_files: &[],
             volume_mounts: &[],
@@ -2469,9 +2573,9 @@ fn networked_service_template(name: &str, network_id: Uuid) -> TaskTemplateSpecV
     }
 }
 
-/// MicroVM admission rejects unsupported host resources before a scheduler reservation exists.
+/// MicroVM placement must require a GPU-capable contract and still reject direct host ports.
 #[test]
-fn build_start_intents_normalizes_microvm_profile_and_rejects_host_resources() {
+fn build_start_intents_requires_microvm_gpu_support_and_rejects_host_ports() {
     let request = WorkloadStartRequest {
         name: "guest".into(),
         execution: empty_resolved_execution("img"),
@@ -2497,9 +2601,15 @@ fn build_start_intents_normalizes_microvm_profile_and_rejects_host_resources() {
     let mut gpu_request = request.clone();
     gpu_request.execution.gpu_count = 1;
 
+    let intents =
+        WorkloadManager::build_start_intents(vec![gpu_request]).expect("normalize a GPU request");
+
+    assert_eq!(intents[0].gpu_count, 1);
     assert!(
-        WorkloadManager::build_start_intents(vec![gpu_request]).is_err(),
-        "microVM admission accepted a host GPU request"
+        intents[0]
+            .required_runtime_features
+            .iter()
+            .any(|feature| feature == "gpu")
     );
 
     let mut port_request = request;
@@ -12433,6 +12543,7 @@ async fn remote_prepare_rejection_updates_digest_cache_and_backoff() {
             largest_free_slot_cpu_millis: 500,
             largest_free_slot_memory_bytes: 512 * 1024 * 1024,
             free_gpu_count: 0,
+            free_vfio_gpu_count: 0,
             gpu_runtime_ready: true,
         },
     };

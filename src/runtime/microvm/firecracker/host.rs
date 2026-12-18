@@ -167,16 +167,28 @@ pub(super) fn initialize(config: &MicrovmRuntimeConfig, node_id: Uuid) -> Result
     Ok(lock)
 }
 
+/// Host resources assigned to the jail for one boot.
+pub(super) struct Jail {
+    pub uid: u32,
+    pub resources: RuntimeReservation,
+    pub gpus: Vec<String>,
+}
+
 /// Prepares cgroup limits and private jail files before the VMM can execute.
 pub(super) fn prepare(
     paths: &Paths,
     tools: &Tools,
     image: &PreparedImage,
     boot: &PreparedBoot,
-    resources: RuntimeReservation,
-    uid: u32,
+    jail: Jail,
     deadline: super::StartupDeadline,
 ) -> Result<()> {
+    let Jail {
+        uid,
+        resources,
+        gpus,
+    } = jail;
+
     deadline.check("preparing the VMM jail")?;
     private_directory(&paths.instance)?;
     private_directory(&paths.jail.join("exec"))?;
@@ -230,6 +242,13 @@ pub(super) fn prepare(
         .stdin(Stdio::null())
         .stdout(console.try_clone()?)
         .stderr(console);
+
+    let passthrough = !gpus.is_empty();
+    if passthrough {
+        super::vfio::prepare_jail(&paths.root, &gpus, uid)?;
+        command.arg("--enable-pci");
+    }
+
     let group = OpenOptions::new()
         .write(true)
         .open(paths.cgroup.join("cgroup.procs"))?;
@@ -254,6 +273,19 @@ pub(super) fn prepare(
 
             rustix::process::set_parent_process_death_signal(None)?;
             nix::unistd::setsid().map_err(std::io::Error::from)?;
+
+            // VFIO pins all guest RAM. The jailer inherits this limit, so raise it
+            // only in the child that will own this VM's devices.
+            if passthrough {
+                rustix::process::setrlimit(
+                    rustix::process::Resource::Memlock,
+                    rustix::process::Rlimit {
+                        current: Some(resources.guest_memory_bytes),
+                        maximum: Some(resources.guest_memory_bytes),
+                    },
+                )?;
+            }
+
             rustix::process::setrlimit(
                 rustix::process::Resource::Core,
                 rustix::process::Rlimit {

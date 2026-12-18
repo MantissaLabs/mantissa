@@ -30,6 +30,7 @@ pub(crate) fn put_configuration(
     out.set_directory(&value.directory);
     out.set_uid(value.uid);
     out.set_gid(value.gid);
+    out.set_gpu_count(value.gpu_count);
     out.set_open_stdin(value.open_stdin);
     out.set_tty(value.tty);
 
@@ -165,6 +166,7 @@ pub(crate) fn configuration(value: wire::configuration::Reader<'_>) -> Result<Co
         directory: value.get_directory()?.to_str()?.into(),
         uid: value.get_uid(),
         gid: value.get_gid(),
+        gpu_count: value.get_gpu_count(),
         open_stdin: value.get_open_stdin(),
         tty: value.get_tty(),
         networks: networks

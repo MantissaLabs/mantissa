@@ -84,6 +84,7 @@ pub(crate) fn configuration(vm: &Vm) -> Configuration {
         },
         secrets: vec![],
         sandbox: None,
+        gpu_count: 0,
         open_stdin: false,
         tty: false,
     }
@@ -100,6 +101,16 @@ pub(crate) fn boot_with_disks(
     tap: Option<&Tap>,
     application: Option<&Path>,
     disks: &[(&str, &Path)],
+) -> Result<(Vm, Identity)> {
+    boot_with_transport(tap, application, disks, false)
+}
+
+/// Exercise the PCI transport used for GPU launches without requiring a physical GPU.
+pub(crate) fn boot_with_transport(
+    tap: Option<&Tap>,
+    application: Option<&Path>,
+    disks: &[(&str, &Path)],
+    pci: bool,
 ) -> Result<(Vm, Identity)> {
     let artifacts = PathBuf::from(
         std::env::var_os("MANTISSA_GUEST_ARTIFACTS")
@@ -214,7 +225,12 @@ pub(crate) fn boot_with_disks(
     fs::write(&config_path, serde_json::to_vec_pretty(&config)?)?;
 
     let output = fs::File::create(directory.path().join("console.log"))?;
-    let process = Command::new("firecracker")
+    let mut command = Command::new("firecracker");
+    if pci {
+        command.arg("--enable-pci");
+    }
+
+    let process = command
         .args(["--no-api", "--config-file"])
         .arg(config_path)
         .stdin(Stdio::null())

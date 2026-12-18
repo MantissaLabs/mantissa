@@ -61,6 +61,7 @@ fn build_scheduler_digest(input: &InfraInput) -> SchedulerDigestValue {
         largest_free_slot_cpu_millis: input.numbers[5],
         largest_free_slot_memory_bytes: input.numbers[6],
         free_gpu_count: input.numbers[7] as u32,
+        free_vfio_gpu_count: 0,
         gpu_runtime_ready: flag(input.flags, 0),
     }
 }

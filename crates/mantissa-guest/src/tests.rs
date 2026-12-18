@@ -34,6 +34,7 @@ fn configuration(script: &str) -> Configuration {
         },
         secrets: vec![],
         sandbox: None,
+        gpu_count: 0,
         open_stdin: false,
         tty: false,
     }
@@ -60,6 +61,7 @@ fn configuration_round_trips_disks_limits_routes_groups_secrets_and_policy() {
         ownership: None,
     }];
     configuration.groups = vec![42, 5678];
+    configuration.gpu_count = 2;
     configuration.stop_signal = libc::SIGUSR1;
     configuration.networks = vec![Network {
         mac: [2, 0, 0, 0, 0, 1],

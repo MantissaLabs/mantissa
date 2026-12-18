@@ -651,9 +651,8 @@ impl ServiceManifest {
                 template.name
             );
             ensure!(
-                platform != "microvm"
-                    || (template.resources.gpu_count == 0 && template.ports.is_empty()),
-                "template '{}' requests GPUs or direct host ports with microVM execution",
+                platform != "microvm" || template.ports.is_empty(),
+                "template '{}' requests direct host ports with microVM execution",
                 template.name
             );
 
@@ -2185,6 +2184,38 @@ mod tests {
                 "client",
             )]
         );
+    }
+
+    /// GPU requests are valid for Firecracker services while direct host ports remain unavailable.
+    #[test]
+    fn manifest_accepts_microvm_gpu_requests() -> Result<()> {
+        let mut manifest: ServiceManifest = ron::from_str(
+            r#"(
+                name: "model",
+                tasks: [(
+                    name: "inference",
+                    image: "ghcr.io/org/inference:latest",
+                    execution_platform: "microvm",
+                    resources: (
+                        cpu_millis: 1000,
+                        memory_mb: 4096,
+                        gpu_count: 1,
+                    ),
+                )],
+            )"#,
+        )?;
+
+        manifest.validate()?;
+        assert_eq!(manifest.task_templates[0].resources.gpu_count, 1);
+
+        let port = ron::from_str(r#"(name: "http", target: 8080, host: 18080, protocol: tcp)"#)?;
+        manifest.task_templates[0].ports.push(port);
+        let error = manifest
+            .validate()
+            .expect_err("accepted a microVM host port");
+        assert!(error.to_string().contains("direct host ports"), "{error}");
+
+        Ok(())
     }
 
     #[test]

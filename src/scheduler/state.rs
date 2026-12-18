@@ -48,7 +48,7 @@ impl SchedulerState {
     }
 
     /// Build the GPU index used to resolve device IDs to snapshot offsets.
-    fn build_gpu_index(devices: &[GpuDevice]) -> HashMap<GpuDeviceId, usize> {
+    pub(super) fn build_gpu_index(devices: &[GpuDevice]) -> HashMap<GpuDeviceId, usize> {
         let mut index = HashMap::with_capacity(devices.len());
         for (pos, device) in devices.iter().enumerate() {
             index.insert(device.device_id.clone(), pos);

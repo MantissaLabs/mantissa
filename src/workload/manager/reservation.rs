@@ -17,8 +17,8 @@ use crate::cluster::ClusterViewId;
 use crate::network::types::NetworkServiceDependencyRequirement;
 use crate::scheduler::digest::{SchedulerDigestValue, read_scheduler_digest};
 use crate::scheduler::{
-    ExactTaskLeaseIntent, GpuReservationRequest, PreparedTaskLease, PreparedTaskLeaseBatch,
-    SchedulerError, SlotId, SlotReservationRequest,
+    ExactTaskLeaseIntent, GpuDeviceState, GpuReservationRequest, PreparedTaskLease,
+    PreparedTaskLeaseBatch, SchedulerError, SlotId, SlotReservationRequest, SlotState,
 };
 use crate::workload::model::{WorkloadAdmissionState, WorkloadPhase, WorkloadSpec};
 use crate::workload::service::{
@@ -38,10 +38,30 @@ pub(super) enum ExecutionError {
     Fatal(anyhow::Error),
 }
 
-/// Tracks local reservations so they can be released on rollback.
+/// Record the original owner of each local reservation for a failed batch.
+#[derive(Default)]
 pub(super) struct ReservedResources {
-    pub(super) slots: Vec<SlotId>,
-    pub(super) gpu_device_ids: Vec<String>,
+    pub(super) slots: HashMap<SlotId, Uuid>,
+    pub(super) gpus: HashMap<String, Uuid>,
+}
+
+impl ReservedResources {
+    /// Build the rollback list only after a remote failure. Preassigned tasks
+    /// already held their resources before this batch started.
+    pub(super) fn from_plans(plans: &[BatchStartPlan]) -> Self {
+        let mut resources = Self::default();
+        for plan in plans.iter().filter(|plan| !plan.preassigned) {
+            for slot in &plan.slots {
+                resources.slots.insert(slot.slot_id, plan.id);
+            }
+
+            for id in &plan.gpu_device_ids {
+                resources.gpus.insert(id.clone(), plan.id);
+            }
+        }
+
+        resources
+    }
 }
 
 /// Tracks prepared remote leases so they can be aborted on rollback.
@@ -436,17 +456,14 @@ impl WorkloadManager {
         ))
     }
 
-    /// Reserves the local slots and GPUs required by the batch, returning the new reservations.
+    /// Reserve slots and GPUs together before preparing a batch on remote workers.
     pub(super) async fn reserve_local_resources(
         &self,
         plans: &[BatchStartPlan],
         expected_version: u64,
-    ) -> Result<ReservedResources, ExecutionError> {
+    ) -> Result<(), ExecutionError> {
         if plans.is_empty() {
-            return Ok(ReservedResources {
-                slots: Vec::new(),
-                gpu_device_ids: Vec::new(),
-            });
+            return Ok(());
         }
 
         self.validate_batch_runtime_assignments(plans)?;
@@ -456,8 +473,6 @@ impl WorkloadManager {
 
         let mut slot_requests = Vec::new();
         let mut gpu_requests = Vec::new();
-        let mut newly_reserved_slots = Vec::new();
-        let mut newly_reserved_gpus = Vec::new();
 
         for plan in plans {
             if plan.preassigned {
@@ -471,7 +486,6 @@ impl WorkloadManager {
                     task_id: Some(plan.id),
                     group_id: None,
                 });
-                newly_reserved_slots.push(slot.slot_id);
             }
 
             for device_id in &plan.gpu_device_ids {
@@ -481,15 +495,11 @@ impl WorkloadManager {
                     task_id: Some(plan.id),
                     group_id: None,
                 });
-                newly_reserved_gpus.push(device_id.clone());
             }
         }
 
         if slot_requests.is_empty() && gpu_requests.is_empty() {
-            return Ok(ReservedResources {
-                slots: Vec::new(),
-                gpu_device_ids: Vec::new(),
-            });
+            return Ok(());
         }
 
         match self
@@ -498,16 +508,11 @@ impl WorkloadManager {
             .reserve_resources(expected_version, slot_requests, gpu_requests)
             .await
         {
-            Ok(_) => Ok(ReservedResources {
-                slots: newly_reserved_slots,
-                gpu_device_ids: newly_reserved_gpus,
-            }),
+            Ok(_) => Ok(()),
             Err(err @ SchedulerError::SnapshotMismatch { .. })
             | Err(err @ SchedulerError::SlotsUnavailable { .. })
-            | Err(err @ SchedulerError::UnknownSlots { .. }) => {
-                Err(ExecutionError::Retry(anyhow::anyhow!(err)))
-            }
-            Err(err @ SchedulerError::GpuDevicesUnavailable { .. })
+            | Err(err @ SchedulerError::UnknownSlots { .. })
+            | Err(err @ SchedulerError::GpuDevicesUnavailable { .. })
             | Err(err @ SchedulerError::UnknownGpuDevices { .. }) => {
                 Err(ExecutionError::Retry(anyhow::anyhow!(err)))
             }
@@ -515,41 +520,17 @@ impl WorkloadManager {
         }
     }
 
-    /// Releases local capacity after runtime cleanup, retaining slots whose VM still owns resources.
+    /// Roll back only reservations that still belong to this batch. Another
+    /// task may have acquired a released slot or GPU while a peer was replying.
     pub(super) async fn release_local_resources(&self, resources: &ReservedResources) {
-        if resources.slots.is_empty() && resources.gpu_device_ids.is_empty() {
+        if resources.slots.is_empty() && resources.gpus.is_empty() {
             return;
         }
 
-        let owned = match self.runtime.runtime_set.owned_slots() {
-            Ok(owned) => owned,
-            Err(error) => {
-                warn!(target: "task", "local resource release waits for runtime ownership: {error}");
-                return;
-            }
-        };
-
-        let mut slot_seen = HashSet::new();
-        let mut slots = Vec::new();
-        for slot_id in &resources.slots {
-            if !owned.contains_key(slot_id) && slot_seen.insert(*slot_id) {
-                slots.push(*slot_id);
-            }
-        }
-
-        let mut gpu_seen = HashSet::new();
-        let mut gpu_device_ids = Vec::new();
-        for device_id in &resources.gpu_device_ids {
-            if gpu_seen.insert(device_id.as_str()) {
-                gpu_device_ids.push(device_id.clone());
-            }
-        }
-
         const MAX_ATTEMPTS: usize = 10;
-
         for _ in 0..MAX_ATTEMPTS {
-            let expected_version = match self.core.scheduler.snapshot().await {
-                Ok(Some(snapshot)) => snapshot.version,
+            let snapshot = match self.core.scheduler.snapshot().await {
+                Ok(Some(snapshot)) => snapshot,
                 Ok(None) => {
                     warn!(
                         target: "task",
@@ -563,10 +544,46 @@ impl WorkloadManager {
                 }
             };
 
+            let mut slots = Vec::new();
+            for slot in &snapshot.slots {
+                let Some(&task) = resources.slots.get(&slot.slot_id) else {
+                    continue;
+                };
+
+                if let SlotState::Reserved(reservation) = &slot.state
+                    && reservation.owner == self.local_node_id
+                    && reservation.task_id == Some(task)
+                    && reservation.group_id.is_none()
+                {
+                    slots.push(slot.slot_id);
+                }
+            }
+
+            let mut gpus = Vec::new();
+            for device in &snapshot.gpu_devices {
+                let Some(&task) = resources.gpus.get(&device.device_id) else {
+                    continue;
+                };
+
+                if let GpuDeviceState::Reserved(reservation) = &device.state
+                    && reservation.owner == self.local_node_id
+                    && reservation.task_id == Some(task)
+                    && reservation.group_id.is_none()
+                {
+                    gpus.push(device.device_id.clone());
+                }
+            }
+
+            if slots.is_empty() && gpus.is_empty() {
+                return;
+            }
+
+            // The scheduler checks runtime ownership under the release lock.
+            // A version mismatch requires checking both sets of owners again.
             match self
                 .core
                 .scheduler
-                .free_resources(expected_version, slots.clone(), gpu_device_ids.clone())
+                .free_resources(snapshot.version, slots, gpus)
                 .await
             {
                 Ok(_) => return,
@@ -1166,15 +1183,17 @@ impl WorkloadManager {
                 ));
             }
 
-            if binding.gpu_device_ids.len() < plan.gpu_count as usize {
-                return Err(anyhow::anyhow!(
-                    "prepared remote task {} on peer {} returned only {} GPU(s) for request of {}",
-                    plan.id,
-                    peer_id,
-                    binding.gpu_device_ids.len(),
-                    plan.gpu_count
-                ));
-            }
+            anyhow::ensure!(
+                crate::gpu::valid_gpu_bindings(
+                    plan.execution_platform,
+                    plan.gpu_count,
+                    &binding.gpu_device_ids,
+                ),
+                "peer {peer_id} returned invalid GPU bindings for task {} requesting {} GPUs for {} execution",
+                plan.id,
+                plan.gpu_count,
+                plan.execution_platform.as_str(),
+            );
 
             lease_reservations.push(RemoteLeaseReservation {
                 lease_id: binding.lease_id,

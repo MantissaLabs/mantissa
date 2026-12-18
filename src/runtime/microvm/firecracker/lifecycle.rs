@@ -103,12 +103,17 @@ impl FirecrackerRuntimeBackend {
         deadline.check("preparing runtime volumes")?;
 
         let paths = instance.paths.clone();
-        let resources = instance.record.resources;
         let uid = instance.state.uid;
+        let jail = host::Jail {
+            uid,
+            resources: instance.record.resources,
+            gpus: instance.record.gpu_device_ids.clone(),
+        };
+
         // The blocking jail operation owns its mounts until it returns. Cleanup must
         // wait for it even if the deadline expires while a filesystem call is in progress.
         tokio::task::spawn_blocking(move || {
-            host::prepare(&paths, &tools, &image, &boot, resources, uid, deadline)
+            host::prepare(&paths, &tools, &image, &boot, jail, deadline)
         })
         .await
         .map_err(failure)?
@@ -370,6 +375,8 @@ impl FirecrackerRuntimeBackend {
             });
             api.put(&path, &settings).await?;
         }
+
+        api.attach_gpus(&instance.record.gpu_device_ids).await?;
 
         let boot = instance
             .boot
@@ -761,6 +768,9 @@ impl FirecrackerRuntimeBackend {
         for slot in &instance.record.slot_ids {
             catalog.slots.remove(slot);
         }
+        for id in &instance.record.gpu_device_ids {
+            catalog.gpus.remove(id);
+        }
 
         let range = self.inner.config.uid_start
             ..self.inner.config.uid_start + self.inner.config.max_instances;
@@ -831,17 +841,13 @@ impl FirecrackerRuntimeBackend {
     }
 
     /// Rebuilds the complete identity catalog before reconnecting or cleaning any VM.
-    pub(super) async fn restore(&self) -> Result<()> {
-        let records = self.inner.store.list()?;
+    pub(super) async fn restore(&self, records: Vec<RuntimeInstanceRecord>) -> Result<()> {
         let mut instances = Vec::new();
         let mut used_uids = BTreeSet::new();
         let mut used_cids = BTreeSet::new();
         let mut owned_disks = BTreeSet::new();
 
-        for record in records
-            .into_iter()
-            .filter(|record| record.runtime.backend_kind == "firecracker")
-        {
+        for record in records {
             let state = State::decode(&record.backend_state)?;
             let handle = Uuid::parse_str(&record.runtime.handle)?;
             ensure!(
@@ -900,6 +906,17 @@ impl FirecrackerRuntimeBackend {
                         .insert(*slot, instance.record.workload_id)
                         .is_none(),
                     "duplicate recovered microVM scheduler slot"
+                );
+            }
+
+            for id in &instance.record.gpu_device_ids {
+                vfio::pci_address(id)?;
+                ensure!(
+                    catalog
+                        .gpus
+                        .insert(id.clone(), instance.record.workload_id)
+                        .is_none(),
+                    "duplicate recovered microVM GPU"
                 );
             }
 

@@ -211,7 +211,7 @@ pub struct AbortTaskLeaseIntent {
 
 #[derive(Debug, Error)]
 pub enum SchedulerError {
-    #[error("runtime instances prevent scheduler slot release: {0}")]
+    #[error("runtime instances prevent scheduler resource release: {0}")]
     RuntimeOwnership(crate::runtime::types::RuntimeError),
 
     #[error("runtime requirements are unavailable for task {task_id}")]

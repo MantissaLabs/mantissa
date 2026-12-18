@@ -245,7 +245,8 @@ allowances against a single backend on the worker.
 Mantissa rechecks registered runtimes every five seconds and publishes changes
 to the node's capabilities. For example, Docker can keep accepting standard
 workloads when the sandbox helper is unavailable. Firecracker workers also
-report whether they can attach TAP devices and replicated volumes.
+report whether they can attach TAP devices, replicated volumes and
+[dedicated VFIO GPUs](gpu-setup.md#firecracker-gpu-passthrough).
 
 ### Current Runtime Backend Matrix
 

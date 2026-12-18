@@ -31,6 +31,10 @@ pub struct InMemoryRuntimeBackend {
     default_usage: AsyncMutex<InMemoryRuntimeUsage>,
     #[cfg(test)]
     owned_slots: parking_lot::RwLock<std::collections::BTreeMap<u64, uuid::Uuid>>,
+    #[cfg(test)]
+    pub(crate) vfio_gpu_addresses: Vec<String>,
+    #[cfg(test)]
+    owned_gpus: parking_lot::RwLock<std::collections::BTreeMap<String, uuid::Uuid>>,
 }
 
 #[derive(Clone)]
@@ -63,6 +67,12 @@ impl InMemoryRuntimeBackend {
     #[cfg(test)]
     pub(crate) fn set_owned_slots(&self, slots: std::collections::BTreeMap<u64, uuid::Uuid>) {
         *self.owned_slots.write() = slots;
+    }
+
+    /// Model a VM holding its GPUs until its jail has been removed.
+    #[cfg(test)]
+    pub(crate) fn set_owned_gpus(&self, devices: std::collections::BTreeMap<String, uuid::Uuid>) {
+        *self.owned_gpus.write() = devices;
     }
 
     /// Builds one not-found error for the named runtime handle.
@@ -108,6 +118,18 @@ impl RuntimeBackend for InMemoryRuntimeBackend {
     #[cfg(test)]
     fn owned_slots(&self) -> RuntimeResult<std::collections::BTreeMap<u64, uuid::Uuid>> {
         Ok(self.owned_slots.read().clone())
+    }
+
+    /// Provide the worker's verified PCI addresses without requiring VFIO hardware in tests.
+    #[cfg(test)]
+    fn vfio_gpu_addresses(&self) -> &[String] {
+        &self.vfio_gpu_addresses
+    }
+
+    /// Report the GPUs retained by a simulated VM during scheduler cleanup.
+    #[cfg(test)]
+    fn owned_gpus(&self) -> std::collections::BTreeMap<String, uuid::Uuid> {
+        self.owned_gpus.read().clone()
     }
 
     /// Creates one synthetic in-memory runtime entry.
@@ -454,9 +476,18 @@ impl RuntimeBackend for InMemoryRuntimeBackend {
         }
     }
 
-    /// Advertises that the shared in-memory backend can host OCI workloads in standard or
-    /// sandboxed isolation modes.
+    /// Advertise the Firecracker contract for a simulated VFIO worker and
+    /// the ordinary OCI contracts for other in-memory workers.
     fn advertised_support(&self) -> RuntimeSupportProfile {
+        #[cfg(test)]
+        if !self.vfio_gpu_addresses.is_empty() {
+            return RuntimeSupportProfile::from_firecracker_contracts(
+                crate::config::MicrovmRuntimeConfig::default().overhead,
+                ["gpu"],
+                false,
+            );
+        }
+
         RuntimeSupportProfile::new(
             [ExecutionPlatform::Oci],
             [

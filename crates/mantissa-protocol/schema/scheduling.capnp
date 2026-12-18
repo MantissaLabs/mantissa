@@ -132,7 +132,7 @@ struct Summary {
   # Optional per-device details (present when requested).
 
   gpuRuntimeReady @11 :Bool;
-  # Whether the node's GPU container runtime is prepared for scheduling.
+  # Whether the node has a runtime ready to use its GPU inventory.
 
   gpuRuntimeReason @12 :Text;
   # Diagnostic message when GPU runtime readiness is false.
@@ -167,7 +167,10 @@ struct SchedulerDigest {
   # Number of GPU devices currently free on the node.
 
   gpuRuntimeReady @9 :Bool;
-  # Whether the node's GPU runtime is prepared to accept GPU workloads.
+  # Whether the NVIDIA container runtime is ready for OCI workloads.
+
+  freeVfioGpuCount @10 :UInt32;
+  # Subset of freeGpuCount dedicated to microVMs through VFIO.
 }
 
 struct SchedulerDigestEvent {

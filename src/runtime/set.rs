@@ -99,6 +99,60 @@ impl RuntimeSet {
         Ok(false)
     }
 
+    /// Include only enabled backends when preparing the node's VFIO inventory.
+    pub(crate) fn vfio_gpu_addresses(&self) -> impl Iterator<Item = &String> {
+        self.entries
+            .iter()
+            .filter(|entry| entry.disabled.is_none())
+            .filter_map(|entry| entry.backend.as_ref())
+            .flat_map(|backend| backend.vfio_gpu_addresses())
+    }
+
+    /// Require every runtime to confirm that a GPU is unused before releasing it.
+    pub(crate) fn owns_gpu(&self, device_id: &str) -> RuntimeResult<bool> {
+        for entry in self.entries.iter() {
+            if entry.backend()?.owns_gpu(device_id) {
+                return Ok(true);
+            }
+        }
+
+        Ok(false)
+    }
+
+    /// Keep all existing reservations if a runtime cannot report its instances.
+    pub(crate) fn owned_gpus(
+        &self,
+    ) -> RuntimeResult<std::collections::BTreeMap<String, uuid::Uuid>> {
+        for entry in self.entries.iter() {
+            entry.backend()?;
+        }
+
+        self.recovered_gpu_owners()
+    }
+
+    /// Restore claims from every runtime that started, including those disabled
+    /// for new launches. An unrelated backend failure must not hide a surviving VM.
+    pub(crate) fn recovered_gpu_owners(
+        &self,
+    ) -> RuntimeResult<std::collections::BTreeMap<String, uuid::Uuid>> {
+        let mut devices = std::collections::BTreeMap::new();
+        for backend in self
+            .entries
+            .iter()
+            .filter_map(|entry| entry.backend.as_ref())
+        {
+            for (id, workload) in backend.owned_gpus() {
+                if devices.insert(id, workload).is_some() {
+                    return Err(RuntimeError::OperationFailed(
+                        "multiple runtime instances own the same GPU".into(),
+                    ));
+                }
+            }
+        }
+
+        Ok(devices)
+    }
+
     /// Builds one runtime set from the provided backend registrations.
     pub fn new<I, S>(registrations: I) -> Result<Self, RuntimeError>
     where
@@ -1015,14 +1069,9 @@ impl RuntimeSelection {
         match (&request.image, request.execution_platform) {
             (super::records::RuntimeImage::Oci(_), ExecutionPlatform::Oci) => {}
             (super::records::RuntimeImage::Prepared(image), ExecutionPlatform::MicroVm) => {
-                if !request.ports.is_empty()
-                    || request
-                        .gpu_device_ids
-                        .as_ref()
-                        .is_some_and(|devices| !devices.is_empty())
-                {
+                if !request.ports.is_empty() {
                     return Err(RuntimeError::OperationFailed(
-                        "microVM execution cannot use direct host ports or GPUs".into(),
+                        "microVM execution cannot use direct host ports".into(),
                     ));
                 }
 

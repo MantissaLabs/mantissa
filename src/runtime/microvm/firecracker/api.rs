@@ -58,6 +58,24 @@ impl Api {
         Ok(())
     }
 
+    /// Attach the reserved PCI functions before boot. Firecracker requires
+    /// the same per-VM device ID in the request path and body.
+    pub(super) async fn attach_gpus(&self, devices: &[String]) -> RuntimeResult<()> {
+        for (index, device) in devices.iter().enumerate() {
+            let id = format!("gpu{index}");
+            let address = super::vfio::pci_address(device).map_err(super::failure)?;
+            let settings = serde_json::json!({
+                "id": id,
+                "sbdf": address,
+            });
+
+            self.put(&format!("/device-passthrough/{id}"), &settings)
+                .await?;
+        }
+
+        Ok(())
+    }
+
     /// Bounds both successful responses and VMM error bodies before buffering them.
     async fn request(
         &self,
@@ -137,6 +155,68 @@ fn failure(operation: &str, error: impl std::fmt::Display) -> RuntimeError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The VMM must receive one request per GPU with the raw host PCI
+    /// address. A rejection stops the boot before any later devices are sent.
+    #[tokio::test]
+    async fn firecracker_api_attaches_reserved_gpus_in_order() -> anyhow::Result<()> {
+        use axum::{Json, Router, extract::Path, routing::put};
+        use tokio::net::UnixListener;
+
+        let directory = tempfile::tempdir()?;
+        let socket = directory.path().join("api.sock");
+        let listener = UnixListener::bind(&socket)?;
+        let api = Api::new(&socket)?;
+
+        let (sender, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let handler = move |Path(id): Path<String>, Json(body): Json<serde_json::Value>| async move {
+            let status = if id == "gpu1" {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::NO_CONTENT
+            };
+
+            sender.send((id, body)).expect("record GPU request");
+            status
+        };
+        let router = Router::new().route("/device-passthrough/{id}", put(handler));
+        let devices = [
+            "vfio:0000:01:00.0",
+            "vfio:0000:02:00.0",
+            "vfio:0000:03:00.0",
+        ]
+        .map(String::from);
+
+        let result = tokio::select! {
+            result = api.attach_gpus(&devices) => result,
+            result = axum::serve(listener, router) => anyhow::bail!("VMM socket closed: {result:?}"),
+        };
+
+        let error = result.expect_err("continued after the VMM rejected the second GPU");
+        assert!(
+            error.to_string().contains("/device-passthrough/gpu1"),
+            "{error}"
+        );
+
+        for (expected, address) in [("gpu0", "0000:01:00.0"), ("gpu1", "0000:02:00.0")] {
+            let (id, body) = requests.try_recv()?;
+            assert_eq!(id, expected);
+            assert_eq!(
+                body,
+                serde_json::json!({
+                    "id": expected,
+                    "sbdf": address,
+                })
+            );
+        }
+
+        assert!(
+            requests.try_recv().is_err(),
+            "sent a third GPU after rejection"
+        );
+
+        Ok(())
+    }
 
     /// Keeps the fault useful for inspection while ignoring other response fields and controls.
     #[test]

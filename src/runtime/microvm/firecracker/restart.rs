@@ -17,6 +17,11 @@ impl FirecrackerRuntimeBackend {
         request: RuntimeCreateRequest,
         mut boot: BootConfiguration,
     ) -> Result<String> {
+        ensure!(
+            request.gpu_device_ids.as_deref().unwrap_or_default() == instance.record.gpu_device_ids,
+            "microVM retry changed the reserved GPUs"
+        );
+
         if instance.state.startup_failed {
             // The manager resolves the owned handle on conflict so it can finish rollback.
             return Err(

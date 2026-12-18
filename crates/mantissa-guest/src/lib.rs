@@ -46,9 +46,8 @@ pub use protocol::PROTOCOL;
 pub const BUILD: &str = env!("MANTISSA_GUEST_BUILD");
 pub const PORT: u32 = 10789;
 
-/// Matches the serial Firecracker 1.18 exposes for an already opened backing file or
-/// block device. Firecracker uses host device and inode metadata, not the logical drive
-/// name, truncated to 20 bytes.
+/// Identify a guest drive by the serial Firecracker derives from the host file.
+/// Firecracker truncates the device and inode numbers to 20 bytes.
 /// The filesystem UUID must also match because different files can share a serial prefix.
 #[cfg(target_os = "linux")]
 pub fn drive_serial(file: &std::fs::File) -> std::io::Result<String> {

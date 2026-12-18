@@ -1,17 +1,88 @@
-# GPU Setup for Mantissa (NVIDIA)
+# GPU setup for Mantissa
 
-This document covers the host setup required to let Mantissa reserve NVIDIA GPUs and wire them
-into Docker containers. Mantissa only schedules GPUs if they are detected on the host and the
-container runtime is configured correctly.
+Request whole GPUs with `gpu_count` and choose the execution platform.
+Each worker reserves CPU, memory and GPUs together. Docker uses NVIDIA
+devices managed by the host driver. Firecracker uses GPUs bound to `vfio-pci`.
+The scheduler tracks both in one inventory.
 
-## Prerequisites
+## Firecracker GPU passthrough
+
+Firecracker v1.19.0 provides [PCI passthrough as a developer preview](https://github.com/firecracker-microvm/firecracker/blob/v1.19.0/docs/device-passthrough.md).
+Mantissa attaches the reserved PCI functions before boot. There is no hotplug
+or GPU state restore. Limit access to trusted workloads because device firmware
+changes can survive a reset.
+
+1. Prepare a [Firecracker worker](configuration.md#firecracker) with KVM, an
+   IOMMU and interrupt remapping enabled. Disable unsafe VFIO modes. The worker
+   must be able to lock the entire guest memory allocation for DMA.
+2. Dedicate each GPU to `vfio-pci` before starting Mantissa. Use a PCI display
+   controller with MSI-X and reset support, alone in its IOMMU group. Check
+   that `/dev/vfio/vfio` and `/dev/vfio/<group>` exist. Mantissa does not
+   change host driver bindings.
+3. Build and [approve a signed guest](registry.md#select-a-firecracker-guest)
+   with a driver for the GPU and any required firmware built into the kernel.
+   The standard guest includes PCI support but lacks vendor GPU drivers.
+   The application image must provide matching user-space libraries.
+4. Choose how Mantissa discovers GPUs on this worker. Drain GPU workloads
+   before changing driver bindings. Restart the worker after changing the
+   configuration or drivers.
+
+| Setting under `runtimes.microvm` | Firecracker GPU scheduling |
+| --- | --- |
+| Omitted (default) | Discover eligible GPUs bound to `vfio-pci` at startup. |
+| `gpu_pci_addresses: ["0000:01:00.0"]` | Use only the listed devices. An unavailable device has no automatic substitute outside the list. |
+| `gpu_pci_addresses: []` | Disable GPU scheduling for Firecracker. CPU-only VMs can still run. |
+
+**Before upgrading a shared host**, restrict the list or set it to `[]` if
+another VM manager also uses VFIO. Discovery checks for busy groups at startup,
+but the worker cannot reserve devices on behalf of other software. An idle GPU
+dedicated to another manager could become available to Mantissa.
+
+For example, this worker allows one GPU. Use lowercase PCI addresses with the
+domain, bus, device and function.
+
+```ron
+(
+    runtimes: (
+        microvm: (
+            gpu_pci_addresses: ["0000:01:00.0"],
+        ),
+    ),
+)
+```
+
+The worker compares PCI addresses to avoid counting the same card twice.
+On mixed workers it excludes Docker devices without a known PCI address.
+A recovered lease or reservation blocks reuse under another driver until release.
+
+The scheduler identifies each available Firecracker device as
+`vfio:<PCI address>`. Check the startup logs for excluded devices and use
+`mantissa scheduler slots --details` to inspect reservations. Firecracker
+workers can schedule these devices without NVML or the NVIDIA Container Toolkit.
+
+```bash
+mantissa tasks start inference \
+  --image ghcr.io/org/inference:latest \
+  --execution-platform microvm \
+  --cpu 1 --memory 4GiB --gpu-count 1
+```
+
+For a service, set `execution_platform: "microvm"` on the task and
+`gpu_count: 1` under `resources`. The guest checks the number of GPUs and
+their drivers before starting the application. It exposes NVIDIA device nodes
+or DRM render nodes and, when available, the corresponding compute devices.
+If a driver or required device node is missing, the guest stops the launch.
+
+## Docker with NVIDIA GPUs
+
+### Prerequisites
 
 - Linux host with NVIDIA GPU(s).
 - Docker installed and running (Mantissa uses Docker via Bollard).
 - NVIDIA kernel driver installed and working.
 - NVIDIA Container Toolkit installed and configured for Docker.
 
-## 1) Install NVIDIA driver
+### 1) Install NVIDIA driver
 
 Install the NVIDIA driver using your distro packaging or the NVIDIA installer. Verify the driver
 is working before moving on:
@@ -22,7 +93,7 @@ nvidia-smi
 
 If `nvidia-smi` fails, the driver is not installed or not loaded.
 
-## 2) Install NVIDIA Container Toolkit
+### 2) Install NVIDIA Container Toolkit
 
 Install the NVIDIA Container Toolkit using the official instructions for your distro. Example for
 Debian/Ubuntu (adapt if your environment differs):
@@ -39,7 +110,7 @@ sudo nvidia-ctk runtime configure --runtime=docker
 sudo systemctl restart docker
 ```
 
-## 3) Validate GPU access from Docker
+### 3) Validate GPU access from Docker
 
 Make sure Docker can see the GPU devices:
 
@@ -49,14 +120,14 @@ docker run --rm --gpus all nvidia/cuda:12.4.0-base-ubuntu22.04 nvidia-smi
 
 You should see the GPU inventory. If this fails, the runtime is not configured correctly.
 
-## 4) How Mantissa maps GPUs
+### 4) How Mantissa maps GPUs
 
 Mantissa detects GPUs using NVML and tracks each GPU separately from CPU/memory slots. GPU
 devices are identified by their NVML UUIDs (stable across reboots). When a task requests
 `gpu_count > 0`, Mantissa reserves that many GPU device IDs and passes them to Docker via
 `NVIDIA_VISIBLE_DEVICES` and the Docker `DeviceRequests` API.
 
-## 5) Optional per-device overrides
+### 5) Optional per-device overrides
 
 Mantissa reads per-node overrides from the config file (`gpu.device_overrides`) to disable GPUs
 or override the device IDs used for scheduling and Docker binding. Environment variables still
@@ -83,9 +154,9 @@ Notes:
 - The override `id` must be accepted by the NVIDIA container runtime (typically a GPU UUID or index).
 - Use UUID-based selectors whenever possible to keep bindings stable across reboots.
 
-## 6) Request GPUs in Mantissa
+### 6) Request GPUs in Mantissa
 
-### CLI
+#### CLI
 
 ```bash
 mantissa tasks start my-task \
@@ -95,7 +166,7 @@ mantissa tasks start my-task \
   --gpu-count 1
 ```
 
-### Service manifest
+#### Service manifest
 
 ```ron
 (
@@ -115,16 +186,10 @@ mantissa tasks start my-task \
 )
 ```
 
-## 7) Common failure modes
+### 7) Common failure modes
 
 - `nvidia-smi` fails: driver missing or not loaded.
 - `docker run --gpus all ...` fails: NVIDIA Container Toolkit not installed or runtime not
   configured.
 - Mantissa schedules GPU tasks but containers cannot see GPUs: Docker runtime not configured
   or the node was not restarted after installation.
-
-## Notes
-
-- Mantissa currently allocates whole GPUs (one device per reservation). MIG or time-slicing is
-  not yet supported.
-- GPU scheduling is only enabled on nodes where NVML detects GPUs and UUIDs are available.

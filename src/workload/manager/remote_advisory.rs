@@ -231,6 +231,7 @@ mod tests {
                 largest_free_slot_cpu_millis: 500,
                 largest_free_slot_memory_bytes: 512 * 1_024 * 1_024,
                 free_gpu_count: 0,
+                free_vfio_gpu_count: 0,
                 gpu_runtime_ready: true,
             },
             ready_networks: HashSet::new(),

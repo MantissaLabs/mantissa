@@ -102,8 +102,8 @@ Each node publishes a digest that summarizes coarse capacity:
 - free slot count,
 - free CPU and memory,
 - largest free slot shape,
-- free GPU count,
-- whether the local GPU runtime is ready,
+- total free GPUs and how many of those GPUs are dedicated to Firecracker,
+- whether Docker can use the remaining GPUs,
 - the local snapshot version.
 
 The planner uses digests only for shortlisting and coarse accounting. They are

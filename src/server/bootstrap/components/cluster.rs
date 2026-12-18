@@ -279,10 +279,10 @@ impl RuntimeBuilder<'_> {
             }
         }
 
+        scheduler.set_runtime_set(runtimes.clone());
         scheduler
             .initialize_with_node(&self.ctx.node, budget)
             .await?;
-        scheduler.set_runtime_set(runtimes.clone());
 
         Ok((scheduler, runtimes))
     }

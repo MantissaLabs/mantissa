@@ -797,8 +797,8 @@ impl TaskTemplateSpecValue {
 
         if self.execution_platform == ExecutionPlatform::MicroVm {
             anyhow::ensure!(
-                self.gpu_count == 0 && self.ports.is_empty(),
-                "task template '{name}' requests GPUs or direct host ports with microVM execution"
+                self.ports.is_empty(),
+                "task template '{name}' requests direct host ports with microVM execution"
             );
 
             let network_blocked = self.sandbox_policy.as_ref().is_some_and(|policy| {

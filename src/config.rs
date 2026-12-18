@@ -747,8 +747,8 @@ pub struct BpfConfig {
     pub artifact_dir: Option<String>,
     #[serde(
         default,
-        deserialize_with = "deserialize_map_capacity",
-        serialize_with = "serialize_map_capacity",
+        deserialize_with = "deserialize_explicit",
+        serialize_with = "serialize_explicit",
         skip_serializing_if = "Option::is_none"
     )]
     pub overlay_flow_capacity: Option<usize>,
@@ -782,22 +782,22 @@ pub struct NodePortConfig {
     pub source_mode: NodePortSourceMode,
     #[serde(
         default,
-        deserialize_with = "deserialize_map_capacity",
-        serialize_with = "serialize_map_capacity",
+        deserialize_with = "deserialize_explicit",
+        serialize_with = "serialize_explicit",
         skip_serializing_if = "Option::is_none"
     )]
     pub vip_capacity: Option<usize>,
     #[serde(
         default,
-        deserialize_with = "deserialize_map_capacity",
-        serialize_with = "serialize_map_capacity",
+        deserialize_with = "deserialize_explicit",
+        serialize_with = "serialize_explicit",
         skip_serializing_if = "Option::is_none"
     )]
     pub host_capacity: Option<usize>,
     #[serde(
         default,
-        deserialize_with = "deserialize_map_capacity",
-        serialize_with = "serialize_map_capacity",
+        deserialize_with = "deserialize_explicit",
+        serialize_with = "serialize_explicit",
         skip_serializing_if = "Option::is_none"
     )]
     pub flow_capacity: Option<usize>,
@@ -952,6 +952,15 @@ pub struct MicrovmRuntimeConfig {
     pub boot_credentials: Option<std::path::PathBuf>,
     pub firecracker: std::path::PathBuf,
     pub jailer: std::path::PathBuf,
+    /// Discover VFIO GPUs when omitted. An explicit list limits discovery to
+    /// those PCI functions, so an empty list disables GPU scheduling.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_explicit",
+        serialize_with = "serialize_explicit",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub gpu_pci_addresses: Option<Vec<String>>,
     pub state_root: std::path::PathBuf,
     pub cache_root: std::path::PathBuf,
     pub max_parallel_preparations: usize,
@@ -993,6 +1002,7 @@ impl Default for MicrovmRuntimeConfig {
             boot_credentials: None,
             firecracker: "firecracker".into(),
             jailer: "jailer".into(),
+            gpu_pci_addresses: None,
             state_root: "/var/lib/mantissa/microvm".into(),
             cache_root: "/var/cache/mantissa/microvm".into(),
             max_parallel_preparations: 2,
@@ -1115,6 +1125,18 @@ impl RuntimeRegistryConfig {
                 && (1..=32).contains(&microvm.overhead.max_vcpus),
             "microVM admission requires a complete measured runtime allowance"
         );
+
+        let mut addresses = std::collections::HashSet::new();
+        for address in microvm.gpu_pci_addresses.as_deref().unwrap_or_default() {
+            anyhow::ensure!(
+                crate::gpu::valid_pci_address(address),
+                "invalid microVM GPU PCI address '{address}', expected a lowercase address like 0000:01:00.0"
+            );
+            anyhow::ensure!(
+                addresses.insert(address),
+                "duplicate microVM GPU PCI address '{address}'"
+            );
+        }
 
         if let Some(egress) = &microvm.egress {
             anyhow::ensure!(
@@ -1666,21 +1688,22 @@ fn validate_map_capacity(name: &str, configured: Option<usize>) -> Result<()> {
     Ok(())
 }
 
-/// Keep explicit limits as numbers in configuration files. An omitted number
-/// lets the daemon size the map from its memory budget at startup.
-fn deserialize_map_capacity<'de, D: serde::Deserializer<'de>>(
+/// Keep an explicit RON value distinct from an omitted setting that the
+/// worker derives from the host, even when the value is an empty list.
+fn deserialize_explicit<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
     deserializer: D,
-) -> Result<Option<usize>, D::Error> {
-    usize::deserialize(deserializer).map(Some)
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
 }
 
-/// Write an explicit entry limit as a number. The field is skipped when omitted.
-fn serialize_map_capacity<S: serde::Serializer>(
-    value: &Option<usize>,
+/// Write configured values directly so operators can use plain numbers and lists.
+/// The enclosing configuration skips omitted fields.
+fn serialize_explicit<T: Serialize, S: serde::Serializer>(
+    value: &Option<T>,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
     match value {
-        Some(entries) => entries.serialize(serializer),
+        Some(value) => value.serialize(serializer),
         None => serializer.serialize_none(),
     }
 }
@@ -3022,6 +3045,58 @@ mod tests {
         );
 
         Ok(())
+    }
+
+    /// Saving a worker configuration must preserve automatic discovery,
+    /// an explicit list of GPU addresses and the decision to disable GPUs.
+    #[test]
+    fn microvm_gpu_discovery_round_trips_all_modes() -> Result<()> {
+        for (case, input, expected) in [
+            ("automatic", "()", None),
+            ("disabled", "(gpu_pci_addresses: [])", Some(Vec::new())),
+            (
+                "selected devices",
+                r#"(gpu_pci_addresses: ["0000:01:00.0"])"#,
+                Some(vec!["0000:01:00.0".to_string()]),
+            ),
+        ] {
+            let config: MicrovmRuntimeConfig = ron::from_str(input)?;
+            assert_eq!(
+                config.gpu_pci_addresses, expected,
+                "{case} parsed incorrectly"
+            );
+
+            let saved = ron::to_string(&config)?;
+            let loaded: MicrovmRuntimeConfig = ron::from_str(&saved)?;
+
+            assert_eq!(
+                loaded.gpu_pci_addresses, expected,
+                "{case} changed on reload"
+            );
+        }
+
+        Ok(())
+    }
+
+    /// Reject ambiguous addresses instead of silently enabling automatic discovery.
+    #[test]
+    fn microvm_gpu_addresses_must_be_unique_and_canonical() {
+        for (case, addresses) in [
+            ("duplicate", vec!["0000:01:00.0", "0000:01:00.0"]),
+            ("missing domain", vec!["01:00.0"]),
+            ("noncanonical", vec!["0000:AB:00.0"]),
+            ("path", vec!["../../devices"]),
+        ] {
+            let mut config = RuntimeRegistryConfig::default();
+            config.microvm.gpu_pci_addresses =
+                Some(addresses.into_iter().map(String::from).collect());
+
+            let error = config.validate().expect_err(case);
+            assert!(
+                error.to_string().contains("GPU PCI address"),
+                "{case} failed for the wrong reason: {error}"
+            );
+        }
     }
 
     /// Checks boot trust on submitters and worker budgets only where VMs can run locally.

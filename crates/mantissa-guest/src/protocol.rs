@@ -4,7 +4,7 @@ pub const APPLICATION_DRIVE_ID: &str = "mantissa_application";
 
 /// Identifies the guest wire fields and fixed application drive accepted by this host
 /// and supervisor. A changed contract requires rebuilt artifacts.
-pub const PROTOCOL: &str = "498be8d46ebbd2af5f01272d3b060a2b26d6084652962e0247a1b619d01a5fc0";
+pub const PROTOCOL: &str = "3888b842d36e272e6ebba73d824a15cd57e59b0a8d9f7341f72a39139babc1e2";
 
 #[cfg(test)]
 mod tests {

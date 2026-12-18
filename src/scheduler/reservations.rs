@@ -62,6 +62,8 @@ impl Scheduler {
             let mut new_snapshot = current.snapshot.clone();
             Self::clear_expired_leases(&mut new_snapshot, current_unix_ms());
 
+            let gpu_index = self.gpu_index_after_expiry(&mut new_snapshot.gpu_devices, current);
+
             // Track the validation outcome using deterministic sets so callers receive stable
             // ordering without the extra sort/dedup passes we previously needed.
             let mut slot_seen = HashSet::with_capacity(slot_requests.len());
@@ -120,7 +122,7 @@ impl Scheduler {
                     continue;
                 }
 
-                match current.gpu_index.get(&req.device_id) {
+                match gpu_index.get(&req.device_id) {
                     Some(&idx) => {
                         if !matches!(new_snapshot.gpu_devices[idx].state, GpuDeviceState::Free) {
                             gpu_conflicts.insert(req.device_id.clone());
@@ -162,7 +164,7 @@ impl Scheduler {
                 });
             }
             for req in &gpu_requests {
-                let idx = current.gpu_index[&req.device_id];
+                let idx = gpu_index[&req.device_id];
                 new_snapshot.gpu_devices[idx].state =
                     GpuDeviceState::Reserved(GpuDeviceReservation {
                         owner: req.owner,
@@ -242,6 +244,19 @@ impl Scheduler {
                     return Err(SchedulerError::RuntimeOwnership(
                         crate::runtime::types::RuntimeError::OperationFailed(format!(
                             "slot {slot_id} remains owned until instance cleanup completes"
+                        )),
+                    ));
+                }
+            }
+
+            for id in &gpu_ids {
+                if runtimes
+                    .owns_gpu(id)
+                    .map_err(SchedulerError::RuntimeOwnership)?
+                {
+                    return Err(SchedulerError::RuntimeOwnership(
+                        crate::runtime::types::RuntimeError::OperationFailed(format!(
+                            "GPU {id} remains owned until instance cleanup completes"
                         )),
                     ));
                 }
@@ -340,6 +355,7 @@ impl Scheduler {
                 new_snapshot.gpu_devices[idx].state = GpuDeviceState::Free;
             }
 
+            self.refresh_gpu_devices(&mut new_snapshot.gpu_devices);
             new_snapshot.version = Self::next_snapshot_version(&new_snapshot)?;
 
             let new_state_arc = Arc::new(SchedulerState::new(new_snapshot.clone()));

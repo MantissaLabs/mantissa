@@ -1,5 +1,5 @@
 use crate::gossip::Message;
-use crate::gpu::gpu_runtime_status;
+use crate::gpu::{GpuPools, VFIO_PREFIX, gpu_runtime_status};
 use crate::store::replicated::scheduler_digests::SchedulerDigestStore;
 use anyhow::{Result as AnyhowResult, anyhow};
 use async_channel::{Receiver, Sender};
@@ -30,10 +30,23 @@ pub struct SchedulerDigestValue {
     pub largest_free_slot_cpu_millis: u64,
     pub largest_free_slot_memory_bytes: u64,
     pub free_gpu_count: u32,
+    pub free_vfio_gpu_count: u32,
     pub gpu_runtime_ready: bool,
 }
 
 impl SchedulerDigestValue {
+    /// Subtract dedicated VFIO devices before applying Docker's toolkit check.
+    pub(crate) fn available_gpus(&self) -> GpuPools<u32> {
+        let microvm = self.free_vfio_gpu_count.min(self.free_gpu_count);
+        let oci = if self.gpu_runtime_ready {
+            self.free_gpu_count - microvm
+        } else {
+            0
+        };
+
+        GpuPools { oci, microvm }
+    }
+
     /// Builds one digest from the current scheduler snapshot for shortlist selection.
     pub fn from_snapshot(node_id: Uuid, snapshot: &SchedulerSnapshot) -> Self {
         let mut free_slot_count = 0u32;
@@ -57,9 +70,13 @@ impl SchedulerDigestValue {
         }
 
         let mut free_gpu_count = 0u32;
+        let mut free_vfio_gpu_count = 0u32;
         for device in &snapshot.gpu_devices {
             if matches!(device.state, GpuDeviceState::Free) {
                 free_gpu_count = free_gpu_count.saturating_add(1);
+                if device.device_id.starts_with(VFIO_PREFIX) {
+                    free_vfio_gpu_count = free_vfio_gpu_count.saturating_add(1);
+                }
             }
         }
 
@@ -73,7 +90,9 @@ impl SchedulerDigestValue {
             largest_free_slot_cpu_millis,
             largest_free_slot_memory_bytes,
             free_gpu_count,
-            gpu_runtime_ready: snapshot.gpu_devices.is_empty() || gpu_runtime_status().is_ready(),
+            free_vfio_gpu_count,
+            gpu_runtime_ready: free_gpu_count == free_vfio_gpu_count
+                || gpu_runtime_status().is_ready(),
         }
     }
 }
@@ -371,6 +390,7 @@ pub(crate) fn write_scheduler_digest(
     builder.set_largest_free_slot_cpu_millis(value.largest_free_slot_cpu_millis);
     builder.set_largest_free_slot_memory_bytes(value.largest_free_slot_memory_bytes);
     builder.set_free_gpu_count(value.free_gpu_count);
+    builder.set_free_vfio_gpu_count(value.free_vfio_gpu_count);
     builder.set_gpu_runtime_ready(value.gpu_runtime_ready);
 }
 
@@ -388,6 +408,7 @@ pub(crate) fn read_scheduler_digest(
         largest_free_slot_cpu_millis: reader.get_largest_free_slot_cpu_millis(),
         largest_free_slot_memory_bytes: reader.get_largest_free_slot_memory_bytes(),
         free_gpu_count: reader.get_free_gpu_count(),
+        free_vfio_gpu_count: reader.get_free_vfio_gpu_count(),
         gpu_runtime_ready: reader.get_gpu_runtime_ready(),
     })
 }
@@ -460,6 +481,7 @@ fn compare_scheduler_digest_values(
                 .cmp(&right.largest_free_slot_memory_bytes),
         )
         .then(left.free_gpu_count.cmp(&right.free_gpu_count))
+        .then(left.free_vfio_gpu_count.cmp(&right.free_vfio_gpu_count))
         .then(left.gpu_runtime_ready.cmp(&right.gpu_runtime_ready))
         .then(left.node_id.cmp(&right.node_id))
 }
@@ -479,6 +501,7 @@ struct SchedulerDigestState<'a> {
     largest_free_slot_cpu_millis: &'a u64,
     largest_free_slot_memory_bytes: &'a u64,
     free_gpu_count: &'a u32,
+    free_vfio_gpu_count: &'a u32,
     gpu_runtime_ready: &'a bool,
 }
 
@@ -495,6 +518,7 @@ impl<'a> From<&'a SchedulerDigestValue> for SchedulerDigestState<'a> {
             largest_free_slot_cpu_millis,
             largest_free_slot_memory_bytes,
             free_gpu_count,
+            free_vfio_gpu_count,
             gpu_runtime_ready,
         } = value;
 
@@ -507,6 +531,7 @@ impl<'a> From<&'a SchedulerDigestValue> for SchedulerDigestState<'a> {
             largest_free_slot_cpu_millis,
             largest_free_slot_memory_bytes,
             free_gpu_count,
+            free_vfio_gpu_count,
             gpu_runtime_ready,
         }
     }
@@ -568,6 +593,7 @@ mod tests {
             largest_free_slot_cpu_millis: 500,
             largest_free_slot_memory_bytes: 1_024,
             free_gpu_count: 1,
+            free_vfio_gpu_count: 0,
             gpu_runtime_ready: true,
         }
     }
@@ -599,6 +625,7 @@ mod tests {
             largest_free_slot_cpu_millis: 1_000,
             largest_free_slot_memory_bytes: 2_048,
             free_gpu_count: 0,
+            free_vfio_gpu_count: 0,
             gpu_runtime_ready: false,
         }));
         let candidate = SchedulerDigestEvent::Upsert(Box::new(SchedulerDigestValue {
@@ -611,6 +638,7 @@ mod tests {
             largest_free_slot_cpu_millis: 1_000,
             largest_free_slot_memory_bytes: 2_048,
             free_gpu_count: 0,
+            free_vfio_gpu_count: 0,
             gpu_runtime_ready: false,
         }));
 
@@ -631,6 +659,7 @@ mod tests {
             largest_free_slot_cpu_millis: 1_000,
             largest_free_slot_memory_bytes: 2_048,
             free_gpu_count: 0,
+            free_vfio_gpu_count: 0,
             gpu_runtime_ready: false,
         }));
         let candidate = SchedulerDigestEvent::Remove(node_id);
@@ -679,6 +708,7 @@ mod tests {
                 largest_free_slot_cpu_millis: 500,
                 largest_free_slot_memory_bytes: 1_024,
                 free_gpu_count: 0,
+                free_vfio_gpu_count: 0,
                 gpu_runtime_ready: true,
             })
             .await

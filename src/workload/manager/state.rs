@@ -23,8 +23,8 @@ use crate::runtime::types::{
     StartupDeadline,
 };
 use crate::scheduler::{
-    GpuReservationRequest, LeaseReservation, SchedulerError, SlotId, SlotReservationRequest,
-    SlotState,
+    GpuDeviceState, GpuReservationRequest, LeaseReservation, SchedulerError, SlotId,
+    SlotReservationRequest, SlotState,
 };
 use crate::services::types::compute_service_id;
 use crate::store::local::runtime::WorkloadRestart;
@@ -856,17 +856,17 @@ impl WorkloadManager {
                 })?;
 
             match &device.state {
-                crate::scheduler::GpuDeviceState::Reserved(reservation)
+                GpuDeviceState::Reserved(reservation)
                     if reservation.owner == self.local_node_id
                         && reservation.task_id == Some(spec.id) => {}
-                crate::scheduler::GpuDeviceState::Leased(lease)
+                GpuDeviceState::Leased(lease)
                     if lease.lease_id == lease_id
                         && lease.coordinator_node_id == coordinator_node_id
                         && lease.task_id == spec.id =>
                 {
                     fully_committed = false;
                 }
-                crate::scheduler::GpuDeviceState::Reserved(reservation) => {
+                GpuDeviceState::Reserved(reservation) => {
                     return Err(anyhow!(
                         "task {} ({}) requires gpu device {} but it is reserved by {} ({:?})",
                         spec.name,
@@ -876,7 +876,7 @@ impl WorkloadManager {
                         reservation.task_id
                     ));
                 }
-                crate::scheduler::GpuDeviceState::Leased(lease) => {
+                GpuDeviceState::Leased(lease) => {
                     return Err(anyhow!(
                         "task {} ({}) lease {} does not match gpu device {} lease {}",
                         spec.name,
@@ -886,7 +886,7 @@ impl WorkloadManager {
                         lease.lease_id
                     ));
                 }
-                crate::scheduler::GpuDeviceState::Free => {
+                GpuDeviceState::Free => {
                     fully_committed = false;
                 }
             }
@@ -909,8 +909,9 @@ impl WorkloadManager {
         self.clear_task_lease_metadata(spec).await
     }
 
-    /// Verifies recovered slot ownership and its full host budget before restarting a workload.
-    async fn ensure_task_slot_reservations(
+    /// Reclaim a task's saved slots and GPUs together before launch. A task
+    /// that lost a GPU must not restart with another task's device.
+    pub(super) async fn ensure_task_reservations(
         &self,
         spec: &WorkloadSpec,
     ) -> Result<(), anyhow::Error> {
@@ -921,6 +922,17 @@ impl WorkloadManager {
                 spec.id
             ));
         }
+
+        anyhow::ensure!(
+            crate::gpu::valid_gpu_bindings(
+                spec.execution_platform,
+                spec.gpu_count,
+                &spec.gpu_device_ids,
+            ),
+            "task {} has invalid GPU assignments for {} execution",
+            spec.id,
+            spec.execution_platform.as_str()
+        );
 
         let mut unique_slots = HashSet::with_capacity(spec.slot_ids.len());
         for slot_id in &spec.slot_ids {
@@ -1024,26 +1036,59 @@ impl WorkloadManager {
                 }
             }
 
-            if requests.is_empty() {
+            let mut gpu_requests = Vec::new();
+            for device_id in &spec.gpu_device_ids {
+                let device = snapshot
+                    .gpu_devices
+                    .iter()
+                    .find(|device| device.device_id == *device_id)
+                    .ok_or_else(|| {
+                        anyhow!("task {} references unknown GPU {device_id}", spec.id)
+                    })?;
+
+                match &device.state {
+                    GpuDeviceState::Free => gpu_requests.push(GpuReservationRequest {
+                        device_id: device_id.clone(),
+                        owner: self.local_node_id,
+                        task_id: Some(spec.id),
+                        group_id: spec.admission_group_id,
+                    }),
+                    GpuDeviceState::Reserved(reservation)
+                        if reservation.owner == self.local_node_id
+                            && reservation.task_id == Some(spec.id) => {}
+
+                    // The task's lease must already be committed before launch.
+                    GpuDeviceState::Reserved(_) | GpuDeviceState::Leased(_) => {
+                        return Err(anyhow!(
+                            "GPU {device_id} is unavailable for task {}",
+                            spec.id
+                        ));
+                    }
+                }
+            }
+
+            if requests.is_empty() && gpu_requests.is_empty() {
                 return Ok(());
             }
 
             match self
                 .core
                 .scheduler
-                .reserve_resources(snapshot.version, requests, Vec::new())
+                .reserve_resources(snapshot.version, requests, gpu_requests)
                 .await
             {
                 Ok(_) => return Ok(()),
                 Err(SchedulerError::SnapshotMismatch { .. })
                 | Err(SchedulerError::SlotsUnavailable { .. })
-                | Err(SchedulerError::UnknownSlots { .. }) => continue,
+                | Err(SchedulerError::UnknownSlots { .. })
+                | Err(SchedulerError::GpuDevicesUnavailable { .. })
+                | Err(SchedulerError::UnknownGpuDevices { .. }) => continue,
                 Err(err) => return Err(anyhow::anyhow!(err)),
             }
         }
 
         Err(anyhow!(
-            "failed to ensure scheduler slot reservations for task {} ({}) after retries",
+            "failed to ensure scheduler reservations for task {} ({}) after retries",
             spec.name,
             spec.id
         ))
@@ -2142,7 +2187,7 @@ impl WorkloadManager {
                 .gpu_devices
                 .iter()
                 .filter_map(|device| match &device.state {
-                    crate::scheduler::GpuDeviceState::Reserved(reservation)
+                    GpuDeviceState::Reserved(reservation)
                         if reservation.owner == self.local_node_id =>
                     {
                         Some(device.device_id.clone())
@@ -2236,17 +2281,18 @@ impl WorkloadManager {
         Ok(slots)
     }
 
-    /// Collects GPU device identifiers that belong to tasks owned by this node.
+    /// Keep devices reserved for active tasks and surviving VMs. Terminal
+    /// task records can outlive cleanup and still list their former GPUs.
     pub(super) async fn collect_local_gpu_device_ids(
         &self,
     ) -> Result<HashSet<String>, anyhow::Error> {
         let task_index = self.load_workload_value_index().await?;
-        let mut device_ids = HashSet::new();
+        let mut device_ids: HashSet<_> =
+            self.runtime.runtime_set.owned_gpus()?.into_keys().collect();
+
         for value in task_index.values() {
-            if value.node_id == self.local_node_id {
-                for device_id in &value.gpu_device_ids {
-                    device_ids.insert(device_id.clone());
-                }
+            if value.node_id == self.local_node_id && task_requires_slots(&value.state) {
+                device_ids.extend(value.gpu_device_ids.iter().cloned());
             }
         }
 
@@ -3189,7 +3235,7 @@ impl WorkloadManager {
         // Guard launch with scheduler ownership so local start never proceeds without concrete
         // reservations for this task.
         working = self.ensure_task_lease_commit(&working).await?;
-        self.ensure_task_slot_reservations(&working).await?;
+        self.ensure_task_reservations(&working).await?;
 
         let prepared_image = match self.pull_image_for_task(&working).await {
             Ok(image) => image,
@@ -3226,10 +3272,11 @@ impl WorkloadManager {
             };
             return Err(err);
         }
+
         // Re-check after pull because phase updates and concurrent CRDT writes may have changed
         // the persisted assignment while the image was downloading.
         working = self.ensure_task_lease_commit(&working).await?;
-        self.ensure_task_slot_reservations(&working).await?;
+        self.ensure_task_reservations(&working).await?;
         let creating = (working.execution_platform == ExecutionPlatform::MicroVm)
             .then(|| "preparing the microVM".to_owned());
         if !matches!(working.state, WorkloadPhase::Creating)
@@ -3285,7 +3332,6 @@ impl WorkloadManager {
                 memory_bytes: working.memory_bytes,
                 gpu_count: working.gpu_count,
                 gpu_device_ids: &working.gpu_device_ids,
-                truncate_gpu_device_ids: true,
                 env: &working.env,
                 secret_files: &working.secret_files,
                 volume_mounts: &working.volumes,
@@ -4580,7 +4626,11 @@ impl WorkloadManager {
                 .iter()
                 .map(|(slot, task)| (*slot, *task))
                 .collect();
-            let mut desired_gpus: HashMap<String, Uuid> = HashMap::new();
+            let runtime_gpus = self.runtime.runtime_set.owned_gpus()?;
+            let mut desired_gpus: HashMap<String, Uuid> = runtime_gpus
+                .iter()
+                .map(|(id, task)| (id.clone(), *task))
+                .collect();
 
             // Keep the currently reserved local owner as a deterministic tie-breaker for
             // conflicting local task claims so reconciliation converges to one winner.
@@ -4601,7 +4651,7 @@ impl WorkloadManager {
                 .gpu_devices
                 .iter()
                 .filter_map(|device| match &device.state {
-                    crate::scheduler::GpuDeviceState::Reserved(reservation)
+                    GpuDeviceState::Reserved(reservation)
                         if reservation.owner == self.local_node_id
                             && reservation.task_id.is_some() =>
                     {
@@ -4685,6 +4735,14 @@ impl WorkloadManager {
                 }
 
                 for device_id in &value.gpu_device_ids {
+                    if runtime_gpus
+                        .get(device_id)
+                        .is_some_and(|owner| *owner != task_id)
+                    {
+                        conflicting_tasks.insert(task_id);
+                        continue;
+                    }
+
                     let Some(existing) = desired_gpus.get(device_id).copied() else {
                         desired_gpus.insert(device_id.clone(), task_id);
                         continue;
@@ -4740,7 +4798,7 @@ impl WorkloadManager {
 
             let mut release_gpus = Vec::new();
             for device in &snapshot.gpu_devices {
-                let crate::scheduler::GpuDeviceState::Reserved(reservation) = &device.state else {
+                let GpuDeviceState::Reserved(reservation) = &device.state else {
                     continue;
                 };
                 if reservation.owner != self.local_node_id {
@@ -4843,7 +4901,7 @@ impl WorkloadManager {
                     continue;
                 };
                 match &device.state {
-                    crate::scheduler::GpuDeviceState::Free => {
+                    GpuDeviceState::Free => {
                         let group_id = local_tasks
                             .get(&task_id)
                             .and_then(|task| task.admission_group_id);
@@ -4854,7 +4912,7 @@ impl WorkloadManager {
                             group_id,
                         });
                     }
-                    crate::scheduler::GpuDeviceState::Leased(lease) => {
+                    GpuDeviceState::Leased(lease) => {
                         if lease.task_id != task_id {
                             warn!(
                                 target: "task",
@@ -4866,7 +4924,7 @@ impl WorkloadManager {
                             );
                         }
                     }
-                    crate::scheduler::GpuDeviceState::Reserved(reservation) => {
+                    GpuDeviceState::Reserved(reservation) => {
                         if reservation.owner != self.local_node_id {
                             warn!(
                                 target: "task",

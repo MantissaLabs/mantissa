@@ -3,12 +3,14 @@ use std::sync::Arc;
 
 use tracing::warn;
 
-use crate::gpu::{GpuDeviceOverrideAction, gpu_device_override_for, read_gpu_device_overrides};
+use crate::gpu::{
+    GpuDeviceOverrideAction, VFIO_PREFIX, gpu_device_override_for, read_gpu_device_overrides,
+};
 
 use super::state::{SchedulerState, ptr_eq_option};
 use super::{
-    GpuDevice, GpuDeviceSpec, GpuDeviceState, ResourceSlot, Scheduler, SchedulerError,
-    SchedulerSnapshot, SlotCapacity, SlotSpec, SlotState,
+    GpuDeviceSpec, ResourceSlot, Scheduler, SchedulerError, SchedulerSnapshot, SlotCapacity,
+    SlotSpec, SlotState,
 };
 
 impl Scheduler {
@@ -52,7 +54,9 @@ impl Scheduler {
             })
             .collect();
 
-        let gpu_devices = Self::materialize_gpu_devices(gpu_devices);
+        let detected = super::gpus::inventory(gpu_devices);
+        let mut gpu_devices = Vec::new();
+        self.restore_gpu_devices(&mut gpu_devices, &detected)?;
 
         let snapshot = SchedulerSnapshot {
             version: 0,
@@ -81,29 +85,6 @@ impl Scheduler {
         drop(state_guard);
         self.publish_digest_from_snapshot(&snapshot).await;
         Ok(snapshot)
-    }
-
-    /// Normalizes GPU specs into snapshot entries with stable ordering.
-    fn materialize_gpu_devices<I>(gpu_devices: I) -> Vec<GpuDevice>
-    where
-        I: IntoIterator<Item = GpuDeviceSpec>,
-    {
-        let mut gpu_specs: Vec<GpuDeviceSpec> = gpu_devices.into_iter().collect();
-        gpu_specs.sort_by(|a, b| a.device_id.cmp(&b.device_id));
-        gpu_specs.dedup_by(|a, b| a.device_id == b.device_id);
-
-        gpu_specs
-            .into_iter()
-            .map(|spec| GpuDevice {
-                device_id: spec.device_id,
-                index: spec.index,
-                uuid: spec.uuid,
-                pci_bus_id: spec.pci_bus_id,
-                name: spec.name,
-                memory_total_bytes: spec.memory_total_bytes,
-                state: GpuDeviceState::Free,
-            })
-            .collect()
     }
 
     /// Compute the same workload budget for new slots and slots restored after restart.
@@ -267,6 +248,11 @@ impl Scheduler {
                 }
             };
 
+            if device_id.starts_with(VFIO_PREFIX) {
+                warn!(target: "scheduler", "ignoring Docker GPU ID '{device_id}' with reserved VFIO prefix");
+                continue;
+            }
+
             if !seen_device_ids.insert(device_id.clone()) {
                 warn!(
                     target: "scheduler",
@@ -296,13 +282,24 @@ impl Scheduler {
         node: &crate::node::Node,
         runtime_config: crate::config::RuntimeSchedulerConfig,
     ) -> Result<SchedulerSnapshot, SchedulerError> {
+        let mut gpu_specs = Self::derive_gpu_specs(node);
+
+        // A VFIO device has no host vendor driver and cannot appear in NVML.
+        if let Some(runtimes) = self.runtime_set.read().as_ref() {
+            for (index, address) in runtimes.vfio_gpu_addresses().enumerate() {
+                gpu_specs.push(GpuDeviceSpec::new(
+                    format!("{VFIO_PREFIX}{address}"),
+                    index as u32,
+                    None,
+                    Some(address.clone()),
+                    format!("VFIO GPU {address}"),
+                    0,
+                ));
+            }
+        }
+
         if let Some(snapshot) = self.snapshot().await? {
             let capacity = Self::workload_capacity(node, runtime_config);
-            let gpu_specs = if snapshot.gpu_devices.is_empty() {
-                Self::derive_gpu_specs(node)
-            } else {
-                Vec::new()
-            };
 
             return self
                 .reconcile_recovered_resources(snapshot.version, gpu_specs, capacity)
@@ -310,10 +307,7 @@ impl Scheduler {
         }
 
         match self
-            .init_resources(
-                Self::derive_slot_specs(node, runtime_config),
-                Self::derive_gpu_specs(node),
-            )
+            .init_resources(Self::derive_slot_specs(node, runtime_config), gpu_specs)
             .await
         {
             Ok(snapshot) => Ok(snapshot),
@@ -327,7 +321,7 @@ impl Scheduler {
 
     /// Update the restored snapshot before it is advertised to other nodes.
     /// An unchanged budget can reuse the same snapshot version after restart.
-    async fn reconcile_recovered_resources(
+    pub(super) async fn reconcile_recovered_resources(
         &self,
         expected_version: u64,
         gpu_devices: Vec<GpuDeviceSpec>,
@@ -335,6 +329,7 @@ impl Scheduler {
     ) -> Result<SchedulerSnapshot, SchedulerError> {
         let state_guard = self.lock_recovered_state().await?;
 
+        let detected = super::gpus::inventory(gpu_devices);
         loop {
             let current_opt = self.state.load_full();
             let current_arc = match current_opt.as_ref() {
@@ -352,11 +347,9 @@ impl Scheduler {
             }
 
             let mut new_snapshot = current.snapshot.clone();
-            if new_snapshot.gpu_devices.is_empty() {
-                new_snapshot.gpu_devices = Self::materialize_gpu_devices(gpu_devices.clone());
-            }
 
             fit_free_slots(&mut new_snapshot.slots, capacity)?;
+            self.restore_gpu_devices(&mut new_snapshot.gpu_devices, &detected)?;
 
             if new_snapshot == current.snapshot {
                 drop(state_guard);

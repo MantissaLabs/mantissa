@@ -37,6 +37,7 @@ mod reservation;
 mod restart;
 mod sandbox;
 mod state;
+mod vfio;
 mod volumes;
 
 #[cfg(all(test, feature = "firecracker-tests"))]
@@ -49,6 +50,7 @@ use sandbox::SandboxSupport;
 use state::{Stage, State};
 
 const NETWORK_ATTACHMENTS: &str = "network-attachments";
+const GPU: &str = "gpu";
 const SECRET_FILES: &str = "secret-files";
 const VOLUME_MOUNTS: &str = "mounts";
 const SANDBOX_POLICY: &str = "sandbox-policy";
@@ -62,6 +64,7 @@ pub struct FirecrackerRuntimeBackend {
 
 struct Inner {
     config: MicrovmRuntimeConfig,
+    gpu_addresses: Vec<String>,
     node_id: Uuid,
     host_boot_id: Uuid,
     tools: RwLock<Result<Arc<Tools>, String>>,
@@ -89,6 +92,7 @@ struct Catalog {
     free_cids: BTreeSet<u32>,
     owners: BTreeSet<(Uuid, u64)>,
     slots: BTreeMap<u64, Uuid>,
+    gpus: BTreeMap<String, Uuid>,
 }
 
 struct Instance {
@@ -173,7 +177,8 @@ impl FirecrackerRuntimeBackend {
 
         let checked = config.clone();
         let image_service = images.clone();
-        let (tools, lock) = tokio::task::spawn_blocking(move || {
+        let instance_store = store.clone();
+        let (tools, lock, records, gpu_addresses) = tokio::task::spawn_blocking(move || {
             // On a new node, check all launch tools before host initialization
             // changes cgroups, takes directory locks or disables core dumps.
             let tools = match Tools::check(&checked) {
@@ -187,7 +192,16 @@ impl FirecrackerRuntimeBackend {
             }
 
             let lock = host::initialize(&checked, node_id)?;
-            Ok::<_, anyhow::Error>((tools, lock))
+            let mut records = instance_store.list()?;
+            records.retain(|record| record.runtime.backend_kind == "firecracker");
+
+            let gpu_addresses = if checked.enabled {
+                vfio::discover(checked.gpu_pci_addresses.as_deref(), &records)
+            } else {
+                Vec::new()
+            };
+
+            Ok::<_, anyhow::Error>((tools, lock, records, gpu_addresses))
         })
         .await??;
         let host_boot_id = procfs::sys::kernel::random::boot_id()?.parse()?;
@@ -216,6 +230,7 @@ impl FirecrackerRuntimeBackend {
                 log_capture: Arc::new(Semaphore::new(1)),
                 logs,
                 config,
+                gpu_addresses,
                 node_id,
                 host_boot_id,
                 tools: RwLock::new(tools),
@@ -235,7 +250,7 @@ impl FirecrackerRuntimeBackend {
             }),
         };
 
-        backend.restore().await?;
+        backend.restore(records).await?;
 
         Ok(backend)
     }
@@ -514,6 +529,21 @@ impl RuntimeBackend for FirecrackerRuntimeBackend {
     /// Checks a slot without waiting for its disk preparation or boot to finish.
     fn owns_slot(&self, slot_id: u64) -> RuntimeResult<bool> {
         Ok(self.inner.catalog.read().slots.contains_key(&slot_id))
+    }
+
+    /// Supply the scheduler with the devices that passed the worker's VFIO checks.
+    fn vfio_gpu_addresses(&self) -> &[String] {
+        &self.inner.gpu_addresses
+    }
+
+    /// Protect pending launches and recovered instances from premature GPU release.
+    fn owned_gpus(&self) -> BTreeMap<String, Uuid> {
+        self.inner.catalog.read().gpus.clone()
+    }
+
+    /// Check a single GPU without copying the device assignments of other VMs.
+    fn owns_gpu(&self, device_id: &str) -> bool {
+        self.inner.catalog.read().gpus.contains_key(device_id)
     }
 
     /// Records the private disk and launch identity before a jail or host process can exist.
@@ -821,6 +851,7 @@ impl RuntimeBackend for FirecrackerRuntimeBackend {
                     std::iter::once(NETWORK_ATTACHMENTS)
                         .filter(|_| crate::network::attachment::tap_available()),
                 )
+                .chain(std::iter::once(GPU).filter(|_| !self.inner.gpu_addresses.is_empty()))
                 .chain(std::iter::once(VOLUME_MOUNTS).filter(|_| self.inner.volumes.is_some()))
                 .map(str::to_owned)
                 .chain(self.capabilities().feature_flags()),

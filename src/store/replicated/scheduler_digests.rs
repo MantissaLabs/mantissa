@@ -23,7 +23,7 @@ impl TableSet for SchedulerDigestTables {
 pub struct SchedulerDigestRank;
 
 impl MvRegCompactionRanker<SchedulerDigestValue, Uuid> for SchedulerDigestRank {
-    type Rank = (u64, u64, u32, u64, u64, u64, u64, u32, bool, Uuid);
+    type Rank = (u64, u64, u32, u64, u64, u64, u64, u32, u32, bool, Uuid);
 
     /// Ranks one scheduler digest entry by the existing canonical freshness order.
     fn rank(entry: &MvRegEntry<SchedulerDigestValue, Uuid>) -> Self::Rank {
@@ -34,7 +34,7 @@ impl MvRegCompactionRanker<SchedulerDigestValue, Uuid> for SchedulerDigestRank {
 /// Builds the deterministic ordering key used for scheduler digest compaction.
 fn scheduler_digest_compaction_rank(
     value: &SchedulerDigestValue,
-) -> (u64, u64, u32, u64, u64, u64, u64, u32, bool, Uuid) {
+) -> (u64, u64, u32, u64, u64, u64, u64, u32, u32, bool, Uuid) {
     (
         value.snapshot_version,
         value.updated_at_unix_ms,
@@ -44,6 +44,7 @@ fn scheduler_digest_compaction_rank(
         value.largest_free_slot_cpu_millis,
         value.largest_free_slot_memory_bytes,
         value.free_gpu_count,
+        value.free_vfio_gpu_count,
         value.gpu_runtime_ready,
         value.node_id,
     )
@@ -96,6 +97,7 @@ mod tests {
             largest_free_slot_cpu_millis: snapshot_version.saturating_mul(500),
             largest_free_slot_memory_bytes: snapshot_version.saturating_mul(1024),
             free_gpu_count: 0,
+            free_vfio_gpu_count: 0,
             gpu_runtime_ready: true,
         }
     }

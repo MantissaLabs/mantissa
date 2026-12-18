@@ -20,6 +20,7 @@ use self::digest::{
 use self::state::SchedulerState;
 
 mod codec;
+mod gpus;
 mod leases;
 mod remote;
 mod reservations;
@@ -46,6 +47,7 @@ fn current_unix_ms() -> u64 {
 /// that is ready to be gossiped to other peers.
 pub struct Scheduler {
     runtime_set: SyncRwLock<Option<crate::runtime::set::RuntimeSet>>,
+    deferred_gpu_inventory: SyncRwLock<Option<Vec<GpuDevice>>>,
     store: SchedulerStore,
     store_key: UuidKey,
     state: Arc<ArcSwapOption<SchedulerState>>, // stores Option<Arc<SchedulerState>>
@@ -76,6 +78,7 @@ impl Scheduler {
 
         Ok(Self {
             runtime_set: SyncRwLock::new(None),
+            deferred_gpu_inventory: SyncRwLock::new(None),
             store,
             store_key,
             state,

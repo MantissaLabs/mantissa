@@ -96,8 +96,8 @@ Sandboxed Docker workloads require the experimental
 
 [Firecracker workers](configuration.md#firecracker) require Linux with KVM
 and an [approved guest](registry.md#select-a-firecracker-guest).
-Firecracker supports replicated volumes. Local directory mounts and GPU
-requests require Docker. See the [runtime capabilities](workloads-and-runtimes.md#current-runtime-backend-matrix).
+Firecracker supports replicated volumes and dedicated VFIO GPUs. Local
+directory mounts require Docker. See the [runtime capabilities](workloads-and-runtimes.md#current-runtime-backend-matrix).
 
 ## Linux networking and eBPF
 
@@ -154,9 +154,10 @@ snapshotting, or live migration yet.
 
 ## GPUs
 
-GPU scheduling is currently NVIDIA-oriented and relies on NVML plus the NVIDIA
-Container Toolkit for Docker. Mantissa reserves whole GPU devices. MIG,
-time-slicing and more advanced accelerator sharing are not implemented yet.
+Docker uses NVML and the NVIDIA Container Toolkit. Firecracker requires an
+isolated GPU bound to `vfio-pci` and a compatible guest driver. See
+[GPU setup](gpu-setup.md) for requirements. Mantissa reserves whole devices
+and does not support MIG or time-sharing.
 
 ## Upgrades and storage compatibility
 

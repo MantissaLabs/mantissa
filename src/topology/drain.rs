@@ -1,3 +1,4 @@
+use crate::gpu::{GpuPools, gpu_platform};
 use crate::scheduler::SlotCapacity;
 use crate::scheduler::summary::{SchedulerGpuState, SchedulerSlotState, SchedulerSummary};
 use crate::services::types::{ServiceSpecValue, ServiceStatus};
@@ -19,7 +20,7 @@ struct LocalVolumeDrainBlocker {
 #[derive(Clone, Debug)]
 struct DrainCapacityCandidate {
     slots: Vec<SlotCapacity>,
-    free_gpus: u32,
+    free_gpus: GpuPools<u32>,
 }
 
 /// Active work that still belongs to a node being drained.
@@ -67,23 +68,25 @@ impl DrainCapacityCandidate {
             .filter(|detail| detail.state == SchedulerSlotState::Free)
             .map(|detail| SlotCapacity::new(detail.cpu_millis, detail.memory_bytes, 0))
             .collect();
-        let free_gpus = summary
-            .gpu_devices
-            .iter()
-            .filter(|detail| detail.state == SchedulerGpuState::Free)
-            .count() as u32;
+        let mut free_gpus = GpuPools::<u32>::default();
+        for device in &summary.gpu_devices {
+            if device.state == SchedulerGpuState::Free {
+                *free_gpus.for_platform_mut(gpu_platform(&device.device_id)) += 1;
+            }
+        }
 
         Self { slots, free_gpus }
     }
 
-    /// Attempts to allocate enough free capacity to host one remaining drained task.
-    fn allocate(&mut self, cpu_millis: u64, memory_bytes: u64, gpu_count: u32) -> bool {
-        if self.slots.is_empty() || self.free_gpus < gpu_count {
+    /// Count a replacement only when its slots and runtime can serve the same task.
+    fn allocate(&mut self, task: &WorkloadValue) -> bool {
+        let free_gpus = self.free_gpus.for_platform_mut(task.execution_platform);
+        if self.slots.is_empty() || *free_gpus < task.gpu_count {
             return false;
         }
 
-        let mut remaining_cpu = cpu_millis;
-        let mut remaining_mem = memory_bytes;
+        let mut remaining_cpu = task.cpu_millis;
+        let mut remaining_mem = task.memory_bytes;
         let mut selected_indices = Vec::new();
         let mut available_indices: Vec<usize> = (0..self.slots.len()).collect();
 
@@ -127,7 +130,7 @@ impl DrainCapacityCandidate {
         for idx in selected_indices {
             self.slots.remove(idx);
         }
-        self.free_gpus = self.free_gpus.saturating_sub(gpu_count);
+        *free_gpus -= task.gpu_count;
         true
     }
 }
@@ -471,7 +474,7 @@ impl Topology {
         for task in remaining {
             let mut placed = false;
             for candidate in &mut candidates {
-                if candidate.allocate(task.cpu_millis, task.memory_bytes, task.gpu_count) {
+                if candidate.allocate(&task) {
                     placed = true;
                     break;
                 }

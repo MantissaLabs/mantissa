@@ -131,6 +131,7 @@ pub struct Configuration {
     pub limits: Limits,
     pub secrets: Vec<SecretFile>,
     pub sandbox: Option<mantissa_sandbox_policy::RuntimeSandboxPolicy>,
+    pub gpu_count: u32,
     pub open_stdin: bool,
     pub tty: bool,
 }

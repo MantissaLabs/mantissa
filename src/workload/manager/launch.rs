@@ -45,7 +45,6 @@ pub(super) struct InstanceLaunchRequest<'a> {
     pub memory_bytes: u64,
     pub gpu_count: u32,
     pub gpu_device_ids: &'a [String],
-    pub truncate_gpu_device_ids: bool,
     pub env: &'a [TaskEnvironmentVariable],
     pub secret_files: &'a [WorkloadSecretFile],
     pub volume_mounts: &'a [TaskVolumeMount],
@@ -229,26 +228,37 @@ impl WorkloadManager {
             volumes: block_volumes.iter().map(|volume| volume.key).collect(),
         });
 
-        let gpu_device_ids = if request.gpu_count > 0 {
-            let mut ids = request.gpu_device_ids.to_vec();
-            if ids.len() < request.gpu_count as usize {
-                return Err(anyhow!(
-                    "task {} requested {} GPU(s) but only {} GPU device(s) were reserved",
-                    request.task_name,
-                    request.gpu_count,
-                    ids.len()
-                ));
-            }
-            if request.truncate_gpu_device_ids && ids.len() > request.gpu_count as usize {
-                ids.truncate(request.gpu_count as usize);
-            }
-            Some(ids)
-        } else {
-            None
-        };
+        anyhow::ensure!(
+            crate::gpu::valid_gpu_bindings(
+                request.execution_platform,
+                request.gpu_count,
+                request.gpu_device_ids,
+            ),
+            "task {} requires {} distinct GPUs for {} execution",
+            request.task_name,
+            request.gpu_count,
+            request.execution_platform.as_str()
+        );
 
-        if let Some(device_ids) = gpu_device_ids.as_ref() {
-            self.ensure_gpu_runtime_ready(device_ids).await?;
+        let gpu_device_ids = (request.gpu_count > 0).then(|| request.gpu_device_ids.to_vec());
+
+        if request.execution_platform == ExecutionPlatform::Oci
+            && let Some(device_ids) = gpu_device_ids.as_ref()
+        {
+            let snapshot =
+                self.core.scheduler.snapshot().await?.ok_or_else(|| {
+                    anyhow!("scheduler snapshot unavailable while validating GPUs")
+                })?;
+            self.validate_gpu_ownership(&snapshot, request)?;
+
+            let status = crate::gpu::gpu_runtime_status();
+            if !status.is_ready() {
+                let reason = status
+                    .reason()
+                    .unwrap_or("GPU runtime is not ready on this node");
+                return Err(anyhow!("{reason}"));
+            }
+
             super::append_nvidia_visible_devices(&mut env_vars, device_ids);
         }
 
@@ -377,7 +387,7 @@ impl WorkloadManager {
                     .deadline
                     .run(
                         "checking scheduler reservations",
-                        self.validate_microvm_slot_ownership(request),
+                        self.validate_microvm_ownership(request),
                     )
                     .await??;
             }
@@ -440,9 +450,9 @@ impl WorkloadManager {
         Ok(instance_id)
     }
 
-    /// Waits for older slot releases, then checks the committed reservation before a VMM can run.
-    /// Later releases see the new runtime record and retain its slots until cleanup completes.
-    async fn validate_microvm_slot_ownership(
+    /// Check committed slots and GPUs after any pending releases finish. Later
+    /// releases see the new runtime record and wait for the VM to be removed.
+    async fn validate_microvm_ownership(
         &self,
         request: &InstanceLaunchRequest<'_>,
     ) -> anyhow::Result<()> {
@@ -465,6 +475,27 @@ impl WorkloadManager {
                 owned.contains(slot_id),
                 "microVM task no longer owns scheduler slot {slot_id}"
             );
+        }
+
+        self.validate_gpu_ownership(&snapshot, request)
+    }
+
+    /// Check the task's current reservations before either runtime can use
+    /// device IDs from a plan that may have been cancelled.
+    fn validate_gpu_ownership(
+        &self,
+        snapshot: &crate::scheduler::SchedulerSnapshot,
+        request: &InstanceLaunchRequest<'_>,
+    ) -> anyhow::Result<()> {
+        for id in request.gpu_device_ids {
+            let reserved = snapshot.gpu_devices.iter().any(|device| {
+                device.device_id == *id
+                    && matches!(&device.state,
+                    crate::scheduler::GpuDeviceState::Reserved(owner)
+                    if owner.owner == self.local_node_id && owner.task_id == Some(request.task_id))
+            });
+
+            anyhow::ensure!(reserved, "task {} no longer owns GPU {id}", request.task_id);
         }
 
         Ok(())

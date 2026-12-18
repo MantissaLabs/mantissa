@@ -21,6 +21,9 @@ impl FirecrackerRuntimeBackend {
         deadline.check("preparing the runtime instance")?;
         validate_request(&request)?;
 
+        let gpu_ids = request.gpu_device_ids.as_deref().unwrap_or_default();
+        vfio::validate(gpu_ids, &self.inner.gpu_addresses)?;
+
         let requested_boot = request
             .boot
             .as_ref()
@@ -141,6 +144,7 @@ impl FirecrackerRuntimeBackend {
                 &request.name,
                 owner,
                 &launch.slot_ids,
+                gpu_ids,
             )?;
             match creation {
                 InstanceCreation::Reserved(reservation) => break reservation,
@@ -278,7 +282,7 @@ impl FirecrackerRuntimeBackend {
             owned_paths: paths.owned_paths(),
             attachments: Vec::new(),
             slot_ids: launch.slot_ids.clone(),
-            gpu_device_ids: Vec::new(),
+            gpu_device_ids: gpu_ids.to_vec(),
             resources,
             reserved_storage_bytes: bytes,
             backend_state: state.encode(),
@@ -366,6 +370,7 @@ fn validate_request(request: &RuntimeCreateRequest) -> Result<()> {
         request.required_features.iter().all(|feature| matches!(
             feature.as_str(),
             NETWORK_ATTACHMENTS
+                | GPU
                 | SECRET_FILES
                 | VOLUME_MOUNTS
                 | SANDBOX_POLICY
@@ -375,10 +380,27 @@ fn validate_request(request: &RuntimeCreateRequest) -> Result<()> {
                 | "attach"
                 | "tty"
         )) && request.ports.is_empty()
-            && request.attachments.is_empty()
-            && request.gpu_device_ids.as_ref().is_none_or(Vec::is_empty),
+            && request.attachments.is_empty(),
         "Firecracker launch requests an unimplemented feature"
     );
+
+    let gpus = request.gpu_device_ids.as_deref().unwrap_or_default();
+    ensure!(
+        request
+            .required_features
+            .iter()
+            .any(|feature| feature == GPU)
+            == !gpus.is_empty(),
+        "Firecracker GPU bindings must match the admitted GPU feature"
+    );
+
+    if !gpus.is_empty() {
+        // PCI mode also moves the application drive, vsock and other virtio devices
+        // onto the root bus, which has 31 assignable slots on both architectures.
+        let devices = 2 + request.networks.len() + request.block_volumes.len() + gpus.len();
+        ensure!(devices <= 31, "Firecracker PCI device limit exceeded");
+    }
+
     ensure!(
         request.networks.is_empty()
             || request
@@ -624,6 +646,10 @@ fn guest_configuration(
         routes: Vec::new(),
         secrets,
         sandbox: request.sandbox_policy.clone(),
+        gpu_count: request
+            .gpu_device_ids
+            .as_ref()
+            .map_or(0, |ids| ids.len() as u32),
         open_stdin: request.open_stdin,
         tty: request.tty,
     })

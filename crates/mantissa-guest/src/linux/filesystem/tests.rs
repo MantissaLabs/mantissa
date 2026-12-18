@@ -76,3 +76,66 @@ fn mount_identity_decodes_paths_and_requires_all_restrictions() {
         "mount without noexec cannot satisfy a noexec request"
     );
 }
+
+/// A mixed guest exposes compute nodes for its assigned cards. Display
+/// outputs, control files and unrelated PCI devices cannot count as cards.
+#[test]
+fn gpu_nodes_follow_the_drivers_and_reserved_count() -> Result<()> {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir()?;
+    let pci = root.path().join("pci");
+    let nvidia = pci.join("0000:00:01.0");
+    let amd = pci.join("0000:00:02.0");
+    let network = pci.join("0000:00:03.0");
+    fs::create_dir_all(&nvidia)?;
+    fs::create_dir_all(amd.join("drm/renderD128"))?;
+    fs::create_dir_all(amd.join("drm/card0"))?;
+    fs::create_dir_all(&network)?;
+    fs::write(nvidia.join("class"), "0x030200")?;
+    fs::write(amd.join("class"), "0x030000")?;
+    fs::write(network.join("class"), "0x020000")?;
+    symlink("nvidia", nvidia.join("driver"))?;
+    symlink("amdgpu", amd.join("driver"))?;
+
+    let dev = root.path().join("dev");
+    fs::create_dir(&dev)?;
+    for name in [
+        "nvidia0",
+        "nvidiactl",
+        "nvidia-uvm",
+        "nvidia-modeset",
+        "kfd",
+    ] {
+        fs::write(dev.join(name), [])?;
+    }
+
+    let mut nodes = gpu_device_names(&pci, &dev, 2)?;
+    nodes.sort();
+    assert_eq!(
+        nodes,
+        [
+            "dri/renderD128",
+            "kfd",
+            "nvidia-uvm",
+            "nvidia0",
+            "nvidiactl"
+        ]
+    );
+    assert!(
+        gpu_device_names(&pci, &dev, 1).is_err(),
+        "accepted an extra GPU"
+    );
+
+    fs::remove_file(dev.join("nvidia0"))?;
+    assert!(
+        gpu_device_names(&pci, &dev, 2).is_err(),
+        "accepted a missing NVIDIA card"
+    );
+
+    fs::remove_file(amd.join("driver"))?;
+    let error = gpu_device_names(&pci, &dev, 2).expect_err("accepted an unbound GPU");
+    assert!(error.to_string().contains("no guest driver"), "{error}");
+
+    Ok(())
+}

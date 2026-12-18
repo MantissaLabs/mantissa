@@ -2142,7 +2142,6 @@ impl WorkloadManager {
             let mut local_plans = assignment.local;
             let remote_plans = assignment.remote;
 
-            let mut reserved_local_resources: Option<ReservedResources> = None;
             let mut reserved_remote: HashMap<Uuid, RemoteReservation> = HashMap::new();
 
             if let Err(err) = self.ensure_remote_secret_availability(&remote_plans).await {
@@ -2158,11 +2157,7 @@ impl WorkloadManager {
                 .reserve_local_resources(&local_plans, local_version)
                 .await
             {
-                Ok(resources) => {
-                    if !resources.slots.is_empty() || !resources.gpu_device_ids.is_empty() {
-                        reserved_local_resources = Some(resources);
-                    }
-                }
+                Ok(()) => {}
                 Err(ExecutionError::Retry(err)) => {
                     debug!(
                         target: "task",
@@ -2174,6 +2169,7 @@ impl WorkloadManager {
                 Err(ExecutionError::Fatal(err)) => return Err(err),
             }
 
+            let rollback = || ReservedResources::from_plans(&local_plans);
             let prepared_remote_plans = match self.prepare_remote_leases(&remote_plans).await {
                 Ok((map, prepared)) => {
                     reserved_remote = map;
@@ -2184,17 +2180,13 @@ impl WorkloadManager {
                         target: "task",
                         "remote lease prepare conflicted on attempt {attempt}: {err}"
                     );
-                    if let Some(resources) = reserved_local_resources.take() {
-                        self.release_local_resources(&resources).await;
-                    }
+                    self.release_local_resources(&rollback()).await;
                     reserved_remote.clear();
                     sleep(scheduling_retry_backoff(attempt)).await;
                     continue;
                 }
                 Err(ExecutionError::Fatal(err)) => {
-                    if let Some(resources) = reserved_local_resources.take() {
-                        self.release_local_resources(&resources).await;
-                    }
+                    self.release_local_resources(&rollback()).await;
                     reserved_remote.clear();
                     return Err(err);
                 }
@@ -2212,18 +2204,14 @@ impl WorkloadManager {
                     );
                     self.abort_remote_leases(&reserved_remote).await;
                     reserved_remote.clear();
-                    if let Some(resources) = reserved_local_resources.take() {
-                        self.release_local_resources(&resources).await;
-                    }
+                    self.release_local_resources(&rollback()).await;
                     sleep(scheduling_retry_backoff(attempt)).await;
                     continue;
                 }
                 Err(ExecutionError::Fatal(err)) => {
                     self.abort_remote_leases(&reserved_remote).await;
                     reserved_remote.clear();
-                    if let Some(resources) = reserved_local_resources.take() {
-                        self.release_local_resources(&resources).await;
-                    }
+                    self.release_local_resources(&rollback()).await;
                     return Err(err);
                 }
             };
@@ -2254,9 +2242,6 @@ impl WorkloadManager {
                     self.signal_remote_stop(&remote_specs).await;
                     self.abort_remote_leases(&reserved_remote).await;
                     reserved_remote.clear();
-                    // start_local_instances releases resources for final failures. A task blocked
-                    // by its volume keeps its assignment so local reconciliation can retry it.
-                    reserved_local_resources.take();
                     return Err(err);
                 }
             }
@@ -4079,8 +4064,7 @@ impl Drop for ReconcileTaskGuard {
     }
 }
 
-/// Ensures GPU-bound runtime instances see the selected devices by injecting the
-/// NVIDIA_VISIBLE_DEVICES environment variable when missing.
+/// Tell the NVIDIA container runtime which GPUs Docker reserved for this workload.
 pub(super) fn append_nvidia_visible_devices(
     env_vars: &mut Option<zeroize::Zeroizing<Vec<String>>>,
     device_ids: &[String],

@@ -584,6 +584,21 @@ pub trait RuntimeBackend {
         Ok(self.owned_slots()?.contains_key(&slot_id))
     }
 
+    /// Lists isolated PCI addresses the backend can attach to microVMs on this node.
+    fn vfio_gpu_addresses(&self) -> &[String] {
+        &[]
+    }
+
+    /// Retains GPU assignments while the VM or its cleanup still owns the devices.
+    fn owned_gpus(&self) -> std::collections::BTreeMap<String, uuid::Uuid> {
+        Default::default()
+    }
+
+    /// Check a single GPU before releasing it to the scheduler.
+    fn owns_gpu(&self, device_id: &str) -> bool {
+        self.owned_gpus().contains_key(device_id)
+    }
+
     /// Creates one new runtime instance and returns its backend handle.
     async fn create_instance(&self, request: RuntimeCreateRequest) -> RuntimeResult<RuntimeHandle>;
 

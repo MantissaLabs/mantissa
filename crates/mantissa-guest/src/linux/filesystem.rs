@@ -27,8 +27,9 @@ struct Mount {
 #[cfg(test)]
 mod tests;
 
-/// Checks requested disk identities before any mount or immutable guest state changes.
+/// Check disk identities and GPU drivers before committing the guest configuration.
 pub(super) fn preflight(configuration: &Configuration) -> Result<()> {
+    gpu_devices(configuration.gpu_count)?;
     let (application, attachments) = devices(configuration)?;
     existing_device_mount(&application, "/workload", false)?;
 
@@ -88,6 +89,23 @@ pub(super) fn configure(configuration: &Configuration) -> Result<()> {
     }
 
     pseudo_filesystems(configuration.limits.memory_bytes)?;
+
+    for device in gpu_devices(configuration.gpu_count)? {
+        let relative = format!("dev/{device}");
+        let target = target_file(&relative)?;
+        let source = Path::new("/dev").join(device);
+
+        // These are private guest nodes. Give the workload user access without
+        // requiring a host GPU group or granting access to the rest of devtmpfs.
+        std::os::unix::fs::chown(&source, Some(configuration.uid), Some(configuration.gid))?;
+        bind_file(
+            &source,
+            &target,
+            &format!("/workload/{relative}"),
+            MsFlags::MS_NOSUID | MsFlags::MS_NOEXEC,
+        )?;
+    }
+
     write_dns(configuration)?;
     project_secrets(configuration)?;
 
@@ -102,6 +120,91 @@ pub(super) fn configure(configuration: &Configuration) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Select only compute devices created by the guest drivers. PCI addresses
+/// change at boot, so the guest uses its own device names and checks the count.
+fn gpu_devices(count: u32) -> Result<Vec<String>> {
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+
+    let dev = Path::new("/dev");
+    let devices = gpu_device_names(Path::new("/sys/bus/pci/devices"), dev, count)?;
+    for name in &devices {
+        let node = fs::symlink_metadata(dev.join(name))?;
+        ensure!(
+            node.file_type().is_char_device(),
+            "invalid guest GPU device {name}"
+        );
+    }
+
+    Ok(devices)
+}
+
+/// Identify the compute nodes belonging to the attached cards. NVIDIA
+/// exposes a shared control device and DRM names each card's render node.
+fn gpu_device_names(pci: &Path, dev: &Path, count: u32) -> Result<Vec<String>> {
+    let mut devices = Vec::new();
+    let mut nvidia = 0;
+    let mut detected = 0;
+    for entry in fs::read_dir(pci)? {
+        let device = entry?.path();
+        if !fs::read_to_string(device.join("class"))?.starts_with("0x03") {
+            continue;
+        }
+
+        let driver =
+            fs::read_link(device.join("driver")).context("assigned GPU has no guest driver")?;
+        if driver.ends_with("nvidia") {
+            nvidia += 1;
+        } else {
+            let render = numbered_devices(&device.join("drm"), "renderD")?;
+            ensure!(render.len() == 1, "assigned GPU needs a DRM render device");
+            devices.push(format!("dri/{}", render[0]));
+        }
+
+        detected += 1;
+    }
+
+    ensure!(
+        detected == count,
+        "guest detected {detected} of {count} assigned GPUs"
+    );
+
+    if !devices.is_empty() && dev.join("kfd").try_exists()? {
+        devices.push("kfd".into());
+    }
+
+    if nvidia > 0 {
+        let cards = numbered_devices(dev, "nvidia")?;
+        ensure!(cards.len() == nvidia, "missing NVIDIA guest GPU devices");
+        devices.extend(cards);
+        devices.push("nvidiactl".into());
+
+        if dev.join("nvidia-uvm").try_exists()? {
+            devices.push("nvidia-uvm".into());
+        }
+    }
+
+    Ok(devices)
+}
+
+/// Match numbered GPU nodes without including control files or display outputs.
+fn numbered_devices(directory: &Path, prefix: &str) -> Result<Vec<String>> {
+    let mut names = Vec::new();
+    for entry in fs::read_dir(directory)? {
+        let name = entry?.file_name();
+        if let Some(name) = name.to_str()
+            && let Some(number) = name.strip_prefix(prefix)
+            && !number.is_empty()
+            && number.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            names.push(name.to_owned());
+        }
+    }
+
+    Ok(names)
 }
 
 /// Updates the mounted root once while keeping every child inode and read-only drive intact.
@@ -462,8 +565,7 @@ fn target_file(relative: &str) -> Result<OwnedFd> {
     Ok(file)
 }
 
-/// Binds a trusted file or harmless device while retaining executable protection on the
-/// helper.
+/// Bind a trusted file or assigned device while preserving its mount restrictions on retry.
 fn bind_file(source: &Path, target: &OwnedFd, name: &str, flags: MsFlags) -> Result<()> {
     if let Some(existing) = mounts()?.into_iter().find(|entry| entry.target == name) {
         let source = fs::metadata(source)?;

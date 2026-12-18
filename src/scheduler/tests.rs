@@ -817,6 +817,59 @@ async fn reserve_slots_version_mismatch() {
     }
 }
 
+/// A late cancellation cannot lend a running VM's devices to a second workload.
+#[tokio::test]
+async fn vm_gpu_stays_reserved_until_runtime_cleanup() -> anyhow::Result<()> {
+    use crate::runtime::set::RuntimeSet;
+    use crate::runtime::testing::InMemoryRuntimeBackend;
+    use std::collections::BTreeMap;
+
+    let (scheduler, _directory) = make_scheduler().await;
+    let backend = Arc::new(InMemoryRuntimeBackend::default());
+    scheduler.set_runtime_set(RuntimeSet::singleton("in-memory", backend.clone()));
+
+    let device = "vfio:0000:01:00.0";
+    let slot = SlotSpec::new(1, SlotCapacity::new(500, 512 << 20, 0));
+    let gpu = GpuDeviceSpec::new(device, 0, None, Some("0000:01:00.0".into()), "VM GPU", 0);
+    let initial = scheduler.init_resources([slot], [gpu]).await?;
+
+    let task_id = Uuid::new_v4();
+    let coordinator = Uuid::new_v4();
+    let group = Uuid::new_v4();
+    let intent = ExactTaskLeaseIntent {
+        task_id,
+        slot_ids: vec![1],
+        gpu_device_ids: vec![device.into()],
+    };
+    let prepared = scheduler
+        .prepare_exact_task_lease_group(initial.version, coordinator, group, 30_000, vec![intent])
+        .await?;
+    let reserved = scheduler
+        .commit_task_lease_group(group, coordinator, &prepared.leases)
+        .await?;
+    backend.set_owned_slots(BTreeMap::from([(1, task_id)]));
+    backend.set_owned_gpus(BTreeMap::from([(device.into(), task_id)]));
+
+    let release = scheduler
+        .free_resources(reserved.version, vec![], vec![device.into()])
+        .await;
+    assert!(
+        matches!(release, Err(SchedulerError::RuntimeOwnership(_))),
+        "the GPU was released while still attached"
+    );
+
+    let cancelled = scheduler.abort_task_lease_group(coordinator, group).await?;
+    assert_eq!(cancelled, reserved, "cancellation released VM resources");
+
+    backend.set_owned_slots(BTreeMap::new());
+    backend.set_owned_gpus(BTreeMap::new());
+    let released = scheduler.abort_task_lease_group(coordinator, group).await?;
+    assert_eq!(released.gpu_devices[0].state, GpuDeviceState::Free);
+    assert_eq!(released.slots[0].state, SlotState::Free);
+
+    Ok(())
+}
+
 /// Durable runtime ownership survives task deletion and blocks capacity release until cleanup.
 #[tokio::test]
 async fn runtime_ownership_keeps_scheduler_slots_reserved_until_cleanup() {
@@ -1046,6 +1099,377 @@ async fn prepare_task_leases_is_atomic_on_failure() {
             .iter()
             .all(|slot| matches!(slot.state, SlotState::Free))
     );
+}
+
+/// Model the two driver names and PCI address formats for one physical card.
+fn gpu_driver_bindings() -> (GpuDeviceSpec, GpuDeviceSpec) {
+    let docker = GpuDeviceSpec::new(
+        "GPU-docker",
+        0,
+        Some("GPU-docker".into()),
+        Some("00000000:AB:00.0".into()),
+        "Docker GPU",
+        0,
+    );
+    let vfio = GpuDeviceSpec::new(
+        "vfio:0000:ab:00.0",
+        0,
+        None,
+        Some("0000:ab:00.0".into()),
+        "VM GPU",
+        0,
+    );
+
+    (docker, vfio)
+}
+
+/// A stale NVML record cannot double the capacity of a verified VFIO function.
+#[tokio::test]
+async fn gpu_inventory_cannot_offer_one_card_to_both_runtimes() -> anyhow::Result<()> {
+    let (scheduler, _directory) = make_scheduler().await;
+    let (docker, vfio) = gpu_driver_bindings();
+    let mut unknown = docker.clone();
+    unknown.device_id = "GPU-missing-pci".into();
+    unknown.pci_bus_id = None;
+
+    let initial = scheduler
+        .init_resources([], [docker, unknown, vfio.clone()])
+        .await?;
+
+    assert_eq!(initial.gpu_devices.len(), 1);
+    assert_eq!(initial.gpu_devices[0].device_id, vfio.device_id);
+
+    Ok(())
+}
+
+/// A surviving VM must block its PCI address even when the scheduler
+/// starts without a saved GPU row or the worker changed driver bindings.
+#[tokio::test]
+async fn vm_gpu_ownership_repairs_missing_scheduler_reservations() -> anyhow::Result<()> {
+    use crate::runtime::set::RuntimeSet;
+    use crate::runtime::testing::InMemoryRuntimeBackend;
+    use std::collections::BTreeMap;
+
+    let (scheduler, _directory) = make_scheduler().await;
+    let backend = Arc::new(InMemoryRuntimeBackend::default());
+    let (docker, vfio) = gpu_driver_bindings();
+    let task = Uuid::new_v4();
+    backend.set_owned_gpus(BTreeMap::from([(vfio.device_id.clone(), task)]));
+    scheduler.set_runtime_set(RuntimeSet::singleton("in-memory", backend.clone()));
+
+    let initial = scheduler.init_resources([], [docker.clone()]).await?;
+    assert_eq!(initial.gpu_devices.len(), 1);
+    assert_eq!(initial.gpu_devices[0].device_id, vfio.device_id);
+    assert!(matches!(
+        &initial.gpu_devices[0].state,
+        GpuDeviceState::Reserved(owner) if owner.task_id == Some(task)
+    ));
+
+    backend.set_owned_gpus(BTreeMap::new());
+    let released = scheduler
+        .free_resources(initial.version, vec![], vec![vfio.device_id])
+        .await?;
+    assert_eq!(released.gpu_devices.len(), 1);
+    assert_eq!(released.gpu_devices[0].device_id, docker.device_id);
+    assert_eq!(released.gpu_devices[0].state, GpuDeviceState::Free);
+
+    Ok(())
+}
+
+/// Changing the driver cannot expose a second name for a GPU before cleanup.
+/// The release publishes the new binding and removes the old one atomically.
+#[tokio::test]
+async fn recovered_gpu_reservation_blocks_driver_change_until_release() -> anyhow::Result<()> {
+    let (docker, vfio) = gpu_driver_bindings();
+    for (case, previous, next) in [
+        ("Docker to Firecracker", docker.clone(), vfio.clone()),
+        ("Firecracker to Docker", vfio, docker),
+    ] {
+        let (scheduler, _directory) = make_scheduler().await;
+        let capacity = SlotCapacity::new(500, 512 << 20, 0);
+        let initial = scheduler
+            .init_resources([SlotSpec::new(1, capacity)], [previous.clone()])
+            .await?;
+        let request = GpuReservationRequest {
+            device_id: previous.device_id.clone(),
+            owner: Uuid::new_v4(),
+            task_id: Some(Uuid::new_v4()),
+            group_id: None,
+        };
+        let busy = scheduler
+            .reserve_resources(initial.version, vec![], vec![request])
+            .await?;
+
+        let recovered = scheduler
+            .reconcile_recovered_resources(busy.version, vec![next.clone()], capacity)
+            .await?;
+        assert_eq!(
+            recovered, busy,
+            "{case} exposed a reserved card under a second name"
+        );
+
+        let released = scheduler
+            .free_resources(recovered.version, vec![], vec![previous.device_id])
+            .await?;
+        assert_eq!(released.gpu_devices.len(), 1, "{case} duplicated the card");
+        assert_eq!(
+            released.gpu_devices[0].device_id, next.device_id,
+            "{case} retained an obsolete driver"
+        );
+        assert_eq!(released.gpu_devices[0].state, GpuDeviceState::Free);
+    }
+
+    Ok(())
+}
+
+/// A prepared lease keeps its original binding until the owning coordinator
+/// replaces it. The next prepare must use the current driver and GPU index.
+#[tokio::test]
+async fn replacing_a_recovered_gpu_lease_switches_the_binding_atomically() -> anyhow::Result<()> {
+    let (scheduler, _directory) = make_scheduler().await;
+    let (docker, vfio) = gpu_driver_bindings();
+    let capacity = SlotCapacity::new(500, 512 << 20, 0);
+    let initial = scheduler
+        .init_resources([SlotSpec::new(1, capacity)], [docker.clone()])
+        .await?;
+    let coordinator = Uuid::new_v4();
+    let group = Uuid::new_v4();
+    let task_id = Uuid::new_v4();
+    let prepare = |version, id| {
+        scheduler.prepare_exact_task_lease_group(
+            version,
+            coordinator,
+            group,
+            30_000,
+            vec![ExactTaskLeaseIntent {
+                task_id,
+                slot_ids: vec![1],
+                gpu_device_ids: vec![id],
+            }],
+        )
+    };
+
+    prepare(initial.version, docker.device_id).await?;
+    let leased = scheduler.snapshot().await?.expect("prepared lease");
+
+    let recovered = scheduler
+        .reconcile_recovered_resources(leased.version, vec![vfio.clone()], capacity)
+        .await?;
+    assert_eq!(recovered, leased, "recovery released a prepared GPU");
+
+    let replacement = prepare(recovered.version, vfio.device_id.clone()).await?;
+    assert_eq!(replacement.leases[0].gpu_device_ids, [vfio.device_id]);
+
+    let snapshot = scheduler.snapshot().await?.expect("replacement lease");
+    assert_eq!(snapshot.gpu_devices.len(), 1);
+    assert_eq!(
+        snapshot.gpu_devices[0].device_id,
+        replacement.leases[0].gpu_device_ids[0]
+    );
+    assert!(matches!(
+        snapshot.gpu_devices[0].state,
+        GpuDeviceState::Leased(_)
+    ));
+
+    Ok(())
+}
+
+/// A single slot can back only one of two simultaneous requests, even when
+/// each request selects a different GPU pool.
+#[tokio::test]
+async fn concurrent_gpu_requests_cannot_split_a_slot_reservation() -> anyhow::Result<()> {
+    let (scheduler, _directory) = make_scheduler().await;
+    let (mut docker, vfio) = gpu_driver_bindings();
+    docker.pci_bus_id = Some("0000:01:00.0".into());
+    let slot = SlotSpec::new(1, SlotCapacity::new(500, 512 << 20, 0));
+    let initial = scheduler
+        .init_resources([slot], [docker.clone(), vfio.clone()])
+        .await?;
+
+    let reserve = |device_id| {
+        let owner = Uuid::new_v4();
+        let task_id = Some(Uuid::new_v4());
+        scheduler.reserve_resources(
+            initial.version,
+            vec![SlotReservationRequest {
+                slot_id: 1,
+                owner,
+                task_id,
+                group_id: None,
+            }],
+            vec![GpuReservationRequest {
+                device_id,
+                owner,
+                task_id,
+                group_id: None,
+            }],
+        )
+    };
+    let (container, vm) = tokio::join!(reserve(docker.device_id), reserve(vfio.device_id));
+
+    assert_ne!(
+        container.is_ok(),
+        vm.is_ok(),
+        "exactly one reservation must win"
+    );
+    let snapshot = scheduler.snapshot().await?.expect("initialized scheduler");
+    let SlotState::Reserved(slot) = &snapshot.slots[0].state else {
+        panic!("winning request lost its slot");
+    };
+    let reserved: Vec<_> = snapshot
+        .gpu_devices
+        .iter()
+        .filter_map(|device| match &device.state {
+            GpuDeviceState::Reserved(reservation) => Some(reservation.task_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        reserved,
+        [slot.task_id],
+        "slot and GPU must belong to the same task"
+    );
+
+    Ok(())
+}
+
+/// A worker without NVML should lease a discovered GPU by count. Withdrawing
+/// the backend must also withdraw that capacity on the next initialization.
+#[tokio::test]
+async fn firecracker_gpu_worker_schedules_by_count_without_nvml() -> anyhow::Result<()> {
+    use crate::runtime::set::RuntimeSet;
+    use crate::runtime::testing::InMemoryRuntimeBackend;
+    use crate::workload::execution::ExecutionAssignment;
+
+    let (scheduler, _directory) = make_scheduler().await;
+    let node = make_test_node(2, 2048 << 20);
+    let config = scheduler_config(0, 0, 500, 512 << 20, 4);
+    let mut backend = InMemoryRuntimeBackend::default();
+    backend.vfio_gpu_addresses.push("0000:03:00.0".into());
+    let runtimes = RuntimeSet::singleton("firecracker", Arc::new(backend));
+    scheduler.set_runtime_set(runtimes.clone());
+
+    let initial = scheduler.initialize_with_node(&node, config).await?;
+    assert_eq!(initial.gpu_devices.len(), 1);
+
+    let contract = runtimes
+        .advertised_support()
+        .contracts
+        .into_iter()
+        .next()
+        .expect("worker advertises a Firecracker contract");
+    let coordinator = Uuid::new_v4();
+    let group = Uuid::new_v4();
+    let intent = TaskLeaseIntent {
+        task_id: Uuid::new_v4(),
+        cpu_millis: 250,
+        memory_bytes: 128 << 20,
+        gpu_count: 1,
+        execution_assignment: Some(ExecutionAssignment {
+            resources: contract.overhead.reserve(250, 128 << 20, true)?,
+            contract,
+            platform: None,
+        }),
+    };
+
+    let prepared = scheduler
+        .prepare_task_lease_group(coordinator, group, 30_000, vec![intent.clone()])
+        .await?;
+    assert_eq!(prepared.leases[0].gpu_device_ids, ["vfio:0000:03:00.0"]);
+
+    scheduler.abort_task_lease_group(coordinator, group).await?;
+    let disabled = runtimes.with_disabled("firecracker", "disabled for maintenance".into())?;
+    scheduler.set_runtime_set(disabled);
+    let unavailable = scheduler.initialize_with_node(&node, config).await?;
+    assert!(unavailable.gpu_devices.is_empty());
+
+    let stale = scheduler
+        .prepare_task_leases(coordinator, 30_000, vec![intent])
+        .await;
+    assert!(matches!(
+        stale,
+        Err(SchedulerError::RuntimeUnavailable { .. })
+    ));
+    assert_eq!(scheduler.snapshot().await?, Some(unavailable));
+
+    Ok(())
+}
+
+/// A peer must lease an isolated VFIO GPU for Firecracker even when a Docker
+/// device sorts first. The same inventory cannot serve a second VM.
+#[tokio::test]
+async fn firecracker_gpu_lease_keeps_docker_capacity_separate() -> anyhow::Result<()> {
+    use crate::runtime::types::RuntimeSupportContract;
+    use crate::workload::execution::ExecutionAssignment;
+    use crate::workload::model::{ExecutionPlatform, IsolationMode};
+
+    let (scheduler, _dir) = make_scheduler().await;
+    let docker = "GPU-docker";
+    let vfio = "vfio:0000:02:00.0";
+    let slots = [1, 2].map(|id| SlotSpec::new(id, SlotCapacity::new(500, 512 << 20, 0)));
+    let devices = [
+        GpuDeviceSpec::new(
+            docker,
+            0,
+            Some(docker.into()),
+            Some("0000:01:00.0".into()),
+            "Container GPU",
+            0,
+        ),
+        GpuDeviceSpec::new(vfio, 0, None, Some("0000:02:00.0".into()), "Guest GPU", 0),
+    ];
+    let initial = scheduler.init_resources(slots, devices).await?;
+    let coordinator = Uuid::new_v4();
+    let mut contract =
+        RuntimeSupportContract::new(ExecutionPlatform::MicroVm, IsolationMode::Standard, None)
+            .with_features(["gpu"]);
+    contract.overhead = crate::config::MicrovmRuntimeConfig::default().overhead;
+    let vm = TaskLeaseIntent {
+        task_id: Uuid::new_v4(),
+        cpu_millis: 250,
+        memory_bytes: 128 << 20,
+        gpu_count: 1,
+        execution_assignment: Some(ExecutionAssignment {
+            resources: contract.overhead.reserve(250, 128 << 20, true)?,
+            contract,
+            platform: None,
+        }),
+    };
+
+    let digest = SchedulerDigestValue::from_snapshot(coordinator, &initial);
+    let bytes = digest.encode_store_value()?;
+    let recovered = SchedulerDigestValue::decode_store_value(&bytes)?;
+    assert_eq!(recovered.free_gpu_count, 2);
+    assert_eq!(recovered.free_vfio_gpu_count, 1);
+
+    let batch = scheduler
+        .prepare_task_leases(coordinator, 30_000, vec![vm.clone()])
+        .await?;
+    assert_eq!(batch.leases[0].gpu_device_ids, [vfio]);
+
+    let second = TaskLeaseIntent {
+        task_id: Uuid::new_v4(),
+        ..vm.clone()
+    };
+    let rejected = scheduler
+        .prepare_task_leases(coordinator, 30_000, vec![second])
+        .await;
+    assert!(
+        matches!(rejected, Err(SchedulerError::InsufficientResources { .. })),
+        "a Docker GPU cannot supply another VM"
+    );
+
+    let container = TaskLeaseIntent {
+        task_id: Uuid::new_v4(),
+        execution_assignment: None,
+        ..vm
+    };
+    let batch = scheduler
+        .prepare_task_leases(coordinator, 30_000, vec![container])
+        .await?;
+    assert_eq!(batch.leases[0].gpu_device_ids, [docker]);
+
+    Ok(())
 }
 
 #[tokio::test]

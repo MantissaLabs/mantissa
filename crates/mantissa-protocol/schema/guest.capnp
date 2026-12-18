@@ -368,6 +368,9 @@ struct Configuration {
 
   tty @16 :Bool;
   # Give the main process a controlling terminal with combined output in stdout logs.
+
+  gpuCount @17 :UInt32;
+  # Number of assigned GPUs whose guest driver devices the application needs.
 }
 
 # Workload lifecycle retained independently of the host control connection.

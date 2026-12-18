@@ -300,8 +300,8 @@ pub fn verify_kernel(path: &Path, architecture: &str) -> Result<()> {
     Ok(())
 }
 
-/// Verifies built-in storage, networking, limits, and sandbox support before approving a
-/// kernel.
+/// Require both virtio transports so the same kernel boots with PCI passthrough
+/// and with the default MMIO devices.
 pub fn verify_kernel_configuration(configuration: &str, architecture: &str) -> Result<()> {
     for option in [
         "BLK_DEV_INITRD",
@@ -309,6 +309,9 @@ pub fn verify_kernel_configuration(configuration: &str, architecture: &str) -> R
         "EXT4_FS",
         "EXT4_FS_SECURITY",
         "XFS_FS",
+        "PCI",
+        "PCI_MSI",
+        "VIRTIO_PCI",
         "VIRTIO_BLK",
         "VIRTIO_NET",
         "VIRTIO_VSOCKETS",
@@ -331,15 +334,13 @@ pub fn verify_kernel_configuration(configuration: &str, architecture: &str) -> R
     }
 
     let architecture_options: &[&str] = match architecture {
-        "aarch64" => &["SERIAL_OF_PLATFORM", "RTC_DRV_PL031", "RTC_HCTOSYS"],
-        "x86_64" => &[
-            "PVH",
-            "KVM_GUEST",
-            "ACPI",
-            "PCI",
-            "CPU_SUP_INTEL",
-            "CPU_SUP_AMD",
+        "aarch64" => &[
+            "SERIAL_OF_PLATFORM",
+            "RTC_DRV_PL031",
+            "RTC_HCTOSYS",
+            "PCI_HOST_GENERIC",
         ],
+        "x86_64" => &["PVH", "KVM_GUEST", "ACPI", "CPU_SUP_INTEL", "CPU_SUP_AMD"],
         _ => anyhow::bail!("unsupported kernel configuration architecture"),
     };
 

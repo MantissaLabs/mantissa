@@ -89,6 +89,7 @@ impl SchedulerService {
             largest_free_slot_cpu_millis: 0,
             largest_free_slot_memory_bytes: 0,
             free_gpu_count: 0,
+            free_vfio_gpu_count: 0,
             gpu_runtime_ready: false,
         }
     }

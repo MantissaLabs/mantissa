@@ -5,7 +5,6 @@ use anyhow::{Context, anyhow};
 use chrono::Utc;
 use tracing::warn;
 
-use crate::gpu::gpu_runtime_status;
 use crate::workload::model::{
     ExecutionPlatform, WorkloadAdmissionGroupRecord, WorkloadAdmissionState, WorkloadEvent,
     WorkloadPhase, WorkloadSpec,
@@ -381,7 +380,6 @@ impl WorkloadManager {
                     memory_bytes: plan.requested_memory_bytes,
                     gpu_count: plan.requested_gpu_count,
                     gpu_device_ids: &plan.gpu_device_ids,
-                    truncate_gpu_device_ids: false,
                     env: &plan.env,
                     secret_files: &plan.secret_files,
                     volume_mounts: &plan.volumes,
@@ -489,45 +487,6 @@ impl WorkloadManager {
         }
 
         Ok(specs)
-    }
-
-    /// Ensures the local runtime has the GPU bindings required to launch a GPU-bound instance.
-    pub(super) async fn ensure_gpu_runtime_ready(
-        &self,
-        gpu_device_ids: &[String],
-    ) -> Result<(), anyhow::Error> {
-        if gpu_device_ids.is_empty() {
-            return Ok(());
-        }
-
-        let snapshot = self
-            .core
-            .scheduler
-            .snapshot()
-            .await?
-            .ok_or_else(|| anyhow!("scheduler snapshot unavailable while validating GPUs"))?;
-        let known: HashSet<&str> = snapshot
-            .gpu_devices
-            .iter()
-            .map(|device| device.device_id.as_str())
-            .collect();
-        for device_id in gpu_device_ids {
-            if !known.contains(device_id.as_str()) {
-                return Err(anyhow!(
-                    "gpu device id '{device_id}' is not present in the scheduler inventory"
-                ));
-            }
-        }
-
-        let status = gpu_runtime_status();
-        if !status.is_ready() {
-            let reason = status
-                .reason()
-                .unwrap_or("gpu runtime is not ready on this node");
-            return Err(anyhow!("{reason}"));
-        }
-
-        Ok(())
     }
 
     /// Removes partial runtime state and optionally releases scheduler resources.

@@ -26,6 +26,7 @@ pub(crate) fn validate(configuration: &Configuration) -> Result<()> {
             && configuration.networks.len() <= 32
             && configuration.dns_servers.len() <= 8
             && configuration.mounts.len() <= 32
+            && configuration.gpu_count <= 29
             && configuration.routes.len() <= 64
             && configuration.groups.len() <= 65_536
             && configuration.secrets.len() <= 64,

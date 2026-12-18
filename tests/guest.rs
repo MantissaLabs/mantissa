@@ -19,6 +19,40 @@ const INITIALIZED_GUEST_CLOCK_NANOS: u64 = 1_700_000_000_000_000_000;
 #[path = "guest/configuration.rs"]
 mod configuration;
 
+/// A GPU launch switches every virtio device to PCI, including the control
+/// socket and the disk that supplies the workload.
+#[tokio::test(flavor = "current_thread")]
+async fn guest_configures_application_over_pci() -> Result<()> {
+    if std::env::var_os("MANTISSA_RUN_GUEST_TESTS").is_none() {
+        return Ok(());
+    }
+
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (mut vm, identity) = fixture::boot_with_transport(None, None, &[], true)?;
+            let client = ready(&mut vm, &identity).await?;
+
+            let mut configuration = fixture::configuration(&vm);
+            configuration.gpu_count = 1;
+
+            ensure!(
+                client.configure(&configuration).await.is_err(),
+                "guest accepted a missing GPU"
+            );
+
+            configuration.gpu_count = 0;
+            client.configure(&configuration).await?;
+
+            ensure!(
+                client.inspect().await?.phase == Phase::Configured,
+                "PCI guest did not configure its application disk"
+            );
+
+            Ok(())
+        })
+        .await
+}
+
 /// The guest must keep supervising the workload across host reconnects and child exits.
 #[tokio::test(flavor = "current_thread")]
 async fn guest_supervises_workload_across_host_reconnects() -> Result<()> {
@@ -112,6 +146,7 @@ async fn guest_supervises_workload_across_host_reconnects() -> Result<()> {
                 },
                 secrets: vec![],
                 sandbox: None,
+                gpu_count: 0,
                 open_stdin: false,
                 tty: false,
             };

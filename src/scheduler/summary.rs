@@ -126,6 +126,12 @@ impl SchedulerSummary {
         if summary.gpu_total == 0 {
             summary.gpu_runtime_ready = false;
             summary.gpu_runtime_reason = Some("no GPU device detected".to_string());
+        } else if snapshot
+            .gpu_devices
+            .iter()
+            .any(|device| device.device_id.starts_with(crate::gpu::VFIO_PREFIX))
+        {
+            summary.gpu_runtime_ready = true;
         } else {
             let status = gpu_runtime_status();
             summary.gpu_runtime_ready = status.is_ready();
