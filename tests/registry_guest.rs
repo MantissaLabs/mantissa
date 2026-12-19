@@ -6,8 +6,8 @@ mod guest_release_build;
 #[path = "common/guest_signer.rs"]
 mod guest_signer;
 
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::Path;
 use std::time::Duration;
 
@@ -23,10 +23,10 @@ const REPOSITORY: &str = "mantissa/guest";
 
 /// Builds the two platform fixtures and combines them before signing.
 fn guest_layout(directory: &Path) -> std::path::PathBuf {
-    let arm64 = directory.join("arm64");
-    let amd64 = directory.join("amd64");
-    fs::create_dir(&arm64).expect("create ARM64 fixture directory");
-    fs::create_dir(&amd64).expect("create AMD64 fixture directory");
+    let arm64 = directory.join("arm64/guest");
+    let amd64 = directory.join("amd64/guest");
+    fs::create_dir_all(&arm64).expect("create ARM64 fixture directory");
+    fs::create_dir_all(&amd64).expect("create AMD64 fixture directory");
     guest_release_build::fixture_for_architecture(&arm64, "aarch64");
     guest_release_build::fixture_for_architecture(&amd64, "x86_64");
     let layout = directory.join("layout");
@@ -115,15 +115,25 @@ local_test!(
         )
         .expect("sign the initial release");
 
-        // Change the index digest to test switching guests on a running daemon.
-        let index = layout.join("index.json");
-        OpenOptions::new()
-            .append(true)
-            .open(index)
-            .expect("open the fixture index")
-            .write_all(b"\n")
-            .expect("change the index bytes before signing the next release");
-        let updated = directory.path().join("updated.oci.tar");
+        // A release can add GPU support without changing the CPU boot files.
+        for architecture in ["arm64", "amd64"] {
+            let native = directory.path().join(architecture);
+            guest_release_build::nvidia_fixture(
+                &native.join("guest"),
+                &native.join("guest-nvidia"),
+            )
+            .expect("package the NVIDIA fixture");
+        }
+
+        let pair = directory.path().join("pair");
+        mantissa_guest_build::bundle::release_indexes(
+            &pair,
+            &directory.path().join("arm64"),
+            &directory.path().join("amd64"),
+        )
+        .expect("pin the NVIDIA index before signing the standard index");
+        let layout = pair.join("guest");
+        let updated = directory.path().join("guest.oci.tar");
         let updated_digest = mantissa_guest_build::registry::write_signed_archive(
             &layout,
             &updated,
@@ -243,10 +253,45 @@ local_test!(
             .expect("rerun an offline seed without replacing the selected guest");
         assert_eq!(seeded.digest, digest);
 
+        let error = install_guest(&submitting, &updated, Some(&public_key), false)
+            .await
+            .expect_err("reject a release missing its signed companion");
+        assert!(
+            error.to_string().contains("guest-nvidia.oci.tar"),
+            "{error:#}"
+        );
+
+        let companion = directory.path().join("guest-nvidia.oci.tar");
+        fs::copy(&initial, &companion).expect("substitute a different signed archive");
+        let error = install_guest(&submitting, &updated, Some(&public_key), false)
+            .await
+            .expect_err("reject an unrelated archive signed by the release key");
+        assert!(
+            error
+                .to_string()
+                .contains("differs from the signed standard release"),
+            "{error:#}"
+        );
+
+        let observed = guest_status(&observing)
+            .await
+            .expect("read the previous selection");
+        assert!(matches!(observed, GuestSelection::Selected(release) if release.digest == digest));
+
+        fs::remove_file(&companion).expect("remove the substituted archive");
+        let nvidia_digest = mantissa_guest_build::registry::write_signed_archive(
+            &pair.join("guest-nvidia"),
+            &companion,
+            &signer.signing_key,
+            &signer.verification_key,
+        )
+        .expect("sign the expected NVIDIA companion");
+
         let installed = install_guest(&submitting, &updated, Some(&public_key), false)
             .await
             .expect("install an updated release on the same daemon");
         assert_eq!(installed.digest, updated_digest);
+        assert_eq!(installed.nvidia_digest.as_ref(), Some(&nvidia_digest));
 
         let seeded = install_guest(&submitting, &initial, Some(&public_key), true)
             .await
@@ -257,7 +302,7 @@ local_test!(
             .await
             .expect("read the updated choice on the other holder");
         assert!(
-            matches!(observed, GuestSelection::Selected(release) if release.digest == updated_digest)
+            matches!(observed, GuestSelection::Selected(release) if release.digest == updated_digest && release.nvidia_digest == Some(nvidia_digest))
         );
     }
 );

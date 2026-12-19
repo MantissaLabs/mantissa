@@ -43,6 +43,7 @@ impl Artifact {
         };
         let architecture = std::env::consts::ARCH;
         let configuration = BootConfiguration {
+            nvidia_driver: None,
             release: "test".into(),
             programs: Programs {
                 architecture: architecture.into(),
@@ -89,6 +90,7 @@ impl Artifact {
         };
         let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
         let index = BootIndex {
+            annotations: None,
             schema_version: 2,
             media_type: INDEX_MEDIA_TYPE.into(),
             artifact_type: ARTIFACT_TYPE.into(),

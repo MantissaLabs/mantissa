@@ -295,10 +295,11 @@ impl RuntimeSet {
                 "assigned runtime contract is unavailable on this node".into(),
             ));
         }
-        let resources = expected.overhead.reserve(
+        let resources = expected.overhead.reserve_workload(
             assignment.resources.application_cpu_millis,
             assignment.resources.application_memory_bytes,
             expected.execution_platform == ExecutionPlatform::MicroVm,
+            expected.feature_flags.iter().any(|flag| flag == "gpu"),
         )?;
         if resources != assignment.resources {
             return Err(RuntimeError::OperationFailed(

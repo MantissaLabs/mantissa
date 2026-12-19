@@ -90,6 +90,18 @@ pub(super) fn configure(configuration: &Configuration) -> Result<()> {
 
     pseudo_filesystems(configuration.limits.memory_bytes)?;
 
+    if configuration.gpu_count > 0 {
+        // Mount the whole trusted directory so the image cannot add a library
+        // to the front of the dynamic linker's search path.
+        let target = directory("mantissa-nvidia")?;
+        bind_file(
+            Path::new("/nvidia/lib"),
+            &target,
+            "/workload/mantissa-nvidia",
+            MsFlags::MS_RDONLY | MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
+        )?;
+    }
+
     for device in gpu_devices(configuration.gpu_count)? {
         let relative = format!("dev/{device}");
         let target = target_file(&relative)?;
@@ -142,11 +154,8 @@ fn gpu_devices(count: u32) -> Result<Vec<String>> {
     Ok(devices)
 }
 
-/// Identify the compute nodes belonging to the attached cards. NVIDIA
-/// exposes a shared control device and DRM names each card's render node.
+/// Requires an NVIDIA driver for every assigned card and excludes display devices.
 fn gpu_device_names(pci: &Path, dev: &Path, count: u32) -> Result<Vec<String>> {
-    let mut devices = Vec::new();
-    let mut nvidia = 0;
     let mut detected = 0;
     for entry in fs::read_dir(pci)? {
         let device = entry?.path();
@@ -156,14 +165,10 @@ fn gpu_device_names(pci: &Path, dev: &Path, count: u32) -> Result<Vec<String>> {
 
         let driver =
             fs::read_link(device.join("driver")).context("assigned GPU has no guest driver")?;
-        if driver.ends_with("nvidia") {
-            nvidia += 1;
-        } else {
-            let render = numbered_devices(&device.join("drm"), "renderD")?;
-            ensure!(render.len() == 1, "assigned GPU needs a DRM render device");
-            devices.push(format!("dri/{}", render[0]));
-        }
-
+        ensure!(
+            driver.ends_with("nvidia"),
+            "assigned GPU requires the NVIDIA driver"
+        );
         detected += 1;
     }
 
@@ -172,20 +177,13 @@ fn gpu_device_names(pci: &Path, dev: &Path, count: u32) -> Result<Vec<String>> {
         "guest detected {detected} of {count} assigned GPUs"
     );
 
-    if !devices.is_empty() && dev.join("kfd").try_exists()? {
-        devices.push("kfd".into());
-    }
-
-    if nvidia > 0 {
-        let cards = numbered_devices(dev, "nvidia")?;
-        ensure!(cards.len() == nvidia, "missing NVIDIA guest GPU devices");
-        devices.extend(cards);
-        devices.push("nvidiactl".into());
-
-        if dev.join("nvidia-uvm").try_exists()? {
-            devices.push("nvidia-uvm".into());
-        }
-    }
+    let mut devices = numbered_devices(dev, "nvidia")?;
+    ensure!(
+        devices.len() == count as usize,
+        "missing NVIDIA guest GPU devices"
+    );
+    devices.push("nvidiactl".into());
+    devices.push("nvidia-uvm".into());
 
     Ok(devices)
 }

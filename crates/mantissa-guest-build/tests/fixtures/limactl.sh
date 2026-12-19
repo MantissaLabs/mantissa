@@ -39,7 +39,7 @@ case "$1" in
 
     # shellcheck source=scripts/lima/release-media.sh
     source "$MANTISSA_TEST_LIMA_SCRIPTS/release-media.sh"
-    stage_release_media "$LIMA_HOME/$name/images" "${5:-}"
+    stage_release_media "$LIMA_HOME/$name/images" "${@:5}"
     ;;
   *)
     echo "unexpected Lima fixture command: $1" >&2

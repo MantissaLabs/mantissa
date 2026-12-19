@@ -198,7 +198,7 @@ fn boot_bundle_rejects_changed_payloads_and_unsupported_contracts() {
 
     let archive = fs::read(directory.path().join("initramfs.cpio")).unwrap();
     let expected_archive =
-        mantissa_guest::artifact::initramfs(&programs, directory.path()).unwrap();
+        mantissa_guest::artifact::initramfs(&programs, directory.path(), None).unwrap();
 
     assert!(
         archive == expected_archive,
@@ -661,4 +661,55 @@ fn publisher_exposes_the_signed_release_through_the_mantissa_registry() -> anyho
         server.abort();
         Ok(())
     })
+}
+
+/// The standard kernel stays module-free and a GPU guest must ship both signed
+/// modules, matching firmware and compute libraries.
+#[test]
+fn nvidia_guest_requires_the_complete_driver_and_restrictive_kernel() -> anyhow::Result<()> {
+    use mantissa_guest::artifact::verify_kernel_configuration;
+    use mantissa_guest_build::bundle;
+
+    let directory = tempfile::tempdir()?;
+    let standard = directory.path().join("guest");
+    let nvidia = directory.path().join("guest-nvidia");
+    fs::create_dir(&standard)?;
+    fixture(&standard);
+    guest_release_build::nvidia_fixture(&standard, &nvidia)?;
+
+    let guest = bundle::verify(&nvidia)?;
+    assert_eq!(
+        guest.nvidia_driver.as_deref(),
+        Some(mantissa_guest::nvidia::VERSION)
+    );
+    let config = fs::read_to_string(nvidia.join("kernel.config"))?;
+    let architecture = &guest.programs.architecture;
+    assert!(
+        verify_kernel_configuration(&config, architecture, false).is_err(),
+        "standard guest accepted modules"
+    );
+
+    let unrestricted = config.replace("CONFIG_MODULE_SIG_FORCE=y", "CONFIG_MODULE_SIG_FORCE=n");
+    assert!(
+        verify_kernel_configuration(&unrestricted, architecture, true).is_err(),
+        "NVIDIA guest allowed unsigned modules"
+    );
+
+    let cache = nvidia.join("kernel-source");
+    let module = cache.join("nvidia/nvidia-uvm.ko");
+    let signed = fs::read(&module)?;
+    fs::write(&module, "unsigned NVIDIA guest module")?;
+    assert!(
+        bundle::build(&nvidia, &cache.join("kernel"), true).is_err(),
+        "accepted an unsigned UVM module"
+    );
+
+    fs::write(module, signed)?;
+    fs::remove_file(cache.join("nvidia/lib/libcuda.so.1"))?;
+    assert!(
+        mantissa_guest::artifact::initramfs(&guest.programs, &nvidia, Some(&cache)).is_err(),
+        "accepted a driver without CUDA"
+    );
+
+    Ok(())
 }

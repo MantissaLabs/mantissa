@@ -258,7 +258,13 @@ fn destination(path: &str) -> Result<()> {
         "guest mount conflicts with the configured resolver"
     );
 
-    for protected in ["/dev", "/proc", "/sys", "/mantissa-sandbox-init"] {
+    for protected in [
+        "/dev",
+        "/proc",
+        "/sys",
+        "/mantissa-sandbox-init",
+        "/mantissa-nvidia",
+    ] {
         let path = Path::new(path);
         let protected = Path::new(protected);
         ensure!(

@@ -268,8 +268,13 @@ impl FirecrackerRuntimeBackend {
                 return Err(failure("unexpected guest sandbox reply"));
             };
 
-            self.inner.sandbox.record_guest_check(
-                self.inner.images.selected_guest_reference().ok().as_deref(),
+            let gpu = configuration.gpu_count > 0;
+            self.inner.sandbox_for(gpu).record_guest_check(
+                self.inner
+                    .images
+                    .selected_guest_reference(gpu)
+                    .ok()
+                    .as_deref(),
                 &instance.state.boot_reference,
                 &instance.state.boot_manifest,
                 sandbox_ready,

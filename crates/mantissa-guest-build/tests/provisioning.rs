@@ -7,7 +7,11 @@ use std::process::{Command, Output};
 
 use anyhow::Result;
 
-const GUEST_FILES: [&str; 2] = ["guest.oci.tar", "guest-verification-key.pem"];
+const GUEST_FILES: [&str; 3] = [
+    "guest.oci.tar",
+    "guest-nvidia.oci.tar",
+    "guest-verification-key.pem",
+];
 
 /// Prepare the cluster setup command with a temporary checkout and local substitutes
 /// for GitHub Releases and Lima so the tests can inspect each VM's files.
@@ -136,6 +140,7 @@ fn lima_reuses_the_verified_guest_across_vms_and_setup_runs() -> Result<()> {
             format!("{url}/guest.sha256"),
             format!("{url}/guest.oci.tar"),
             format!("{url}/guest-verification-key.pem"),
+            format!("{url}/guest-nvidia.oci.tar"),
         ],
         "all VMs and both setup runs must share one download of each asset"
     );
@@ -238,6 +243,7 @@ fn lima_removes_stale_busybox_from_existing_vms() -> Result<()> {
 
     let files = [
         "guest.oci.tar",
+        "guest-nvidia.oci.tar",
         "guest-verification-key.pem",
         "busybox.oci.tar",
     ];
@@ -263,6 +269,32 @@ fn lima_removes_stale_busybox_from_existing_vms() -> Result<()> {
         !root.join("downloads").exists(),
         "local files must bypass GitHub"
     );
+
+    Ok(())
+}
+
+/// CPU-only release media must not accidentally reuse a previous NVIDIA archive.
+#[test]
+fn lima_removes_the_companion_when_switching_to_a_standard_only_guest() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let mut setup = setup_command(root)?;
+    let paired = root.join("paired");
+    let standard = root.join("standard");
+    let installed = root.join("lima/mantissa-1/images");
+    write_media(&paired, &GUEST_FILES, "SHA256SUMS")?;
+    write_media(
+        &standard,
+        &["guest.oci.tar", "guest-verification-key.pem"],
+        "SHA256SUMS",
+    )?;
+
+    run_setup(setup.env("MANTISSA_FIRECRACKER_MEDIA", &paired))?;
+    assert_installed_guest(&installed, &paired)?;
+
+    run_setup(setup.arg("-i").arg(&standard))?;
+    assert!(installed.join("guest.oci.tar").is_file());
+    assert!(!installed.join("guest-nvidia.oci.tar").exists());
 
     Ok(())
 }

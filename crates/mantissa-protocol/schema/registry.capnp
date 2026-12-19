@@ -117,6 +117,9 @@ struct GuestRelease {
 
   signer @4 :Text;
   # Workers require this public key fingerprint or certificate identity and issuer.
+
+  nvidiaDigest @5 :Text;
+  # The signed companion index for GPU workloads, empty for a CPU-only release.
 }
 
 struct GuestSelection {
@@ -144,6 +147,9 @@ struct GuestInstallSource {
     archive @1 :ImageImportSource;
     # Stream an offline OCI archive containing the guest index and its signature.
   }
+
+  nvidiaArchive @2 :ImageImportSource;
+  # The installer reads this companion only if the signed index requires it.
 }
 
 interface RegistryAdmin {

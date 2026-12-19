@@ -29,7 +29,12 @@ fi
 # installs stable Rust, which can move ahead of the version the guest requires.
 build_local_guest() {
   local rust_version
-  local build=(bash scripts/build-guest.sh build "$MANTISSA_GUEST_ARTIFACTS")
+  local command=build
+  if [[ "$MANTISSA_GUEST_SOURCE" == nvidia ]]
+  then
+    command=build-nvidia
+  fi
+  local build=(bash scripts/build-guest.sh "$command" "$MANTISSA_GUEST_ARTIFACTS")
 
   rust_version="$(sed -n 's/^[[:space:]]*"rust":[[:space:]]*"\([^"]*\)".*/\1/p' guest/release.json)"
   if [[ ! "$rust_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
@@ -50,11 +55,14 @@ build_local_guest() {
 if [[ $# -eq 0 ]]
 then
   export MANTISSA_GUEST_SOURCE=checkout
+elif [[ $# -eq 1 && "$1" == --nvidia-guest ]]
+then
+  export MANTISSA_GUEST_SOURCE=nvidia
 elif [[ $# -eq 1 && "$1" == --release-guest ]]
 then
   export MANTISSA_GUEST_SOURCE=release
 else
-  echo "Usage: $0 [--release-guest]" >&2
+  echo "Usage: $0 [--release-guest | --nvidia-guest]" >&2
   exit 2
 fi
 
@@ -80,7 +88,7 @@ export CARGO_PROFILE_TEST_DEBUG=0
 install -d -m 0700 "$DOCKER_CONFIG"
 sudo -n true
 
-if [[ "$MANTISSA_GUEST_SOURCE" == checkout ]]
+if [[ "$MANTISSA_GUEST_SOURCE" != release ]]
 then
   echo "Building the Firecracker guest from $repository"
   build_local_guest
@@ -99,9 +107,6 @@ else
   bash scripts/build-guest.sh unpack "$guest_archive" "$MANTISSA_GUEST_ARTIFACTS" "$guest_key"
 fi
 
-cargo test --locked -p mantissa-guest -p mantissa-guest-build --features mantissa-guest-build/registry
-cargo build --locked -p mantissa-cli --bin mantissa --features mantissa/testkit
-
 # Cargo accepts a TOML array here, preserving a checkout path that contains spaces.
 runner_path="$script_directory/run-firecracker-tests.sh"
 runner_path="${runner_path//\\/\\\\}"
@@ -110,6 +115,15 @@ runner="target.$(uname -m)-unknown-linux-gnu.runner = [\"bash\", \"$runner_path\
 
 test_options=(test --locked -p mantissa --features firecracker-tests)
 privileged_test=(cargo --config "$runner" "${test_options[@]}")
+
+if [[ "$MANTISSA_GUEST_SOURCE" == nvidia ]]
+then
+  "${privileged_test[@]}" --test guest nvidia_guest_requires_hardware -- --nocapture
+  exit 0
+fi
+
+cargo test --locked -p mantissa-guest -p mantissa-guest-build --features mantissa-guest-build/registry
+cargo build --locked -p mantissa-cli --bin mantissa --features mantissa/testkit
 
 "${privileged_test[@]}" --test guest -- --nocapture --test-threads=1
 "${privileged_test[@]}" --lib image_cache_boots_verified_filesystem_and_matches_docker_process_defaults -- --nocapture

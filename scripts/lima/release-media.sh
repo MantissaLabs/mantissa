@@ -1,5 +1,15 @@
 RELEASE_FILES=(guest.oci.tar guest-verification-key.pem)
 
+# A standard-only release has no NVIDIA archive. A paired release must
+# transfer the companion with the standard guest so installation stays offline.
+include_nvidia_guest() {
+  if grep -Eq '^[[:xdigit:]]+[[:space:]]+guest-nvidia[.]oci[.]tar$' "$1/SHA256SUMS"
+  then
+    RELEASE_FILES+=(guest-nvidia.oci.tar)
+    STAGE_MEDIA_ARGS+=(--with-nvidia)
+  fi
+}
+
 # Verify the guest files on the host before transfer and again inside each VM.
 check_release_media() {
   local directory="$1"
@@ -36,13 +46,23 @@ check_release_media() {
 # Replace the VM's guest files only after verifying the complete transfer from the host.
 stage_release_media() (
   local destination="$1"
-  local busybox_option="${2:-}"
-  local temporary file
+  local temporary file option
+  local busybox=false nvidia=false
 
-  if [[ "$busybox_option" == --with-busybox ]]
-  then
-    RELEASE_FILES+=(busybox.oci.tar)
-  fi
+  for option in "${@:2}"
+  do
+    case "$option" in
+      --with-busybox)
+        RELEASE_FILES+=(busybox.oci.tar)
+        busybox=true
+        ;;
+      --with-nvidia)
+        RELEASE_FILES+=(guest-nvidia.oci.tar)
+        nvidia=true
+        ;;
+      *) return 1 ;;
+    esac
+  done
 
   install -d -m 0755 "$destination"
   temporary="$(mktemp -d "$destination/.stage.XXXXXXXX")"
@@ -58,9 +78,16 @@ stage_release_media() (
   done
 
   # The seed script uses Docker Hub only when the VM has no local BusyBox archive.
-  if [[ "$busybox_option" != --with-busybox ]]
+  if [[ "$busybox" == false ]]
   then
     rm -f -- "$destination/busybox.oci.tar"
+  fi
+
+  # Guest install opens the adjacent archive by name. Do not retain a
+  # companion from an earlier release when switching to a CPU-only guest.
+  if [[ "$nvidia" == false ]]
+  then
+    rm -f -- "$destination/guest-nvidia.oci.tar"
   fi
 )
 
@@ -78,7 +105,6 @@ download_release_media() (
 
   if [[ -d "$directory" ]]
   then
-    check_release_media "$directory"
     printf '%s\n' "$directory"
     return
   fi
@@ -101,6 +127,7 @@ download_release_media() (
     return 1
   fi
 
+  include_nvidia_guest "$temporary"
   for file in "${RELEASE_FILES[@]}"
   do
     "${fetch[@]}" --fail --output "$temporary/$file" "$url/$file"
@@ -124,6 +151,7 @@ prepare_release_media() {
       STAGE_MEDIA_ARGS+=(--with-busybox)
     fi
 
+    include_nvidia_guest "$RELEASE_MEDIA"
     check_release_media "$RELEASE_MEDIA"
     echo "Using local Firecracker files from $RELEASE_MEDIA."
     return
@@ -138,6 +166,11 @@ prepare_release_media() {
   fi
 
   RELEASE_MEDIA="$(download_release_media "$version")"
+  if [[ -n "$RELEASE_MEDIA" ]]
+  then
+    include_nvidia_guest "$RELEASE_MEDIA"
+    check_release_media "$RELEASE_MEDIA"
+  fi
 }
 
 # Install the registry configuration on each running VM and copy the guest when available.

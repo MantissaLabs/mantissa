@@ -15,19 +15,19 @@ use sha2::{Digest, Sha256};
 
 /// Packages the verified native programs and reference kernel without changing ordinary
 /// host builds.
-pub fn build(directory: &Path, kernel: &Path) -> Result<()> {
+pub fn build(directory: &Path, kernel: &Path, nvidia: bool) -> Result<()> {
     let programs = Programs::load(directory)?;
     programs.verify(directory, &programs.architecture)?;
     let release = crate::release()?;
-    let kernel_configuration = kernel
+    let cache = kernel
         .parent()
-        .context("reference kernel cache directory")?
-        .join("build/.config");
+        .context("reference kernel cache directory")?;
+    let kernel_configuration = cache.join("build/.config");
     fs::copy(kernel, directory.join("kernel"))?;
     fs::copy(kernel_configuration, directory.join("kernel.config"))?;
     fs::write(
         directory.join("initramfs.cpio"),
-        mantissa_guest::artifact::initramfs(&programs, directory)?,
+        mantissa_guest::artifact::initramfs(&programs, directory, nvidia.then_some(cache))?,
     )?;
 
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -48,7 +48,7 @@ pub fn build(directory: &Path, kernel: &Path) -> Result<()> {
         &fs::read(directory.join("initramfs.cpio"))?,
         INITRAMFS_MEDIA_TYPE,
     )?;
-    let components = vec![
+    let mut components = vec![
         Component {
             name: "linux".into(),
             version: release.kernel.version.clone(),
@@ -65,7 +65,17 @@ pub fn build(directory: &Path, kernel: &Path) -> Result<()> {
             sha256: programs.sandbox_sha256.clone(),
         },
     ];
+    let nvidia_driver = nvidia.then(|| mantissa_guest::nvidia::VERSION.to_owned());
+    if let Some(version) = &nvidia_driver {
+        components.push(Component {
+            name: "nvidia-driver".into(),
+            version: version.clone(),
+            sha256: initramfs.digest.trim_start_matches("sha256:").into(),
+        });
+    }
+
     let configuration = BootConfiguration {
+        nvidia_driver,
         release: release.version,
         programs,
         kernel_version: release.kernel.version,
@@ -117,6 +127,7 @@ pub fn build(directory: &Path, kernel: &Path) -> Result<()> {
         _ => anyhow::bail!("unsupported native boot architecture"),
     };
     let index = BootIndex {
+        annotations: None,
         schema_version: 2,
         media_type: INDEX_MEDIA_TYPE.into(),
         artifact_type: ARTIFACT_TYPE.into(),
@@ -135,9 +146,61 @@ pub fn build(directory: &Path, kernel: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Prepares both indexes for signing. Pinning the NVIDIA digest in the
+/// standard index lets an administrator select the pair in one operation.
+pub fn release_indexes(output: &Path, arm64: &Path, amd64: &Path) -> Result<()> {
+    for directory in [arm64, amd64] {
+        let standard = verify(&directory.join("guest"))?;
+        let nvidia = verify(&directory.join("guest-nvidia"))?;
+        ensure!(
+            standard.nvidia_driver.is_none(),
+            "the standard guest must not contain a GPU driver"
+        );
+        ensure!(
+            nvidia.nvidia_driver.as_deref() == Some(mantissa_guest::nvidia::VERSION),
+            "the NVIDIA guest does not contain the pinned driver"
+        );
+
+        ensure!(
+            standard.release == nvidia.release
+                && standard.kernel_version == nvidia.kernel_version
+                && standard.provenance.source_revision == nvidia.provenance.source_revision
+                && standard.provenance.dependency_lock_sha256
+                    == nvidia.provenance.dependency_lock_sha256,
+            "standard and NVIDIA guests must come from the same release build"
+        );
+        ensure!(
+            standard.programs.supervisor_sha256 == nvidia.programs.supervisor_sha256
+                && standard.programs.sandbox_sha256 == nvidia.programs.sandbox_sha256,
+            "standard and NVIDIA guests must use the same control programs"
+        );
+    }
+
+    let nvidia = index(
+        &output.join("guest-nvidia"),
+        &[arm64.join("guest-nvidia"), amd64.join("guest-nvidia")],
+    )?;
+    combine_platforms(
+        &output.join("guest"),
+        &[arm64.join("guest"), amd64.join("guest")],
+        Some(nvidia.digest),
+    )?;
+
+    Ok(())
+}
+
 /// Combines native build outputs only when both architectures belong to the same release
 /// inputs.
 pub fn index(output: &Path, inputs: &[impl AsRef<Path>]) -> Result<Descriptor> {
+    combine_platforms(output, inputs, None)
+}
+
+/// Writes the index once so its signed bytes include any companion digest.
+fn combine_platforms(
+    output: &Path,
+    inputs: &[impl AsRef<Path>],
+    nvidia_digest: Option<String>,
+) -> Result<Descriptor> {
     ensure!(
         inputs.len() == 2,
         "boot publication requires ARM64 and AMD64 build outputs"
@@ -156,6 +219,7 @@ pub fn index(output: &Path, inputs: &[impl AsRef<Path>]) -> Result<Descriptor> {
         );
         let inputs = (
             configuration.release,
+            configuration.nvidia_driver,
             configuration.programs.protocol,
             configuration.kernel_version,
             configuration.provenance.source_revision,
@@ -197,6 +261,8 @@ pub fn index(output: &Path, inputs: &[impl AsRef<Path>]) -> Result<Descriptor> {
     );
     manifests.sort_by(|left, right| left.platform.architecture.cmp(&right.platform.architecture));
     let index = BootIndex {
+        annotations: nvidia_digest
+            .map(|nvidia_digest| mantissa_guest::artifact::GuestAnnotations { nvidia_digest }),
         schema_version: 2,
         media_type: INDEX_MEDIA_TYPE.into(),
         artifact_type: ARTIFACT_TYPE.into(),
@@ -241,7 +307,7 @@ pub fn verify(directory: &Path) -> Result<BootConfiguration> {
 pub fn blob_path(directory: &Path, descriptor: &Descriptor) -> Result<std::path::PathBuf> {
     descriptor.validate(
         &descriptor.media_type,
-        mantissa_guest::artifact::MAX_KERNEL_BYTES,
+        mantissa_guest::artifact::MAX_INITRAMFS_BYTES,
     )?;
     let name = descriptor
         .digest

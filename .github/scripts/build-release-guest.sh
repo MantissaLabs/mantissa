@@ -30,5 +30,6 @@ docker run --rm \
 
     # The runner needs to remove the container-created files after the job.
     trap "chown -R --reference=/output /output" EXIT
-    ./scripts/build-guest.sh build /output
+    ./scripts/build-guest.sh build /output/guest
+    ./scripts/build-guest.sh build-nvidia /output/guest-nvidia
   '

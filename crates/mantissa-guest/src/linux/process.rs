@@ -31,6 +31,25 @@ pub(crate) fn command(
         .env_clear()
         .envs(configuration.environment.iter().cloned());
 
+    if guest && configuration.gpu_count > 0 {
+        for (name, default) in [
+            ("LD_LIBRARY_PATH", ""),
+            ("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        ] {
+            let existing = configuration
+                .environment
+                .iter()
+                .find(|(key, _)| key == name)
+                .map_or(default, |(_, value)| value.as_str());
+            let mut path = String::from("/mantissa-nvidia");
+            if !existing.is_empty() {
+                path.push(':');
+                path.push_str(existing);
+            }
+            command.env(name, path);
+        }
+    }
+
     if guest && let Some(policy) = &configuration.sandbox {
         command.env(MANTISSA_SANDBOX_POLICY_ENV_VAR, policy.encode_env_value()?);
     }

@@ -68,6 +68,18 @@ impl RuntimeOverhead {
         memory_bytes: u64,
         microvm: bool,
     ) -> RuntimeResult<RuntimeReservation> {
+        self.reserve_workload(cpu_millis, memory_bytes, microvm, false)
+    }
+
+    /// Computes the full reservation used for scheduling, launch and recovery.
+    /// GPU microVMs need room for the initramfs and its unpacked files at once.
+    pub fn reserve_workload(
+        self,
+        cpu_millis: u64,
+        memory_bytes: u64,
+        microvm: bool,
+        gpu: bool,
+    ) -> RuntimeResult<RuntimeReservation> {
         if self.generation == 0 && self != Self::default() {
             return Err(RuntimeError::OperationFailed(
                 "runtime allowance requires a measured generation".into(),
@@ -95,8 +107,10 @@ impl RuntimeOverhead {
             }
 
             reservation.vcpus = u32::try_from(vcpus).map_err(|_| overflow())?;
+            let driver_bytes = if gpu { 1024 * MIB } else { 0 };
             let guest = memory_bytes
                 .checked_add(self.guest_memory_bytes)
+                .and_then(|bytes| bytes.checked_add(driver_bytes))
                 .ok_or_else(overflow)?;
             reservation.guest_memory_bytes =
                 guest.div_ceil(MIB).checked_mul(MIB).ok_or_else(overflow)?;
@@ -206,6 +220,28 @@ mod tests {
         assert_eq!(reserved.guest_memory_bytes, 34 * MIB);
         assert_eq!(reserved.reserved_memory_bytes, 42 * MIB);
         assert_eq!(reserved.reserved_cpu_millis, 1051);
+
+        let gpu = overhead
+            .reserve_workload(1001, MIB + 1, true, true)
+            .expect("reserve the NVIDIA guest");
+        assert_eq!(
+            gpu.application_memory_bytes,
+            reserved.application_memory_bytes
+        );
+        assert_eq!(
+            gpu.guest_memory_bytes,
+            reserved.guest_memory_bytes + 1024 * MIB
+        );
+        assert_eq!(
+            gpu.reserved_memory_bytes,
+            reserved.reserved_memory_bytes + 1024 * MIB
+        );
+
+        let docker = RuntimeOverhead::default()
+            .reserve_workload(1000, MIB, false, true)
+            .expect("reserve Docker GPU");
+        assert_eq!(docker.reserved_memory_bytes, MIB);
+
         assert!(overhead.reserve(32_001, MIB, true).is_err());
         assert!(overhead.reserve(u64::MAX, MIB, true).is_err());
         assert!(overhead.reserve(1000, u64::MAX, true).is_err());

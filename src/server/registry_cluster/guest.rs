@@ -21,7 +21,10 @@ const APPROVAL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Sources the admin API accepts for a guest installation.
 pub(in crate::server) enum GuestInstallSource<'a> {
-    Archive(image_import_source::Client),
+    Archive {
+        standard: image_import_source::Client,
+        nvidia: Option<image_import_source::Client>,
+    },
     Reference(&'a str),
 }
 
@@ -57,12 +60,20 @@ impl RegistryCluster {
             ensure!(key.len() <= 8192, "guest public key exceeds its byte limit");
         }
 
-        let (reference, expected_version) =
-            self.prepare_guest_for_verification(images, source).await?;
+        let (reference, expected_version) = match &source {
+            GuestInstallSource::Archive { standard, .. } => {
+                let image = self.import_guest_archive(standard.clone()).await?;
+                (image.reference, None)
+            }
+            GuestInstallSource::Reference(source) => {
+                self.prepare_guest_reference(images, source).await?
+            }
+        };
+
         self.require_view(view)?;
         let _submission = self.state.workload_submissions.begin();
         let release = images
-            .verify_guest_release(&reference, verification_key)
+            .verify_guest_release(&reference, verification_key.clone())
             .await?;
         if let Some(expected) = expected_version {
             ensure!(
@@ -72,9 +83,30 @@ impl RegistryCluster {
             );
         }
 
+        ensure!(
+            release.nvidia_driver.is_none(),
+            "install the standard guest to select its NVIDIA companion"
+        );
+        let companion = self
+            .verify_companion(images, source, &release, verification_key)
+            .await?;
+
         let _mutation = self.registry_mutation(view)?;
         let placement = self.find_guest_repository_placement(view).await?;
         self.require_view(view)?;
+
+        // Both approvals must reach every holder before a single selection
+        // can switch new CPU and GPU workloads to the release.
+        if let Some(companion) = companion {
+            let digest = companion.digest;
+            self.state
+                .catalog
+                .record_guest_release(view, companion)
+                .await?;
+            self.wait_for_guest_holder_confirmation(view, &placement, digest, false)
+                .await?;
+        }
+
         self.state
             .catalog
             .record_guest_release(view, release.clone())
@@ -115,20 +147,49 @@ impl RegistryCluster {
         }
     }
 
-    /// Makes the requested guest available in `mantissa/guest` for verification.
-    /// Reuses an existing digest in that repository without copying its files.
-    async fn prepare_guest_for_verification(
+    /// Authenticates the exact GPU guest named by the signed standard index.
+    /// CPU-only releases never read an adjacent archive or contact another repository.
+    async fn verify_companion(
         &self,
         images: &ImageService,
         source: GuestInstallSource<'_>,
-    ) -> Result<(String, Option<String>)> {
-        let source = match source {
-            GuestInstallSource::Archive(archive) => {
-                let image = self.import_guest_archive(archive).await?;
-                return Ok((image.reference, None));
-            }
-            GuestInstallSource::Reference(source) => source,
+        release: &GuestRelease,
+        verification_key: Option<String>,
+    ) -> Result<Option<GuestRelease>> {
+        let Some(digest) = release.nvidia_digest else {
+            return Ok(None);
         };
+
+        let reference = match source {
+            GuestInstallSource::Archive { nvidia, .. } => {
+                let archive = nvidia.context("place guest-nvidia.oci.tar beside guest.oci.tar")?;
+                self.import_guest_archive(archive).await?.reference
+            }
+            GuestInstallSource::Reference(source) => {
+                let pinned = images.nvidia_source(source, digest)?;
+                let (reference, _) = self.prepare_guest_reference(images, &pinned).await?;
+                reference
+            }
+        };
+
+        let companion = images
+            .verify_guest_release(&reference, verification_key)
+            .await?;
+        ensure!(
+            release.matches_nvidia(&companion),
+            "NVIDIA guest differs from the signed standard release"
+        );
+
+        Ok(Some(companion))
+    }
+
+    /// Imports a guest into the managed repository for verification or reuses
+    /// a digest that is already available on its image holders.
+    async fn prepare_guest_reference(
+        &self,
+        images: &ImageService,
+        source: &str,
+    ) -> Result<(String, Option<String>)> {
         if let Some(reference) = ManagedReference::parse(source)? {
             let digest = reference.digest()?;
             if reference.repository == MANAGED_GUEST_REPOSITORY {
@@ -209,6 +270,18 @@ impl RegistryCluster {
         else {
             return Ok(StatusCode::SERVICE_UNAVAILABLE.into_response());
         };
+        if let Some(companion) = release.nvidia_digest
+            && self
+                .state
+                .store
+                .manifest_info(
+                    MANAGED_GUEST_REPOSITORY,
+                    ManifestReference::Digest(companion),
+                )?
+                .is_none()
+        {
+            return Ok(StatusCode::SERVICE_UNAVAILABLE.into_response());
+        }
         if require_selection {
             let choice = self
                 .state

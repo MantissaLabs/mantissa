@@ -7,6 +7,7 @@ use crate::model::Configuration;
 
 mod filesystem;
 mod network;
+mod nvidia;
 mod process;
 mod validation;
 
@@ -94,6 +95,8 @@ pub(crate) fn initialize() -> Result<()> {
         fs::create_dir_all(target)?;
         mount(Some(kind), target, Some(kind), flags, Some(options))?;
     }
+
+    nvidia::initialize()?;
 
     let limits = libc::rlimit {
         rlim_cur: 0,

@@ -178,6 +178,7 @@ pub(crate) fn read_assignment(
         reader.get_resources()?,
         contract.overhead,
         contract.execution_platform == crate::workload::model::ExecutionPlatform::MicroVm,
+        contract.feature_flags.iter().any(|flag| flag == "gpu"),
     )?;
 
     let platform = if reader.has_platform() {
@@ -212,12 +213,14 @@ pub(crate) fn read_resources(
     resources: wire::runtime_reservation::Reader<'_>,
     overhead: crate::runtime::resources::RuntimeOverhead,
     microvm: bool,
+    gpu: bool,
 ) -> capnp::Result<RuntimeReservation> {
     let expected = overhead
-        .reserve(
+        .reserve_workload(
             resources.get_application_cpu_millis(),
             resources.get_application_memory_bytes(),
             microvm,
+            gpu,
         )
         .map_err(|error| capnp::Error::failed(error.to_string()))?;
     let resources = RuntimeReservation {

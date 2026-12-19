@@ -116,5 +116,5 @@ if [[ "${1:-}" == --stage-media ]]
 then
   # shellcheck source=scripts/lima/release-media.sh
   source "$script_directory/lima/release-media.sh"
-  stage_release_media /usr/share/mantissa/images "${2:-}"
+  stage_release_media /usr/share/mantissa/images "${@:2}"
 fi

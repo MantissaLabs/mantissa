@@ -19,6 +19,30 @@ const INITIALIZED_GUEST_CLOCK_NANOS: u64 = 1_700_000_000_000_000_000;
 #[path = "guest/configuration.rs"]
 mod configuration;
 
+/// The kernel must accept the signed NVIDIA module and run its PCI probe.
+/// Without an assigned card the guest must stop before accepting a workload.
+#[tokio::test(flavor = "current_thread")]
+async fn nvidia_guest_requires_hardware() -> Result<()> {
+    if std::env::var("MANTISSA_GUEST_SOURCE").as_deref() != Ok("nvidia")
+        || std::env::var_os("MANTISSA_RUN_GUEST_TESTS").is_none()
+    {
+        return Ok(());
+    }
+
+    let (mut vm, identity) = fixture::boot_with_transport(None, None, &[], true)?;
+    let Err(error) = ready(&mut vm, &identity).await else {
+        anyhow::bail!("NVIDIA guest became ready without a GPU");
+    };
+    let console = error.to_string();
+    ensure!(
+        console.contains("NVRM: No NVIDIA")
+            && console.contains("load NVIDIA guest module nvidia.ko"),
+        "expected the signed driver to probe for a GPU, got {console}"
+    );
+
+    Ok(())
+}
+
 /// A GPU launch switches every virtio device to PCI, including the control
 /// socket and the disk that supplies the workload.
 #[tokio::test(flavor = "current_thread")]

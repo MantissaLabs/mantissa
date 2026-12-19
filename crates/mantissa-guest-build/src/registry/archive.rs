@@ -225,7 +225,7 @@ fn unpack_files(source: &Path, destination: &Path) -> Result<()> {
                     .strip_prefix("blobs/sha256/")
                     .context("unexpected guest archive path")?;
                 ensure!(valid_digest_hex(hex), "invalid guest archive blob path");
-                MAX_KERNEL_BYTES
+                MAX_INITRAMFS_BYTES
             }
         };
         ensure!(

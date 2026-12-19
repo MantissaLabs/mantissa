@@ -10,8 +10,10 @@ use sha2::{Digest, Sha256};
 
 use crate::{check_tool, release, sha256};
 
+mod nvidia;
+
 /// Prepares the reference kernel only through the explicit guest artifact command.
-pub fn image() -> Result<PathBuf> {
+pub fn image(nvidia: bool) -> Result<PathBuf> {
     ensure!(
         env::consts::OS == "linux" && matches!(env::consts::ARCH, "aarch64" | "x86_64"),
         "guest kernel builds require native Linux ARM64 or AMD64"
@@ -31,7 +33,7 @@ pub fn image() -> Result<PathBuf> {
     let lock = fs::File::create(cache.join("kernel.lock"))?;
     lock.lock().context("lock reference guest kernel cache")?;
 
-    build(&root, &cache, env::consts::ARCH)
+    build(&root, &cache, env::consts::ARCH, nvidia)
 }
 
 /// Keeps the reference kernel tree off shared mounts that cannot represent its links.
@@ -50,7 +52,7 @@ pub fn cache_directory() -> Result<PathBuf> {
 }
 
 /// Builds the release reference kernel only when its source or configuration changes.
-fn build(root: &Path, cache: &Path, arch: &str) -> Result<PathBuf> {
+fn build(root: &Path, cache: &Path, arch: &str, nvidia: bool) -> Result<PathBuf> {
     let release = release()?;
     let kernel = release.kernel;
     let version = &kernel.version;
@@ -61,6 +63,15 @@ fn build(root: &Path, cache: &Path, arch: &str) -> Result<PathBuf> {
     configuration.extend(architecture);
 
     let mut digest = Sha256::new();
+    if nvidia {
+        configuration.extend(fs::read(root.join("guest/kernel/nvidia.config"))?);
+        digest.update(nvidia::PACKAGES);
+        for path in mantissa_guest::nvidia::files(mantissa_guest::nvidia::VERSION) {
+            digest.update(path);
+        }
+        digest.update(nvidia::KCONFIG);
+    }
+
     digest.update(checksum);
     digest.update(&configuration);
     digest.update(&release.tools.gcc);
@@ -70,7 +81,7 @@ fn build(root: &Path, cache: &Path, arch: &str) -> Result<PathBuf> {
     let directory = cache.join(format!("linux-{version}-{arch}-{key}"));
     let artifact = directory.join("kernel");
     if artifact.is_file() {
-        verify_config(&directory.join("build/.config"), arch)?;
+        verify_config(&directory.join("build/.config"), arch, nvidia)?;
 
         return Ok(artifact);
     }
@@ -85,39 +96,11 @@ fn build(root: &Path, cache: &Path, arch: &str) -> Result<PathBuf> {
     fs::create_dir_all(&directory)?;
 
     let archive = cache.join(format!("linux-{version}.tar.xz"));
-    if !archive.is_file() {
-        let partial = archive.with_extension("partial");
-        run(Command::new("curl")
-            .args([
-                "--fail",
-                "--location",
-                "--retry",
-                "3",
-                "--connect-timeout",
-                "15",
-                "--max-time",
-                "600",
-                "--proto",
-                "=https",
-                "--proto-redir",
-                "=https",
-                "--output",
-            ])
-            .arg(&partial)
-            .arg(format!(
-                "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-{version}.tar.xz"
-            )))?;
-        ensure!(
-            sha256(&partial)? == *checksum,
-            "guest kernel source checksum mismatch"
-        );
-        fs::rename(partial, &archive)?;
-    }
-
-    ensure!(
-        sha256(&archive)? == *checksum,
-        "cached guest kernel source checksum mismatch"
-    );
+    download(
+        &format!("https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-{version}.tar.xz"),
+        &archive,
+        checksum,
+    )?;
 
     let source = cache.join(format!("linux-{version}-source"));
     if fs::read_to_string(source.join(".mantissa-extracted"))
@@ -128,39 +111,54 @@ fn build(root: &Path, cache: &Path, arch: &str) -> Result<PathBuf> {
         if source.exists() {
             fs::remove_dir_all(&source)?;
         }
-        fs::create_dir_all(&source)?;
-        run(Command::new("tar")
-            .arg("-xf")
-            .arg(&archive)
-            .arg("--strip-components=1")
-            .arg("-C")
-            .arg(&source))?;
-        fs::write(source.join(".mantissa-extracted"), checksum)?;
+        let staging = tempfile::tempdir_in(cache)?;
+        let input = std::io::BufReader::new(fs::File::open(&archive)?);
+        let data = lzma_rust2::XzReader::new(input, false);
+        tar::Archive::new(data).unpack(staging.path())?;
+
+        let extracted = staging.path().join(format!("linux-{version}"));
+        fs::write(extracted.join(".mantissa-extracted"), checksum)?;
+        fs::rename(extracted, &source)?;
     }
 
-    let build = directory.join("build");
+    // A module signing key must never be reused by another kernel build.
+    let temporary = tempfile::tempdir_in(cache)?;
+    let build = temporary.path().join("build");
     fs::create_dir_all(&build)?;
     let config = directory.join("kernel.config");
     fs::write(&config, configuration)?;
     let kernel_arch = if arch == "aarch64" { "arm64" } else { "x86_64" };
+    if nvidia {
+        nvidia::configure(&source, &build)?;
+    }
+
     let mut configure = make(&source, &build, kernel_arch);
     configure
         .env("KCONFIG_ALLCONFIG", &config)
         .arg("allnoconfig");
     run(&mut configure)?;
-    verify_config(&build.join(".config"), arch)?;
+    verify_config(&build.join(".config"), arch, nvidia)?;
 
     let target = if arch == "aarch64" {
         "Image"
     } else {
         "vmlinux"
     };
-    run(make(&source, &build, kernel_arch)
-        .arg(format!(
-            "-j{}",
-            env::var("NUM_JOBS").unwrap_or_else(|_| "2".into())
-        ))
-        .arg(target))?;
+
+    let jobs = format!("-j{}", env::var("NUM_JOBS").unwrap_or_else(|_| "2".into()));
+    let mut compile = make(&source, &build, kernel_arch);
+    compile.arg(&jobs).arg(target);
+    if nvidia {
+        compile.arg("modules");
+    }
+    run(&mut compile)?;
+
+    if nvidia {
+        nvidia::prepare(cache, &source, &build, &directory, arch, &jobs)?;
+    }
+
+    fs::create_dir_all(directory.join("build"))?;
+    fs::copy(build.join(".config"), directory.join("build/.config"))?;
 
     let built = if arch == "aarch64" {
         build.join("arch/arm64/boot/Image")
@@ -177,6 +175,11 @@ fn build(root: &Path, cache: &Path, arch: &str) -> Result<PathBuf> {
 /// Prepares make without Cargo's job flags and fixes kernel build metadata for reuse.
 fn make(source: &Path, output: &Path, arch: &str) -> Command {
     let mut command = Command::new("make");
+    let kconfig = output.join("Kconfig.nvidia");
+    if kconfig.is_file() {
+        command.env("KBUILD_KCONFIG", kconfig);
+    }
+
     command
         .arg("-C")
         .arg(source)
@@ -195,8 +198,8 @@ fn make(source: &Path, output: &Path, arch: &str) -> Command {
 }
 
 /// Rejects kernels whose resolved configuration lacks a required built-in guest driver.
-fn verify_config(path: &Path, arch: &str) -> Result<()> {
-    mantissa_guest::artifact::verify_kernel_configuration(&fs::read_to_string(path)?, arch)
+fn verify_config(path: &Path, arch: &str, nvidia: bool) -> Result<()> {
+    mantissa_guest::artifact::verify_kernel_configuration(&fs::read_to_string(path)?, arch, nvidia)
 }
 
 /// Preserves build diagnostics when preparing the reference kernel fails.
@@ -209,6 +212,40 @@ fn run(command: &mut Command) -> Result<()> {
     if !status.success() {
         bail!("guest build command {command:?} failed with {status}");
     }
+
+    Ok(())
+}
+
+/// Checks both cached and newly downloaded build inputs against the release pins.
+fn download(url: &str, archive: &Path, checksum: &str) -> Result<()> {
+    if !archive.is_file() {
+        let partial = archive.with_added_extension("partial");
+        run(Command::new("curl")
+            .args([
+                "--fail",
+                "--location",
+                "--retry",
+                "3",
+                "--connect-timeout",
+                "15",
+                "--max-time",
+                "600",
+                "--proto",
+                "=https",
+                "--proto-redir",
+                "=https",
+                "--output",
+            ])
+            .arg(&partial)
+            .arg(url))?;
+        ensure!(sha256(&partial)? == checksum, "checksum mismatch for {url}");
+        fs::rename(partial, archive)?;
+    }
+
+    ensure!(
+        sha256(archive)? == checksum,
+        "cached checksum mismatch for {url}"
+    );
 
     Ok(())
 }

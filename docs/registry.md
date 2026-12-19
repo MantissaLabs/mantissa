@@ -213,25 +213,36 @@ image holders. [Backup and disaster recovery](disaster-recovery.md)
 
 [Mantissa detects Firecracker](configuration.md#firecracker) on each worker.
 Install a guest once for the cluster. With the official Mantissa release,
-choose a version to download from `ghcr.io/mantissalabs/guest`.
+set `VERSION` to the guest version to download from `ghcr.io/mantissalabs/guest`.
 
 ```sh
-mantissa guest install 0.7.0
+mantissa guest install "$VERSION"
 mantissa guest status
 ```
 
-For offline installation, download `guest.oci.tar` from the GitHub release
-and run the following command on a cluster member.
+The signed standard index pins the digest of `ghcr.io/mantissalabs/guest-nvidia`.
+The daemon imports both images on the cluster's registry holders, even
+when the installing node has no GPU. Each worker fetches the boot files
+for its workload and architecture. The NVIDIA archive adds about 850 MiB
+across both architectures.
+
+For offline installation, place `guest.oci.tar` and `guest-nvidia.oci.tar`
+from the same GitHub release together. Pass the standard archive to the CLI.
 
 ```sh
 mantissa guest install ./guest.oci.tar
 ```
 
-Both sources carry the same signed index, kernel and boot files for AMD64
-and ARM64. The daemon checks the signature and both platforms, then confirms
-the approval on the image holders. New workloads use the selected guest.
-Existing workloads keep their saved guest. Pass `--if-unset` to leave an
-existing selection in place when setting up a cluster.
+The daemon verifies both signatures with the same signer, checks the boot
+files for AMD64 and ARM64, and waits for all image holders to confirm both
+approvals. A single selection switches new workloads to the pair. A missing
+or mismatched companion leaves the previous selection in place. Existing
+workloads keep their saved digest. Pass `--if-unset` to keep an existing
+selection when setting up a cluster.
+
+Custom standard indexes can omit the companion. Such a release supports CPU
+workloads only. GPU submissions then fail before placement. The previously
+published 0.7.0 guest does not include NVIDIA drivers.
 
 Official binaries include the guest verification key. A daemon built from
 source needs a trusted public key or an operator signing policy. Use
@@ -243,8 +254,9 @@ mantissa guest install ./guest.oci.tar --verify-with ./guest-verification-key.pe
 ```
 
 To use your own registry for version lookups, set
-`runtimes.microvm.boot_release_repository`. An explicit OCI reference must
-be pinned by digest. Configuring `runtimes.microvm.boot_signatures` replaces
+`runtimes.microvm.boot_release_repository`. Mirror the signed companion
+in the same namespace with `-nvidia` appended to the repository name.
+An explicit OCI reference must be pinned by digest. Configuring `runtimes.microvm.boot_signatures` replaces
 the bundled trust policy. A key passed with `--verify-with` takes precedence
 for that installation.
 

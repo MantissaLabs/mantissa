@@ -15,14 +15,17 @@ changes can survive a reset.
 1. Prepare a [Firecracker worker](configuration.md#firecracker) with KVM, an
    IOMMU and interrupt remapping enabled. Disable unsafe VFIO modes. The worker
    must be able to lock the entire guest memory allocation for DMA.
-2. Dedicate each GPU to `vfio-pci` before starting Mantissa. Use a PCI display
-   controller with MSI-X and reset support, alone in its IOMMU group. Check
+2. Dedicate each GPU to `vfio-pci` before starting Mantissa. Use an NVIDIA
+   display controller supported by the [open kernel modules](https://github.com/NVIDIA/open-gpu-kernel-modules)
+   and the packaged driver. The card must support MSI-X and PCI reset and
+   be the only function in its IOMMU group. Check
    that `/dev/vfio/vfio` and `/dev/vfio/<group>` exist. Mantissa does not
    change host driver bindings.
-3. Build and [approve a signed guest](registry.md#select-a-firecracker-guest)
-   with a driver for the GPU and any required firmware built into the kernel.
-   The standard guest includes PCI support but lacks vendor GPU drivers.
-   The application image must provide matching user-space libraries.
+3. [Install a guest release](registry.md#select-a-firecracker-guest) and check
+   that `mantissa guest status` shows an NVIDIA digest. The standard guest
+   stays module-free. A positive `gpu_count` selects the signed NVIDIA guest
+   and reserves another 1 GiB per VM for the driver and initramfs unpacking.
+   This leaves the application's memory limit unchanged.
 4. Choose how Mantissa discovers GPUs on this worker. Drain GPU workloads
    before changing driver bindings. Restart the worker after changing the
    configuration or drivers.
@@ -69,9 +72,32 @@ mantissa tasks start inference \
 
 For a service, set `execution_platform: "microvm"` on the task and
 `gpu_count: 1` under `resources`. The guest checks the number of GPUs and
-their drivers before starting the application. It exposes NVIDIA device nodes
-or DRM render nodes and, when available, the corresponding compute devices.
+their drivers before starting the application. The NVIDIA guest loads
+`nvidia` and `nvidia-uvm`, disables further module loading and exposes only
+the assigned NVIDIA cards, `nvidiactl` and `nvidia-uvm` for compute.
 If a driver or required device node is missing, the guest stops the launch.
+
+The guest provides NVIDIA 580.196.11 firmware, the CUDA driver, PTX compiler,
+NVML and `nvidia-smi`. Its read-only directory `/mantissa-nvidia` comes first
+in `PATH` and `LD_LIBRARY_PATH` for start and exec. Use a glibc-based Linux
+image with a compatible CUDA runtime and the libraries your application
+needs. Keep the kernel driver out of the application image. See the
+[NVIDIA license](https://www.nvidia.com/en-eu/drivers/nvidia-license/linux/).
+
+Before deploying to a new GPU model, run `nvidia-smi -L` inside the VM,
+check that the number of devices matches the reservation and run a CUDA
+computation. For example, this command in a PyTorch image should print `8.0`.
+
+```bash
+python - <<'PYTHON'
+import torch
+
+print(torch.ones(8, device="cuda").sum().item())
+PYTHON
+```
+
+After the task stops, repeat the test to check device reset
+and reuse.
 
 ## Docker with NVIDIA GPUs
 

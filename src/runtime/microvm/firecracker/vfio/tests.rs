@@ -65,6 +65,7 @@ fn add_gpu(host: &Path, address: &str, group: u32) -> Result<std::path::PathBuf>
     config[PCI_CAPABILITY_LIST] = capability as u8;
     config[capability] = PCI_CAP_ID_MSIX;
     fs::write(device.join("config"), config)?;
+    fs::write(device.join("vendor"), "0x10de\n")?;
     fs::write(device.join("class"), "0x030200\n")?;
     fs::write(device.join("reset"), "")?;
     symlink(&driver, device.join("driver"))?;
@@ -88,11 +89,17 @@ fn firecracker_gpu_discovery_filters_the_driver_directory() -> Result<()> {
 
     let gpu = "0000:01:00.0";
     add_gpu(host, gpu, 42)?;
+    let unsupported = add_gpu(host, "0000:03:00.0", 44)?;
+    fs::write(unsupported.join("vendor"), "0x1002\n")?;
     let network = add_gpu(host, "0000:02:00.0", 43)?;
     fs::write(network.join("class"), "0x020000\n")?;
     fs::write(host.join("sys/bus/pci/drivers/vfio-pci/bind"), "")?;
 
     assert_eq!(bound_gpus(host)?, [gpu]);
+    assert!(
+        isolated_gpu_group(&unsupported).is_err(),
+        "accepted an unsupported GPU vendor"
+    );
     assert!(
         discover_at(host, None, &HashSet::new()).is_empty(),
         "advertised a GPU without VFIO nodes"

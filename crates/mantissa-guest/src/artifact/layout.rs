@@ -81,6 +81,15 @@ impl PlatformManifest {
     }
 }
 
+/// The signed standard index pins the companion so a moved tag cannot change
+/// which NVIDIA guest an administrator approves.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct GuestAnnotations {
+    #[serde(rename = "io.mantissa.guest.nvidia.digest")]
+    pub nvidia_digest: String,
+}
+
 /// Signed release entry point shared by native ARM64 and AMD64 build artifacts.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -89,6 +98,8 @@ pub struct BootIndex {
     pub media_type: String,
     pub artifact_type: String,
     pub manifests: Vec<PlatformManifest>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub annotations: Option<GuestAnnotations>,
 }
 
 impl BootIndex {
@@ -102,6 +113,16 @@ impl BootIndex {
                 && (1..=2).contains(&self.manifests.len()),
             "unsupported boot index"
         );
+        if let Some(annotations) = &self.annotations {
+            ensure!(
+                annotations
+                    .nvidia_digest
+                    .strip_prefix("sha256:")
+                    .is_some_and(super::valid_hash),
+                "invalid signed NVIDIA guest digest"
+            );
+        }
+
         let expected = match architecture {
             "x86_64" => "amd64",
             "aarch64" => "arm64",

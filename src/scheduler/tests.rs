@@ -1366,7 +1366,9 @@ async fn firecracker_gpu_worker_schedules_by_count_without_nvml() -> anyhow::Res
         memory_bytes: 128 << 20,
         gpu_count: 1,
         execution_assignment: Some(ExecutionAssignment {
-            resources: contract.overhead.reserve(250, 128 << 20, true)?,
+            resources: contract
+                .overhead
+                .reserve_workload(250, 128 << 20, true, true)?,
             contract,
             platform: None,
         }),
@@ -1406,7 +1408,7 @@ async fn firecracker_gpu_lease_keeps_docker_capacity_separate() -> anyhow::Resul
     let (scheduler, _dir) = make_scheduler().await;
     let docker = "GPU-docker";
     let vfio = "vfio:0000:02:00.0";
-    let slots = [1, 2].map(|id| SlotSpec::new(id, SlotCapacity::new(500, 512 << 20, 0)));
+    let slots = [1, 2].map(|id| SlotSpec::new(id, SlotCapacity::new(500, 2048 << 20, 0)));
     let devices = [
         GpuDeviceSpec::new(
             docker,
@@ -1430,7 +1432,9 @@ async fn firecracker_gpu_lease_keeps_docker_capacity_separate() -> anyhow::Resul
         memory_bytes: 128 << 20,
         gpu_count: 1,
         execution_assignment: Some(ExecutionAssignment {
-            resources: contract.overhead.reserve(250, 128 << 20, true)?,
+            resources: contract
+                .overhead
+                .reserve_workload(250, 128 << 20, true, true)?,
             contract,
             platform: None,
         }),

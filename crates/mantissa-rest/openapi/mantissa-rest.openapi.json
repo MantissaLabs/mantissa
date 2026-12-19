@@ -1269,6 +1269,12 @@
           "kernel_version": {
             "type": "string"
           },
+          "nvidia_digest": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "reference": {
             "type": "string"
           },

@@ -101,6 +101,7 @@ fn decode_record(
         resources,
         RuntimeOverhead::read_capnp(reader.get_overhead()?),
         resources.get_vcpus() != 0,
+        !reader.get_gpu_device_ids()?.is_empty(),
     )?;
     let process = if reader.has_process() {
         let value = reader.get_process()?;

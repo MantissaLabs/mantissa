@@ -5,6 +5,7 @@
 
 #[cfg(feature = "artifact")]
 pub mod artifact;
+pub mod nvidia;
 
 #[cfg(target_os = "linux")]
 mod cgroup;

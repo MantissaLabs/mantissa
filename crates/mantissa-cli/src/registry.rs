@@ -253,5 +253,8 @@ fn show_guest(release: registry::GuestRelease) {
     crate::output::emit_line(release.reference);
     crate::output::emit_line(format!("Guest {}", release.version));
     crate::output::emit_line(format!("Kernel {}", release.kernel_version));
+    if let Some(digest) = release.nvidia_digest {
+        crate::output::emit_line(format!("NVIDIA guest {digest}"));
+    }
     crate::output::emit_line(format!("Signer {}", release.signer));
 }

@@ -274,10 +274,11 @@ impl StartIntent {
                 }
                 continue;
             }
-            if let Ok(resources) = contract.overhead.reserve(
+            if let Ok(resources) = contract.overhead.reserve_workload(
                 self.cpu_millis,
                 self.memory_bytes,
                 self.execution_platform == ExecutionPlatform::MicroVm,
+                self.gpu_count > 0,
             ) {
                 return Some(crate::workload::execution::ExecutionAssignment {
                     platform: None,
@@ -2675,6 +2676,8 @@ mod tests {
         ));
 
         let mut vfio_digest = digest.clone();
+        vfio_digest.free_memory_bytes = 2 << 30;
+        vfio_digest.largest_free_slot_memory_bytes = 2 << 30;
         vfio_digest.free_vfio_gpu_count = 1;
         let mut vm = intent.clone();
         vm.execution_platform = ExecutionPlatform::MicroVm;

@@ -274,7 +274,17 @@ impl registry_admin::Server for RegistryAdmin {
             guest_install_source::Reference(source) => {
                 GuestInstallSource::Reference(source?.to_str()?)
             }
-            guest_install_source::Archive(source) => GuestInstallSource::Archive(source?),
+            guest_install_source::Archive(source) => {
+                let archives = input.get_source()?;
+                let companion = archives
+                    .has_nvidia_archive()
+                    .then(|| archives.get_nvidia_archive())
+                    .transpose()?;
+                GuestInstallSource::Archive {
+                    standard: source?,
+                    nvidia: companion,
+                }
+            }
         };
         let key = input.get_verification_key()?.to_string()?;
         let key = (!key.is_empty()).then_some(key);
@@ -299,6 +309,9 @@ fn write_guest_release(mut output: guest_release::Builder<'_>, release: GuestRel
     output.set_version(release.version);
     output.set_kernel_version(release.kernel_version);
     output.set_signer(release.signer);
+    if let Some(digest) = release.nvidia_digest {
+        output.set_nvidia_digest(digest.to_string());
+    }
 }
 
 /// Reports the logical reference and copies confirmed by the repository owner for any source.

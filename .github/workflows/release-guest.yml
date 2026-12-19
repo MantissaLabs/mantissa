@@ -18,7 +18,7 @@ jobs:
     runs-on: mantissa-linux-x64-8-core
     environment: guest-release
     concurrency: guest-release-${{ github.ref }}
-    timeout-minutes: 30
+    timeout-minutes: 60
     env:
       VERSION: ${{ fromJSON(inputs.plan).releases[0].app_version }}
     steps:
@@ -40,7 +40,7 @@ jobs:
           rustup toolchain install stable --profile minimal
           cargo +stable build --locked -p mantissa-guest-build --features registry
 
-          for guest in target/guest-ARM64 target/guest-X64
+          for guest in target/guest-{ARM64,X64}/{guest,guest-nvidia}
           do
             jq -e --arg version "$VERSION" --arg revision "$GITHUB_SHA" \
               '.release == $version and .provenance.source_revision == $revision' "$guest/boot.json"
@@ -48,9 +48,9 @@ jobs:
 
           cmp target/guest-ARM64/guest-verification-key.pem target/guest-X64/guest-verification-key.pem
           cp target/guest-X64/guest-verification-key.pem guest-verification-key.pem
-          target/debug/mantissa-guest-build index target/guest-layout target/guest-ARM64 target/guest-X64
+          target/debug/mantissa-guest-build release-indexes target/guest-layout target/guest-ARM64 target/guest-X64
 
-      - name: Sign the guest index and package its offline archive
+      - name: Sign both guest indexes with the same release key
         shell: bash
         env:
           GUEST_SIGNING_KEY: ${{ secrets.GUEST_SIGNING_KEY }}
@@ -64,11 +64,14 @@ jobs:
             base64 --decode > "$key"
           unset GUEST_SIGNING_KEY
 
-          target/debug/mantissa-guest-build archive target/guest-layout guest.oci.tar \
-            "$key" guest-verification-key.pem
-          sha256sum guest.oci.tar guest-verification-key.pem > guest.sha256
+          for guest in guest-nvidia guest
+          do
+            target/debug/mantissa-guest-build archive "target/guest-layout/$guest" "$guest.oci.tar" \
+              "$key" guest-verification-key.pem
+          done
+          sha256sum guest.oci.tar guest-nvidia.oci.tar guest-verification-key.pem > guest.sha256
 
-      - name: Publish the signed archive to GHCR and verify both platforms
+      - name: Publish the NVIDIA guest before the standard guest that references it
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -84,8 +87,11 @@ jobs:
           }' > "$settings"
           unset GH_TOKEN
 
-          target/debug/mantissa-guest-build publish guest.oci.tar \
-            "ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/guest:$VERSION" "$settings"
+          for guest in guest-nvidia guest
+          do
+            target/debug/mantissa-guest-build publish "$guest.oci.tar" \
+              "ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/$guest:$VERSION" "$settings"
+          done
 
       - name: Include the verified guest in the GitHub release
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
@@ -94,5 +100,6 @@ jobs:
           if-no-files-found: error
           path: |
             guest.oci.tar
+            guest-nvidia.oci.tar
             guest.sha256
             guest-verification-key.pem

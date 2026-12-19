@@ -198,7 +198,7 @@ mantissa services exec firecracker-demo --template client --no-stdin \
 
 ### Use local guest files
 
-Put `guest.oci.tar` and `guest-verification-key.pem` from a trusted release
+Put `guest.oci.tar`, `guest-nvidia.oci.tar` and `guest-verification-key.pem` from a trusted release
 in a directory of your choice. Save the release's `guest.sha256` there as
 `SHA256SUMS`.
 

@@ -45,6 +45,38 @@ impl ImageService {
         Ok((session, Some(source.to_owned())))
     }
 
+    /// Uses the standard guest's registry and namespace for the signed companion.
+    /// A previously imported cluster digest stays entirely within the cluster.
+    pub(crate) fn nvidia_source(
+        &self,
+        source: &str,
+        digest: mantissa_registry::Digest,
+    ) -> ImageResult<String> {
+        if source.contains('@') {
+            let pinned = normalize_boot_reference(source)
+                .map_err(|error| ImageError::Unsupported(error.to_string()))?;
+            if let Some(reference) = managed_reference(&pinned)?
+                && reference.repository == MANAGED_GUEST_REPOSITORY
+            {
+                return Ok(reference.pin(digest));
+            }
+
+            let (repository, _) = pinned.split_once('@').ok_or_else(|| {
+                ImageError::Unsupported("standard guest is missing its digest".into())
+            })?;
+            return Ok(format!("{repository}-nvidia@{digest}"));
+        }
+
+        let repository = self
+            .runtime
+            .boot_release_repository
+            .as_deref()
+            .ok_or_else(|| {
+                ImageError::Unsupported("guest release repository is unavailable".into())
+            })?;
+        Ok(format!("{repository}-nvidia@{digest}"))
+    }
+
     /// Checks the imported guest's signature and boot files before the cluster
     /// can select it for new workloads.
     pub(crate) async fn verify_guest_release(
@@ -71,7 +103,7 @@ impl ImageService {
 
     /// Gets the approved guest to save with a new microVM workload. Accepted
     /// workloads use the guest reference they already saved.
-    pub(crate) fn selected_guest_reference(&self) -> ImageResult<String> {
+    pub(crate) fn selected_guest_reference(&self, gpu: bool) -> ImageResult<String> {
         if let Some(catalog) = self.guest_approval_catalog.get() {
             if catalog.recovery_pending() {
                 return Err(approval_error(CatalogError::Recovering));
@@ -80,12 +112,21 @@ impl ImageService {
                 .selected_guest_in_active_view()
                 .map_err(approval_error)?
             {
+                if gpu {
+                    let digest = release.nvidia_digest.ok_or_else(|| {
+                        ImageError::Unsupported(
+                            "install a Firecracker guest release with NVIDIA support to request GPUs".into()
+                        )
+                    })?;
+                    return Ok(format!("cluster://{MANAGED_GUEST_REPOSITORY}@{digest}"));
+                }
+
                 return Ok(release.reference());
             }
         }
 
         #[cfg(any(test, feature = "testkit"))]
-        if let Some(source) = &self.runtime.boot_bundle {
+        if !gpu && let Some(source) = &self.runtime.boot_bundle {
             return normalize_boot_reference(source)
                 .map_err(|error| ImageError::Unsupported(error.to_string()));
         }
@@ -208,6 +249,108 @@ mod tests {
     use mantissa_store::database::Database;
     use uuid::Uuid;
 
+    /// Version lookup and mirrors resolve the signed companion by digest.
+    /// Reinstalling a managed release must not send requests outside the cluster.
+    #[test]
+    fn companion_uses_the_same_registry_as_the_standard_guest() -> anyhow::Result<()> {
+        let images = ImageService::new(Default::default(), Default::default(), None);
+        let standard = Digest::of(b"standard");
+        let companion = Digest::of(b"nvidia");
+
+        for (source, expected) in [
+            ("1.0.0".to_owned(), "ghcr.io/mantissalabs/guest-nvidia"),
+            (
+                format!("mirror.example/guest@{standard}"),
+                "mirror.example/guest-nvidia",
+            ),
+            (
+                format!("cluster://mantissa/guest@{standard}"),
+                "cluster://mantissa/guest",
+            ),
+        ] {
+            let actual = images.nvidia_source(&source, companion)?;
+            assert_eq!(
+                actual,
+                format!("{expected}@{companion}"),
+                "wrong companion for {source}"
+            );
+        }
+
+        Ok(())
+    }
+
+    /// A standard-only release cannot supply a GPU. A signed pair switches
+    /// together and both digests remain protected from registry cleanup.
+    #[tokio::test]
+    async fn gpu_resolution_requires_the_selected_companion() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let database = Database::create(directory.path().join("state.redb"))?;
+        let view = ClusterViewId::legacy_default();
+        let catalog = RegistryCatalog::new(
+            &database,
+            ClusterViewState::new(view),
+            Uuid::new_v4(),
+            Default::default(),
+        )?;
+        let images = ImageService::new(Default::default(), Default::default(), None);
+        images.set_guest_approval_catalog(catalog.clone());
+        let standard = GuestRelease {
+            digest: Digest::of(b"standard only"),
+            nvidia_driver: None,
+            nvidia_digest: None,
+            version: "1.0.0".into(),
+            kernel_version: "6.18".into(),
+            signer: "test signer".into(),
+            verification_key: None,
+        };
+        catalog.record_guest_release(view, standard.clone()).await?;
+        catalog.select_guest(view, standard.digest, true).await?;
+
+        assert_eq!(
+            images.selected_guest_reference(false)?,
+            standard.reference()
+        );
+        assert!(images.selected_guest_reference(true).is_err());
+
+        let companion = GuestRelease {
+            digest: Digest::of(b"GPU guest"),
+            nvidia_driver: Some(mantissa_guest::nvidia::VERSION.into()),
+            ..standard.clone()
+        };
+        let paired = GuestRelease {
+            digest: Digest::of(b"standard with companion"),
+            nvidia_digest: Some(companion.digest),
+            ..standard
+        };
+        catalog.record_guest_release(view, paired.clone()).await?;
+        catalog.select_guest(view, paired.digest, true).await?;
+        assert!(
+            images.selected_guest_reference(true).is_err(),
+            "accepted a missing approval"
+        );
+
+        catalog
+            .record_guest_release(view, companion.clone())
+            .await?;
+        assert_eq!(images.selected_guest_reference(false)?, paired.reference());
+        assert_eq!(
+            images.selected_guest_reference(true)?,
+            companion.reference()
+        );
+        assert_eq!(
+            catalog.guest_selection_digests(view)?,
+            [paired.digest, companion.digest].into()
+        );
+
+        let other_signer = GuestRelease {
+            signer: "another signer".into(),
+            ..companion
+        };
+        assert!(!paired.matches_nvidia(&other_signer));
+
+        Ok(())
+    }
+
     /// A surviving VM needs its saved guest approval before the registry starts.
     /// The signed index alone must never authorize a managed guest.
     #[tokio::test]
@@ -235,6 +378,8 @@ mod tests {
             .await?;
         let release = GuestRelease {
             digest: Digest::of(index),
+            nvidia_driver: None,
+            nvidia_digest: None,
             version: "1.0.0".into(),
             kernel_version: "6.18".into(),
             signer,

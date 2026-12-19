@@ -15,7 +15,8 @@ mod layout;
 
 pub use initramfs::{initramfs, verify_initramfs};
 pub use layout::{
-    BootIndex, BootManifest, INDEX_MEDIA_TYPE, MANIFEST_MEDIA_TYPE, Platform, PlatformManifest,
+    BootIndex, BootManifest, GuestAnnotations, INDEX_MEDIA_TYPE, MANIFEST_MEDIA_TYPE, Platform,
+    PlatformManifest,
 };
 
 pub const ARTIFACT_TYPE: &str = "application/vnd.mantissa.boot.v1";
@@ -24,7 +25,8 @@ pub const KERNEL_MEDIA_TYPE: &str = "application/vnd.mantissa.boot.kernel.v1";
 pub const INITRAMFS_MEDIA_TYPE: &str = "application/vnd.mantissa.boot.initramfs.v1.cpio";
 pub const KERNEL_CONFIG_MEDIA_TYPE: &str = "application/vnd.mantissa.boot.kernel.config.v1+text";
 pub const MAX_KERNEL_BYTES: u64 = 256 * 1024 * 1024;
-pub const MAX_INITRAMFS_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_STANDARD_INITRAMFS_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_INITRAMFS_BYTES: u64 = 512 * 1024 * 1024;
 pub const MAX_PROGRAM_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Content identity is shared by OCI descriptors and the signed boot configuration.
@@ -101,6 +103,7 @@ pub struct Provenance {
 pub struct BootConfiguration {
     pub release: String,
     pub programs: Programs,
+    pub nvidia_driver: Option<String>,
     pub kernel_version: String,
     pub kernel: Descriptor,
     pub kernel_configuration: Descriptor,
@@ -118,8 +121,19 @@ impl BootConfiguration {
         self.kernel.validate(KERNEL_MEDIA_TYPE, MAX_KERNEL_BYTES)?;
         self.kernel_configuration
             .validate(KERNEL_CONFIG_MEDIA_TYPE, 64 * 1024)?;
-        self.initramfs
-            .validate(INITRAMFS_MEDIA_TYPE, MAX_INITRAMFS_BYTES)?;
+
+        let maximum = if let Some(version) = &self.nvidia_driver {
+            ensure!(
+                version.len() <= 32 && version.split('.').count() == 3
+                    && version.split('.').all(|field| !field.is_empty() && field.bytes().all(|b| b.is_ascii_digit())),
+                "invalid NVIDIA driver version"
+            );
+            MAX_INITRAMFS_BYTES
+        } else {
+            MAX_STANDARD_INITRAMFS_BYTES
+        };
+        self.initramfs.validate(INITRAMFS_MEDIA_TYPE, maximum)?;
+
         ensure!(
             !self.release.is_empty()
                 && self.release.len() <= 128
@@ -136,9 +150,20 @@ impl BootConfiguration {
             "boot artifact does not support this Firecracker version"
         );
         ensure!(
-            self.components.len() == 3,
+            self.components.len() == 3 + usize::from(self.nvidia_driver.is_some()),
             "boot component inventory is incomplete"
         );
+
+        if let Some(version) = &self.nvidia_driver {
+            ensure!(
+                self.components
+                    .iter()
+                    .any(|component| component.name == "nvidia-driver"
+                        && component.version == *version
+                        && component.sha256 == self.initramfs.digest.trim_start_matches("sha256:")),
+                "NVIDIA driver inventory differs from the boot filesystem"
+            );
+        }
 
         for (name, expected) in [
             ("linux", self.kernel.digest.trim_start_matches("sha256:")),
@@ -201,8 +226,16 @@ impl BootConfiguration {
         self.kernel_configuration.verify(configuration)?;
         self.initramfs.verify(initramfs)?;
         verify_kernel(kernel, architecture)?;
-        verify_kernel_configuration(&fs::read_to_string(configuration)?, architecture)?;
-        verify_initramfs(&fs::read(initramfs)?, &self.programs)?;
+        verify_kernel_configuration(
+            &fs::read_to_string(configuration)?,
+            architecture,
+            self.nvidia_driver.is_some(),
+        )?;
+        initramfs::verify_archive(
+            std::io::BufReader::new(fs::File::open(initramfs)?),
+            &self.programs,
+            self.nvidia_driver.as_deref(),
+        )?;
 
         Ok(())
     }
@@ -300,9 +333,34 @@ pub fn verify_kernel(path: &Path, architecture: &str) -> Result<()> {
     Ok(())
 }
 
-/// Require both virtio transports so the same kernel boots with PCI passthrough
-/// and with the default MMIO devices.
-pub fn verify_kernel_configuration(configuration: &str, architecture: &str) -> Result<()> {
+/// Checks the built-in drivers for both virtio transports and requires
+/// signature enforcement whenever the guest can load NVIDIA modules.
+pub fn verify_kernel_configuration(
+    configuration: &str,
+    architecture: &str,
+    nvidia: bool,
+) -> Result<()> {
+    ensure!(
+        configuration.lines().any(|line| line == "CONFIG_MODULES=y") == nvidia,
+        "only the NVIDIA guest may load kernel modules"
+    );
+
+    if nvidia {
+        for option in [
+            "MODULE_SIG_FORCE",
+            "STRICT_MODULE_RWX",
+            "FW_LOADER",
+            "MMU_NOTIFIER",
+            "PCI_ATS",
+        ] {
+            let expected = format!("CONFIG_{option}=y");
+            ensure!(
+                configuration.lines().any(|line| line == expected),
+                "NVIDIA guest requires {expected}"
+            );
+        }
+    }
+
     for option in [
         "BLK_DEV_INITRD",
         "DEVTMPFS",

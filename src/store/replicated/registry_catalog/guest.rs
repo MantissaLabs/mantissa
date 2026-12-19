@@ -15,6 +15,8 @@ const MAX_PUBLIC_KEY_BYTES: usize = 8192;
 #[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 pub(crate) struct GuestRelease {
     pub digest: Digest,
+    pub nvidia_digest: Option<Digest>,
+    pub nvidia_driver: Option<String>,
     pub version: String,
     pub kernel_version: String,
     pub signer: String,
@@ -27,8 +29,28 @@ impl GuestRelease {
         format!("cluster://{MANAGED_GUEST_REPOSITORY}@{}", self.digest)
     }
 
+    /// A signed reference identifies the exact companion even if a release tag moves.
+    pub(crate) fn matches_nvidia(&self, companion: &Self) -> bool {
+        self.nvidia_digest == Some(companion.digest)
+            && self.nvidia_driver.is_none()
+            && companion.nvidia_driver.is_some()
+            && companion.nvidia_digest.is_none()
+            && self.version == companion.version
+            && self.kernel_version == companion.kernel_version
+            && self.signer == companion.signer
+            && self.verification_key == companion.verification_key
+    }
+
     /// Keeps all approval records within the catalog row limit before they replicate.
     pub(super) fn validate(&self) -> Result<()> {
+        if self.nvidia_digest == Some(self.digest)
+            || self.nvidia_driver.as_ref().is_some_and(|version| {
+                version.is_empty() || version.len() > 32 || self.nvidia_digest.is_some()
+            })
+        {
+            return Err(io::Error::other("invalid NVIDIA guest identity").into());
+        }
+
         for (name, value, maximum) in [
             ("release version", self.version.as_str(), 128),
             ("kernel version", self.kernel_version.as_str(), 128),
@@ -77,6 +99,19 @@ impl RegistryCatalog {
             return Err(io::Error::other("selected guest approval is still syncing").into());
         };
 
+        if release.nvidia_driver.is_some() {
+            return Err(CatalogError::GuestConflict);
+        }
+
+        if let Some(digest) = release.nvidia_digest {
+            let companion = self
+                .guest_release(view, digest)?
+                .ok_or_else(|| io::Error::other("NVIDIA guest approval is still syncing"))?;
+            if !release.matches_nvidia(&companion) {
+                return Err(CatalogError::GuestConflict);
+            }
+        }
+
         Ok(Some(release))
     }
 
@@ -84,7 +119,19 @@ impl RegistryCatalog {
     /// selections stay protected until an admin resolves them.
     pub(crate) fn guest_selection_digests(&self, view: ClusterViewId) -> Result<BTreeSet<Digest>> {
         let choices = self.saved_guest_selections(view)?;
-        Ok(choices.iter().map(|(digest, _)| *digest).collect())
+        let mut protected = BTreeSet::new();
+        for (digest, _) in choices {
+            protected.insert(digest);
+
+            // During replication a selection can arrive before its signed
+            // companion link. Defer cleanup until both digests are known.
+            let release = self
+                .guest_release(view, digest)?
+                .ok_or_else(|| io::Error::other("guest approval is still syncing"))?;
+            protected.extend(release.nvidia_digest);
+        }
+
+        Ok(protected)
     }
 
     /// Reads the approved signer for a guest digest. Conflicting approvals

@@ -13,6 +13,7 @@ use crate::config::ClientConfig;
 pub struct GuestRelease {
     pub reference: String,
     pub digest: String,
+    pub nvidia_digest: Option<String>,
     pub version: String,
     pub kernel_version: String,
     pub signer: String,
@@ -73,7 +74,29 @@ pub async fn install_guest(
     let mut input = request.get();
     input.set_if_unset(if_unset);
     input.set_verification_key(verification_key.unwrap_or_default());
-    input.init_source().set_archive(archive_source(file));
+    let mut archives = input.init_source();
+    archives.set_archive(archive_source(file));
+
+    // Official offline releases keep both signed archives in the same directory.
+    // The daemon requests the second stream only for a signed companion digest.
+    if source
+        .file_name()
+        .is_some_and(|name| name == "guest.oci.tar")
+    {
+        let path = source.with_file_name("guest-nvidia.oci.tar");
+        match tokio::fs::symlink_metadata(&path).await {
+            Ok(metadata) => {
+                ensure!(
+                    metadata.is_file(),
+                    "NVIDIA guest archive must be a regular file"
+                );
+                let file = tokio::fs::File::open(path).await?;
+                archives.set_nvidia_archive(archive_source(file));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
 
     send_install(request).await
 }
@@ -109,7 +132,9 @@ async fn send_install(
 
 /// Decodes the guest version, digest, and signer shown in the CLI and REST API.
 fn read_release(release: guest_release::Reader<'_>) -> Result<GuestRelease> {
+    let nvidia = release.get_nvidia_digest()?.to_str()?;
     Ok(GuestRelease {
+        nvidia_digest: (!nvidia.is_empty()).then(|| nvidia.to_owned()),
         reference: release.get_reference()?.to_string()?,
         digest: release.get_digest()?.to_string()?,
         version: release.get_version()?.to_string()?,

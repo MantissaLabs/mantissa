@@ -95,7 +95,45 @@ fn main() {{
         fs::copy(directory.join("mantissa-guest-init"), &kernel).unwrap();
     }
 
-    mantissa_guest_build::bundle::build(directory, &kernel).unwrap();
+    mantissa_guest_build::bundle::build(directory, &kernel, false).unwrap();
 
     manifest
+}
+
+/// Supplies the files and kernel settings for an NVIDIA packaging fixture.
+/// Only a real guest kernel can authenticate a module signature at boot.
+pub fn nvidia_fixture(standard: &Path, output: &Path) -> anyhow::Result<()> {
+    use mantissa_guest::nvidia::{VERSION, files};
+
+    let cache = output.join("kernel-source");
+    fs::create_dir_all(cache.join("build"))?;
+    for name in [
+        "manifest.json",
+        "mantissa-guest-init",
+        "mantissa-sandbox-init",
+    ] {
+        fs::copy(standard.join(name), output.join(name))?;
+    }
+
+    let kernel = cache.join("kernel");
+    fs::copy(standard.join("kernel"), &kernel)?;
+    let base = fs::read_to_string(standard.join("kernel.config"))?;
+    let driver_config = include_str!("../../guest/kernel/nvidia.config");
+    fs::write(
+        cache.join("build/.config"),
+        format!("{base}\n{driver_config}\nCONFIG_MMU_NOTIFIER=y\nCONFIG_PCI_ATS=y\n"),
+    )?;
+
+    for name in files(VERSION) {
+        let path = cache.join(&name);
+        fs::create_dir_all(path.parent().unwrap())?;
+        let contents = if name.ends_with(".ko") {
+            "test module~Module signature appended~\n"
+        } else {
+            "test driver"
+        };
+        fs::write(path, contents)?;
+    }
+
+    mantissa_guest_build::bundle::build(output, &kernel, true)
 }

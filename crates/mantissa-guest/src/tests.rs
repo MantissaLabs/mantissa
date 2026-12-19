@@ -963,3 +963,33 @@ async fn exec_input_capabilities_hold_guest_capacity_until_released() -> anyhow:
         })
         .await
 }
+
+/// Only GPU workloads see driver tools and libraries. CUDA applications
+/// retain their own runtime and framework search paths for start and exec.
+#[test]
+fn gpu_process_paths_preserve_the_application_environment() -> anyhow::Result<()> {
+    let mut request = configuration("true");
+    request
+        .environment
+        .push(("LD_LIBRARY_PATH".into(), "/opt/cuda/lib64".into()));
+
+    for (count, path, libraries) in [
+        (0, "/bin:/usr/bin", "/opt/cuda/lib64"),
+        (
+            1,
+            "/mantissa-nvidia:/bin:/usr/bin",
+            "/mantissa-nvidia:/opt/cuda/lib64",
+        ),
+    ] {
+        request.gpu_count = count;
+        let command = crate::linux::command(&request.command, &request, true)?;
+        let environment: std::collections::BTreeMap<_, _> = command.get_envs().collect();
+
+        for (key, expected) in [("PATH", path), ("LD_LIBRARY_PATH", libraries)] {
+            let actual = environment[std::ffi::OsStr::new(key)].and_then(|value| value.to_str());
+            assert_eq!(actual, Some(expected), "wrong {key} with {count} GPUs");
+        }
+    }
+
+    Ok(())
+}

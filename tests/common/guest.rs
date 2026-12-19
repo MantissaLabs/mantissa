@@ -127,7 +127,7 @@ pub(crate) fn boot_with_transport(
 
     // Local tests must catch a stale guest even when its protocol still matches.
     // A signed release can legitimately come from a different checkout.
-    if std::env::var("MANTISSA_GUEST_SOURCE")? == "checkout" {
+    if std::env::var("MANTISSA_GUEST_SOURCE")? != "release" {
         ensure!(
             manifest.build == mantissa_guest::BUILD,
             "the guest was built from different sources than the test binary"
@@ -184,7 +184,7 @@ pub(crate) fn boot_with_transport(
         },
         "machine-config": {
             "vcpu_count": 1,
-            "mem_size_mib": 128,
+            "mem_size_mib": if configuration.nvidia_driver.is_some() { 1152 } else { 128 },
         },
         "vsock": {
             "vsock_id": "control",

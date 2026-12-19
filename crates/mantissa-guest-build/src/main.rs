@@ -11,10 +11,11 @@ use mantissa_guest_build::{bundle, check_tool, kernel, release, sha256};
 fn main() -> Result<()> {
     let arguments = env::args().skip(1).collect::<Vec<_>>();
     match arguments.as_slice() {
-        [command, directory] if command == "build" => build(Path::new(directory)),
+        [command, directory] if command == "build" => build(Path::new(directory), false),
+        [command, directory] if command == "build-nvidia" => build(Path::new(directory), true),
         [command, directory] if command == "verify" => verify(Path::new(directory)),
         [command, directory] if command == "bundle" => {
-            bundle::build(Path::new(directory), &kernel::image()?)
+            bundle::build(Path::new(directory), &kernel::image(false)?, false)
         }
         #[cfg(feature = "registry")]
         [command, archive, reference, settings] if command == "publish" => {
@@ -59,6 +60,9 @@ fn main() -> Result<()> {
                     .await
             })
         }
+        [command, output, arm64, amd64] if command == "release-indexes" => {
+            bundle::release_indexes(Path::new(output), Path::new(arm64), Path::new(amd64))
+        }
         [command, output, arm64, amd64] if command == "index" => {
             let descriptor =
                 bundle::index(Path::new(output), &[Path::new(arm64), Path::new(amd64)])?;
@@ -67,18 +71,18 @@ fn main() -> Result<()> {
             Ok(())
         }
         [command] if command == "kernel" => {
-            println!("{}", kernel::image()?.display());
+            println!("{}", kernel::image(false)?.display());
             Ok(())
         }
         _ => anyhow::bail!(
-            "usage: mantissa-guest-build build <directory> | verify <directory> | bundle <directory> | index <output> <arm64> <amd64> | archive <layout> <output> <signing-key> <verification-key> | unpack <archive> <output> <verification-key> | publish <archive> <reference> <settings> | fetch <reference> <directory> <settings> | kernel"
+            "usage: mantissa-guest-build build <directory> | build-nvidia <directory> | verify <directory> | bundle <directory> | release-indexes <output> <arm64> <amd64> | index <output> <arm64> <amd64> | archive <layout> <output> <signing-key> <verification-key> | unpack <archive> <output> <verification-key> | publish <archive> <reference> <settings> | fetch <reference> <directory> <settings> | kernel"
         ),
     }
 }
 
 /// Builds the guest and sandbox helper together without invoking the host build script.
 /// Separate native caches avoid Cargo lock contention and unsupported shared-mount links.
-fn build(output: &Path) -> Result<()> {
+fn build(output: &Path, nvidia: bool) -> Result<()> {
     ensure!(
         env::consts::OS == "linux",
         "guest artifacts require native Linux"
@@ -171,7 +175,7 @@ fn build(output: &Path) -> Result<()> {
     manifest.verify(output, env::consts::ARCH)?;
     fs::write(manifest_path, serde_json::to_vec_pretty(&manifest)?)?;
 
-    bundle::build(output, &kernel::image()?)?;
+    bundle::build(output, &kernel::image(nvidia)?, nvidia)?;
 
     verify(output)
 }
@@ -225,8 +229,8 @@ fn run(command: &mut Command) -> Result<()> {
     Ok(())
 }
 
-/// Runs explicit registry work with a bounded deadline, independently of ordinary host
-/// builds.
+/// Allows time for the publisher to upload both large NVIDIA boot files
+/// and download them again to verify the registry before assigning a tag.
 #[cfg(feature = "registry")]
 fn registry_command(operation: impl std::future::Future<Output = Result<()>>) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()

@@ -32,7 +32,7 @@ impl FirecrackerRuntimeBackend {
             request.sandbox_policy.is_none()
                 || self
                     .inner
-                    .sandbox
+                    .sandbox_for(!gpu_ids.is_empty())
                     .allows_sandbox_for_guest_build(&requested_boot.files.manifest_digest),
             "boot bundle cannot enforce the requested sandbox policy"
         );
@@ -77,10 +77,11 @@ impl FirecrackerRuntimeBackend {
             .context("microVM resource reservation is missing")?;
         ensure!(
             resources
-                == self.inner.config.overhead.reserve(
+                == self.inner.config.overhead.reserve_workload(
                     resources.application_cpu_millis,
                     resources.application_memory_bytes,
                     true,
+                    !gpu_ids.is_empty(),
                 )?,
             "microVM reservation does not match the admitted runtime allowance"
         );
@@ -126,6 +127,11 @@ impl FirecrackerRuntimeBackend {
                 && base.architecture == std::env::consts::ARCH,
             "application and boot files do not match the host architecture"
         );
+        ensure!(
+            boot.files.configuration.nvidia_driver.is_some() == !gpu_ids.is_empty(),
+            "Firecracker GPU assignment does not match the signed guest driver"
+        );
+
         let mut configuration = guest_configuration(&base, &request, resources)?;
         let egress = self
             .egress_for(request.networks.iter().map(|network| network.network_id))

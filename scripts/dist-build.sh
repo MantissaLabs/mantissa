@@ -27,5 +27,5 @@ install -m 0755 "$release_dir/mantissa" "$out_dir/mantissa"
 
 # Docker runs the helper inside the workload image. Use the guest's static
 # helper so the image doesn't need the host's shared libraries.
-install -m 0755 "$guest_dir/mantissa-sandbox-init" "$out_dir/mantissa-sandbox-init"
-install -m 0755 "$guest_dir/mantissa-guest-init" "$out_dir/mantissa-guest"
+install -m 0755 "$guest_dir/guest/mantissa-sandbox-init" "$out_dir/mantissa-sandbox-init"
+install -m 0755 "$guest_dir/guest/mantissa-guest-init" "$out_dir/mantissa-guest"

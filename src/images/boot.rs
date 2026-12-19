@@ -500,16 +500,22 @@ pub(super) async fn verify_guest_release(
                 .await?;
         if identity.as_ref().is_some_and(|known| known != &candidate) {
             return Err(ImageError::Verification(
-                "guest architectures have different release versions".into(),
+                "guest architectures have different release or driver versions".into(),
             ));
         }
         identity = Some(candidate);
     }
 
-    let (version, kernel_version) = identity
+    let (version, kernel_version, nvidia_driver) = identity
         .ok_or_else(|| ImageError::Verification("guest release has no platforms".into()))?;
     Ok(GuestRelease {
         digest: digest.parse().map_err(boot_format)?,
+        nvidia_digest: index
+            .annotations
+            .map(|value| value.nvidia_digest.parse())
+            .transpose()
+            .map_err(boot_format)?,
+        nvidia_driver,
         version,
         kernel_version,
         signer,
@@ -524,12 +530,16 @@ async fn verify_downloaded_guest_files(
     configuration: BootConfiguration,
     architecture: &'static str,
     firecracker: String,
-) -> ImageResult<(String, String)> {
+) -> ImageResult<(String, String, Option<String>)> {
     tokio::task::spawn_blocking(move || {
         configuration
             .verify(staging.path(), architecture, &firecracker)
             .map_err(boot_format)?;
-        Ok((configuration.release, configuration.kernel_version))
+        Ok((
+            configuration.release,
+            configuration.kernel_version,
+            configuration.nvidia_driver,
+        ))
     })
     .await
     .map_err(|_| ImageError::Verification("guest verification task stopped".into()))?

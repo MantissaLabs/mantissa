@@ -63,7 +63,12 @@ fn discover_at(root: &Path, configured: Option<&[String]>, owned: &HashSet<&str>
     available
 }
 
-/// Enumerate display controllers bound to vfio-pci. The driver directory
+/// Only NVIDIA compute drivers are packaged in the GPU guest.
+fn is_nvidia(device: &Path) -> bool {
+    fs::read_to_string(device.join("vendor")).is_ok_and(|id| id.trim() == "0x10de")
+}
+
+/// Enumerate NVIDIA display controllers bound to vfio-pci. The driver directory
 /// also contains control files and devices such as network adapters.
 fn bound_gpus(root: &Path) -> Result<Vec<String>> {
     let entries = match fs::read_dir(root.join("sys/bus/pci/drivers/vfio-pci")) {
@@ -86,6 +91,7 @@ fn bound_gpus(root: &Path) -> Result<Vec<String>> {
         // A device can disappear between reading the directory and its class.
         if fs::read_to_string(entry.path().join("class"))
             .is_ok_and(|class| class.starts_with("0x03"))
+            && is_nvidia(&entry.path())
         {
             addresses.push(address);
         }
@@ -211,6 +217,8 @@ fn isolated_gpu_group(device: &Path) -> Result<u32> {
         class.starts_with("0x03"),
         "expected a PCI display controller"
     );
+
+    ensure!(is_nvidia(device), "Firecracker requires an NVIDIA GPU");
 
     let driver = fs::read_link(device.join("driver"))?;
     ensure!(driver.ends_with("vfio-pci"), "GPU is not bound to vfio-pci");

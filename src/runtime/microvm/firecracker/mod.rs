@@ -80,7 +80,20 @@ struct Inner {
     guests: Guests,
     ready: AtomicBool,
     sandbox: SandboxSupport,
+    nvidia_sandbox: SandboxSupport,
     _lock: File,
+}
+
+impl Inner {
+    /// Each selected kernel must independently demonstrate that it can
+    /// enforce the sandbox policy for workloads that use it.
+    fn sandbox_for(&self, gpu: bool) -> &SandboxSupport {
+        if gpu {
+            &self.nvidia_sandbox
+        } else {
+            &self.sandbox
+        }
+    }
 }
 
 #[derive(Default)]
@@ -246,6 +259,7 @@ impl FirecrackerRuntimeBackend {
                 guests: Guests::new().await.map_err(anyhow::Error::from)?,
                 ready: AtomicBool::new(ready),
                 sandbox,
+                nvidia_sandbox: SandboxSupport::default(),
                 _lock: lock,
             }),
         };
@@ -843,7 +857,12 @@ impl RuntimeBackend for FirecrackerRuntimeBackend {
             return RuntimeSupportProfile::from_contracts([]);
         }
 
-        RuntimeSupportProfile::from_firecracker_contracts(
+        let nvidia = if self.inner.gpu_addresses.is_empty() {
+            None
+        } else {
+            self.inner.images.selected_guest_reference(true).ok()
+        };
+        let mut support = RuntimeSupportProfile::from_firecracker_contracts(
             self.inner.config.overhead,
             [SECRET_FILES, "tty"]
                 .into_iter()
@@ -851,14 +870,28 @@ impl RuntimeBackend for FirecrackerRuntimeBackend {
                     std::iter::once(NETWORK_ATTACHMENTS)
                         .filter(|_| crate::network::attachment::tap_available()),
                 )
-                .chain(std::iter::once(GPU).filter(|_| !self.inner.gpu_addresses.is_empty()))
+                .chain(nvidia.as_ref().map(|_| GPU))
                 .chain(std::iter::once(VOLUME_MOUNTS).filter(|_| self.inner.volumes.is_some()))
                 .map(str::to_owned)
                 .chain(self.capabilities().feature_flags()),
             self.inner.sandbox.can_schedule_sandboxed_workloads(|| {
-                self.inner.images.selected_guest_reference().ok()
+                self.inner.images.selected_guest_reference(false).ok()
             }),
-        )
+        );
+
+        if !self
+            .inner
+            .nvidia_sandbox
+            .can_schedule_sandboxed_workloads(|| nvidia)
+        {
+            for contract in &mut support.contracts {
+                if contract.isolation_mode == IsolationMode::Sandboxed {
+                    contract.feature_flags.retain(|flag| flag != GPU);
+                }
+            }
+        }
+
+        support
     }
 }
 

@@ -19,13 +19,13 @@ registry = [
     "dep:sigstore-types",
     "dep:tokio",
     "dep:futures-util",
-    "dep:tar",
-    "dep:tempfile",
     "dep:zeroize",
 ]
 
 [dependencies]
 anyhow = "1"
+ar = "0.9"
+lzma-rust2 = { version = "0.26", default-features = false, features = ["std", "xz"] }
 mantissa-guest = { path = "../mantissa-guest", features = ["artifact"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { workspace = true }
@@ -38,8 +38,8 @@ sigstore-bundle = { workspace = true, optional = true }
 sigstore-types = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["rt", "time", "net"], optional = true }
 futures-util = { workspace = true, optional = true }
-tar = { version = "0.4", default-features = false, optional = true }
-tempfile = { version = "3", optional = true }
+tar = { version = "0.4", default-features = false }
+tempfile = "3"
 zeroize = { version = "1.9.1", default-features = false, features = ["alloc"], optional = true }
 
 [dev-dependencies]
@@ -49,7 +49,6 @@ http = "1"
 http-body-util = "0.1"
 mantissa-registry = { path = "../mantissa-registry" }
 parking_lot = { workspace = true }
-tempfile = "3"
 tokio = { workspace = true, features = ["macros", "rt"] }
 tower = { version = "0.5", default-features = false, features = ["util"] }
 uuid = "1"

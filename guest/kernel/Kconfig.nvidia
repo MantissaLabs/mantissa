@@ -1,0 +1,7 @@
+# The out-of-tree NVIDIA driver needs PCI address translation services and
+# UVM needs MMU invalidation callbacks. Linux hides both options from users
+# so the driver must select them through Kconfig.
+config MANTISSA_NVIDIA
+    def_bool y
+    select MMU_NOTIFIER
+    select PCI_ATS
