@@ -129,8 +129,8 @@ pub(crate) fn verify(configuration: &Configuration) -> Result<()> {
 /// Checks the guest helper in a disposable child before the supervisor owns child reaping.
 pub(crate) async fn check_sandbox() -> Result<()> {
     use mantissa_sandbox_policy::{
-        MANTISSA_SANDBOX_CHECK_ARGUMENT, MANTISSA_SANDBOX_HELPER_PATH,
-        MANTISSA_SANDBOX_POLICY_ENV_VAR, RuntimeSandboxNetworkMode, RuntimeSandboxPolicy,
+        CHECK_SESSION, MANTISSA_SANDBOX_HELPER_PATH, MANTISSA_SANDBOX_POLICY_ENV_VAR,
+        RuntimeSandboxNetworkMode, RuntimeSandboxPolicy,
     };
 
     let policy = RuntimeSandboxPolicy {
@@ -139,7 +139,7 @@ pub(crate) async fn check_sandbox() -> Result<()> {
     };
     let mut helper = tokio::process::Command::new(MANTISSA_SANDBOX_HELPER_PATH);
     helper
-        .arg(MANTISSA_SANDBOX_CHECK_ARGUMENT)
+        .arg(CHECK_SESSION)
         .arg(MANTISSA_SANDBOX_HELPER_PATH)
         .env_clear()
         .env(MANTISSA_SANDBOX_POLICY_ENV_VAR, policy.encode_env_value()?)

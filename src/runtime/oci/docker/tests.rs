@@ -308,7 +308,7 @@ async fn docker_exec_uses_each_containers_sandbox_metadata() {
     assert!(standard.env_vars.is_none());
     assert_eq!(
         sandboxed.command,
-        vec!["/mantissa-sandbox-init", "/bin/tool"]
+        vec!["/mantissa-sandbox-init", "--", "/bin/tool"]
     );
     assert_eq!(
         sandboxed.env_vars,

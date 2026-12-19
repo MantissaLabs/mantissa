@@ -24,6 +24,7 @@ pub mod recovery;
 pub mod registry;
 pub mod rest;
 pub mod runtime;
+mod sandboxes;
 pub mod scheduler;
 pub mod secrets;
 pub mod server;

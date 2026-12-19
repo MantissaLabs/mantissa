@@ -29,6 +29,8 @@ pub enum WorkloadKind {
     JobAttempt,
     /// One schedulable execution slice launched by an agent session.
     AgentRun,
+    /// Interactive environment with a worker-enforced lifetime.
+    Sandbox,
 }
 
 /// Execution platforms that may host one workload instance.
@@ -547,15 +549,28 @@ pub enum WorkloadOwner {
     ServiceReplica(WorkloadServiceMetadata),
     JobAttempt(WorkloadJobMetadata),
     AgentRun(WorkloadAgentRunMetadata),
+    /// Standalone sandboxes have one workload and no separate controller record.
+    Sandbox {
+        expires_at: u64,
+    },
 }
 
 impl WorkloadOwner {
+    /// Only standalone environments expire independently of their controller.
+    pub(crate) fn sandbox_expiry(&self) -> Option<u64> {
+        match self {
+            Self::Sandbox { expires_at } => Some(*expires_at),
+            _ => None,
+        }
+    }
+
     /// Returns the schedulable workload kind implied by this owner marker.
     pub fn kind(&self) -> WorkloadKind {
         match self {
             WorkloadOwner::ServiceReplica(_) => WorkloadKind::ServiceReplica,
             WorkloadOwner::JobAttempt(_) => WorkloadKind::JobAttempt,
             WorkloadOwner::AgentRun(_) => WorkloadKind::AgentRun,
+            WorkloadOwner::Sandbox { .. } => WorkloadKind::Sandbox,
         }
     }
 
@@ -698,6 +713,17 @@ pub struct WorkloadSpec {
 }
 
 impl WorkloadSpec {
+    /// Standalone sandboxes keep their original deadline through worker recovery.
+    pub(crate) fn sandbox_expiry(&self) -> Option<u64> {
+        self.owner.as_ref()?.sandbox_expiry()
+    }
+
+    /// Reject new work as soon as the deadline passes, even before cleanup starts.
+    pub(crate) fn sandbox_expired(&self) -> bool {
+        self.sandbox_expiry()
+            .is_some_and(|expiry| expiry <= chrono::Utc::now().timestamp().unsigned_abs())
+    }
+
     /// Returns the logical workload identity inferred from the persisted spec.
     pub fn identity(&self) -> WorkloadIdentity {
         WorkloadIdentity {

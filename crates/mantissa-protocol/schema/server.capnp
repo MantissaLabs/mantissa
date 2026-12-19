@@ -10,6 +10,7 @@ using import "task.capnp".Task;
 using import "workload.capnp".Workload;
 using import "jobs.capnp".Jobs;
 using import "agents.capnp".Agents;
+using import "sandboxes.capnp".Sandboxes;
 using import "services.capnp".Services;
 using import "scheduling.capnp".Scheduler;
 using import "secrets.capnp".Secrets;
@@ -193,6 +194,9 @@ interface ClusterSession {
   getJobs @13 () -> (jobs :Jobs);
   # Access the jobs control interface.
 
+  getSandboxes @20 () -> (sandboxes :Sandboxes);
+  # Access the standalone sandbox control interface.
+
   getAgents @14 () -> (agents :Agents);
   # Access the agent session control interface.
 
@@ -257,6 +261,9 @@ struct Capabilities {
 
   jobs @12 :Jobs;
   # Jobs interface capability.
+
+  sandboxes @17 :Sandboxes;
+  # Standalone sandbox interface capability.
 
   agents @13 :Agents;
   # Agents interface capability.

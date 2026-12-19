@@ -7,6 +7,7 @@ use crate::gossip;
 use crate::ingress::service::IngressRpc;
 use crate::jobs::JobsRpc;
 use crate::network::service::NetworksRpc;
+use crate::sandboxes::SandboxesRpc;
 use crate::scheduler::service::SchedulerService;
 use crate::secrets::service::{SecretsService, SecretsServiceConfig};
 use crate::server::registry_cluster::RegistryCluster;
@@ -74,6 +75,16 @@ impl RuntimeBuilder<'_> {
             jobs: capnp_rpc::new_client(JobsRpc::new(
                 workloads.jobs.clone(),
                 cluster.topology.clone(),
+            )),
+            sandboxes: capnp_rpc::new_client(SandboxesRpc::new(
+                workloads.manager.clone(),
+                cluster.topology.clone(),
+                false,
+            )),
+            peer_sandboxes: capnp_rpc::new_client(SandboxesRpc::new(
+                workloads.manager.clone(),
+                cluster.topology.clone(),
+                true,
             )),
             peer_agents: capnp_rpc::new_client(agents.clone()),
             agents: capnp_rpc::new_client(agents.with_snapshot_access(snapshots)),

@@ -46,6 +46,34 @@ const ATTACHMENT_PROVISION_RETRY_BASE_MS: u64 = 50;
 const ATTACHMENT_PROVISION_RETRY_MAX_MS: u64 = 800;
 
 impl WorkloadManager {
+    /// Close command admission on overdue workspaces even during startup.
+    /// The normal workload reconciler retries any interrupted cleanup.
+    async fn expire_sandboxes(&self) {
+        let now = Utc::now().timestamp().unsigned_abs();
+
+        loop {
+            let Some((expiry, id)) = self.local_state.sandbox_deadlines.lock().first().copied()
+            else {
+                return;
+            };
+            if expiry > now {
+                return;
+            }
+
+            self.local_state.sandbox_deadlines.lock().pop_first();
+            let Ok(Some(spec)) = self.try_load_spec(id).await else {
+                continue;
+            };
+            if spec.node_id != self.local_node_id || spec.sandbox_expiry() != Some(expiry) {
+                continue;
+            }
+
+            if let Err(error) = self.request_exact_stop(&spec).await {
+                warn!(target: "task", %id, "sandbox expiry failed: {error:#}");
+            }
+        }
+    }
+
     /// Keeps the guest's address reserved while blocking traffic until attachment repair succeeds.
     pub(super) async fn withdraw_unreachable_guest_attachments(&self, task: Uuid) -> Result<()> {
         let attachments = self
@@ -339,6 +367,9 @@ impl WorkloadManager {
 
     /// Main gossip processing loop for the task manager.
     pub async fn run(&mut self) {
+        let mut expiry_tick = interval(Duration::from_secs(1));
+        expiry_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
         let mut repair_tick = interval(self.runtime.runtime_config.repair_tick);
         let mut reconcile_tick = interval(self.runtime.runtime_config.reconcile_tick);
         let mut runtime_event_tick = interval(self.runtime.runtime_config.runtime_event_debounce);
@@ -379,6 +410,9 @@ impl WorkloadManager {
 
         loop {
             tokio::select! {
+                _ = expiry_tick.tick() => {
+                    self.expire_sandboxes().await;
+                }
                 _ = repair_tick.tick() => {
                     if let Err(err) = self.repair_runtime_attachments().await {
                         warn!(target: "task", "failed to repair runtime attachments: {err:#}");
@@ -387,6 +421,11 @@ impl WorkloadManager {
                         .reset_after(jittered_interval(self.runtime.runtime_config.repair_tick));
                 }
                 _ = reconcile_tick.tick() => {
+                    let now = Utc::now().timestamp().unsigned_abs();
+                    if let Err(error) = crate::store::local::sandboxes::collect_expired(&self.runtime.database, now) {
+                        warn!(target: "task", "failed to collect expired sandbox receipts: {error}");
+                    }
+
                     if let Err(err) = self.reconcile_local_tasks().await {
                         warn!(target: "task", "failed to reconcile local tasks: {err:#}");
                     }

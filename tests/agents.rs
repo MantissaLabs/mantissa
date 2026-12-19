@@ -283,6 +283,16 @@ local_test!(agents_inspect_returns_session_and_run_history, {
     let (run_id, workload_id) =
         wait_for_active_run(&node.node.clients.cluster.agents, session_id).await;
 
+    // Only the agent controller may terminate this run through its sandbox.
+    let error =
+        mantissa_client::sandboxes::terminate(&node.node.clients.cluster.sandboxes, workload_id)
+            .await
+            .expect_err("agent runs must be hidden from sandbox operations");
+    let failure = error
+        .downcast_ref::<mantissa_client::sandboxes::SandboxError>()
+        .expect("sandbox error");
+    assert_eq!(failure.code, mantissa_client::sandboxes::Code::NotFound);
+
     let mut request = node.node.clients.cluster.agents.inspect_request();
     request.get().set_session_id(session_id.as_bytes());
     let response = request.send().promise.await.expect("inspect agent session");

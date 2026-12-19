@@ -113,6 +113,40 @@ impl ClientWorkerHandle {
         .await
     }
 
+    /// Run sandbox RPCs on the local Cap'n Proto thread. Long commands must
+    /// leave the worker free to authenticate and process terminate requests.
+    pub(crate) async fn sandbox<T, F>(
+        &self,
+        operation: impl FnOnce(mantissa_protocol::sandboxes_capnp::sandboxes::Client) -> F
+        + Send
+        + 'static,
+    ) -> Result<T, ClientWorkerError>
+    where
+        T: Send + 'static,
+        F: std::future::Future<Output = anyhow::Result<T>> + 'static,
+    {
+        self.send(|respond_to| {
+            ClientCommand::Sandbox(Box::new(move |config| {
+                tokio::task::spawn_local(async move {
+                    let result = async {
+                        let client = mantissa_client::sandboxes::connect(&config).await?;
+                        operation(client).await
+                    }
+                    .await
+                    .map_err(|error| {
+                        match error.downcast::<mantissa_client::sandboxes::SandboxError>() {
+                            Ok(error) => ClientWorkerError::Sandbox(error),
+                            Err(error) => ClientWorkerError::DaemonUnavailable(error.to_string()),
+                        }
+                    });
+
+                    let _ = respond_to.send(result);
+                });
+            }))
+        })
+        .await
+    }
+
     /// Lists durable agent sessions visible through the agents capability.
     pub async fn list_agent_sessions(&self) -> Result<Vec<AgentSessionSummary>, ClientWorkerError> {
         self.send(ClientCommand::ListAgentSessions).await
@@ -876,6 +910,7 @@ pub struct ClientHealth {
 /// Worker failures before a route can produce a domain response.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ClientWorkerError {
+    Sandbox(mantissa_client::sandboxes::SandboxError),
     DaemonUnavailable(String),
     InvalidRequest(String),
     NotFound(String),
@@ -890,6 +925,7 @@ impl std::fmt::Display for ClientWorkerError {
     /// Formats worker errors for REST error responses and logs.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Sandbox(error) => error.fmt(formatter),
             Self::DaemonUnavailable(message) => write!(formatter, "{message}"),
             Self::InvalidRequest(message) => write!(formatter, "{message}"),
             Self::NotFound(message) => write!(formatter, "{message}"),
@@ -919,6 +955,7 @@ impl From<ClientError> for ClientWorkerError {
 
 /// Commands accepted by the local Cap'n Proto client worker.
 enum ClientCommand {
+    Sandbox(Box<dyn FnOnce(ClientConfig) + Send>),
     GuestStatus(oneshot::Sender<Result<registry::GuestSelection, ClientWorkerError>>),
     InstallGuest {
         request: crate::routes::runtimes::GuestInstallRequest,
@@ -1191,6 +1228,7 @@ fn run_client_thread(config: ClientConfig, receiver: mpsc::Receiver<ClientComman
 async fn client_worker_loop(config: ClientConfig, mut receiver: mpsc::Receiver<ClientCommand>) {
     while let Some(command) = receiver.recv().await {
         match command {
+            ClientCommand::Sandbox(start) => start(config.clone()),
             ClientCommand::GuestStatus(respond_to) => {
                 let result = registry::guest_status(&config)
                     .await

@@ -1,17 +1,16 @@
 use super::{
     AGENT_RUN_CANCELLED_DETAIL, AGENT_SESSION_CLOSED_DETAIL, AgentController,
     agent_run_progress_deadline_expired, agent_workload_health_deadline_expired,
-    build_agent_run_name, compute_agent_run_admission_group_id,
+    compute_agent_run_admission_group_id,
 };
 use crate::agents::types::{
     AgentEventKind, AgentRunSpecValue, AgentRunStatus, AgentSessionSpecValue, AgentSessionStatus,
 };
 use crate::cluster::ClusterViewId;
 use crate::images::{ImageError, ImageOwner};
-use crate::workload::manager::{WorkloadStartRequest, workload_start_error_is_retryable};
-use crate::workload::model::{
-    WorkloadAgentRunMetadata, WorkloadOwner, WorkloadPhase, WorkloadSpec,
-};
+use crate::sandboxes::agent::{agent_request, matches_run};
+use crate::workload::manager::workload_start_error_is_retryable;
+use crate::workload::model::{WorkloadPhase, WorkloadSpec};
 use anyhow::{Result, ensure};
 use uuid::Uuid;
 
@@ -60,7 +59,7 @@ impl AgentController {
             return Ok(());
         }
 
-        let progress = match self.workload_manager.try_inspect_workload(run_id).await? {
+        let progress = match self.sandboxes.inspect(run_id).await? {
             Some(spec) if !matches_run(&spec, &run) => Some(Progress::Failed(
                 None,
                 "workload belongs to another launch".into(),
@@ -74,7 +73,7 @@ impl AgentController {
                 Some(bound(&spec))
             }
             Some(spec) => self.observe_workload(&run, &spec).await?,
-            None if self.workload_manager.agent_workload_removed(run_id).await? => {
+            None if self.sandboxes.removed(run_id).await? => {
                 if run.cancel_requested {
                     Some(Progress::Cancelled)
                 } else {
@@ -143,7 +142,7 @@ impl AgentController {
             // A startup deadline can fail the run while the workload manager
             // is still stopping the VM. Keep cleanup pending until it has exited.
             if run.status == AgentRunStatus::Failed
-                && let Some(spec) = self.workload_manager.try_inspect_workload(id).await?
+                && let Some(spec) = self.sandboxes.inspect(id).await?
                 && !matches!(
                     spec.state,
                     WorkloadPhase::Stopped | WorkloadPhase::Failed | WorkloadPhase::Exited(_)
@@ -195,7 +194,7 @@ impl AgentController {
             )));
         }
 
-        let request = workload_request(session, Some(run));
+        let request = agent_request(session, Some(run));
         if let Some(detail) = self
             .network_prerequisites
             .admission_readiness_detail(std::slice::from_ref(&request))?
@@ -212,37 +211,18 @@ impl AgentController {
         }
 
         let group = compute_agent_run_admission_group_id(session.id, run.id);
-        let result = self
-            .workload_manager
-            .start_accepted_workloads_with_admission_policy(
-                run.admission_policy,
-                group,
-                vec![request],
-            )
-            .await;
-
-        let error = match result {
-            Ok(specs) => {
-                let spec = specs
-                    .first()
-                    .ok_or_else(|| anyhow::anyhow!("agent admission returned no workload"))?;
-                ensure!(
-                    matches_run(spec, run),
-                    "agent admission returned an unrelated workload"
-                );
-                return Ok(Some(bound(spec)));
-            }
+        let error = match self
+            .sandboxes
+            .launch(request, run.admission_policy, group)
+            .await
+        {
+            Ok(spec) => return Ok(Some(bound(&spec))),
             Err(error) => error,
         };
 
         // A transport failure can hide a successful admission. Let the next
         // pass adopt the recorded workload before considering another start.
-        if self
-            .workload_manager
-            .try_inspect_workload(run.id)
-            .await?
-            .is_some()
-        {
+        if self.sandboxes.inspect(run.id).await?.is_some() {
             return Ok(None);
         }
         if workload_start_error_is_retryable(&error) {
@@ -271,7 +251,7 @@ impl AgentController {
                 }
                 WorkloadPhase::Stopping => {}
                 _ => {
-                    self.workload_manager.request_workload_stop(run.id).await?;
+                    self.sandboxes.stop(spec).await?;
                 }
             }
 
@@ -284,7 +264,7 @@ impl AgentController {
             | WorkloadPhase::Creating
             | WorkloadPhase::VolumeUnavailable => {
                 if agent_workload_health_deadline_expired(spec, &run.deployment_policy) {
-                    self.workload_manager.request_workload_stop(run.id).await?;
+                    self.sandboxes.stop(spec).await?;
                     return Ok(Some(Progress::Failed(
                         None,
                         format!(
@@ -334,7 +314,7 @@ impl AgentController {
             .images
             .verify_session_disk(run.session_id, run.image_owner())
             .await;
-        let Some(current) = self.workload_manager.try_inspect_workload(run.id).await? else {
+        let Some(current) = self.sandboxes.inspect(run.id).await? else {
             return Ok(None);
         };
         if !matches_run(&current, run) || !released(&current) {
@@ -364,74 +344,6 @@ fn bound(spec: &WorkloadSpec) -> Progress {
 /// Avoid writing and gossiping the same placement diagnostic every tick.
 fn waiting(run: &AgentRunSpecValue, detail: String) -> Option<Progress> {
     (run.status_detail.as_deref() != Some(&detail)).then_some(Progress::Waiting(detail))
-}
-
-/// Placement can check the template before the session has its first input.
-/// Only an accepted run has a prompt, workload ID and disk owner.
-pub(super) fn workload_request(
-    session: &AgentSessionSpecValue,
-    run: Option<&AgentRunSpecValue>,
-) -> WorkloadStartRequest {
-    let owner = run.map(|run| {
-        WorkloadOwner::AgentRun(WorkloadAgentRunMetadata {
-            session_id: session.id,
-            session_name: session.name.clone(),
-            run_id: run.id,
-            bound_node_id: run.bound_node_id,
-            restore_run_id: run.restore_run_id,
-        })
-    });
-
-    WorkloadStartRequest {
-        name: run.map_or_else(
-            || session.name.clone(),
-            |run| build_agent_run_name(session, run.id),
-        ),
-        execution: run.map_or(&session.execution, |run| &run.execution).clone(),
-        execution_platform: session.execution_platform,
-        isolation_mode: session.isolation_mode,
-        isolation_profile: session.isolation_profile.clone(),
-        gpu_device_ids: Vec::new(),
-        id: run.map(|run| run.id),
-        slot_ids: Vec::new(),
-        owner,
-        dependency_requirements: Vec::new(),
-        service_placement_preferences: Vec::new(),
-        target_node: session.bound_node_id,
-    }
-}
-
-/// Never adopt another session's workload or change the launch being verified.
-fn matches_run(spec: &WorkloadSpec, run: &AgentRunSpecValue) -> bool {
-    let Some(owner) = spec.agent_run_owner() else {
-        return false;
-    };
-
-    if spec.id != run.id || owner.run_id != run.id || owner.session_id != run.session_id {
-        return false;
-    }
-    if owner.bound_node_id != run.bound_node_id || owner.restore_run_id != run.restore_run_id {
-        return false;
-    }
-
-    if run
-        .bound_node_id
-        .is_some_and(|node_id| node_id != spec.node_id)
-    {
-        return false;
-    }
-
-    if run.workload_id.is_none() {
-        return true;
-    }
-    if spec.task_epoch != run.task_epoch {
-        return false;
-    }
-
-    // A remote reservation starts at zero. Pulling on the selected worker
-    // creates its first launch. A bound session always starts locally.
-    spec.launch_attempt == run.launch_attempt
-        || (run.bound_node_id.is_none() && run.launch_attempt == 0 && spec.launch_attempt == 1)
 }
 
 /// A successful exit cannot publish a disk while the workload still owns slots.

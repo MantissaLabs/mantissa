@@ -18,6 +18,7 @@ mod output;
 mod registry;
 mod resources;
 mod rest;
+mod sandboxes;
 mod scheduler;
 mod secrets;
 mod services;

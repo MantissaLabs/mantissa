@@ -50,6 +50,7 @@ impl Artifact {
                 protocol: mantissa_guest::PROTOCOL.into(),
                 build: hash.clone(),
                 supervisor_sha256: hash.clone(),
+                sandbox_session: true,
                 sandbox_sha256: hash.clone(),
             },
             kernel_version: "test".into(),

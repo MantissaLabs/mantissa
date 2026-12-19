@@ -17,6 +17,7 @@ capnp::generated_code!(pub mod guest_capnp);
 capnp::generated_code!(pub mod task_capnp);
 capnp::generated_code!(pub mod jobs_capnp);
 capnp::generated_code!(pub mod agents_capnp);
+capnp::generated_code!(pub mod sandboxes_capnp);
 capnp::generated_code!(pub mod services_capnp);
 capnp::generated_code!(pub mod secrets_capnp);
 capnp::generated_code!(pub mod network_capnp);

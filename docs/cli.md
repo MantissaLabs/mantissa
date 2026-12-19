@@ -77,6 +77,11 @@ are rounded to one decimal place when needed.
 `services inspect`. It requests an asynchronous stop; use `services inspect`
 to follow progress. Unknown services fail before a stop request is sent.
 
+## Run commands in a temporary sandbox
+
+Use `mantissa sandboxes` or `mantissa sbx` to run multiple commands in the
+same [private workspace](sandboxes.md).
+
 ## Publish an agent snapshot
 
 Use a sandboxed agent with `--filesystem-lifetime session` on a

@@ -7,7 +7,8 @@ use anyhow::{Result, anyhow};
 use capnp_rpc::new_client;
 use crossterm::terminal::size as terminal_size;
 use mantissa_client::config::ClientConfig;
-use mantissa_client::connection;
+use mantissa_client::{sandboxes, tasks};
+use mantissa_protocol::sandboxes_capnp::sandboxes::Client as SandboxClient;
 use mantissa_protocol::task::task_exec_session;
 use std::io::{self, IsTerminal};
 
@@ -21,19 +22,9 @@ pub struct TaskExecOptions<'a> {
     pub detach_keys: Option<&'a str>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct NormalizedTaskExecOptions {
-    command: Vec<String>,
-    stdin: bool,
-    stdout: bool,
-    stderr: bool,
-    tty: bool,
-    detach_keys: Option<String>,
-}
-
 impl TaskExecOptions<'_> {
     /// Normalizes CLI flags into one explicit request payload for the task exec RPC.
-    fn normalized(&self) -> Result<NormalizedTaskExecOptions> {
+    fn normalized(&self) -> Result<tasks::TaskExecOptions> {
         if self.command.is_empty() {
             return Err(anyhow!("exec requires at least one command argument"));
         }
@@ -52,13 +43,15 @@ impl TaskExecOptions<'_> {
             .filter(|value| !value.is_empty())
             .map(str::to_string);
 
-        Ok(NormalizedTaskExecOptions {
+        Ok(tasks::TaskExecOptions {
             command: self.command.to_vec(),
             stdin: self.stdin,
             stdout,
             stderr,
             tty: self.tty,
             detach_keys,
+            tty_width: None,
+            tty_height: None,
         })
     }
 }
@@ -149,27 +142,51 @@ fn map_exec_input(
 }
 
 /// Waits for the remote exec session to finish and returns an error for non-zero exit status.
-async fn wait_exec_result(session: &task_exec_session::Client) -> Result<()> {
-    let response = session
-        .wait_result_request()
-        .send()
-        .promise
+async fn wait_exec_result(session: &task_exec_session::Client, operation: &str) -> Result<()> {
+    let result = tasks::wait_exec_result(session)
         .await
-        .map_err(|err| anyhow!("failed to wait for task exec result: {err}"))?;
-    let result = response.get()?;
-    if result.get_has_exit_code() {
-        let exit_code = result.get_exit_code();
-        if exit_code != 0 {
-            return Err(anyhow!("task exec exited with status {exit_code}"));
-        }
+        .map_err(|error| anyhow!("command outcome unknown: {error}"))?;
+    if let Some(exit_code) = result.exit_code
+        && exit_code != 0
+    {
+        return Err(anyhow!("{operation} exited with status {exit_code}"));
     }
+
     Ok(())
 }
 
 /// Executes one command inside a task's container via the local node or the current remote owner.
 pub async fn exec(cfg: &ClientConfig, id: &str, options: &TaskExecOptions<'_>) -> Result<()> {
-    let options = options.normalized()?;
-    let client = connection::get_local_session(cfg).await?;
+    run(Target::Task(cfg, id), options.normalized()?).await
+}
+
+/// Stream a standalone command with the same bounded input and output as task exec.
+pub(crate) async fn sandbox(
+    client: &SandboxClient,
+    id: uuid::Uuid,
+    command: Vec<String>,
+) -> Result<()> {
+    let options = tasks::TaskExecOptions {
+        command,
+        stdin: true,
+        stdout: true,
+        stderr: true,
+        tty: false,
+        detach_keys: None,
+        tty_width: None,
+        tty_height: None,
+    };
+
+    run(Target::Sandbox(client, id), options).await
+}
+
+enum Target<'a> {
+    Task(&'a ClientConfig, &'a str),
+    Sandbox(&'a SandboxClient, uuid::Uuid),
+}
+
+/// Keep terminal handling independent of the capability that opened the session.
+async fn run(target: Target<'_>, mut options: tasks::TaskExecOptions) -> Result<()> {
     let raw_terminal = options.stdin && options.tty && io::stdin().is_terminal();
     let _raw_mode = RawModeGuard::maybe_enable(raw_terminal)?;
     let terminal_size = options
@@ -195,42 +212,30 @@ pub async fn exec(cfg: &ClientConfig, id: &str, options: &TaskExecOptions<'_>) -
             .map(|value| value.eq_ignore_ascii_case(DEFAULT_DETACH_KEYS))
             .unwrap_or(true);
 
-    let request = client.get_task_request();
-    let task = request.send().pipeline.get_task();
     let (done_tx, done_rx) = tokio::sync::oneshot::channel();
     let sink = new_client(CliTaskAttachSink::new(
         done_tx,
         normalize_stdout,
         normalize_stderr,
     ));
-    let mut request = task.exec_request();
-    {
-        let mut builder = request.get().init_request();
-        builder.set_selector(id);
-        let mut options_builder = builder.reborrow().init_options();
-        let mut command_builder = options_builder
-            .reborrow()
-            .init_command(options.command.len() as u32);
-        for (idx, arg) in options.command.iter().enumerate() {
-            command_builder.set(idx as u32, arg);
+    let (session, operation) = match target {
+        Target::Task(cfg, id) => {
+            options.tty_width = terminal_size.map(|size| size.0);
+            options.tty_height = terminal_size.map(|size| size.1);
+            (
+                tasks::exec_with_sink(cfg, id, &options, sink).await?,
+                "task exec",
+            )
         }
-        options_builder.set_stdin(options.stdin);
-        options_builder.set_stdout(options.stdout);
-        options_builder.set_stderr(options.stderr);
-        options_builder.set_tty(options.tty);
-        options_builder.set_detach_keys(options.detach_keys.as_deref().unwrap_or(""));
-        if let Some((width, height)) = terminal_size {
-            options_builder.set_tty_width(width);
-            options_builder.set_tty_height(height);
-        }
-        builder.set_sink(sink);
-    }
+        Target::Sandbox(client, id) => (
+            sandboxes::exec(client, id, &options.command, options.stdin, sink).await?,
+            "sandbox exec",
+        ),
+    };
 
-    let response = request.send().promise.await?;
-    let session = response.get()?.get_session()?;
     let mut detached = false;
 
-    let mut input_task = options.stdin.then(|| {
+    let input_task = options.stdin.then(|| {
         let session = session.clone();
         let detach_sequence = detach_sequence.clone();
         tokio::task::spawn_local(async move {
@@ -244,12 +249,12 @@ pub async fn exec(cfg: &ClientConfig, id: &str, options: &TaskExecOptions<'_>) -
         } else {
             Ok(())
         };
-        let exec = wait_exec_result(&session).await;
+        let exec = wait_exec_result(&session, operation).await;
         output.and(exec)
     };
     tokio::pin!(completion);
 
-    let result = if let Some(mut handle) = input_task.take() {
+    let result = if let Some(mut handle) = input_task {
         let result = tokio::select! {
             result = &mut completion => result,
             input = &mut handle => {
@@ -271,10 +276,6 @@ pub async fn exec(cfg: &ClientConfig, id: &str, options: &TaskExecOptions<'_>) -
         completion.await
     };
 
-    if let Some(handle) = input_task.take() {
-        handle.abort();
-        let _ = handle.await;
-    }
     if options.stdin && !detached {
         close_exec_input(&session).await;
     }

@@ -663,10 +663,7 @@ impl TaskService {
         }
 
         if let Ok(id) = Uuid::parse_str(trimmed) {
-            self.manager
-                .inspect_workload(id)
-                .await
-                .map_err(|err| Error::failed(err.to_string()))?;
+            self.inspect_task(id).await?;
             return Ok(id);
         }
 
@@ -675,7 +672,10 @@ impl TaskService {
             .list_workloads(&TaskStateFilter::all())
             .await
             .map_err(|err| Error::failed(err.to_string()))?;
-        let ids = workloads.iter().map(|spec| spec.id);
+        let ids = workloads
+            .iter()
+            .filter(|spec| spec.sandbox_expiry().is_none())
+            .map(|spec| spec.id);
         match_task_id_prefix(trimmed, ids).map_err(|err| Error::failed(err.to_string()))
     }
 
@@ -686,6 +686,10 @@ impl TaskService {
             .inspect_workload(id)
             .await
             .map_err(|err| Error::failed(err.to_string()))?;
+        if spec.sandbox_expiry().is_some() {
+            return Err(Error::failed(format!("task {id} not found")));
+        }
+
         Ok(project_task_spec(&spec))
     }
 
@@ -721,7 +725,7 @@ impl task::Server for TaskService {
                 .await
                 .map_err(|error| Error::failed(error.to_string()))?;
 
-            if let Some(spec) = spec {
+            if let Some(spec) = spec.filter(|spec| spec.sandbox_expiry().is_none()) {
                 write_spec(
                     result.init_spec(),
                     &self.project_task_inspection(&spec).await,
@@ -738,9 +742,10 @@ impl task::Server for TaskService {
             .list_workloads(&TaskStateFilter::all())
             .await
             .map_err(|error| Error::failed(error.to_string()))?;
-        let has_exact_name = specs.iter().any(|spec| spec.name == selector);
+        let specs = specs.iter().filter(|spec| spec.sandbox_expiry().is_none());
+        let has_exact_name = specs.clone().any(|spec| spec.name == selector);
         let prefix = selector.to_ascii_lowercase().replace('-', "");
-        let mut matches = specs.iter().filter(|spec| {
+        let mut matches = specs.filter(|spec| {
             if has_exact_name {
                 spec.name == selector
             } else {
@@ -1016,89 +1021,12 @@ impl task::Server for TaskService {
             return Ok(());
         }
 
-        self.manager
-            .ensure_local_workload_executable(id)
-            .await
-            .map_err(|err| Error::failed(err.to_string()))?;
-
-        let (output_tx, mut output_rx) = mpsc::channel(1);
-        let input_tx = options.stdin.then(|| {
-            let (tx, rx) = mpsc::channel(1);
-            (tx, rx)
-        });
-        let (session_tx, input_rx) = match input_tx {
-            Some((tx, rx)) => (Some(tx), rx),
-            None => {
-                let (_tx, rx) = mpsc::channel(1);
-                (None, rx)
-            }
-        };
-        let completion = Rc::new(LocalTaskExecCompletion::new());
-        let released = CancellationToken::new();
-        let session = capnp_rpc::new_client(LocalTaskExecSession::new(
-            session_tx,
-            Rc::clone(&completion),
-            released.clone().drop_guard(),
-        ));
+        let session = open_exec(&self.manager, id, options, sink).await?;
         results.get().set_session(session);
-
-        let manager = self.manager.clone();
-        let options_for_task = options.clone();
-        tokio::task::spawn_local(async move {
-            tokio::task::yield_now().await;
-            if released.is_cancelled() {
-                completion
-                    .finish(Err("task exec session was released".into()))
-                    .await;
-                return;
-            }
-
-            let producer = AbortOnDropHandle::new(tokio::task::spawn_local(async move {
-                manager
-                    .exec_local_workload(id, &options_for_task, output_tx, input_rx)
-                    .await
-            }));
-            let bridge = async {
-                while let Some(frame) = output_rx.recv().await {
-                    if let Err(err) = push_log_frame(&sink, frame).await {
-                        producer.abort();
-                        completion
-                            .finish(Err(format!("task exec bridge failed: {err}")))
-                            .await;
-                        warn!(target: "task", task = %id, "task exec bridge failed: {err}");
-                        return;
-                    }
-                }
-
-                let completion_result = match producer.await {
-                    Ok(Ok(result)) => Ok(result),
-                    Ok(Err(err)) => {
-                        warn!(target: "task", task = %id, "task exec bridge failed: {err}");
-                        Err(err.to_string())
-                    }
-                    Err(err) => {
-                        warn!(target: "task", task = %id, "task exec worker failed: {err}");
-                        Err(format!("task exec worker failed: {err}"))
-                    }
-                };
-                completion.finish(completion_result).await;
-
-                if let Err(err) = sink.end_request().send().promise.await {
-                    warn!(target: "task", task = %id, "task exec sink close failed: {err}");
-                }
-            };
-
-            tokio::select! {
-                _ = released.cancelled() => {
-                    completion.finish(Err("task exec session was released".into())).await;
-                }
-                _ = bridge => {}
-            }
-        });
-
         Ok(())
     }
 
+    /// List task projections without exposing standalone sandboxes to task commands.
     async fn list(
         self: Rc<Self>,
         params: task::ListParams,
@@ -1113,7 +1041,11 @@ impl task::Server for TaskService {
             .await
             .map_err(|e| Error::failed(e.to_string()))?;
 
-        let task_specs: Vec<TaskSpec> = specs.iter().map(TaskSpec::from_workload_spec).collect();
+        let task_specs: Vec<TaskSpec> = specs
+            .iter()
+            .filter(|spec| spec.sandbox_expiry().is_none())
+            .map(TaskSpec::from_workload_spec)
+            .collect();
 
         let mut list = results.get().init_tasks(task_specs.len() as u32);
         for (idx, spec) in task_specs.iter().enumerate() {
@@ -1332,4 +1264,94 @@ fn list_filter_from_request(request: &task_list_request::Reader) -> Result<TaskS
     }
 
     Ok(TaskStateFilter::new(kinds))
+}
+
+/// Open a bounded exec stream after the caller has verified the workload owner.
+/// Closing the session also closes its input and output forwarding tasks.
+pub(crate) async fn open_exec(
+    manager: &WorkloadManager,
+    id: Uuid,
+    options: RuntimeExecOptions,
+    sink: task_log_sink::Client,
+) -> Result<task_exec_session::Client, Error> {
+    manager
+        .ensure_local_workload_executable(id)
+        .await
+        .map_err(|err| Error::failed(err.to_string()))?;
+
+    let (output_tx, mut output_rx) = mpsc::channel(1);
+    let input_tx = options.stdin.then(|| {
+        let (tx, rx) = mpsc::channel(1);
+        (tx, rx)
+    });
+    let (session_tx, input_rx) = match input_tx {
+        Some((tx, rx)) => (Some(tx), rx),
+        None => {
+            let (_tx, rx) = mpsc::channel(1);
+            (None, rx)
+        }
+    };
+    let completion = Rc::new(LocalTaskExecCompletion::new());
+    let released = CancellationToken::new();
+    let session = capnp_rpc::new_client(LocalTaskExecSession::new(
+        session_tx,
+        Rc::clone(&completion),
+        released.clone().drop_guard(),
+    ));
+
+    let manager = manager.clone();
+
+    tokio::task::spawn_local(async move {
+        tokio::task::yield_now().await;
+        if released.is_cancelled() {
+            completion
+                .finish(Err("task exec session was released".into()))
+                .await;
+            return;
+        }
+
+        let producer = AbortOnDropHandle::new(tokio::task::spawn_local(async move {
+            manager
+                .exec_local_workload(id, &options, output_tx, input_rx)
+                .await
+        }));
+        let bridge = async {
+            while let Some(frame) = output_rx.recv().await {
+                if let Err(err) = push_log_frame(&sink, frame).await {
+                    producer.abort();
+                    completion
+                        .finish(Err(format!("task exec bridge failed: {err}")))
+                        .await;
+                    warn!(target: "task", task = %id, "task exec bridge failed: {err}");
+                    return;
+                }
+            }
+
+            let completion_result = match producer.await {
+                Ok(Ok(result)) => Ok(result),
+                Ok(Err(err)) => {
+                    warn!(target: "task", task = %id, "task exec bridge failed: {err}");
+                    Err(err.to_string())
+                }
+                Err(err) => {
+                    warn!(target: "task", task = %id, "task exec worker failed: {err}");
+                    Err(format!("task exec worker failed: {err}"))
+                }
+            };
+            completion.finish(completion_result).await;
+
+            if let Err(err) = sink.end_request().send().promise.await {
+                warn!(target: "task", task = %id, "task exec sink close failed: {err}");
+            }
+        };
+
+        tokio::select! {
+            _ = released.cancelled() => {
+                completion.finish(Err("task exec session was released".into())).await;
+            }
+            _ = bridge => {}
+        }
+    });
+
+    Ok(session)
 }

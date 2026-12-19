@@ -14,6 +14,7 @@ pub mod nodes;
 pub mod registry;
 pub mod rest;
 mod runtime_contract;
+pub mod sandboxes;
 pub mod scheduler;
 pub mod secrets;
 pub mod services;

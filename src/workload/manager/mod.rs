@@ -517,6 +517,7 @@ struct WorkloadManagerRuntime {
 
 #[derive(Clone)]
 struct WorkloadManagerLocalState {
+    sandbox_deadlines: Arc<Mutex<std::collections::BTreeSet<(u64, Uuid)>>>,
     // Monotonic daemon-lifetime gate that rejects workload starts after shutdown begins.
     shutdown_started: Arc<AtomicBool>,
     // Drains the narrow mount/create/start window before replicated-volume cleanup begins.
@@ -858,6 +859,7 @@ impl WorkloadManager {
                 shutdown_started: Arc::new(AtomicBool::new(false)),
                 local_launch_barrier: Arc::new(RwLock::new(())),
                 workload_submissions: WorkloadSubmissions::default(),
+                sandbox_deadlines: Default::default(),
                 local_instances: Arc::new(AsyncMutex::new(HashMap::new())),
                 workload_spec_cache: Arc::new(Mutex::new(HashMap::new())),
                 workload_value_index: Arc::new(Mutex::new(None)),
@@ -2295,6 +2297,40 @@ impl WorkloadManager {
         Ok(specs)
     }
 
+    /// Read the local create receipts on the same database as workload assignments.
+    pub(crate) fn database(&self) -> &mantissa_store::database::Database {
+        &self.runtime.database
+    }
+
+    /// Retain only the next page of sandbox keys before copying workload details.
+    pub(crate) async fn sandbox_page(
+        &self,
+        after: Option<Uuid>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<WorkloadSpec>> {
+        let values = self.load_workload_value_index().await?;
+        let mut ids = std::collections::BinaryHeap::with_capacity(limit + 1);
+
+        for (&id, value) in values.iter() {
+            if after.is_some_and(|cursor| id <= cursor)
+                || value.kind() != crate::workload::model::WorkloadKind::Sandbox
+            {
+                continue;
+            }
+
+            ids.push(id);
+            if ids.len() > limit {
+                ids.pop();
+            }
+        }
+
+        Ok(ids
+            .into_sorted_vec()
+            .into_iter()
+            .map(|id| value_to_spec(id, values[&id].clone()))
+            .collect())
+    }
+
     /// Selects one running replica without copying task configurations or sorting the task set.
     pub(crate) async fn select_service_exec_task(
         &self,
@@ -2532,9 +2568,8 @@ impl WorkloadManager {
         self.load_spec(id).await
     }
 
-    /// A removed workload proves the fixed agent run ID was already used.
-    /// Never restart that prompt just because inspection returns no active spec.
-    pub(crate) async fn agent_workload_removed(&self, id: Uuid) -> Result<bool, anyhow::Error> {
+    /// Check removal history before retrying an admission with a fixed workload ID.
+    pub(crate) async fn workload_removed(&self, id: Uuid) -> Result<bool, anyhow::Error> {
         if self.should_ignore_removed_task(id, 0).await? {
             return Ok(true);
         }
@@ -2784,6 +2819,20 @@ impl WorkloadManager {
             ));
         }
         let runtime = self.resolve_local_runtime_for_spec(&spec, "exec").await?;
+        if spec.sandbox_expiry().is_some() {
+            // Resolve the handle before the final admission check. A stop may
+            // have arrived while the backend was inspecting this instance.
+            let current = self.load_spec(id).await?;
+            anyhow::ensure!(
+                current.state == WorkloadPhase::Running
+                    && !current.sandbox_expired()
+                    && current.owner == spec.owner
+                    && current.node_id == spec.node_id
+                    && current.task_epoch == spec.task_epoch
+                    && current.launch_attempt == spec.launch_attempt,
+                "sandbox {id} is no longer ready"
+            );
+        }
 
         self.runtime
             .runtime_set
@@ -2824,6 +2873,14 @@ impl WorkloadManager {
             .inspect_instance(&runtime)
             .await
             .map_err(|err| anyhow!("workload {action} preflight failed for {id}: {err}"))?;
+
+        if spec.sandbox_expiry().is_some() {
+            anyhow::ensure!(
+                launch::matches_sandbox_launch(&spec, &info),
+                "sandbox runtime identity changed"
+            );
+        }
+
         let running = info.state.running.unwrap_or(false);
         if !running {
             return Err(anyhow!("workload {id} runtime is not running"));
@@ -2869,19 +2926,73 @@ impl WorkloadManager {
     /// delegated to the owning node so the owner records the stop intent and gossips it.
     pub async fn request_workload_stop(&self, id: Uuid) -> Result<WorkloadSpec, anyhow::Error> {
         let spec = self.load_spec(id).await?;
+        self.stop_assignment(spec).await
+    }
 
-        if spec.node_id != self.local_node_id {
-            if matches!(spec.state, WorkloadPhase::Stopping | WorkloadPhase::Stopped) {
-                return Ok(spec);
-            }
-            return self.stop_remote_workload(&spec).await;
+    /// Recheck the assignment at the worker so delayed stops cannot affect a later launch.
+    pub(crate) async fn stop_owned_launch(
+        &self,
+        id: Uuid,
+        owner: Option<&WorkloadOwner>,
+        epoch: u64,
+        attempt: u64,
+    ) -> anyhow::Result<WorkloadSpec> {
+        let spec = self.load_spec(id).await?;
+        anyhow::ensure!(
+            spec.node_id == self.local_node_id,
+            "workload moved to another worker"
+        );
+        anyhow::ensure!(
+            spec.owner.as_ref() == owner
+                && spec.task_epoch == epoch
+                && spec.launch_attempt == attempt,
+            "workload launch changed before stop"
+        );
+
+        let already_stopping =
+            matches!(spec.state, WorkloadPhase::Stopping | WorkloadPhase::Stopped);
+        let updated = self.stop_assignment(spec).await?;
+        if updated.sandbox_expiry().is_some() && !already_stopping {
+            // Close admission before returning, then let cleanup proceed without
+            // holding the RPC open while the runtime stops its processes.
+            let manager = self.clone();
+            tokio::task::spawn_local(async move {
+                if let Err(error) = manager.reconcile_requested_stop(id).await {
+                    tracing::warn!(target: "task", %id, "sandbox stop pending: {error:#}");
+                }
+            });
         }
 
+        Ok(updated)
+    }
+
+    /// Route a sandbox stop with the observed identity intact across the RPC.
+    pub(crate) async fn request_exact_stop(&self, spec: &WorkloadSpec) -> anyhow::Result<()> {
+        if spec.node_id == self.local_node_id {
+            self.stop_owned_launch(
+                spec.id,
+                spec.owner.as_ref(),
+                spec.task_epoch,
+                spec.launch_attempt,
+            )
+            .await?;
+        } else {
+            self.stop_remote_workload(spec).await?;
+        }
+        Ok(())
+    }
+
+    /// Let the worker persist the transition before reporting a successful stop request.
+    async fn stop_assignment(&self, spec: WorkloadSpec) -> anyhow::Result<WorkloadSpec> {
         if matches!(spec.state, WorkloadPhase::Stopping | WorkloadPhase::Stopped) {
             return Ok(spec);
         }
 
-        let mut updated = spec.clone();
+        if spec.node_id != self.local_node_id {
+            return self.stop_remote_workload(&spec).await;
+        }
+
+        let mut updated = spec;
         updated.phase_version = updated.phase_version.saturating_add(1);
         updated.state = WorkloadPhase::Stopping;
         updated.phase_reason = None;

@@ -1420,7 +1420,14 @@ impl WorkloadManager {
                 .map(str::to_string)
             });
 
-            let required_runtime_features = execution.required_runtime_features(resolved_gpu_count);
+            let mut required_runtime_features =
+                execution.required_runtime_features(resolved_gpu_count);
+            if let Some(WorkloadOwner::Sandbox { .. }) = &owner {
+                required_runtime_features.extend([
+                    mantissa_sandbox_policy::SANDBOX_SESSION.to_owned(),
+                    "interactive_exec".to_owned(),
+                ]);
+            }
 
             intents.push(StartIntent {
                 resolved_execution: execution.resolved_execution.clone(),

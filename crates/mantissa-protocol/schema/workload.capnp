@@ -188,6 +188,10 @@ struct WorkloadOwner {
 
     agentRun @3 :AgentRunMetadata;
     # Agent-owned workload launched for one durable run.
+
+    sandboxExpiresAt @4 :UInt64;
+    # Standalone sandbox deadline in Unix seconds. The worker rejects new
+    # commands and starts cleanup at expiry.
   }
 }
 
@@ -812,6 +816,15 @@ struct WorkloadEvent {
 struct WorkloadStopRequest {
   id @0 :Data;
   # Workload UUID as 16 bytes.
+
+  owner @1 :WorkloadOwner;
+  # Owner observed by the caller. The worker rejects a stop if ownership changed.
+
+  taskEpoch @2 :UInt64;
+  # Assignment generation the caller intends to stop.
+
+  launchAttempt @3 :UInt64;
+  # Launch within that assignment. A delayed stop must never affect a later launch.
 }
 
 struct WorkloadStatusRequest {

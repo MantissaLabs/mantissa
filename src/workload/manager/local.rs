@@ -17,7 +17,8 @@ use super::planner::BatchStartPlan;
 use super::state::is_volume_access_error;
 
 impl WorkloadManager {
-    /// Starts every local runtime instance in the batch and persists their specs in index order.
+    /// Save local assignments before launch. A standalone sandbox starts in
+    /// reconciliation so its caller can inspect or terminate it during startup.
     pub(super) async fn start_local_instances(
         &self,
         plans: &mut [BatchStartPlan],
@@ -30,7 +31,7 @@ impl WorkloadManager {
         // durable Running row and volume publication after the runtime process starts.
         let _launch_guard = self.local_state.local_launch_barrier.read().await;
         self.ensure_workload_admission_open()?;
-        let _launch_guards = self.claim_batch_reconcile_guards(plans).await?;
+        let launch_guards = self.claim_batch_reconcile_guards(plans).await?;
 
         let pending_specs = match self
             .persist_pending_batch_with_admission(plans, None, WorkloadAdmissionState::None)
@@ -42,6 +43,23 @@ impl WorkloadManager {
                 return Err(err);
             }
         };
+
+        // Standalone create returns on durable assignment. Let the same worker
+        // reconciliation path handle both local and remote sandbox startup.
+        if let [spec] = pending_specs.as_slice()
+            && spec.sandbox_expiry().is_some()
+        {
+            let manager = self.clone();
+            let pending = spec.clone();
+            tokio::task::spawn_local(async move {
+                let _guards = launch_guards;
+                if let Err(error) = manager.reconcile_local_task(pending).await {
+                    warn!(target: "task", "sandbox startup failed: {error:#}");
+                }
+            });
+
+            return Ok(vec![(plans[0].index, spec.clone())]);
+        }
 
         if let Err(err) = self.launch_batch_instances(plans).await {
             if is_volume_access_error(&err) {
@@ -214,6 +232,13 @@ impl WorkloadManager {
             let task_epoch = self
                 .next_task_epoch_for_assignment(plan.id, self.local_node_id, &slot_ids)
                 .await?;
+
+            // The sandbox reconciler counts the first launch when it starts the image pull.
+            let launch_attempt = match plan.owner {
+                Some(crate::workload::model::WorkloadOwner::Sandbox { .. }) => 0,
+                _ => 1,
+            };
+
             let spec = WorkloadSpec {
                 resolved_execution: plan.resolved_execution.clone(),
                 sandbox_policy: plan.sandbox_policy.clone(),
@@ -256,7 +281,7 @@ impl WorkloadManager {
                 admission_state,
                 task_epoch,
                 phase_version: 0,
-                launch_attempt: 1,
+                launch_attempt,
                 last_terminal_observed_launch: None,
             };
             specs.push(spec);

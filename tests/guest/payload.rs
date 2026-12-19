@@ -91,6 +91,10 @@ fn main() {
                 allocations.push(std::hint::black_box(bytes));
             }
         }
+        Some("sandbox-read") => {
+            assert_eq!(fs::read("permitted").expect("read from the previous command"), b"permitted");
+            return;
+        }
         Some("sandbox-main" | "sandbox-exec" | "sandbox-terminal-exec") => {
             assert!(fs::write("/forbidden", b"denied").is_err());
             fs::write("/tmp/permitted", b"permitted").unwrap();

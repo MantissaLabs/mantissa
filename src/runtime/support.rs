@@ -191,7 +191,10 @@ impl RuntimeSupportProfile {
                 IsolationMode::Sandboxed,
                 None,
             )
-            .with_features(features.into_iter().chain(["sandbox-policy".to_string()]));
+            .with_features(features.into_iter().chain([
+                "sandbox-policy".to_string(),
+                mantissa_sandbox_policy::SANDBOX_SESSION.to_owned(),
+            ]));
             sandbox.overhead = overhead;
             contracts.push(sandbox);
         }

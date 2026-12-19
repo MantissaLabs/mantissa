@@ -21,6 +21,8 @@ mod jobs;
 mod networks;
 #[path = "rest/nodes.rs"]
 mod nodes;
+#[path = "rest/sandboxes.rs"]
+mod sandboxes;
 #[path = "rest/scheduler.rs"]
 mod scheduler;
 #[path = "rest/secrets.rs"]

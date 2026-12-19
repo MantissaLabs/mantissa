@@ -251,6 +251,9 @@ pub struct Programs {
     pub build: String,
     pub supervisor_sha256: String,
     pub sandbox_sha256: String,
+    /// Only a signed build with the persistent helper can host standalone sandboxes.
+    #[serde(default)]
+    pub sandbox_session: bool,
 }
 
 impl Programs {

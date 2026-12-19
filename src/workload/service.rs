@@ -59,9 +59,15 @@ impl workload::Server for WorkloadService {
     ) -> Result<(), Error> {
         let request = params.get()?.get_request()?;
         let id = read_id_from_data(request.get_id()?)?;
+        let owner = read_owner(request.get_owner()?)?;
         let spec = self
             .manager
-            .request_workload_stop(id)
+            .stop_owned_launch(
+                id,
+                owner.as_ref(),
+                request.get_task_epoch(),
+                request.get_launch_attempt(),
+            )
             .await
             .map_err(|err| Error::failed(err.to_string()))?;
         write_spec(results.get().init_spec(), &spec);
@@ -1209,7 +1215,7 @@ fn workload_admission_state_from_proto(
 }
 
 /// Encodes one exclusive workload owner into the workload wire payload.
-fn write_owner(
+pub(crate) fn write_owner(
     mut builder: mantissa_protocol::workload::workload_owner::Builder<'_>,
     owner: Option<&WorkloadOwner>,
 ) {
@@ -1222,6 +1228,7 @@ fn write_owner(
             let job = builder.reborrow().init_job_attempt();
             write_job_metadata(job, metadata);
         }
+        Some(WorkloadOwner::Sandbox { expires_at }) => builder.set_sandbox_expires_at(*expires_at),
         Some(WorkloadOwner::AgentRun(metadata)) => {
             let agent_run = builder.reborrow().init_agent_run();
             write_agent_run_metadata(agent_run, metadata);
@@ -1238,6 +1245,9 @@ fn read_owner(
 ) -> Result<Option<WorkloadOwner>, Error> {
     match reader.which()? {
         mantissa_protocol::workload::workload_owner::Which::None(()) => Ok(None),
+        mantissa_protocol::workload::workload_owner::Which::SandboxExpiresAt(expires_at) => {
+            Ok(Some(WorkloadOwner::Sandbox { expires_at }))
+        }
         mantissa_protocol::workload::workload_owner::Which::ServiceReplica(Ok(reader)) => Ok(Some(
             WorkloadOwner::ServiceReplica(read_service_metadata(reader)?),
         )),

@@ -13,6 +13,8 @@ use nono::{AccessMode, CapabilitySet, Sandbox};
 use thiserror::Error;
 
 mod bootstrap;
+#[cfg(target_os = "linux")]
+mod session;
 
 /// Errors returned while the sandbox helper translates one Mantissa policy into active isolation.
 #[derive(Debug, Error)]
@@ -66,12 +68,23 @@ where
     let policy = load_runtime_sandbox_policy_from_env()?;
     let mut args = args.into_iter().peekable();
     let check_only = args
-        .next_if(|arg| arg == MANTISSA_SANDBOX_CHECK_ARGUMENT)
+        .next_if(|arg| {
+            arg == MANTISSA_SANDBOX_CHECK_ARGUMENT || arg == mantissa_sandbox_policy::CHECK_SESSION
+        })
         .is_some();
     args.next_if(|arg| arg == "--");
     let command = resolve_target_command_from_args(args)?;
 
     if let Some(working_directory) = policy.working_directory.as_ref() {
+        // Following an image's /tmp symlink could grant writes outside the workspace.
+        if working_directory == Path::new("/tmp")
+            && !std::fs::symlink_metadata(working_directory)?.is_dir()
+        {
+            return Err(SandboxInitError::WorkingDirectoryNotDirectory(
+                "/tmp".into(),
+            ));
+        }
+
         env::set_current_dir(working_directory)?;
     }
 
@@ -79,10 +92,17 @@ where
     apply_runtime_sandbox_policy(&policy, &executable)?;
 
     if check_only {
-        Ok(())
-    } else {
-        exec_target_command(&executable, &command)
+        return Ok(());
     }
+
+    // Only the trusted helper has these operations. Arguments to any other
+    // executable pass through unchanged, even if they look like helper flags.
+    #[cfg(target_os = "linux")]
+    if command[0] == mantissa_sandbox_policy::MANTISSA_SANDBOX_HELPER_PATH {
+        return session::run(&command[1..]).map_err(SandboxInitError::Io);
+    }
+
+    exec_target_command(&executable, &command)
 }
 
 /// Loads one serialized runtime sandbox policy from the helper environment.

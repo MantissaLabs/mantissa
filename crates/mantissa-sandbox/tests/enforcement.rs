@@ -382,3 +382,77 @@ async fn docker_enforces_policy_after_backend_restart() {
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("Landlock"));
 }
+
+/// Check the actual Docker wrapper, including policy restoration on later execs.
+#[tokio::test]
+#[ignore = "requires Docker, busybox:1.37.0, and Linux Landlock"]
+async fn docker_standalone_sandbox_preserves_private_workspace() {
+    use mantissa_sandbox_policy::{
+        CHECK_READY, HOLD, MANTISSA_SANDBOX_HELPER_PATH, SANDBOX_SESSION,
+    };
+
+    let mut fixture = Fixture::new();
+    fixture.build_image();
+    let backend = DockerRuntimeBackend::new().await.expect("Docker backend");
+    let session = "123456781234123412341234567890ab";
+    let helper = |mode: &str| {
+        vec![
+            MANTISSA_SANDBOX_HELPER_PATH.into(),
+            mode.into(),
+            session.into(),
+        ]
+    };
+    let policy = RuntimeSandboxPolicy {
+        working_directory: Some("/tmp".into()),
+        filesystem: vec![RuntimeSandboxPathRule::directory(
+            "/tmp",
+            RuntimeSandboxAccessMode::ReadWrite,
+        )],
+        network: RuntimeSandboxNetworkMode::Blocked,
+    };
+    let request = RuntimeCreateRequest {
+        name: format!(
+            "mantissa-test-{}",
+            fixture
+                .directory
+                .path()
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+        ),
+        image: fixture.image.clone().expect("test image").into(),
+        isolation_mode: IsolationMode::Sandboxed,
+        sandbox_policy: Some(policy),
+        required_features: vec![SANDBOX_SESSION.to_owned()],
+        command: Some(helper(HOLD)),
+        ..Default::default()
+    };
+
+    let id = backend
+        .create_instance(request)
+        .await
+        .expect("create sandbox");
+    fixture.containers.push(id.clone());
+    backend
+        .prepare_instance(&id)
+        .await
+        .expect("prepare sandbox");
+    backend.start_instance(&id).await.expect("start sandbox");
+
+    let commands = [
+        helper(CHECK_READY),
+        vec!["sh".into(), "-c".into(), "echo hello > message".into()],
+        vec![
+            "sh".into(),
+            "-c".into(),
+            r#"test "$(cat message)" = hello && ! touch /forbidden"#.into(),
+        ],
+    ];
+    for command in commands {
+        let result = backend
+            .exec_instance(&id, &command, Some(Duration::from_secs(10)))
+            .await
+            .expect("exec command");
+        assert_eq!(result.exit_code, Some(0), "sandbox command {command:?}");
+    }
+}

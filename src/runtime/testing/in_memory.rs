@@ -503,7 +503,10 @@ impl RuntimeBackend for InMemoryRuntimeBackend {
                         .iter()
                         .map(|value| (*value).to_string()),
                 )
-                .chain(["sandbox-policy".to_string()]),
+                .chain([
+                    "sandbox-policy".to_string(),
+                    mantissa_sandbox_policy::SANDBOX_SESSION.to_owned(),
+                ]),
         )
     }
 

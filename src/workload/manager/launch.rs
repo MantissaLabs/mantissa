@@ -21,6 +21,19 @@ use super::{
     wrap_existing_inspect_error, wrap_start_error,
 };
 
+const SANDBOX_LAUNCH: &str = "mantissa.sandbox_launch";
+
+/// A name can be reused after a crash. Only accept the runtime that was
+/// created for this exact sandbox assignment.
+pub(super) fn matches_sandbox_launch(
+    spec: &crate::workload::model::WorkloadSpec,
+    info: &crate::runtime::types::RuntimeInfo,
+) -> bool {
+    info.labels.get(SANDBOX_LAUNCH).is_some_and(|identity| {
+        identity == &format!("{}:{}:{}", spec.id, spec.task_epoch, spec.launch_attempt)
+    })
+}
+
 /// Shared launch inputs used by single-task and batch local startup paths.
 pub(super) struct InstanceLaunchRequest<'a> {
     pub boot: Option<&'a crate::images::PreparedBoot>,
@@ -276,6 +289,20 @@ impl WorkloadManager {
                 request.isolation_mode.as_str().to_string(),
             ),
         ]);
+        let standalone = request
+            .owner
+            .and_then(WorkloadOwner::sandbox_expiry)
+            .is_some();
+        if standalone {
+            labels.insert(
+                SANDBOX_LAUNCH.into(),
+                format!(
+                    "{}:{}:{}",
+                    launch.workload_id, launch.task_epoch, launch.launch_attempt
+                ),
+            );
+        }
+
         for network in &networks {
             labels.insert(
                 format!("mantissa.resolver.{}", network.network_id),
@@ -348,7 +375,7 @@ impl WorkloadManager {
         let instance_id = match selected_runtime.create_instance(create_request).await {
             Ok(id) => id,
             Err(err) => {
-                if is_name_conflict(&err) {
+                if is_name_conflict(&err) && !standalone {
                     match selected_runtime
                         .find_instance_by_name(request.instance_name)
                         .await
@@ -417,11 +444,45 @@ impl WorkloadManager {
                 check_session(owner, view)?;
             }
 
+            if standalone {
+                let spec = self.load_spec(request.task_id).await?;
+                anyhow::ensure!(
+                    !spec.sandbox_expired()
+                        && spec.state == crate::workload::model::WorkloadPhase::Creating,
+                    "sandbox stopped or expired during startup"
+                );
+            }
+
             self.runtime
                 .runtime_set
                 .start_instance(&instance_id)
                 .await
-                .map_err(|error| wrap_start_error(request.task_name, error))
+                .map_err(|error| wrap_start_error(request.task_name, error))?;
+
+            if standalone {
+                // Starting the process alone cannot prove the helper applied its policy.
+                let probe = [
+                    mantissa_sandbox_policy::MANTISSA_SANDBOX_HELPER_PATH.to_owned(),
+                    mantissa_sandbox_policy::CHECK_READY.to_owned(),
+                    request.task_id.simple().to_string(),
+                ];
+                let ready = self
+                    .runtime
+                    .runtime_set
+                    .exec_instance(
+                        &instance_id,
+                        &probe,
+                        Some(std::time::Duration::from_secs(8)),
+                    )
+                    .await?;
+
+                anyhow::ensure!(
+                    ready.exit_code == Some(0),
+                    "sandbox helper failed its readiness check"
+                );
+            }
+
+            Ok(())
         }
         .await;
 

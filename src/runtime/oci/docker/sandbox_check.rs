@@ -61,7 +61,17 @@ impl DockerRuntimeBackend {
 
     /// Checks policy enforcement in the requested image without executing the workload command.
     pub(super) async fn check_sandbox(&self, workload: &ContainerCreateBody) -> RuntimeResult<()> {
-        let mut command = vec![MANTISSA_SANDBOX_CHECK_ARGUMENT.to_string()];
+        // An older helper must fail the disposable check before Docker starts
+        // a workspace whose main process it cannot supervise.
+        let check = if workload.cmd.as_deref().is_some_and(|args| {
+            matches!(args, [helper, mode, _] if helper == mantissa_sandbox_policy::MANTISSA_SANDBOX_HELPER_PATH
+                && mode == mantissa_sandbox_policy::HOLD)
+        }) {
+            mantissa_sandbox_policy::CHECK_SESSION
+        } else {
+            MANTISSA_SANDBOX_CHECK_ARGUMENT
+        };
+        let mut command = vec![check.to_string()];
         command.extend(workload.cmd.clone().unwrap_or_default());
         let host_config = workload.host_config.clone().unwrap_or_default();
         let config = ContainerCreateBody {

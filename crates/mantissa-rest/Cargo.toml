@@ -9,6 +9,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+anyhow = "1"
 axum = { version = "0.8", features = ["ws"] }
 axum-server = { version = "0.8", features = ["tls-rustls"] }
 base64 = "0.22.1"

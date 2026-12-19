@@ -217,6 +217,7 @@ fn tags() -> Vec<Tag> {
             "Cluster selection of signed Firecracker guest releases.",
         ),
         ("nodes", "Cluster node inspection and maintenance actions."),
+        ("sandboxes", "Temporary workspaces and command execution."),
         ("agents", "Durable agent session submission and control."),
         (
             "jobs",
@@ -658,6 +659,36 @@ const OPERATION_DOCS: &[OperationDoc] = &[
         "/v1/secrets/{name}/versions/{version_id}",
         "Secret version",
         "Fetches one explicit plaintext secret version by UUID string.",
+    ),
+    (
+        OperationMethod::Post,
+        "/v1/sandboxes",
+        "Create sandbox",
+        "Reserves a private workspace on one worker. Retry a lost reply on the same daemon with the same request ID and options.",
+    ),
+    (
+        OperationMethod::Get,
+        "/v1/sandboxes",
+        "List sandboxes",
+        "Lists the local view in UUID order. Pass the next cursor as after to request another page. Recent changes can take time to appear.",
+    ),
+    (
+        OperationMethod::Get,
+        "/v1/sandboxes/{id}",
+        "Inspect sandbox",
+        "Asks the assigned worker for current status. Wait for the ready state before running commands.",
+    ),
+    (
+        OperationMethod::Post,
+        "/v1/sandboxes/{id}/exec",
+        "Run command",
+        "Runs one command in /tmp. Input and combined output each have a 1 MiB limit. A lost reply leaves the command outcome unknown.",
+    ),
+    (
+        OperationMethod::Post,
+        "/v1/sandboxes/{id}/terminate",
+        "Terminate sandbox",
+        "Stops all processes and discards private files. The worker accepts repeated requests while cleanup is in progress.",
     ),
     (
         OperationMethod::Get,

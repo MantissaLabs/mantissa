@@ -24,6 +24,13 @@ pub const MANTISSA_SANDBOX_HELPER_PATH: &str = "/mantissa-sandbox-init";
 /// Helper argument that validates restrictions without starting the workload.
 pub const MANTISSA_SANDBOX_CHECK_ARGUMENT: &str = "--check";
 
+/// Required only for standalone environments whose main process waits for exec.
+pub const SANDBOX_SESSION: &str = "sandbox-session";
+/// Preflight a helper with standalone session support before launching the workload.
+pub const CHECK_SESSION: &str = "--check-session";
+pub const HOLD: &str = "--hold";
+pub const CHECK_READY: &str = "--check-ready";
+
 /// Filesystem access granted by a policy before the workload starts.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]

@@ -16,6 +16,9 @@ mantissa-sandbox-policy = { path = "../mantissa-sandbox-policy" }
 nono = { version = "0.83.0", default-features = false }
 thiserror = "2.0.12"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+nix = { version = "0.29", default-features = false, features = ["signal"] }
+
 [dev-dependencies]
 mantissa = { path = "../.." }
 tempfile = "3"

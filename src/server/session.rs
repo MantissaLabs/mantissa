@@ -3,8 +3,9 @@ use crate::topology::Topology;
 use mantissa_protocol::{
     agents::agents, gossip::gossip, health::health, ingress::ingress, jobs::jobs,
     network::networks, node::node, registry_capnp::registry_admin, rest::rest_admin,
-    scheduling::scheduler, secrets::secrets, server::cluster_session, services::services,
-    sync::sync, task::task, topology::topology, volumes::volumes, workload::workload,
+    sandboxes_capnp::sandboxes, scheduling::scheduler, secrets::secrets, server::cluster_session,
+    services::services, sync::sync, task::task, topology::topology, volumes::volumes,
+    workload::workload,
 };
 use std::rc::Rc;
 use uuid::Uuid;
@@ -24,6 +25,8 @@ pub struct ClusterSessionServices {
     pub workload: workload::Client,
     pub jobs: jobs::Client,
     pub agents: agents::Client,
+    pub sandboxes: sandboxes::Client,
+    pub(crate) peer_sandboxes: sandboxes::Client,
     pub(crate) peer_agents: agents::Client,
     pub scheduler: scheduler::Client,
     pub services: services::Client,
@@ -196,6 +199,15 @@ impl ClusterSessionImpl {
         self.services.agents.clone()
     }
 
+    /// Only local administrators can submit new sandboxes and route commands.
+    fn sandboxes_capability(&self) -> sandboxes::Client {
+        if self.peer_scope.is_some() {
+            return self.services.peer_sandboxes.clone();
+        }
+
+        self.services.sandboxes.clone()
+    }
+
     /// Gives each peer a sync capability that checks its view when reading registry metadata.
     fn sync_capability(self: &Rc<Self>) -> sync::Client {
         let Some(scope) = &self.peer_scope else {
@@ -246,6 +258,7 @@ impl cluster_session::Server for ClusterSessionImpl {
         caps.set_workload(self.services.workload.clone());
         caps.set_jobs(self.services.jobs.clone());
         caps.set_agents(self.agents_capability());
+        caps.set_sandboxes(self.sandboxes_capability());
         caps.set_scheduler(self.services.scheduler.clone());
         caps.set_services(self.services.services.clone());
         caps.set_secrets(self.services.secrets.clone());
@@ -368,6 +381,18 @@ impl cluster_session::Server for ClusterSessionImpl {
         self.ensure_online()?;
 
         results.get().set_jobs(self.services.jobs.clone());
+        Ok(())
+    }
+
+    /// Return the sandbox capability scoped to the authenticated session.
+    async fn get_sandboxes(
+        self: Rc<Self>,
+        _params: cluster_session::GetSandboxesParams,
+        mut results: cluster_session::GetSandboxesResults,
+    ) -> Result<(), capnp::Error> {
+        self.ensure_online()?;
+
+        results.get().set_sandboxes(self.sandboxes_capability());
         Ok(())
     }
 

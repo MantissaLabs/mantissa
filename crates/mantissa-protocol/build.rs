@@ -14,6 +14,7 @@ fn main() {
         .file("schema/images.capnp")
         .file("schema/jobs.capnp")
         .file("schema/agents.capnp")
+        .file("schema/sandboxes.capnp")
         .file("schema/services.capnp")
         .file("schema/info.capnp")
         .file("schema/sync.capnp")

@@ -3842,6 +3842,7 @@ dependencies = [
 name = "mantissa-rest"
 version = "0.7.0"
 dependencies = [
+ "anyhow",
  "axum",
  "axum-server",
  "base64 0.22.1",
@@ -3870,6 +3871,7 @@ version = "0.7.0"
 dependencies = [
  "mantissa",
  "mantissa-sandbox-policy",
+ "nix 0.29.0",
  "nono",
  "tempfile",
  "thiserror 2.0.18",

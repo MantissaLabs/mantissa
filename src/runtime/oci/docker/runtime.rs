@@ -57,7 +57,7 @@ impl RuntimeBackend for DockerRuntimeBackend {
             execution_platform: _execution_platform,
             isolation_mode,
             isolation_profile: _isolation_profile,
-            required_features: _,
+            required_features,
             sandbox_policy,
             labels,
             command,
@@ -110,8 +110,18 @@ impl RuntimeBackend for DockerRuntimeBackend {
 
         let volumes = super::conversions::docker_bind_mounts(&attachments)?;
         let env_vars = env_vars.as_deref().cloned();
+        let standalone = required_features
+            .iter()
+            .any(|flag| flag == mantissa_sandbox_policy::SANDBOX_SESSION);
         let prepared_launch = self
-            .prepare_sandboxed_create(&image, command, env_vars, labels, volumes, sandbox_policy)
+            .prepare_sandboxed_create(
+                (!standalone).then_some(&image),
+                command,
+                env_vars,
+                labels,
+                volumes,
+                sandbox_policy,
+            )
             .await?;
 
         // Mantissa records the application result before deciding whether to run it again.
@@ -681,7 +691,8 @@ impl RuntimeBackend for DockerRuntimeBackend {
                 features
                     .iter()
                     .cloned()
-                    .chain(sandboxed.then(|| "sandbox-policy".to_string())),
+                    .chain(sandboxed.then(|| "sandbox-policy".to_string()))
+                    .chain(sandboxed.then(|| mantissa_sandbox_policy::SANDBOX_SESSION.to_owned())),
             )
         }))
     }

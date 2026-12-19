@@ -10,6 +10,7 @@ pub mod jobs;
 pub mod networks;
 pub mod nodes;
 pub mod runtimes;
+pub mod sandboxes;
 pub mod scheduler;
 pub mod secrets;
 pub mod services;
@@ -19,6 +20,7 @@ pub mod volumes;
 /// Maps local client worker errors into REST HTTP errors.
 pub(crate) fn worker_error_to_rest(error: ClientWorkerError) -> RestError {
     match error {
+        ClientWorkerError::Sandbox(error) => sandboxes::rest_error(error),
         ClientWorkerError::DaemonUnavailable(message) => RestError::service_unavailable(message),
         ClientWorkerError::InvalidRequest(message) => RestError::bad_request(message),
         ClientWorkerError::NotFound(message) => RestError::not_found(message),

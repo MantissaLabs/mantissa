@@ -1420,7 +1420,8 @@ impl WorkloadManager {
         }
     }
 
-    pub(super) async fn remote_session(
+    /// Route worker operations through the existing authenticated peer session.
+    pub(crate) async fn remote_session(
         &self,
         peer_id: Uuid,
     ) -> Result<cluster_session::Client, anyhow::Error> {
@@ -1558,6 +1559,9 @@ impl WorkloadManager {
         {
             let mut request = stop_req.get().init_request();
             request.set_id(spec.id.as_bytes());
+            request.set_task_epoch(spec.task_epoch);
+            request.set_launch_attempt(spec.launch_attempt);
+            crate::workload::service::write_owner(request.init_owner(), spec.owner.as_ref());
         }
         let response = stop_req
             .send()

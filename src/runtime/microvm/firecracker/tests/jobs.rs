@@ -24,6 +24,81 @@ async fn firecracker_job_rest_preserves_sandbox_policy() -> Result<()> {
     verify_sandboxed_job(submit_rest_job).await
 }
 
+/// Run commands through the public CLI against a signed guest with a nonempty
+/// image entrypoint. The second command must see the first command's private file.
+#[tokio::test]
+async fn firecracker_standalone_sandbox_preserves_files_and_policy() -> Result<()> {
+    if !enabled() {
+        return Ok(());
+    }
+
+    let _serial = PRIVILEGED_TEST.lock().await;
+    let mut fixture = Fixture::new().await?;
+    fixture
+        .with_cleanup(async |fixture, active| {
+            let backend = active.as_ref().context("runtime backend")?;
+            let root = fixture._directory.path();
+            let (database, keys, config) = sandbox_node_config(fixture, backend)?;
+
+            LocalSet::new()
+                .run_until(Box::pin(async {
+                    let node = start_sandbox_node(fixture, database, keys, config).await?;
+                    let result: Result<()> = async {
+                        node.start_local_admin_socket_at(root.join("mantissa.sock"))
+                            .await?;
+                        let id = sandbox_command(
+                            root,
+                            &[
+                                "create",
+                                "--image",
+                                &fixture._registry.image(),
+                                "--execution-platform",
+                                "microvm",
+                                "--cpu",
+                                "500m",
+                                "--memory",
+                                "64MiB",
+                                "--wait",
+                            ],
+                        )
+                        .await?;
+                        let id = id.trim();
+
+                        sandbox_command(root, &["exec", id, "--", "/payload", "sandbox-exec"])
+                            .await?;
+                        sandbox_command(root, &["exec", id, "--", "/payload", "sandbox-read"])
+                            .await?;
+                        sandbox_command(root, &["terminate", id]).await?;
+
+                        Ok(())
+                    }
+                    .await;
+                    let shutdown = node.shutdown().await;
+
+                    result.and(shutdown.map_err(Into::into))
+                }))
+                .await
+        })
+        .await
+}
+
+/// Bound each CLI call so a missing readiness signal fails with a useful diagnostic.
+async fn sandbox_command(state: &std::path::Path, args: &[&str]) -> Result<String> {
+    let output = tokio::time::timeout(
+        STARTUP_TIMEOUT,
+        cli_command(state)?.arg("sbx").args(args).output(),
+    )
+    .await
+    .context("sandbox command timed out")??;
+    ensure!(
+        output.status.success(),
+        "sandbox {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    Ok(String::from_utf8(output.stdout)?)
+}
+
 /// Reopens the job store and checks the accepted policy against its live attempt.
 async fn verify_sandboxed_job(
     submit: impl AsyncFnOnce(&ClientConfig, &str, &RuntimeSandboxPolicy) -> Result<Uuid>,
@@ -38,20 +113,7 @@ async fn verify_sandboxed_job(
         .with_cleanup(async |fixture, active| {
             let backend = active.as_ref().context("runtime backend")?;
             let root = fixture._directory.path();
-            let database = Arc::new(Database::create(root.join("daemon.redb"))?);
-            let keys = HeadlessKeys::new(
-                Arc::new(NoiseKeys::from_private_bytes([0x21; 32])),
-                ed25519_dalek::SigningKey::from_bytes(&[0x31; 32]),
-            );
-            let config = HeadlessConfig {
-                images: Some(fixture.images.clone()),
-                runtime_set: Some(RuntimeSet::singleton(
-                    "firecracker",
-                    Arc::new(backend.clone()),
-                )),
-                local_volume_root: Some(root.join("volumes")),
-                ..Default::default()
-            };
+            let (database, keys, config) = sandbox_node_config(fixture, backend)?;
             let policy = RuntimeSandboxPolicy {
                 network: RuntimeSandboxNetworkMode::Blocked,
                 filesystem: vec![RuntimeSandboxPathRule::directory(
@@ -64,7 +126,7 @@ async fn verify_sandboxed_job(
             let (job_id, workload_id) = LocalSet::new()
                 .run_until(Box::pin(async {
                     let node =
-                        start_job_node(fixture, database.clone(), keys.clone(), config.clone())
+                        start_sandbox_node(fixture, database.clone(), keys.clone(), config.clone())
                             .await?;
                     let result = async {
                         let socket = node
@@ -91,7 +153,7 @@ async fn verify_sandboxed_job(
 
             LocalSet::new()
                 .run_until(Box::pin(async {
-                    let node = start_job_node(fixture, database, keys, config).await?;
+                    let node = start_sandbox_node(fixture, database, keys, config).await?;
                     let result =
                         check_reopened_job(&node, backend, job_id, workload_id, &policy).await;
                     let shutdown = node.shutdown().await;
@@ -103,8 +165,32 @@ async fn verify_sandboxed_job(
         .await
 }
 
+/// Keep the same worker identity and verified image store for sandbox and job tests.
+fn sandbox_node_config(
+    fixture: &Fixture,
+    backend: &FirecrackerRuntimeBackend,
+) -> Result<(Arc<Database>, HeadlessKeys, HeadlessConfig)> {
+    let root = fixture._directory.path();
+    let database = Arc::new(Database::create(root.join("daemon.redb"))?);
+    let keys = HeadlessKeys::new(
+        Arc::new(NoiseKeys::from_private_bytes([0x21; 32])),
+        ed25519_dalek::SigningKey::from_bytes(&[0x31; 32]),
+    );
+    let config = HeadlessConfig {
+        images: Some(fixture.images.clone()),
+        runtime_set: Some(RuntimeSet::singleton(
+            "firecracker",
+            Arc::new(backend.clone()),
+        )),
+        local_volume_root: Some(root.join("volumes")),
+        ..Default::default()
+    };
+
+    Ok((database, keys, config))
+}
+
 /// Boots the original or restored controller with the same node identity and runtime.
-async fn start_job_node(
+async fn start_sandbox_node(
     fixture: &Fixture,
     database: Arc<Database>,
     keys: HeadlessKeys,
@@ -112,7 +198,7 @@ async fn start_job_node(
 ) -> Result<Box<HeadlessNode>> {
     HeadlessNode::new_with(database, fixture.node_id, keys, config)
         .await
-        .map_err(|error| anyhow::anyhow!("start job test node: {error}"))
+        .map_err(|error| anyhow::anyhow!("start sandbox test node: {error}"))
 }
 
 /// Starts the packaged CLI so the test exercises the policy flag and RON decoding.

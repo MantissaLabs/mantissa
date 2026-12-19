@@ -181,6 +181,17 @@ pub enum Command {
         cmd: JobsCommand,
     },
 
+    /// Create and use temporary, isolated workspaces
+    #[command(
+        visible_alias = "sbx",
+        subcommand_required = true,
+        arg_required_else_help = true
+    )]
+    Sandboxes {
+        #[command(subcommand)]
+        cmd: SandboxesCommand,
+    },
+
     /// Agent session scheduling subcommands
     #[command(alias = "a", subcommand_required = true, arg_required_else_help = true)]
     Agents {
@@ -710,6 +721,44 @@ pub enum JobsCommand {
     /// Delete one terminal first-class job
     #[command(alias = "rm")]
     Delete(JobsDeleteArgs),
+}
+
+#[derive(Subcommand, Debug)]
+pub enum SandboxesCommand {
+    /// Reserve a workspace and print its UUID
+    Create {
+        #[arg(long)]
+        image: String,
+        #[arg(long, value_parser = ["oci", "microvm"])]
+        execution_platform: String,
+        #[arg(long = "cpu", value_parser = parse_cpu)]
+        cpu_millis: u64,
+        /// Memory in whole MiB, for example 512MiB
+        #[arg(long = "memory", value_parser = parse_bytes)]
+        memory_bytes: u64,
+        /// Total lifetime including image pull and startup
+        #[arg(long, default_value = "15m", value_parser = parse_cli_duration)]
+        timeout: Duration,
+        /// Recover a previous submission on this daemon
+        #[arg(long)]
+        request_id: Option<Uuid>,
+        /// Wait until the worker accepts commands
+        #[arg(long)]
+        wait: bool,
+    },
+    /// List sandboxes visible on this node
+    #[command(alias = "ls")]
+    List,
+    /// Ask the worker for the current state
+    Inspect { id: Uuid },
+    /// Run a command in the sandbox's private /tmp
+    Exec {
+        id: Uuid,
+        #[arg(last = true, required = true, num_args = 1..)]
+        command: Vec<String>,
+    },
+    /// Stop the sandbox and discard its files
+    Terminate { id: Uuid },
 }
 
 #[derive(Subcommand, Debug)]
@@ -2368,6 +2417,40 @@ pub enum MergeServicePolicyOpt {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Both command names preserve arguments after the option separator.
+    #[test]
+    fn sandbox_alias_preserves_command_arguments() {
+        let id = Uuid::new_v4();
+
+        for name in ["sandboxes", "sbx"] {
+            let parsed = MantissaCli::try_parse_from([
+                "mantissa",
+                name,
+                "exec",
+                &id.to_string(),
+                "--",
+                "sh",
+                "-c",
+                "echo hello",
+            ])
+            .expect("parse sandbox exec");
+
+            let Command::Sandboxes {
+                cmd:
+                    SandboxesCommand::Exec {
+                        id: target,
+                        command,
+                    },
+            } = parsed.cmd
+            else {
+                panic!("{name} did not select sandbox exec");
+            };
+
+            assert_eq!(target, id);
+            assert_eq!(command, ["sh", "-c", "echo hello"]);
+        }
+    }
 
     #[test]
     fn init_detach_parses_with_daemon_log_options() {

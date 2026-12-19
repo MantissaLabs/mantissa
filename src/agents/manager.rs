@@ -15,6 +15,7 @@ use crate::gossip::Message;
 use crate::images::reference::ManagedReference;
 use crate::images::{ImageService, ImageTarget};
 use crate::registry::Registry;
+use crate::sandboxes::SandboxManager;
 use crate::topology::Topology;
 use crate::workload::manager::WorkloadManager;
 use crate::workload::model::{
@@ -91,7 +92,7 @@ pub struct AgentController {
     registry: AgentRegistry,
     topology: Topology,
     images: Arc<ImageService>,
-    workload_manager: WorkloadManager,
+    sandboxes: SandboxManager,
     network_prerequisites: WorkloadNetworkPrerequisites,
     cluster_registry: Registry,
     gossip_tx: Sender<Message>,
@@ -120,7 +121,7 @@ impl AgentController {
             registry,
             topology,
             images,
-            workload_manager,
+            sandboxes: SandboxManager::new(workload_manager),
             network_prerequisites,
             cluster_registry,
             gossip_tx,
@@ -263,21 +264,8 @@ impl AgentController {
             ImageTarget::Workload(session.execution_platform)
         };
 
-        let guard = self.workload_manager.begin_workload_submission()?;
-        self.workload_manager
-            .resolve_execution(execution, target)
-            .await?;
-
         session.bound_node_id = keep_disk.then_some(self.local_node_id);
-
-        // Every turn must run here. Check placement before an idle session
-        // can bind to a worker excluded by its own constraints.
-        if keep_disk {
-            let request = reconcile::workload_request(&session, None);
-            self.workload_manager
-                .check_session_placement(request)
-                .await?;
-        }
+        let guard = self.sandboxes.prepare_session(&mut session, target).await?;
 
         session.submission_digest = digest.as_bytes().to_vec();
 
@@ -845,17 +833,6 @@ fn merge_mount(
 /// Normalizes one boolean into the environment-variable values used by agent sandboxes.
 fn bool_to_env(value: bool) -> &'static str {
     if value { "true" } else { "false" }
-}
-
-/// Builds the deterministic workload name used for one sandbox-backed agent run.
-fn build_agent_run_name(session: &AgentSessionSpecValue, run_id: Uuid) -> String {
-    let prefix = session
-        .name
-        .chars()
-        .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' })
-        .take(24)
-        .collect::<String>();
-    format!("agent-{prefix}-{run_id}")
 }
 
 /// Returns true once a queued agent run has made no launch progress within its deadline.

@@ -28,6 +28,17 @@ impl FirecrackerRuntimeBackend {
             .boot
             .as_ref()
             .context("verified microVM boot files are missing")?;
+        if request
+            .required_features
+            .iter()
+            .any(|flag| flag == mantissa_sandbox_policy::SANDBOX_SESSION)
+        {
+            ensure!(
+                requested_boot.files.configuration.programs.sandbox_session,
+                "selected guest lacks standalone sandbox support"
+            );
+        }
+
         ensure!(
             request.sandbox_policy.is_none()
                 || self
@@ -380,6 +391,7 @@ fn validate_request(request: &RuntimeCreateRequest) -> Result<()> {
                 | SECRET_FILES
                 | VOLUME_MOUNTS
                 | SANDBOX_POLICY
+                | mantissa_sandbox_policy::SANDBOX_SESSION
                 | "exec"
                 | "interactive_exec"
                 | "logs"
@@ -547,7 +559,15 @@ fn guest_configuration(
     resources: crate::runtime::resources::RuntimeReservation,
 ) -> Result<Configuration> {
     let process = &image.process;
-    let command = process.arguments(request.command.as_deref().unwrap_or_default())?;
+    let command = if request
+        .required_features
+        .iter()
+        .any(|flag| flag == mantissa_sandbox_policy::SANDBOX_SESSION)
+    {
+        request.command.clone().context("missing sandbox command")?
+    } else {
+        process.arguments(request.command.as_deref().unwrap_or_default())?
+    };
 
     // A sandboxed agent can select a workspace different from the image default.
     // The guest validates that the process and sandbox use the same directory.

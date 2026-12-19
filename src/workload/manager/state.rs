@@ -172,6 +172,7 @@ fn workload_owner_label(owner: Option<&WorkloadOwner>) -> &'static str {
         Some(WorkloadOwner::ServiceReplica(_)) => "service",
         Some(WorkloadOwner::JobAttempt(_)) => "job",
         Some(WorkloadOwner::AgentRun(_)) => "agent",
+        Some(WorkloadOwner::Sandbox { .. }) => "sandbox",
         None => "none",
     }
 }
@@ -283,6 +284,18 @@ impl WorkloadManager {
 
         match self.inspect_runtime_for_task(working).await {
             Ok(observation) => {
+                if let Some(instance) = observation.as_ref()
+                    && working.sandbox_expiry().is_some()
+                    && !super::launch::matches_sandbox_launch(working, &instance.info)
+                {
+                    return Err(self
+                        .mark_task_failed(
+                            working.clone(),
+                            anyhow!("sandbox runtime identity changed"),
+                        )
+                        .await);
+                }
+
                 if let Some(instance_id) = observation.as_ref().and_then(live_runtime_ref) {
                     self.local_state
                         .local_instances
@@ -311,6 +324,16 @@ impl WorkloadManager {
                     return Ok(true);
                 }
                 *working = latest;
+
+                // A new instance would give clients an empty workspace under the same ID.
+                if working.sandbox_expiry().is_some() {
+                    self.mark_task_failed(
+                        working.clone(),
+                        anyhow!("sandbox helper exited or disappeared"),
+                    )
+                    .await;
+                    return Ok(true);
+                }
 
                 let retry = if let Some(terminal) = terminal {
                     let retry = self.schedule_restart(working, terminal.failed())?;
@@ -1117,6 +1140,7 @@ impl WorkloadManager {
         assignment_view: Option<ClusterViewId>,
     ) -> Result<(), anyhow::Error> {
         let mut removed_through_epoch = None;
+        let mut sandbox_stopped = false;
         let changed = self
             .core
             .store
@@ -1128,17 +1152,54 @@ impl WorkloadManager {
                     if removed_through_epoch.is_some_and(|removed| value.task_epoch <= removed) {
                         return None;
                     }
+
+                    // A stop can commit between the final startup check and this
+                    // transaction. Never reopen command admission in that window.
+                    if matches!(value.owner, Some(WorkloadOwner::Sandbox { .. }))
+                        && !matches!(
+                            value.state,
+                            WorkloadPhase::Stopping | WorkloadPhase::Stopped
+                        )
+                        && let Some(current) =
+                            snapshot.and_then(|rows| select_best_workload_value(rows.as_slice()))
+                        && matches!(
+                            current.state,
+                            WorkloadPhase::Stopping | WorkloadPhase::Stopped
+                        )
+                    {
+                        sandbox_stopped = true;
+                        return None;
+                    }
+
                     Some(WorkloadStoreValue::from(value.clone()))
                 },
                 |tx| {
-                    assignment_view.map_or(Ok(()), |view| {
-                        ClusterViewStore::require_write_view(tx, view)
-                    })
+                    if let Some(view) = assignment_view {
+                        ClusterViewStore::require_write_view(tx, view)?;
+                    }
+
+                    if let Some(expiry) =
+                        value.owner.as_ref().and_then(WorkloadOwner::sandbox_expiry)
+                    {
+                        crate::store::local::sandboxes::assign(
+                            tx,
+                            task_id,
+                            value.node_id,
+                            value.task_epoch,
+                            expiry,
+                        )?;
+                    }
+                    Ok(())
                 },
             )
             .await
             .map_err(|error| anyhow::Error::new(*error).context("task upsert failed"))?;
 
+        if sandbox_stopped {
+            return Err(anyhow!(
+                "sandbox {task_id} has already stopped accepting work"
+            ));
+        }
         if !changed && let Some(removed_epoch) = removed_through_epoch {
             return Err(anyhow!(
                 "task {task_id} assignment epoch {} was removed through epoch {removed_epoch}",
@@ -1267,9 +1328,22 @@ impl WorkloadManager {
                     true
                 },
                 |tx| {
-                    assignment_view.map_or(Ok(()), |view| {
-                        ClusterViewStore::require_write_view(tx, view)
-                    })
+                    if let Some(view) = assignment_view {
+                        ClusterViewStore::require_write_view(tx, view)?;
+                    }
+
+                    for spec in specs {
+                        if let Some(expiry) = spec.sandbox_expiry() {
+                            crate::store::local::sandboxes::assign(
+                                tx,
+                                spec.id,
+                                spec.node_id,
+                                spec.task_epoch,
+                                expiry,
+                            )?;
+                        }
+                    }
+                    Ok(())
                 },
             )
             .await
@@ -2481,13 +2555,23 @@ impl WorkloadManager {
         preserve_retry: bool,
     ) -> Result<(), anyhow::Error> {
         let id = spec.id;
-        let identifier_entry = {
-            let mut guard = self.local_state.local_instances.lock().await;
-            guard.remove(&id)
+
+        // Resolve sandbox identity before forgetting the cached handle. A failed
+        // inspection must leave the reservation available for a cleanup retry.
+        let sandbox = if spec.sandbox_expiry().is_some() {
+            self.inspect_runtime_for_task(spec)
+                .await?
+                .filter(|instance| super::launch::matches_sandbox_launch(spec, &instance.info))
+                .map(|instance| instance.runtime)
+        } else {
+            None
         };
+
+        let identifier_entry = self.local_state.local_instances.lock().await.remove(&id);
         self.local_state.liveness_probes.lock().await.remove(&id);
 
         let instance_identifier = match identifier_entry {
+            _ if spec.sandbox_expiry().is_some() => sandbox,
             Some(instance_identifier) => Some(instance_identifier),
             None => {
                 let instance_name = format!("mantissa-{id}");
@@ -2691,6 +2775,44 @@ impl WorkloadManager {
         mut spec: WorkloadSpec,
         error: anyhow::Error,
     ) -> anyhow::Error {
+        if spec.sandbox_expiry().is_some() {
+            // Keep the reservation until normal stop has removed the private disk.
+            // A delayed startup error cannot reverse a concurrent stop request.
+            let Ok(Some(mut current)) = self.try_load_spec(spec.id).await else {
+                return error;
+            };
+            if matches!(
+                current.state,
+                WorkloadPhase::Stopping | WorkloadPhase::Stopped
+            ) {
+                return error;
+            }
+
+            if current.owner != spec.owner
+                || current.node_id != self.local_node_id
+                || current.task_epoch != spec.task_epoch
+            {
+                return error;
+            }
+
+            current.state = WorkloadPhase::Failed;
+            current.phase_version = current.phase_version.saturating_add(1);
+            current.phase_reason = Some(format!("{error:#}"));
+            current.phase_progress = None;
+            current.updated_at = Utc::now().to_rfc3339();
+            if let Err(update) = self.persist_spec(&current).await {
+                return update.context(error);
+            }
+            if let Err(update) = self
+                .enqueue_gossip(WorkloadEvent::UpsertSpec(Box::new(current)))
+                .await
+            {
+                return update.context(error);
+            }
+
+            return error;
+        }
+
         if spec.agent_vm().is_some() {
             let result = RuntimeTerminal::Failed(format!("{error:#}"));
             if let Err(cleanup) = self.finish_session_vm(&spec, result).await {
@@ -3195,6 +3317,13 @@ impl WorkloadManager {
         if working.node_id != self.local_node_id || !accepts_runtime_reconcile(&working.state) {
             return Ok(());
         }
+
+        // The original launch owns the reconcile guard until it records readiness.
+        // Recovering Creating means that launch ended without confirming the policy.
+        if working.sandbox_expiry().is_some() && working.state == WorkloadPhase::Creating {
+            return self.ensure_task_stopped(working).await;
+        }
+
         if working.agent_vm().is_some()
             && matches!(
                 working.state,
@@ -3372,6 +3501,7 @@ impl WorkloadManager {
                     latest.state,
                     WorkloadPhase::Stopping | WorkloadPhase::Stopped | WorkloadPhase::Failed
                 ) || latest.node_id != self.local_node_id
+                    || latest.sandbox_expired()
                     || self.should_block_local_service_runtime(&latest)
                 {
                     self.abort_launched_instance(working.id, &instance_id).await;
@@ -3552,6 +3682,7 @@ impl WorkloadManager {
         // Session teardown must inspect and remove the VM even after restart.
         // An empty instance map cannot prove that the jail and disk are released.
         let mut needs_runtime_stop = spec.agent_vm().is_some()
+            || spec.sandbox_expiry().is_some()
             || self
                 .local_state
                 .local_instances
@@ -3665,6 +3796,19 @@ impl WorkloadManager {
         let Some(spec) = self.prepare_grouped_task_for_reconcile(spec).await? else {
             return Ok(());
         };
+
+        if let Some(expiry) = spec.sandbox_expiry() {
+            if spec.sandbox_expired()
+                || matches!(spec.state, WorkloadPhase::Failed | WorkloadPhase::Exited(_))
+            {
+                return self.ensure_task_stopped(spec).await;
+            }
+
+            self.local_state
+                .sandbox_deadlines
+                .lock()
+                .insert((expiry, spec.id));
+        }
 
         match spec.state {
             WorkloadPhase::Pending | WorkloadPhase::Pulling | WorkloadPhase::Creating => {
@@ -4082,6 +4226,15 @@ impl WorkloadManager {
 
             let spec = value_to_spec(task_id, value.clone());
 
+            // A stale runtime must not pass the running-task check below or
+            // become the target of an exec or cleanup request after recovery.
+            if spec.sandbox_expiry().is_some()
+                && !super::launch::matches_sandbox_launch(&spec, &instance.info)
+            {
+                inventory.remove(&instance);
+                continue;
+            }
+
             if spec.execution_platform == ExecutionPlatform::MicroVm
                 && matches!(spec.state, WorkloadPhase::Exited(_) | WorkloadPhase::Failed)
             {
@@ -4407,11 +4560,23 @@ impl WorkloadManager {
             .map(|(id, value)| value_to_spec(*id, value.clone()))
             .collect();
 
+        // Rebuild deadlines from local assignments after a worker restart.
+        {
+            let mut deadlines = self.local_state.sandbox_deadlines.lock();
+            deadlines.clear();
+            deadlines.extend(
+                local_specs
+                    .iter()
+                    .filter_map(|spec| Some((spec.sandbox_expiry()?, spec.id))),
+            );
+        }
+
         for spec in local_specs {
             let Some(reconcile_guard) = self.try_begin_reconcile(spec.id).await else {
                 continue;
             };
             if matches!(spec.state, WorkloadPhase::Running)
+                && !spec.sandbox_expired()
                 && self
                     .refresh_running_task_from_runtime_inventory(&spec, runtime_inventory.as_ref())
                     .await

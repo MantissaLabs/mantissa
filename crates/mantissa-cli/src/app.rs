@@ -473,6 +473,7 @@ pub async fn run_cli_with_args(args: MantissaCli) -> Result<()> {
             }
         },
 
+        Command::Sandboxes { cmd } => local.run_until(crate::sandboxes::run(&cfg, cmd)).await?,
         Command::Agents { cmd } => match cmd {
             AgentsCommand::List => {
                 local.run_until(crate::agents::list_sessions(&cfg)).await?;

@@ -74,7 +74,7 @@ impl DockerRuntimeBackend {
     /// Rewrites one container create request so the helper becomes PID 1 when sandboxing is active.
     pub(super) async fn prepare_sandboxed_create(
         &self,
-        image: &str,
+        image_entrypoint: Option<&str>,
         command: Option<Vec<String>>,
         env_vars: Option<Vec<String>>,
         labels: Option<HashMap<String, String>>,
@@ -92,9 +92,14 @@ impl DockerRuntimeBackend {
         };
 
         let helper_path = self.ensure_nono_helper_host_path()?;
-        let command = self
-            .resolve_effective_sandbox_command(image, command.as_deref())
-            .await?;
+        let command = match image_entrypoint {
+            Some(image) => {
+                self.resolve_effective_sandbox_command(image, command.as_deref())
+                    .await?
+            }
+            None => command
+                .ok_or_else(|| RuntimeError::OperationFailed("missing sandbox command".into()))?,
+        };
         let encoded_policy = policy
             .encode_env_value()
             .map_err(|err| RuntimeError::OperationFailed(err.to_string()))?;
@@ -137,8 +142,9 @@ impl DockerRuntimeBackend {
             });
         };
 
-        let mut wrapped_command = Vec::with_capacity(command.len() + 1);
+        let mut wrapped_command = Vec::with_capacity(command.len() + 2);
         wrapped_command.push(MANTISSA_SANDBOX_HELPER_PATH.to_string());
+        wrapped_command.push("--".to_string());
         wrapped_command.extend_from_slice(command);
 
         Ok(PreparedSandboxedExec {
