@@ -190,22 +190,22 @@ async fn run_missing_bootstrap_replica_flow(
         // Wait for committed exclusion rather than initialization alone. Restoring
         // space earlier could let an in-flight bootstrap attempt create the copy
         // and bypass replacement, hiding the missing-voter defect.
-        let excluded = wait_until(
-            Duration::from_secs(90),
-            Duration::from_millis(50),
-            || async {
-                cluster[0]
-                    .node
-                    .replicated_volume_two_copy_state_is_applied_for_test(key, missing_node_id)
-                    .unwrap_or(false)
-            },
-        )
+        let exclusion_timeout = Duration::from_secs(90);
+        let excluded = wait_until(exclusion_timeout, Duration::from_millis(50), || async {
+            cluster[0]
+                .node
+                .replicated_volume_two_copy_state_is_applied_for_test(key, missing_node_id)
+                .unwrap_or(false)
+        })
         .await;
+
         anyhow::ensure!(
             excluded,
-            "failed bootstrap copy was not excluded from data: {}",
-            replicated_volume_start_diagnostics(cluster, volume_id)
+            "node {} did not exclude replica {missing_node_id} within {exclusion_timeout:?}. {}",
+            cluster[0].id(),
+            two_copy_recovery_diagnostics(cluster, key, missing_node_id)
         );
+
         match failure {
             BootstrapReplicaFailure::Reservation => unmount_bootstrap_pool_limit(pool).await?,
             BootstrapReplicaFailure::FilePreparation => fs::remove_file(&blocks)?,

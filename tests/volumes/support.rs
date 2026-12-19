@@ -33,6 +33,7 @@ pub(crate) use mantissa_net::noise::NoiseKeys;
 pub(crate) use mantissa_protocol::services::services as services_api;
 pub(crate) use mantissa_protocol::task::task as task_api;
 pub(crate) use mantissa_protocol::topology::topology;
+use mantissa_protocol::volumes::VolumeState;
 pub(crate) use mantissa_protocol::volumes::volumes;
 pub(crate) use std::collections::HashMap;
 pub(crate) use std::fs::{self, OpenOptions};
@@ -1485,8 +1486,11 @@ pub(crate) fn replicated_volume_start_diagnostics(cluster: &[TestNode], volume_i
             .map(|status| {
                 status.map(|status| {
                     format!(
-                        "status={:?}, index={}, revision={}, fence={:?}, copies={:?}, voters={:?}, replacement={:?}->{:?}, degraded={}, message={:?}",
+                        "status={:?}, leader={:?}, writer={:?}, index={}, revision={}, fence={:?}, \
+                         copies={:?}, voters={:?}, replacement={:?}->{:?}, degraded={}, message={:?}",
                         status.status,
+                        status.leader_node_id,
+                        status.attached_node_id,
                         status.committed_index,
                         status.control_revision,
                         status.fence,
@@ -1673,12 +1677,27 @@ pub(crate) async fn public_task_cluster_diagnostics(cluster: &[TestNode], task_i
     reports.join("; ")
 }
 
-/// Checks that volume list, inspect, and node list answer within the control-plane deadline.
-pub(crate) async fn check_volume_control_apis(
+/// Bounds each inspect request so a stalled API fails even during a longer wait for attachment.
+async fn inspect_volume(
+    node: &TestNode,
+    selector: &str,
+) -> anyhow::Result<capnp::capability::Response<volumes::get_status_results::Owned>> {
+    let mut request = node.node.clients.cluster.volumes.get_status_request();
+    request.get().set_selector(selector);
+
+    tokio::time::timeout(PUBLIC_API_TIMEOUT, request.send().promise)
+        .await
+        .with_context(|| format!("volume inspect timed out on {}", node.id()))?
+        .context("inspect replicated volume")
+}
+
+/// Checks that volume and node queries respond during I/O or repair.
+/// Only callers with a healthy writer require the returned state to be attached.
+async fn check_volume_control_apis(
     node: &TestNode,
     volume_name: &str,
     expected_node_count: usize,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<(VolumeState, String)> {
     {
         let response = tokio::time::timeout(
             PUBLIC_API_TIMEOUT,
@@ -1716,19 +1735,6 @@ pub(crate) async fn check_volume_control_apis(
     }
 
     {
-        let mut request = node.node.clients.cluster.volumes.get_status_request();
-        request.get().set_selector(volume_name);
-        let response = tokio::time::timeout(PUBLIC_API_TIMEOUT, request.send().promise)
-            .await
-            .context("volume inspect timed out while the volume was busy")??;
-        response
-            .get()
-            .context("volume inspect response")?
-            .get_volume()
-            .context("volume inspect payload")?;
-    }
-
-    {
         let response = tokio::time::timeout(
             PUBLIC_API_TIMEOUT,
             node.node
@@ -1756,35 +1762,29 @@ pub(crate) async fn check_volume_control_apis(
         }
     }
 
-    Ok(())
+    let response = inspect_volume(node, volume_name).await?;
+    let volume = response.get()?.get_volume()?;
+
+    Ok((
+        volume.get_state()?,
+        volume.get_state_message()?.to_str()?.to_owned(),
+    ))
 }
 
-/// Checks the public APIs used by list and inspect commands on the node using the volume.
+/// Requires the writer to report both the attachment and its task throughout the I/O checks.
 pub(crate) async fn check_attached_node_apis(
     node: &TestNode,
     volume_name: &str,
     task_id: Uuid,
     expected_node_count: usize,
 ) -> anyhow::Result<()> {
-    check_volume_control_apis(node, volume_name, expected_node_count).await?;
-
-    let mut inspect = node.node.clients.cluster.volumes.get_status_request();
-    inspect.get().set_selector(volume_name);
-    let response = tokio::time::timeout(PUBLIC_API_TIMEOUT, inspect.send().promise)
-        .await
-        .context("volume inspect timed out while the volume was busy")??;
-    let volume = response
-        .get()
-        .context("volume inspect response")?
-        .get_volume()
-        .context("volume inspect payload")?;
-    if volume
-        .get_state()
-        .context("volume state in inspect response")?
-        != mantissa_protocol::volumes::VolumeState::Attached
-    {
-        anyhow::bail!("volume inspect did not report the volume as attached");
-    }
+    let (state, message) =
+        check_volume_control_apis(node, volume_name, expected_node_count).await?;
+    anyhow::ensure!(
+        state == VolumeState::Attached,
+        "expected '{volume_name}' to be attached on {}, got {state:?} ({message})",
+        node.id()
+    );
 
     let response = tokio::time::timeout(
         PUBLIC_API_TIMEOUT,
@@ -1981,7 +1981,7 @@ pub(crate) fn path_is_mounted(path: &Path) -> anyhow::Result<bool> {
     }))
 }
 
-/// Waits until public volume state and the kernel mount table agree on one attachment.
+/// Waits for the writer to report a healthy attachment before tests use its mounted path.
 pub(crate) async fn wait_for_attached_volume(
     cluster: &[TestNode],
     volume_id: Uuid,
@@ -2001,43 +2001,54 @@ pub(crate) async fn wait_for_attached_volume(
         .descriptor
         .to_storage()?;
     let key = mantissa_volume::catalog::ReplicaKey::from(&descriptor);
+    let selector = volume_id.to_string();
+    let mut last_inspect = None;
     let deadline = Instant::now() + timeout;
     let mut poll = tokio::time::interval(Duration::from_millis(100));
+
     loop {
         poll.tick().await;
         for node in cluster {
-            let attached_node_id = node
+            // Peers can still report an earlier mount. Only use the path
+            // published by the node that currently serves the volume.
+            let Some(path) = node
                 .node
                 .registries
                 .volumes
-                .get_group_status(volume_id)
-                .ok()
-                .flatten()
-                .filter(|status| status.status == VolumeStatus::InUse)
-                .and_then(|status| status.attached_node_id);
-            let Some(attached_node_id) = attached_node_id else {
+                .get_node_state(volume_id, node.id())?
+                .and_then(|state| state.local_path.map(PathBuf::from))
+            else {
                 continue;
             };
-            let path = cluster.iter().find_map(|observer| {
-                observer
-                    .node
-                    .registries
-                    .volumes
-                    .get_node_state(volume_id, attached_node_id)
-                    .ok()
-                    .flatten()
-                    .and_then(|state| state.local_path.map(PathBuf::from))
-            });
-            if let Some(path) = path
-                && let Some(attached) = cluster.iter().find(|node| node.id() == attached_node_id)
-                && attached.node.replicated_volume_is_mounted(key).await?
-                && path_is_mounted(&path)?
-            {
-                return Ok((attached_node_id, path));
+            if !node.node.replicated_volume_is_mounted(key).await? || !path_is_mounted(&path)? {
+                continue;
             }
+
+            // A usable mount can still report Degraded while a replica recovers.
+            // Wait here so the subsequent checks during writes never retry.
+            let response = inspect_volume(node, &selector).await?;
+            let volume = response.get()?.get_volume()?;
+            let state = volume.get_state()?;
+            let group = volume.get_group_status()?;
+            if state == VolumeState::Attached
+                && group.get_status()? == VolumeStatus::InUse.to_proto()
+                && group.get_attached_node_id()? == node.id().as_bytes()
+            {
+                return Ok((node.id(), path));
+            }
+
+            let message = volume.get_state_message()?.to_str()?;
+            last_inspect = Some(format!("{} reported {state:?} ({message})", node.id()));
         }
+
         if Instant::now() >= deadline {
-            anyhow::bail!("replicated volume did not become mounted before the deadline");
+            anyhow::bail!(
+                "volume {volume_id} did not become attached within {timeout:?}, {}. {}",
+                last_inspect
+                    .as_deref()
+                    .unwrap_or("no writer published a usable mount"),
+                replicated_volume_start_diagnostics(cluster, volume_id)
+            );
         }
     }
 }
@@ -2244,25 +2255,34 @@ async fn wait_for_failed_copy_recovery_status(
             Some(_) | None => None,
         };
         if let Some(timeout_reason) = timeout_reason {
-            let applied = cluster
-                .iter()
-                .map(|node| {
-                    (
-                        node.id(),
-                        node.node
-                            .replicated_volume_two_copy_state_is_applied_for_test(
-                                key,
-                                failed_node_id,
-                            ),
-                    )
-                })
-                .collect::<Vec<_>>();
             anyhow::bail!(
-                "{timeout_reason}; local_applied={applied:?}; {}",
-                replicated_volume_start_diagnostics(cluster, volume_id)
+                "{timeout_reason}. {}",
+                two_copy_recovery_diagnostics(cluster, key, failed_node_id)
             );
         }
     }
+}
+
+/// Shows which nodes applied the two-copy decision before recovery timed out.
+/// Include read errors so they cannot be mistaken for a delayed Raft decision.
+pub(crate) fn two_copy_recovery_diagnostics(
+    cluster: &[TestNode],
+    key: mantissa_volume::catalog::ReplicaKey,
+    failed_node_id: Uuid,
+) -> String {
+    let applied = cluster
+        .iter()
+        .map(|node| {
+            let result = node
+                .node
+                .replicated_volume_two_copy_state_is_applied_for_test(key, failed_node_id);
+
+            (node.id(), result)
+        })
+        .collect::<Vec<_>>();
+
+    let reports = replicated_volume_start_diagnostics(cluster, *key.volume_id().as_uuid());
+    format!("Two-copy state by node: {applied:?}. {reports}")
 }
 
 /// Separates failure detection from the grace and Raft phases of one copy recovery.
@@ -3429,31 +3449,15 @@ pub(crate) async fn run_replicated_volume_public_flow(
         )
         .await?;
 
-        let mut status_request = attached_node
-            .node
-            .clients
-            .cluster
-            .volumes
-            .get_status_request();
-        status_request.get().set_selector("real-replicated");
-        let status_response = status_request
-            .send()
-            .promise
-            .await
-            .context("read replicated volume status")?;
-        let status = status_response
-            .get()
-            .context("replicated volume status response")?;
-        let status = status
-            .get_volume()
-            .context("replicated volume status payload")?;
-        if status
-            .get_state()
-            .context("replicated volume public state")?
-            != mantissa_protocol::volumes::VolumeState::Attached
-        {
-            anyhow::bail!("replicated volume status did not report attached");
-        }
+        let response = inspect_volume(attached_node, "real-replicated").await?;
+        let status = response.get()?.get_volume()?;
+        let state = status.get_state()?;
+        anyhow::ensure!(
+            state == VolumeState::Attached,
+            "expected volume to remain attached on {attached_node_id}, got {state:?} ({})",
+            status.get_state_message()?.to_str()?
+        );
+
         let plan = status.get_plan().context("replicated volume plan")?;
         let group = status
             .get_group_status()

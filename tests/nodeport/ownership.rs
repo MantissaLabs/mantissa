@@ -10,6 +10,7 @@ use mantissa::runtime::testing::{IN_MEMORY_RUNTIME_BACKEND_KIND, InMemoryRuntime
 use mantissa::scheduler::placement::{PlacementConstraint, PlacementConstraintSelector};
 use mantissa::server::headless::{HeadlessConfig, HeadlessTransport};
 use mantissa_client::config::ClientConfig;
+use nlink::NETNS_RUN_DIR;
 use nlink::netlink::link::BridgeLink;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -109,6 +110,22 @@ async fn check_withdrawal(
     Ok(())
 }
 
+/// Give each simulated host its own directory for named network namespaces.
+/// Call this after making mount propagation private.
+fn mount_private_netns_dir() -> Result<()> {
+    // On a fresh host the mount point may not exist until the first Netns::create.
+    std::fs::create_dir_all(NETNS_RUN_DIR).context("create the network namespace directory")?;
+
+    mount(
+        Some("tmpfs"),
+        NETNS_RUN_DIR,
+        Some("tmpfs"),
+        MsFlags::empty(),
+        None::<&str>,
+    )
+    .context("mount a private network namespace directory")
+}
+
 /// Each daemon has its own Linux network namespace, mount namespace and BPF filesystem.
 async fn start_worker() -> Result<()> {
     let directory = PathBuf::from(std::env::var_os(WORKER).context("missing publisher directory")?);
@@ -117,13 +134,7 @@ async fn start_worker() -> Result<()> {
     nix::sched::setns(&namespace, CloneFlags::CLONE_NEWNET)?;
     unshare(CloneFlags::CLONE_NEWNS)?;
     mount_private_filesystems()?;
-    mount(
-        Some("tmpfs"),
-        "/run/netns",
-        Some("tmpfs"),
-        MsFlags::empty(),
-        None::<&str>,
-    )?;
+    mount_private_netns_dir()?;
 
     let address = std::fs::read_to_string(directory.join("address"))?;
     let port: u16 = std::fs::read_to_string(directory.join("port"))?.parse()?;
@@ -303,13 +314,8 @@ impl Publisher {
 /// cleanup can replace a developer's underlay routes or kernel maps.
 async fn exercise_publishers() -> Result<()> {
     isolate_publisher().await?;
-    mount(
-        Some("tmpfs"),
-        "/run/netns",
-        Some("tmpfs"),
-        MsFlags::empty(),
-        None::<&str>,
-    )?;
+    mount_private_netns_dir()?;
+
     let route = Connection::<Route>::new()?;
     route
         .add_link(BridgeLink::new("underlay").stp(false))
