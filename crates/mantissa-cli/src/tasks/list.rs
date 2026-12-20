@@ -142,7 +142,7 @@ fn render_task_row(row: &TaskRow, no_trunc: bool) -> RenderedTaskRow {
         slot: truncate_field(&row.slot, SLOT_MAX_CHARS, no_trunc),
         cpu: format_cpu(row.cpu_millis),
         memory: format_bytes(row.memory_bytes),
-        gpu_count: row.gpu_count,
+        gpu_count: row.gpu.count,
         command: truncate_field(&row.command, COMMAND_MAX_CHARS, no_trunc),
         node: truncate_field(&row.node, NODE_MAX_CHARS, no_trunc),
         host_ports: truncate_field(

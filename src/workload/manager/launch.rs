@@ -56,7 +56,7 @@ pub(super) struct InstanceLaunchRequest<'a> {
     pub tty: bool,
     pub cpu_millis: u64,
     pub memory_bytes: u64,
-    pub gpu_count: u32,
+    pub gpu: &'a mantissa_client::gpu::GpuRequest,
     pub gpu_device_ids: &'a [String],
     pub env: &'a [TaskEnvironmentVariable],
     pub secret_files: &'a [WorkloadSecretFile],
@@ -244,16 +244,16 @@ impl WorkloadManager {
         anyhow::ensure!(
             crate::gpu::valid_gpu_bindings(
                 request.execution_platform,
-                request.gpu_count,
+                request.gpu.count,
                 request.gpu_device_ids,
             ),
             "task {} requires {} distinct GPUs for {} execution",
             request.task_name,
-            request.gpu_count,
+            request.gpu.count,
             request.execution_platform.as_str()
         );
 
-        let gpu_device_ids = (request.gpu_count > 0).then(|| request.gpu_device_ids.to_vec());
+        let gpu_device_ids = (!request.gpu.is_empty()).then(|| request.gpu_device_ids.to_vec());
 
         if request.execution_platform == ExecutionPlatform::Oci
             && let Some(device_ids) = gpu_device_ids.as_ref()
@@ -541,22 +541,21 @@ impl WorkloadManager {
         self.validate_gpu_ownership(&snapshot, request)
     }
 
-    /// Check the task's current reservations before either runtime can use
-    /// device IDs from a plan that may have been cancelled.
+    /// Verify that each device still matches the request and belongs to this task
+    /// before either runtime uses a plan that may have been cancelled.
     fn validate_gpu_ownership(
         &self,
         snapshot: &crate::scheduler::SchedulerSnapshot,
         request: &InstanceLaunchRequest<'_>,
     ) -> anyhow::Result<()> {
         for id in request.gpu_device_ids {
-            let reserved = snapshot.gpu_devices.iter().any(|device| {
-                device.device_id == *id
-                    && matches!(&device.state,
-                    crate::scheduler::GpuDeviceState::Reserved(owner)
-                    if owner.owner == self.local_node_id && owner.task_id == Some(request.task_id))
-            });
-
-            anyhow::ensure!(reserved, "task {} no longer owns GPU {id}", request.task_id);
+            let state = super::assigned_gpu_state(snapshot, request.task_id, id, request.gpu)?;
+            anyhow::ensure!(
+                matches!(state, crate::scheduler::GpuDeviceState::Reserved(owner)
+                    if owner.owner == self.local_node_id && owner.task_id == Some(request.task_id)),
+                "task {} no longer owns GPU {id}",
+                request.task_id
+            );
         }
 
         Ok(())

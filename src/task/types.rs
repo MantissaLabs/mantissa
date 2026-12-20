@@ -11,6 +11,7 @@ use crate::workload::model::{
     WorkloadStateKind,
 };
 use crate::workload::types::{WorkloadLivenessProbe, WorkloadPortBinding, WorkloadRestartPolicy};
+use mantissa_client::gpu::GpuRequest;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -63,7 +64,7 @@ pub struct TaskSpec {
     pub cpu_millis: u64,
     pub memory_bytes: u64,
     #[serde(default)]
-    pub gpu_count: u32,
+    pub gpu: GpuRequest,
     #[serde(default)]
     pub gpu_device_ids: Vec<String>,
     #[serde(default)]
@@ -126,7 +127,7 @@ impl TaskSpec {
             slot_id: spec.slot_id,
             cpu_millis: spec.cpu_millis,
             memory_bytes: spec.memory_bytes,
-            gpu_count: spec.gpu_count,
+            gpu: spec.gpu.clone(),
             gpu_device_ids: spec.gpu_device_ids.clone(),
             restart_policy: spec.restart_policy.clone(),
             termination_grace_period_secs: spec.termination_grace_period_secs,

@@ -1,3 +1,4 @@
+use crate::resources::WorkloadResources;
 use anyhow::{Context, Result, anyhow, ensure};
 use mantissa_net::source_cidrs::normalize_source_cidrs;
 use mantissa_protocol::services::MAX_SERVICE_DEPLOY_BYTES;
@@ -41,24 +42,6 @@ pub struct ServiceManifest {
     pub update: ServiceUpdateStrategy,
     #[serde(default)]
     pub deployment: ServiceDeploymentPolicy,
-}
-
-#[derive(Debug, Deserialize, Clone)]
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-pub struct TaskTemplateResources {
-    #[cfg_attr(feature = "openapi", schema(minimum = 1))]
-    pub cpu_millis: u64,
-    #[cfg_attr(feature = "openapi", schema(minimum = 1))]
-    pub memory_mb: u64,
-    #[serde(default)]
-    pub gpu_count: u32,
-}
-
-impl TaskTemplateResources {
-    pub fn memory_bytes(&self) -> u64 {
-        const MB: u64 = 1_048_576; // 1024 * 1024
-        self.memory_mb.saturating_mul(MB)
-    }
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -365,7 +348,7 @@ pub struct TaskTemplateSpec {
     pub depends_on: Vec<String>,
     #[serde(default = "default_replicas")]
     pub replicas: u16,
-    pub resources: TaskTemplateResources,
+    pub resources: WorkloadResources,
     #[serde(default)]
     pub autoscale: Option<TaskTemplateAutoscalePolicy>,
     #[serde(default)]
@@ -1313,11 +1296,12 @@ mod tests {
             .join(path)
     }
 
-    fn valid_resources() -> TaskTemplateResources {
-        TaskTemplateResources {
+    /// Supply the mandatory CPU and memory for tests that vary other template fields.
+    fn valid_resources() -> WorkloadResources {
+        WorkloadResources {
             cpu_millis: 250,
             memory_mb: 128,
-            gpu_count: 0,
+            gpu: Default::default(),
         }
     }
 
@@ -2199,14 +2183,14 @@ mod tests {
                     resources: (
                         cpu_millis: 1000,
                         memory_mb: 4096,
-                        gpu_count: 1,
+                        gpu: (count: 1, model: "H100"),
                     ),
                 )],
             )"#,
         )?;
 
         manifest.validate()?;
-        assert_eq!(manifest.task_templates[0].resources.gpu_count, 1);
+        assert_eq!(manifest.task_templates[0].resources.gpu.count, 1);
 
         let port = ron::from_str(r#"(name: "http", target: 8080, host: 18080, protocol: tcp)"#)?;
         manifest.task_templates[0].ports.push(port);

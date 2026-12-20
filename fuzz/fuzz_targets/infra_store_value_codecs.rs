@@ -24,6 +24,7 @@ use uuid::Uuid;
 
 const MAX_TEXT_BYTES: usize = 48;
 const MAX_SECRET_BYTES: usize = 256;
+const MAX_GPU_DEVICES: u32 = 32;
 
 #[derive(Arbitrary, Debug)]
 struct InfraInput {
@@ -60,8 +61,15 @@ fn build_scheduler_digest(input: &InfraInput) -> SchedulerDigestValue {
         free_memory_bytes: input.numbers[4],
         largest_free_slot_cpu_millis: input.numbers[5],
         largest_free_slot_memory_bytes: input.numbers[6],
-        free_gpu_count: input.numbers[7] as u32,
-        free_vfio_gpu_count: 0,
+        gpu_capacity: vec![mantissa::gpu::GpuCapacity {
+            platform: Default::default(),
+            capabilities: mantissa::gpu::GpuCapabilities {
+                model: token("GPU", &input.text),
+                memory_bytes: input.numbers[8],
+                ..Default::default()
+            },
+            count: (input.numbers[7] as u32 % MAX_GPU_DEVICES) + 1,
+        }],
         gpu_runtime_ready: flag(input.flags, 0),
     }
 }

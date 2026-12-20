@@ -94,6 +94,7 @@ the guest and 128 MiB on the host per VM.
 | `state_root`, `cache_root` | `/var/lib/mantissa/microvm`, `/var/cache/mantissa/microvm` |
 | `uid_start`, `max_instances` | 1024 jailer identities starting at UID 3000000 |
 | `gpu_pci_addresses` | Omit for [automatic VFIO GPU discovery](gpu-setup.md#firecracker-gpu-passthrough). List specific addresses to restrict access or use `[]` to disable GPU scheduling. |
+| `gpu_capabilities` | Optional [model, memory and CUDA compute capability by PCI address](gpu-setup.md#firecracker-gpu-passthrough). The worker trusts these values for eligible VFIO devices. |
 
 If multiple daemons share a host, give each Firecracker worker separate
 state and cache directories and a distinct UID range.

@@ -115,7 +115,7 @@ async fn firecracker_runtime_starts_sandboxed_task_through_public_api() -> Resul
                         command: &["sandbox-main".into()],
                         cpu_millis: 500,
                         memory_bytes: 64 * 1024 * 1024,
-                        gpu_count: 0,
+                        gpu: Default::default(),
                         volumes: &[],
                     },
                 )

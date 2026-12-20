@@ -171,7 +171,12 @@ pub(super) fn compare_remote_candidate_hints(
                 .free_slot_count
                 .cmp(&left.digest.free_slot_count),
         )
-        .then(right.digest.free_gpu_count.cmp(&left.digest.free_gpu_count))
+        .then_with(|| {
+            right
+                .digest
+                .free_gpu_count()
+                .cmp(&left.digest.free_gpu_count())
+        })
         .then(
             right
                 .digest
@@ -230,8 +235,7 @@ mod tests {
                 free_memory_bytes: 1024 * 1_024 * 1_024,
                 largest_free_slot_cpu_millis: 500,
                 largest_free_slot_memory_bytes: 512 * 1_024 * 1_024,
-                free_gpu_count: 0,
-                free_vfio_gpu_count: 0,
+                gpu_capacity: Vec::new(),
                 gpu_runtime_ready: true,
             },
             ready_networks: HashSet::new(),

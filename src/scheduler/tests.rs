@@ -1,4 +1,5 @@
 use super::*;
+use mantissa_client::gpu::GpuRequest;
 
 use mantissa_store::codec::StoreValueCodec;
 
@@ -185,7 +186,7 @@ async fn in_flight_update_cannot_overwrite_recovered_reservations() {
     let original = scheduler
         .init_slots([SlotSpec {
             slot_id: 1,
-            capacity: SlotCapacity::new(1_000, 1024, 0),
+            capacity: SlotCapacity::new(1_000, 1024),
         }])
         .await
         .unwrap();
@@ -229,7 +230,7 @@ async fn scheduler_summary_preserves_recovery_errors_and_reservations() {
     let scheduler = Rc::new(scheduler);
     let actor = scheduler.store_key.to_uuid();
     let initial = scheduler
-        .init_slots([SlotSpec::new(1, SlotCapacity::new(1_000, 1024, 0))])
+        .init_slots([SlotSpec::new(1, SlotCapacity::new(1_000, 1024))])
         .await
         .unwrap();
     let reserved = scheduler
@@ -296,17 +297,17 @@ fn sample_scheduler_snapshot() -> SchedulerSnapshot {
         slots: vec![
             ResourceSlot {
                 slot_id: 1,
-                capacity: SlotCapacity::new(500, 256 * 1024 * 1024, 0),
+                capacity: SlotCapacity::new(500, 256 * 1024 * 1024),
                 state: SlotState::Free,
             },
             ResourceSlot {
                 slot_id: 2,
-                capacity: SlotCapacity::new(1_000, 512 * 1024 * 1024, 0),
+                capacity: SlotCapacity::new(1_000, 512 * 1024 * 1024),
                 state: SlotState::Leased(lease.clone()),
             },
             ResourceSlot {
                 slot_id: 3,
-                capacity: SlotCapacity::new(2_000, 1024 * 1024 * 1024, 1),
+                capacity: SlotCapacity::new(2_000, 1024 * 1024 * 1024),
                 state: SlotState::Reserved(SlotReservation {
                     owner: reservation_owner,
                     task_id: Some(reserved_task),
@@ -320,8 +321,11 @@ fn sample_scheduler_snapshot() -> SchedulerSnapshot {
                 index: 0,
                 uuid: Some("GPU-a".to_string()),
                 pci_bus_id: Some("0000:01:00.0".to_string()),
-                name: "Test GPU A".to_string(),
-                memory_total_bytes: 16 * 1024 * 1024 * 1024,
+                capabilities: crate::gpu::GpuCapabilities {
+                    model: "Test GPU A".to_string(),
+                    memory_bytes: 16 * 1024 * 1024 * 1024,
+                    ..Default::default()
+                },
                 state: GpuDeviceState::Leased(lease),
             },
             GpuDevice {
@@ -329,8 +333,11 @@ fn sample_scheduler_snapshot() -> SchedulerSnapshot {
                 index: 1,
                 uuid: None,
                 pci_bus_id: None,
-                name: "Test GPU B".to_string(),
-                memory_total_bytes: 24 * 1024 * 1024 * 1024,
+                capabilities: crate::gpu::GpuCapabilities {
+                    model: "Test GPU B".to_string(),
+                    memory_bytes: 24 * 1024 * 1024 * 1024,
+                    ..Default::default()
+                },
                 state: GpuDeviceState::Reserved(GpuDeviceReservation {
                     owner: reservation_owner,
                     task_id: None,
@@ -342,8 +349,11 @@ fn sample_scheduler_snapshot() -> SchedulerSnapshot {
                 index: 2,
                 uuid: Some("GPU-c".to_string()),
                 pci_bus_id: Some("0000:03:00.0".to_string()),
-                name: "Test GPU C".to_string(),
-                memory_total_bytes: 32 * 1024 * 1024 * 1024,
+                capabilities: crate::gpu::GpuCapabilities {
+                    model: "Test GPU C".to_string(),
+                    memory_bytes: 32 * 1024 * 1024 * 1024,
+                    ..Default::default()
+                },
                 state: GpuDeviceState::Free,
             },
         ],
@@ -610,9 +620,9 @@ async fn init_slots_sets_free_state() {
     let (scheduler, _dir) = make_scheduler().await;
     let snapshot = scheduler
         .init_slots([
-            SlotSpec::new(1, SlotCapacity::new(500, 512 * 1024 * 1024, 0)),
-            SlotSpec::new(2, SlotCapacity::new(500, 512 * 1024 * 1024, 0)),
-            SlotSpec::new(3, SlotCapacity::new(1000, 1024 * 1024 * 1024, 0)),
+            SlotSpec::new(1, SlotCapacity::new(500, 512 * 1024 * 1024)),
+            SlotSpec::new(2, SlotCapacity::new(500, 512 * 1024 * 1024)),
+            SlotSpec::new(3, SlotCapacity::new(1000, 1024 * 1024 * 1024)),
         ])
         .await
         .unwrap();
@@ -638,8 +648,8 @@ async fn reserve_slots_marks_slots() {
     let (scheduler, _dir) = make_scheduler().await;
     scheduler
         .init_slots([
-            SlotSpec::new(10, SlotCapacity::new(1000, 1024 * 1024 * 1024, 0)),
-            SlotSpec::new(20, SlotCapacity::new(500, 512 * 1024 * 1024, 0)),
+            SlotSpec::new(10, SlotCapacity::new(1000, 1024 * 1024 * 1024)),
+            SlotSpec::new(20, SlotCapacity::new(500, 512 * 1024 * 1024)),
         ])
         .await
         .unwrap();
@@ -682,7 +692,7 @@ async fn reserve_slots_conflict_returns_error() {
     scheduler
         .init_slots([SlotSpec::new(
             1,
-            SlotCapacity::new(1000, 1024 * 1024 * 1024, 0),
+            SlotCapacity::new(1000, 1024 * 1024 * 1024),
         )])
         .await
         .unwrap();
@@ -736,7 +746,7 @@ async fn free_slots_releases_reservations() {
     scheduler
         .init_slots([SlotSpec::new(
             5,
-            SlotCapacity::new(1000, 1024 * 1024 * 1024, 0),
+            SlotCapacity::new(1000, 1024 * 1024 * 1024),
         )])
         .await
         .unwrap();
@@ -766,7 +776,7 @@ async fn free_slots_unknown_slot_errors() {
     scheduler
         .init_slots([SlotSpec::new(
             5,
-            SlotCapacity::new(1000, 1024 * 1024 * 1024, 0),
+            SlotCapacity::new(1000, 1024 * 1024 * 1024),
         )])
         .await
         .unwrap();
@@ -785,8 +795,8 @@ async fn reserve_slots_version_mismatch() {
     let (scheduler, _dir) = make_scheduler().await;
     scheduler
         .init_slots([
-            SlotSpec::new(1, SlotCapacity::new(500, 512 * 1024 * 1024, 0)),
-            SlotSpec::new(2, SlotCapacity::new(500, 512 * 1024 * 1024, 0)),
+            SlotSpec::new(1, SlotCapacity::new(500, 512 * 1024 * 1024)),
+            SlotSpec::new(2, SlotCapacity::new(500, 512 * 1024 * 1024)),
         ])
         .await
         .unwrap();
@@ -829,7 +839,7 @@ async fn vm_gpu_stays_reserved_until_runtime_cleanup() -> anyhow::Result<()> {
     scheduler.set_runtime_set(RuntimeSet::singleton("in-memory", backend.clone()));
 
     let device = "vfio:0000:01:00.0";
-    let slot = SlotSpec::new(1, SlotCapacity::new(500, 512 << 20, 0));
+    let slot = SlotSpec::new(1, SlotCapacity::new(500, 512 << 20));
     let gpu = GpuDeviceSpec::new(device, 0, None, Some("0000:01:00.0".into()), "VM GPU", 0);
     let initial = scheduler.init_resources([slot], [gpu]).await?;
 
@@ -881,7 +891,7 @@ async fn runtime_ownership_keeps_scheduler_slots_reserved_until_cleanup() {
     let runtimes = RuntimeSet::singleton("in-memory", backend.clone());
     scheduler.set_runtime_set(runtimes.clone());
     scheduler
-        .init_slots([SlotSpec::new(1, SlotCapacity::new(1000, 64 << 20, 0))])
+        .init_slots([SlotSpec::new(1, SlotCapacity::new(1000, 64 << 20))])
         .await
         .expect("initialize scheduler");
     let task = Uuid::new_v4();
@@ -942,10 +952,7 @@ async fn prepare_task_leases_rechecks_runtime_health_before_mutation() {
 
     let (scheduler, _dir) = make_scheduler().await;
     scheduler
-        .init_slots([SlotSpec::new(
-            1,
-            SlotCapacity::new(500, 512 * 1024 * 1024, 0),
-        )])
+        .init_slots([SlotSpec::new(1, SlotCapacity::new(500, 512 * 1024 * 1024))])
         .await
         .expect("init slots");
     let runtimes = RuntimeSet::singleton("in-memory", Arc::new(InMemoryRuntimeBackend::default()));
@@ -961,7 +968,7 @@ async fn prepare_task_leases_rechecks_runtime_health_before_mutation() {
         task_id: Uuid::new_v4(),
         cpu_millis: 250,
         memory_bytes: 128 * 1024 * 1024,
-        gpu_count: 0,
+        gpu: Default::default(),
         execution_assignment: Some(ExecutionAssignment {
             platform: None,
             contract,
@@ -1000,9 +1007,9 @@ async fn prepare_task_leases_prepares_exact_bindings() {
     let (scheduler, _dir) = make_scheduler().await;
     scheduler
         .init_slots([
-            SlotSpec::new(1, SlotCapacity::new(500, 512 * 1024 * 1024, 0)),
-            SlotSpec::new(2, SlotCapacity::new(500, 512 * 1024 * 1024, 0)),
-            SlotSpec::new(3, SlotCapacity::new(1_000, 1024 * 1024 * 1024, 0)),
+            SlotSpec::new(1, SlotCapacity::new(500, 512 * 1024 * 1024)),
+            SlotSpec::new(2, SlotCapacity::new(500, 512 * 1024 * 1024)),
+            SlotSpec::new(3, SlotCapacity::new(1_000, 1024 * 1024 * 1024)),
         ])
         .await
         .unwrap();
@@ -1019,14 +1026,14 @@ async fn prepare_task_leases_prepares_exact_bindings() {
                     task_id: task_a,
                     cpu_millis: 1_500,
                     memory_bytes: 1536 * 1024 * 1024,
-                    gpu_count: 0,
+                    gpu: Default::default(),
                 },
                 TaskLeaseIntent {
                     execution_assignment: None,
                     task_id: task_b,
                     cpu_millis: 500,
                     memory_bytes: 512 * 1024 * 1024,
-                    gpu_count: 0,
+                    gpu: Default::default(),
                 },
             ],
         )
@@ -1054,8 +1061,8 @@ async fn prepare_task_leases_is_atomic_on_failure() {
     let (scheduler, _dir) = make_scheduler().await;
     scheduler
         .init_slots([
-            SlotSpec::new(1, SlotCapacity::new(500, 512 * 1024 * 1024, 0)),
-            SlotSpec::new(2, SlotCapacity::new(500, 512 * 1024 * 1024, 0)),
+            SlotSpec::new(1, SlotCapacity::new(500, 512 * 1024 * 1024)),
+            SlotSpec::new(2, SlotCapacity::new(500, 512 * 1024 * 1024)),
         ])
         .await
         .unwrap();
@@ -1070,14 +1077,14 @@ async fn prepare_task_leases_is_atomic_on_failure() {
                     task_id: Uuid::new_v4(),
                     cpu_millis: 500,
                     memory_bytes: 512 * 1024 * 1024,
-                    gpu_count: 0,
+                    gpu: Default::default(),
                 },
                 TaskLeaseIntent {
                     execution_assignment: None,
                     task_id: Uuid::new_v4(),
                     cpu_millis: 1_500,
                     memory_bytes: 1536 * 1024 * 1024,
-                    gpu_count: 0,
+                    gpu: Default::default(),
                 },
             ],
         )
@@ -1186,7 +1193,7 @@ async fn recovered_gpu_reservation_blocks_driver_change_until_release() -> anyho
         ("Firecracker to Docker", vfio, docker),
     ] {
         let (scheduler, _directory) = make_scheduler().await;
-        let capacity = SlotCapacity::new(500, 512 << 20, 0);
+        let capacity = SlotCapacity::new(500, 512 << 20);
         let initial = scheduler
             .init_resources([SlotSpec::new(1, capacity)], [previous.clone()])
             .await?;
@@ -1203,10 +1210,12 @@ async fn recovered_gpu_reservation_blocks_driver_change_until_release() -> anyho
         let recovered = scheduler
             .reconcile_recovered_resources(busy.version, vec![next.clone()], capacity)
             .await?;
-        assert_eq!(
-            recovered, busy,
-            "{case} exposed a reserved card under a second name"
-        );
+
+        // The reservation survives, but the old driver can no longer verify the model.
+        let mut expected = busy;
+        expected.version += 1;
+        expected.gpu_devices[0].capabilities = Default::default();
+        assert_eq!(recovered, expected, "{case} changed the saved binding");
 
         let released = scheduler
             .free_resources(recovered.version, vec![], vec![previous.device_id])
@@ -1228,7 +1237,7 @@ async fn recovered_gpu_reservation_blocks_driver_change_until_release() -> anyho
 async fn replacing_a_recovered_gpu_lease_switches_the_binding_atomically() -> anyhow::Result<()> {
     let (scheduler, _directory) = make_scheduler().await;
     let (docker, vfio) = gpu_driver_bindings();
-    let capacity = SlotCapacity::new(500, 512 << 20, 0);
+    let capacity = SlotCapacity::new(500, 512 << 20);
     let initial = scheduler
         .init_resources([SlotSpec::new(1, capacity)], [docker.clone()])
         .await?;
@@ -1255,7 +1264,15 @@ async fn replacing_a_recovered_gpu_lease_switches_the_binding_atomically() -> an
     let recovered = scheduler
         .reconcile_recovered_resources(leased.version, vec![vfio.clone()], capacity)
         .await?;
-    assert_eq!(recovered, leased, "recovery released a prepared GPU");
+
+    // The previous driver is gone. Keep its lease without advertising stale properties.
+    let mut expected = leased;
+    expected.version += 1;
+    expected.gpu_devices[0].capabilities = Default::default();
+    assert_eq!(
+        recovered, expected,
+        "recovery changed the prepared GPU binding"
+    );
 
     let replacement = prepare(recovered.version, vfio.device_id.clone()).await?;
     assert_eq!(replacement.leases[0].gpu_device_ids, [vfio.device_id]);
@@ -1281,7 +1298,7 @@ async fn concurrent_gpu_requests_cannot_split_a_slot_reservation() -> anyhow::Re
     let (scheduler, _directory) = make_scheduler().await;
     let (mut docker, vfio) = gpu_driver_bindings();
     docker.pci_bus_id = Some("0000:01:00.0".into());
-    let slot = SlotSpec::new(1, SlotCapacity::new(500, 512 << 20, 0));
+    let slot = SlotSpec::new(1, SlotCapacity::new(500, 512 << 20));
     let initial = scheduler
         .init_resources([slot], [docker.clone(), vfio.clone()])
         .await?;
@@ -1364,7 +1381,7 @@ async fn firecracker_gpu_worker_schedules_by_count_without_nvml() -> anyhow::Res
         task_id: Uuid::new_v4(),
         cpu_millis: 250,
         memory_bytes: 128 << 20,
-        gpu_count: 1,
+        gpu: GpuRequest::count(1),
         execution_assignment: Some(ExecutionAssignment {
             resources: contract
                 .overhead
@@ -1374,12 +1391,51 @@ async fn firecracker_gpu_worker_schedules_by_count_without_nvml() -> anyhow::Res
         }),
     };
 
+    let mut constrained = intent.clone();
+    constrained.gpu.model = "H100".into();
+    let unknown = scheduler
+        .prepare_task_leases(coordinator, 30_000, vec![constrained.clone()])
+        .await;
+    assert!(
+        matches!(unknown, Err(SchedulerError::InsufficientResources { .. })),
+        "a PCI address alone cannot establish the model"
+    );
+
     let prepared = scheduler
         .prepare_task_lease_group(coordinator, group, 30_000, vec![intent.clone()])
         .await?;
     assert_eq!(prepared.leases[0].gpu_device_ids, ["vfio:0000:03:00.0"]);
 
     scheduler.abort_task_lease_group(coordinator, group).await?;
+
+    // Only the discovered address may contribute capacity, even if the
+    // operator supplied measurements for a second card.
+    let mut backend = InMemoryRuntimeBackend::default();
+    backend.vfio_gpu_addresses.push("0000:03:00.0".into());
+    for address in ["0000:03:00.0", "0000:04:00.0"] {
+        backend.vfio_capabilities.insert(
+            address.into(),
+            crate::gpu::GpuCapabilities {
+                model: "NVIDIA H100".into(),
+                memory_bytes: 79 << 30,
+                compute_capability: "9.0".parse().unwrap(),
+            },
+        );
+    }
+
+    let runtimes = RuntimeSet::singleton("firecracker", Arc::new(backend));
+    scheduler.set_runtime_set(runtimes.clone());
+    let measured = scheduler.initialize_with_node(&node, config).await?;
+    assert_eq!(measured.gpu_devices.len(), 1);
+    constrained.gpu.min_memory_bytes = 70 << 30;
+    constrained.gpu.min_compute_capability = "9.0".parse().unwrap();
+
+    let matched = scheduler
+        .prepare_task_lease_group(coordinator, group, 30_000, vec![constrained])
+        .await?;
+    assert_eq!(matched.leases[0].gpu_device_ids, ["vfio:0000:03:00.0"]);
+    scheduler.abort_task_lease_group(coordinator, group).await?;
+
     let disabled = runtimes.with_disabled("firecracker", "disabled for maintenance".into())?;
     scheduler.set_runtime_set(disabled);
     let unavailable = scheduler.initialize_with_node(&node, config).await?;
@@ -1408,7 +1464,7 @@ async fn firecracker_gpu_lease_keeps_docker_capacity_separate() -> anyhow::Resul
     let (scheduler, _dir) = make_scheduler().await;
     let docker = "GPU-docker";
     let vfio = "vfio:0000:02:00.0";
-    let slots = [1, 2].map(|id| SlotSpec::new(id, SlotCapacity::new(500, 2048 << 20, 0)));
+    let slots = [1, 2].map(|id| SlotSpec::new(id, SlotCapacity::new(500, 2048 << 20)));
     let devices = [
         GpuDeviceSpec::new(
             docker,
@@ -1430,7 +1486,7 @@ async fn firecracker_gpu_lease_keeps_docker_capacity_separate() -> anyhow::Resul
         task_id: Uuid::new_v4(),
         cpu_millis: 250,
         memory_bytes: 128 << 20,
-        gpu_count: 1,
+        gpu: GpuRequest::count(1),
         execution_assignment: Some(ExecutionAssignment {
             resources: contract
                 .overhead
@@ -1443,8 +1499,15 @@ async fn firecracker_gpu_lease_keeps_docker_capacity_separate() -> anyhow::Resul
     let digest = SchedulerDigestValue::from_snapshot(coordinator, &initial);
     let bytes = digest.encode_store_value()?;
     let recovered = SchedulerDigestValue::decode_store_value(&bytes)?;
-    assert_eq!(recovered.free_gpu_count, 2);
-    assert_eq!(recovered.free_vfio_gpu_count, 1);
+    assert_eq!(recovered.free_gpu_count(), 2);
+    assert_eq!(
+        recovered
+            .gpu_capacity
+            .iter()
+            .filter(|group| group.platform == ExecutionPlatform::MicroVm)
+            .count(),
+        1
+    );
 
     let batch = scheduler
         .prepare_task_leases(coordinator, 30_000, vec![vm.clone()])
@@ -1476,15 +1539,154 @@ async fn firecracker_gpu_lease_keeps_docker_capacity_separate() -> anyhow::Resul
     Ok(())
 }
 
+/// A request must match every constraint on every card. A failed batch must
+/// leave both its earlier GPU choices and CPU slots available for retry.
+#[tokio::test]
+async fn gpu_leases_match_model_memory_and_compute_on_each_device() -> anyhow::Result<()> {
+    use crate::workload::model::ExecutionPlatform;
+
+    let (scheduler, _dir) = make_scheduler().await;
+    let slots = (1..=4).map(|id| SlotSpec::new(id, SlotCapacity::new(500, 512 << 20)));
+    let devices = [
+        ("gpu-a", "NVIDIA H100 80GB HBM3", 80, "9.0"),
+        ("gpu-b", "NVIDIA RTX 4090", 24, "8.9"),
+        ("gpu-c", "NVIDIA A100-SXM4-80GB", 80, "8.0"),
+        ("gpu-d", "NVIDIA H100 80GB HBM3", 80, "9.0"),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, (id, model, gib, version))| {
+        let mut spec = GpuDeviceSpec::new(id, index as u32, None, None, model, gib << 30);
+        spec.capabilities.compute_capability = version.parse().unwrap();
+        spec
+    });
+    let initial = scheduler.init_resources(slots, devices).await?;
+    let coordinator = Uuid::new_v4();
+    let inference = TaskLeaseIntent {
+        task_id: Uuid::new_v4(),
+        execution_assignment: None,
+        cpu_millis: 250,
+        memory_bytes: 128 << 20,
+        gpu: GpuRequest {
+            min_memory_bytes: 16 << 30,
+            ..GpuRequest::count(1)
+        },
+    };
+    let training = TaskLeaseIntent {
+        task_id: Uuid::new_v4(),
+        gpu: GpuRequest {
+            model: "h100".into(),
+            min_memory_bytes: 70 << 30,
+            min_compute_capability: "9.0".parse().unwrap(),
+            count: 2,
+        },
+        ..inference.clone()
+    };
+
+    let mut digest = SchedulerDigestValue::from_snapshot(coordinator, &initial);
+    digest.gpu_runtime_ready = true;
+    let digest = SchedulerDigestValue::decode_store_value(&digest.encode_store_value()?)?;
+    assert_eq!(
+        digest.gpu_capacity.len(),
+        3,
+        "identical devices share one group"
+    );
+    assert!(digest.can_supply(ExecutionPlatform::Oci, &training.gpu));
+    assert!(!digest.can_supply(ExecutionPlatform::MicroVm, &training.gpu));
+
+    for (reason, count, model, memory, version) in [
+        ("model boundary", 1, "A10", 16, "8.0"),
+        ("insufficient matching cards", 3, "H100", 70, "9.0"),
+        ("memory belongs to another device", 1, "RTX 4090", 70, "8.0"),
+        ("compute belongs to another device", 1, "A100", 70, "9.0"),
+        ("two-digit version", 1, "H100", 70, "10.0"),
+    ] {
+        let mut unavailable = training.clone();
+        unavailable.gpu = GpuRequest {
+            count,
+            model: model.to_owned(),
+            min_memory_bytes: memory << 30,
+            min_compute_capability: version.parse().unwrap(),
+        };
+
+        assert!(
+            !digest.can_supply(ExecutionPlatform::Oci, &unavailable.gpu),
+            "{reason}"
+        );
+        let result = scheduler
+            .prepare_task_leases(coordinator, 30_000, vec![inference.clone(), unavailable])
+            .await;
+        assert!(
+            matches!(result, Err(SchedulerError::InsufficientResources { .. })),
+            "{reason}"
+        );
+        assert_eq!(
+            scheduler.snapshot().await?.as_ref(),
+            Some(&initial),
+            "{reason} leaked capacity"
+        );
+    }
+
+    let prepared = scheduler
+        .prepare_task_leases(coordinator, 30_000, vec![inference, training.clone()])
+        .await?;
+    assert_eq!(
+        prepared.leases[0].gpu_device_ids,
+        ["gpu-b"],
+        "smallest sufficient card"
+    );
+    assert_eq!(prepared.leases[1].gpu_device_ids, ["gpu-a", "gpu-d"]);
+
+    // The coordinator still sees the earlier digest, but the worker has leased both H100s.
+    let stale = scheduler
+        .prepare_task_leases(coordinator, 30_000, vec![training])
+        .await;
+    assert!(matches!(
+        stale,
+        Err(SchedulerError::InsufficientResources { .. })
+    ));
+
+    Ok(())
+}
+
+/// A general request must leave the only card of the required model for a later task.
+#[tokio::test]
+async fn gpu_batch_preserves_the_only_matching_model() -> anyhow::Result<()> {
+    let (scheduler, _dir) = make_scheduler().await;
+    let slots = (1..=2).map(|id| SlotSpec::new(id, SlotCapacity::new(500, 512 << 20)));
+    let devices = [
+        GpuDeviceSpec::new("gpu-a", 0, None, None, "A10", 24 << 30),
+        GpuDeviceSpec::new("gpu-b", 1, None, None, "H100", 80 << 30),
+    ];
+    scheduler.init_resources(slots, devices).await?;
+
+    let any = TaskLeaseIntent {
+        task_id: Uuid::new_v4(),
+        execution_assignment: None,
+        cpu_millis: 250,
+        memory_bytes: 128 << 20,
+        gpu: GpuRequest::count(1),
+    };
+    let mut specific = any.clone();
+    specific.task_id = Uuid::new_v4();
+    specific.gpu.model = "A10".to_owned();
+
+    let prepared = scheduler
+        .prepare_task_leases(Uuid::new_v4(), 30_000, vec![any, specific])
+        .await?;
+
+    assert_eq!(prepared.leases[0].gpu_device_ids, ["gpu-b"]);
+    assert_eq!(prepared.leases[1].gpu_device_ids, ["gpu-a"]);
+    Ok(())
+}
+
+/// A lease returns the exact GPU IDs that the runtime must bind.
 #[tokio::test]
 async fn prepare_task_leases_returns_gpu_bindings() {
     let (scheduler, _dir) = make_scheduler().await;
     scheduler
         .init_resources(
-            [SlotSpec::new(
-                1,
-                SlotCapacity::new(500, 512 * 1024 * 1024, 0),
-            )],
+            [SlotSpec::new(1, SlotCapacity::new(500, 512 * 1024 * 1024))],
             [
                 GpuDeviceSpec::new(
                     "gpu-a",
@@ -1517,7 +1719,7 @@ async fn prepare_task_leases_returns_gpu_bindings() {
                 task_id,
                 cpu_millis: 100,
                 memory_bytes: 128 * 1024 * 1024,
-                gpu_count: 2,
+                gpu: GpuRequest::count(2),
             }],
         )
         .await
@@ -1546,7 +1748,7 @@ async fn prepare_task_leases_rejects_missing_resource_request() {
     scheduler
         .init_slots(vec![SlotSpec::new(
             1,
-            SlotCapacity::new(500, 512 * 1024 * 1024, 0),
+            SlotCapacity::new(500, 512 * 1024 * 1024),
         )])
         .await
         .unwrap();
@@ -1560,7 +1762,7 @@ async fn prepare_task_leases_rejects_missing_resource_request() {
                 task_id: Uuid::new_v4(),
                 cpu_millis: 0,
                 memory_bytes: 0,
-                gpu_count: 0,
+                gpu: Default::default(),
             }],
         )
         .await
@@ -1584,10 +1786,7 @@ async fn commit_task_lease_promotes_resources_to_reserved() {
     let (scheduler, _dir) = make_scheduler().await;
     scheduler
         .init_resources(
-            [SlotSpec::new(
-                1,
-                SlotCapacity::new(500, 512 * 1024 * 1024, 0),
-            )],
+            [SlotSpec::new(1, SlotCapacity::new(500, 512 * 1024 * 1024))],
             [GpuDeviceSpec::new(
                 "gpu-a",
                 0,
@@ -1611,7 +1810,7 @@ async fn commit_task_lease_promotes_resources_to_reserved() {
                 task_id,
                 cpu_millis: 500,
                 memory_bytes: 512 * 1024 * 1024,
-                gpu_count: 1,
+                gpu: GpuRequest::count(1),
             }],
         )
         .await
@@ -1653,10 +1852,7 @@ async fn abort_task_leases_releases_prepared_resources() {
     let (scheduler, _dir) = make_scheduler().await;
     scheduler
         .init_resources(
-            [SlotSpec::new(
-                1,
-                SlotCapacity::new(500, 512 * 1024 * 1024, 0),
-            )],
+            [SlotSpec::new(1, SlotCapacity::new(500, 512 * 1024 * 1024))],
             [GpuDeviceSpec::new(
                 "gpu-a",
                 0,
@@ -1680,7 +1876,7 @@ async fn abort_task_leases_releases_prepared_resources() {
                 task_id,
                 cpu_millis: 500,
                 memory_bytes: 512 * 1024 * 1024,
-                gpu_count: 1,
+                gpu: GpuRequest::count(1),
             }],
         )
         .await
@@ -1718,8 +1914,8 @@ async fn prepare_task_lease_group_consumes_capacity() {
     let (scheduler, _dir) = make_scheduler().await;
     scheduler
         .init_slots([
-            SlotSpec::new(1, SlotCapacity::new(500, 512 * 1024 * 1024, 0)),
-            SlotSpec::new(2, SlotCapacity::new(500, 512 * 1024 * 1024, 0)),
+            SlotSpec::new(1, SlotCapacity::new(500, 512 * 1024 * 1024)),
+            SlotSpec::new(2, SlotCapacity::new(500, 512 * 1024 * 1024)),
         ])
         .await
         .unwrap();
@@ -1737,14 +1933,14 @@ async fn prepare_task_lease_group_consumes_capacity() {
                     task_id: Uuid::new_v4(),
                     cpu_millis: 500,
                     memory_bytes: 512 * 1024 * 1024,
-                    gpu_count: 0,
+                    gpu: Default::default(),
                 },
                 TaskLeaseIntent {
                     execution_assignment: None,
                     task_id: Uuid::new_v4(),
                     cpu_millis: 500,
                     memory_bytes: 512 * 1024 * 1024,
-                    gpu_count: 0,
+                    gpu: Default::default(),
                 },
             ],
         )
@@ -1771,7 +1967,7 @@ async fn prepare_task_lease_group_consumes_capacity() {
                 task_id: Uuid::new_v4(),
                 cpu_millis: 500,
                 memory_bytes: 512 * 1024 * 1024,
-                gpu_count: 0,
+                gpu: Default::default(),
             }],
         )
         .await
@@ -1790,10 +1986,7 @@ async fn prepare_task_lease_group_replaces_stale_same_group_leases() {
     let (scheduler, _dir) = make_scheduler().await;
     scheduler
         .init_resources(
-            [SlotSpec::new(
-                1,
-                SlotCapacity::new(500, 512 * 1024 * 1024, 0),
-            )],
+            [SlotSpec::new(1, SlotCapacity::new(500, 512 * 1024 * 1024))],
             [GpuDeviceSpec::new(
                 "gpu-a",
                 0,
@@ -1819,7 +2012,7 @@ async fn prepare_task_lease_group_replaces_stale_same_group_leases() {
                 task_id: first_task,
                 cpu_millis: 500,
                 memory_bytes: 512 * 1024 * 1024,
-                gpu_count: 1,
+                gpu: GpuRequest::count(1),
             }],
         )
         .await
@@ -1836,7 +2029,7 @@ async fn prepare_task_lease_group_replaces_stale_same_group_leases() {
                 task_id: second_task,
                 cpu_millis: 500,
                 memory_bytes: 512 * 1024 * 1024,
-                gpu_count: 1,
+                gpu: GpuRequest::count(1),
             }],
         )
         .await
@@ -1885,10 +2078,7 @@ async fn prepare_exact_task_lease_group_replaces_stale_same_group_leases() {
     let (scheduler, _dir) = make_scheduler().await;
     scheduler
         .init_resources(
-            [SlotSpec::new(
-                1,
-                SlotCapacity::new(500, 512 * 1024 * 1024, 0),
-            )],
+            [SlotSpec::new(1, SlotCapacity::new(500, 512 * 1024 * 1024))],
             [GpuDeviceSpec::new(
                 "gpu-a",
                 0,
@@ -1967,10 +2157,7 @@ async fn abort_task_lease_group_releases_all_resources() {
     let (scheduler, _dir) = make_scheduler().await;
     scheduler
         .init_resources(
-            [SlotSpec::new(
-                1,
-                SlotCapacity::new(500, 512 * 1024 * 1024, 0),
-            )],
+            [SlotSpec::new(1, SlotCapacity::new(500, 512 * 1024 * 1024))],
             [GpuDeviceSpec::new(
                 "gpu-a",
                 0,
@@ -1995,7 +2182,7 @@ async fn abort_task_lease_group_releases_all_resources() {
                 task_id: Uuid::new_v4(),
                 cpu_millis: 500,
                 memory_bytes: 512 * 1024 * 1024,
-                gpu_count: 1,
+                gpu: GpuRequest::count(1),
             }],
         )
         .await
@@ -2026,10 +2213,7 @@ async fn abort_task_lease_group_releases_committed_group_resources() {
     let (scheduler, _dir) = make_scheduler().await;
     scheduler
         .init_resources(
-            [SlotSpec::new(
-                1,
-                SlotCapacity::new(500, 512 * 1024 * 1024, 0),
-            )],
+            [SlotSpec::new(1, SlotCapacity::new(500, 512 * 1024 * 1024))],
             [GpuDeviceSpec::new(
                 "gpu-a",
                 0,
@@ -2054,7 +2238,7 @@ async fn abort_task_lease_group_releases_committed_group_resources() {
                 task_id: Uuid::new_v4(),
                 cpu_millis: 500,
                 memory_bytes: 512 * 1024 * 1024,
-                gpu_count: 1,
+                gpu: GpuRequest::count(1),
             }],
         )
         .await
@@ -2090,8 +2274,8 @@ async fn commit_task_lease_group_promotes_resources_to_group_reservations() {
     scheduler
         .init_resources(
             [
-                SlotSpec::new(1, SlotCapacity::new(500, 512 * 1024 * 1024, 0)),
-                SlotSpec::new(2, SlotCapacity::new(500, 512 * 1024 * 1024, 0)),
+                SlotSpec::new(1, SlotCapacity::new(500, 512 * 1024 * 1024)),
+                SlotSpec::new(2, SlotCapacity::new(500, 512 * 1024 * 1024)),
             ],
             [GpuDeviceSpec::new(
                 "gpu-a",
@@ -2120,14 +2304,14 @@ async fn commit_task_lease_group_promotes_resources_to_group_reservations() {
                     task_id: cpu_task,
                     cpu_millis: 500,
                     memory_bytes: 512 * 1024 * 1024,
-                    gpu_count: 0,
+                    gpu: Default::default(),
                 },
                 TaskLeaseIntent {
                     execution_assignment: None,
                     task_id: gpu_task,
                     cpu_millis: 500,
                     memory_bytes: 512 * 1024 * 1024,
-                    gpu_count: 1,
+                    gpu: GpuRequest::count(1),
                 },
             ],
         )
@@ -2167,8 +2351,8 @@ async fn commit_task_lease_group_rejects_partial_group() {
     let (scheduler, _dir) = make_scheduler().await;
     scheduler
         .init_slots([
-            SlotSpec::new(1, SlotCapacity::new(500, 512 * 1024 * 1024, 0)),
-            SlotSpec::new(2, SlotCapacity::new(500, 512 * 1024 * 1024, 0)),
+            SlotSpec::new(1, SlotCapacity::new(500, 512 * 1024 * 1024)),
+            SlotSpec::new(2, SlotCapacity::new(500, 512 * 1024 * 1024)),
         ])
         .await
         .unwrap();
@@ -2186,14 +2370,14 @@ async fn commit_task_lease_group_rejects_partial_group() {
                     task_id: Uuid::new_v4(),
                     cpu_millis: 500,
                     memory_bytes: 512 * 1024 * 1024,
-                    gpu_count: 0,
+                    gpu: Default::default(),
                 },
                 TaskLeaseIntent {
                     execution_assignment: None,
                     task_id: Uuid::new_v4(),
                     cpu_millis: 500,
                     memory_bytes: 512 * 1024 * 1024,
-                    gpu_count: 0,
+                    gpu: Default::default(),
                 },
             ],
         )
@@ -2232,8 +2416,8 @@ async fn reap_expired_leases_releases_prepared_group() {
     let (scheduler, _dir) = make_scheduler().await;
     scheduler
         .init_slots([
-            SlotSpec::new(1, SlotCapacity::new(500, 512 * 1024 * 1024, 0)),
-            SlotSpec::new(2, SlotCapacity::new(500, 512 * 1024 * 1024, 0)),
+            SlotSpec::new(1, SlotCapacity::new(500, 512 * 1024 * 1024)),
+            SlotSpec::new(2, SlotCapacity::new(500, 512 * 1024 * 1024)),
         ])
         .await
         .unwrap();
@@ -2249,14 +2433,14 @@ async fn reap_expired_leases_releases_prepared_group() {
                     task_id: Uuid::new_v4(),
                     cpu_millis: 500,
                     memory_bytes: 512 * 1024 * 1024,
-                    gpu_count: 0,
+                    gpu: Default::default(),
                 },
                 TaskLeaseIntent {
                     execution_assignment: None,
                     task_id: Uuid::new_v4(),
                     cpu_millis: 500,
                     memory_bytes: 512 * 1024 * 1024,
-                    gpu_count: 0,
+                    gpu: Default::default(),
                 },
             ],
         )
@@ -2288,10 +2472,7 @@ async fn reap_expired_leases_releases_prepared_group() {
 async fn reap_expired_leases_keeps_committed_group_reservations() {
     let (scheduler, _dir) = make_scheduler().await;
     scheduler
-        .init_slots([SlotSpec::new(
-            1,
-            SlotCapacity::new(500, 512 * 1024 * 1024, 0),
-        )])
+        .init_slots([SlotSpec::new(1, SlotCapacity::new(500, 512 * 1024 * 1024))])
         .await
         .unwrap();
 
@@ -2308,7 +2489,7 @@ async fn reap_expired_leases_keeps_committed_group_reservations() {
                 task_id,
                 cpu_millis: 500,
                 memory_bytes: 512 * 1024 * 1024,
-                gpu_count: 0,
+                gpu: Default::default(),
             }],
         )
         .await
@@ -2339,10 +2520,7 @@ async fn reap_expired_leases_keeps_committed_group_reservations() {
 async fn reap_expired_leases_releases_stale_capacity() {
     let (scheduler, _dir) = make_scheduler().await;
     scheduler
-        .init_slots([SlotSpec::new(
-            1,
-            SlotCapacity::new(500, 512 * 1024 * 1024, 0),
-        )])
+        .init_slots([SlotSpec::new(1, SlotCapacity::new(500, 512 * 1024 * 1024))])
         .await
         .unwrap();
 
@@ -2355,7 +2533,7 @@ async fn reap_expired_leases_releases_stale_capacity() {
                 task_id: Uuid::new_v4(),
                 cpu_millis: 500,
                 memory_bytes: 512 * 1024 * 1024,
-                gpu_count: 0,
+                gpu: Default::default(),
             }],
         )
         .await

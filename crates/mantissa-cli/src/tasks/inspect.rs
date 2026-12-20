@@ -73,8 +73,9 @@ fn render_inspect(out: &mut InspectOutput, spec: task_spec::Reader<'_>) -> Resul
 
     out.field("CPU", format_cpu(spec.get_cpu_millis()))?;
     out.field("Memory", format_bytes(spec.get_memory_bytes()))?;
-    if spec.get_gpu_count() > 0 || out.details {
-        out.field("GPUs", spec.get_gpu_count())?;
+    let gpu = mantissa_client::gpu::GpuRequest::read(spec.get_gpu()?)?;
+    if !gpu.is_empty() || out.details {
+        out.field("GPUs", gpu)?;
         out.list("GPU devices", &text_list(spec.get_gpu_device_ids()?)?)?;
     }
 

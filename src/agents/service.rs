@@ -16,6 +16,7 @@ use crate::workload::capnp_codec::{
 use crate::workload::execution::codec::{read_execution_platform, read_isolation_mode};
 use crate::workload::types::ResolvedExecutionSpec;
 use capnp::Error;
+use mantissa_client::gpu::GpuRequest;
 use mantissa_protocol::agents::{
     FilesystemLifetime, agent_event_entry, agent_record, agent_run_spec, agent_session_spec, agents,
 };
@@ -546,7 +547,7 @@ fn write_session_execution(
     builder.set_tty(execution.tty);
     builder.set_cpu_millis(execution.cpu_millis);
     builder.set_memory_bytes(execution.memory_bytes);
-    builder.set_gpu_count(execution.gpu_count);
+    execution.gpu.write(|| builder.reborrow().init_gpu());
 
     if let Some(policy) = execution.restart_policy.as_ref() {
         encode_task_restart_policy(builder.reborrow().init_restart_policy(), policy);
@@ -607,7 +608,7 @@ fn read_session_execution(
         tty: reader.get_tty(),
         cpu_millis: reader.get_cpu_millis(),
         memory_bytes: reader.get_memory_bytes(),
-        gpu_count: reader.get_gpu_count(),
+        gpu: GpuRequest::read(reader.get_gpu()?)?,
         restart_policy: if reader.has_restart_policy() {
             Some(decode_task_restart_policy(reader.get_restart_policy()?)?)
         } else {
@@ -658,7 +659,7 @@ fn write_run_execution(
     builder.set_tty(execution.tty);
     builder.set_cpu_millis(execution.cpu_millis);
     builder.set_memory_bytes(execution.memory_bytes);
-    builder.set_gpu_count(execution.gpu_count);
+    execution.gpu.write(|| builder.reborrow().init_gpu());
 
     if let Some(policy) = execution.restart_policy.as_ref() {
         encode_task_restart_policy(builder.reborrow().init_restart_policy(), policy);
@@ -717,7 +718,7 @@ fn read_run_execution(reader: agent_run_spec::Reader<'_>) -> Result<ResolvedExec
         tty: reader.get_tty(),
         cpu_millis: reader.get_cpu_millis(),
         memory_bytes: reader.get_memory_bytes(),
-        gpu_count: reader.get_gpu_count(),
+        gpu: GpuRequest::read(reader.get_gpu()?)?,
         restart_policy: if reader.has_restart_policy() {
             Some(decode_task_restart_policy(reader.get_restart_policy()?)?)
         } else {
@@ -1071,7 +1072,12 @@ mod tests {
             tty: true,
             cpu_millis: 500,
             memory_bytes: 256 * 1024 * 1024,
-            gpu_count: 0,
+            gpu: mantissa_client::gpu::GpuRequest {
+                count: 1,
+                model: "H100".into(),
+                min_memory_bytes: 70 << 30,
+                min_compute_capability: "9.0".parse().unwrap(),
+            },
             restart_policy: None,
             termination_grace_period_secs: Some(30),
             pre_stop_command: None,

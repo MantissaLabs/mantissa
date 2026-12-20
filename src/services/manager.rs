@@ -3,7 +3,7 @@ use crate::gossip::Message;
 use crate::network::controller::NetworkController;
 use crate::network::registry::NetworkRegistry;
 use crate::registry::Registry;
-use crate::scheduler::placement::{PlacementNode, PlacementPreferenceInventory};
+use crate::scheduler::placement::PlacementNode;
 use crate::services::dependencies::{TemplateDependencyStage, build_template_dependency_stages};
 use crate::services::ordering::should_accept_service_update;
 use crate::services::reconcile::{
@@ -63,7 +63,8 @@ mod sharding;
 mod slot_reconcile;
 mod state;
 use crate::services::ownership::{
-    ServicePlacementNode, SlotKey, compute_slot_targets_with_placement, select_generation_owner,
+    ServicePlacementInventory, ServicePlacementNode, SlotKey, compute_slot_targets_with_placement,
+    select_generation_owner,
 };
 use autoscale::{AutoscaleLocalSampleStore, AutoscaleSignalStore};
 pub(crate) use autoscale::{

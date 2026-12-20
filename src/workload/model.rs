@@ -1,3 +1,4 @@
+use mantissa_client::gpu::GpuRequest;
 use std::cmp::Ordering;
 use std::collections::HashSet;
 
@@ -669,7 +670,7 @@ pub struct WorkloadSpec {
     pub cpu_millis: u64,
     pub memory_bytes: u64,
     #[serde(default)]
-    pub gpu_count: u32,
+    pub gpu: GpuRequest,
     #[serde(default)]
     pub gpu_device_ids: Vec<String>,
     #[serde(default)]
@@ -1074,7 +1075,7 @@ pub struct WorkloadValue {
     pub cpu_millis: u64,
     pub memory_bytes: u64,
     #[serde(default)]
-    pub gpu_count: u32,
+    pub gpu: GpuRequest,
     #[serde(default)]
     pub gpu_device_ids: Vec<String>,
     #[serde(default)]
@@ -1144,7 +1145,7 @@ pub struct WorkloadValueDraft {
     pub networks: Vec<Uuid>,
     pub cpu_millis: u64,
     pub memory_bytes: u64,
-    pub gpu_count: u32,
+    pub gpu: GpuRequest,
     pub gpu_device_ids: Vec<String>,
     pub termination_grace_period_secs: Option<u32>,
     pub pre_stop_command: Option<Vec<String>>,
@@ -1191,7 +1192,7 @@ impl WorkloadValue {
             networks: draft.networks,
             cpu_millis: draft.cpu_millis,
             memory_bytes: draft.memory_bytes,
-            gpu_count: draft.gpu_count,
+            gpu: draft.gpu,
             gpu_device_ids: draft.gpu_device_ids,
             restart_policy: None,
             termination_grace_period_secs: draft.termination_grace_period_secs,
@@ -1726,7 +1727,7 @@ struct WorkloadValueMatch<'a> {
     slot_id: &'a Option<u64>,
     cpu_millis: &'a u64,
     memory_bytes: &'a u64,
-    gpu_count: &'a u32,
+    gpu: &'a GpuRequest,
     gpu_device_ids: &'a Vec<String>,
     restart_policy: &'a Option<WorkloadRestartPolicy>,
     termination_grace_period_secs: &'a Option<u32>,
@@ -1776,7 +1777,7 @@ impl<'a> From<&'a WorkloadValue> for WorkloadValueMatch<'a> {
             slot_id,
             cpu_millis,
             memory_bytes,
-            gpu_count,
+            gpu,
             gpu_device_ids,
             restart_policy,
             termination_grace_period_secs,
@@ -1822,7 +1823,7 @@ impl<'a> From<&'a WorkloadValue> for WorkloadValueMatch<'a> {
             slot_id,
             cpu_millis,
             memory_bytes,
-            gpu_count,
+            gpu,
             gpu_device_ids,
             restart_policy,
             termination_grace_period_secs,
@@ -1904,7 +1905,7 @@ pub(crate) fn value_to_spec(id: Uuid, value: WorkloadValue) -> WorkloadSpec {
         slot_id,
         cpu_millis: value.cpu_millis,
         memory_bytes: value.memory_bytes,
-        gpu_count: value.gpu_count,
+        gpu: value.gpu,
         gpu_device_ids: value.gpu_device_ids,
         restart_policy: value.restart_policy,
         termination_grace_period_secs: value.termination_grace_period_secs,
@@ -1984,7 +1985,7 @@ pub(crate) fn merge_status_into_value(
         networks: Vec::new(),
         cpu_millis: 0,
         memory_bytes: 0,
-        gpu_count: 0,
+        gpu: Default::default(),
         gpu_device_ids: Vec::new(),
         termination_grace_period_secs: None,
         pre_stop_command: None,
@@ -2049,7 +2050,7 @@ pub(crate) fn spec_to_value(spec: &WorkloadSpec) -> WorkloadValue {
         networks: spec.networks.clone(),
         cpu_millis: spec.cpu_millis,
         memory_bytes: spec.memory_bytes,
-        gpu_count: spec.gpu_count,
+        gpu: spec.gpu.clone(),
         gpu_device_ids: spec.gpu_device_ids.clone(),
         termination_grace_period_secs: spec.termination_grace_period_secs,
         pre_stop_command: spec.pre_stop_command.clone(),
@@ -2114,7 +2115,7 @@ mod tests {
             slot_id: Some(1),
             cpu_millis: 100,
             memory_bytes: 64 * 1_024 * 1_024,
-            gpu_count: 0,
+            gpu: Default::default(),
             gpu_device_ids: Vec::new(),
             restart_policy: None,
             termination_grace_period_secs: None,
@@ -2330,7 +2331,7 @@ mod tests {
             slot_id: Some(1),
             cpu_millis: 100,
             memory_bytes: 64 * 1_024 * 1_024,
-            gpu_count: 0,
+            gpu: Default::default(),
             gpu_device_ids: Vec::new(),
             restart_policy: None,
             termination_grace_period_secs: None,

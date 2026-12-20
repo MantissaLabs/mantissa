@@ -93,7 +93,7 @@ pub fn render_agent_snapshot(snapshot: &AgentSessionSnapshotView) -> Result<Stri
 
     writeln!(&mut tw, "cpu\t{}", format_cpu(snapshot.cpu_millis))?;
     writeln!(&mut tw, "memory\t{}", format_bytes(snapshot.memory_bytes))?;
-    writeln!(&mut tw, "gpu count\t{}", snapshot.gpu_count)?;
+    writeln!(&mut tw, "gpus\t{}", snapshot.gpu)?;
 
     writeln!(
         &mut tw,

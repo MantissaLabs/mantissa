@@ -9,7 +9,7 @@ pub(super) struct SlotTargetContext<'a> {
     pub(super) task_templates: &'a [TaskTemplateSpecValue],
     pub(super) eligible_nodes: &'a [Uuid],
     pub(super) placement_nodes: &'a [ServicePlacementNode],
-    pub(super) preference_inventory: &'a PlacementPreferenceInventory,
+    pub(super) placement_inventory: &'a ServicePlacementInventory,
     pub(super) network_registry: &'a NetworkRegistry,
     pub(super) volume_registry: &'a VolumeRegistry,
 }
@@ -143,7 +143,7 @@ pub(super) fn compute_effective_slot_targets(
         context.task_templates,
         context.eligible_nodes,
         context.placement_nodes,
-        context.preference_inventory,
+        context.placement_inventory,
     )?;
     let mut hard_targets: HashMap<SlotKey, Uuid> = HashMap::new();
     for template in context.task_templates {
@@ -201,9 +201,7 @@ fn apply_bridge_dependency_targets(
                     ));
                 }
 
-                let features = template
-                    .execution
-                    .required_runtime_features(template.gpu_count);
+                let features = template.execution.required_runtime_features();
                 for replica in 1..=template.replicas {
                     let dependency_replica = ((replica - 1) % dependency.replicas) + 1;
                     let dependency_key =
@@ -317,21 +315,46 @@ fn template_can_run_on_node(
         .is_some_and(|node| node.can_host(template, features))
 }
 
-/// Builds the active service-replica inventory used by soft affinity and anti-affinity hints.
-///
-/// Only non-terminal workloads are counted so stale history does not bias future placement.
-pub(super) async fn build_placement_preference_inventory(
+/// Combine service affinity with the GPUs available for new replica slots.
+/// Running replicas keep their targets when the GPU requirements are unchanged.
+pub(super) async fn build_placement_inventory(
     workload_manager: &WorkloadManager,
-) -> anyhow::Result<PlacementPreferenceInventory> {
-    let active_filter = TaskStateFilter::active_only();
-    let workloads = workload_manager.list_workloads(&active_filter).await?;
-    let mut inventory = PlacementPreferenceInventory::default();
+    service_name: &str,
+    templates: &[TaskTemplateSpecValue],
+) -> anyhow::Result<ServicePlacementInventory> {
+    let workloads = workload_manager
+        .list_workloads(&TaskStateFilter::active_only())
+        .await?;
+    let mut inventory = ServicePlacementInventory::default();
+    let gpu_templates: HashMap<_, _> = templates
+        .iter()
+        .filter(|template| !template.gpu.is_empty())
+        .map(|template| (template.name.as_str(), template))
+        .collect();
 
+    if !gpu_templates.is_empty() {
+        inventory.free_gpus = workload_manager.available_gpu_inventory()?;
+    }
+
+    let service_id = compute_service_id(service_name);
     for workload in workloads {
         let Some(owner) = workload.service_owner() else {
             continue;
         };
-        inventory.record_service_replica(workload.node_id, &owner.service_name, &owner.template);
+        inventory.preferences.record_service_replica(
+            workload.node_id,
+            &owner.service_name,
+            &owner.template,
+        );
+
+        if owner.service_name == service_name
+            && let Some(template) = gpu_templates.get(owner.template.as_str())
+            && workload.gpu == template.gpu
+            && workload.execution_platform == template.execution_platform
+        {
+            let key = SlotKey::new(service_id, &owner.template, owner.replica);
+            inventory.running_gpu_slots.insert(key, workload.node_id);
+        }
     }
 
     Ok(inventory)

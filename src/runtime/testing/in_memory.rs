@@ -34,6 +34,8 @@ pub struct InMemoryRuntimeBackend {
     #[cfg(test)]
     pub(crate) vfio_gpu_addresses: Vec<String>,
     #[cfg(test)]
+    pub(crate) vfio_capabilities: HashMap<String, crate::gpu::GpuCapabilities>,
+    #[cfg(test)]
     owned_gpus: parking_lot::RwLock<std::collections::BTreeMap<String, uuid::Uuid>>,
 }
 
@@ -124,6 +126,12 @@ impl RuntimeBackend for InMemoryRuntimeBackend {
     #[cfg(test)]
     fn vfio_gpu_addresses(&self) -> &[String] {
         &self.vfio_gpu_addresses
+    }
+
+    /// Model the optional hardware inventory of a worker with isolated GPUs.
+    #[cfg(test)]
+    fn vfio_gpu_capabilities(&self, address: &str) -> Option<&crate::gpu::GpuCapabilities> {
+        self.vfio_capabilities.get(address)
     }
 
     /// Report the GPUs retained by a simulated VM during scheduler cleanup.

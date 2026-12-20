@@ -461,7 +461,7 @@ impl SchedulerInput {
             task_id: self.uuid(160 + idx as u8),
             cpu_millis,
             memory_bytes,
-            gpu_count,
+            gpu: mantissa_client::gpu::GpuRequest::count(gpu_count),
         }
     }
 
@@ -561,10 +561,10 @@ async fn make_scheduler(actor: Uuid) -> (Rc<Scheduler>, TempDir) {
 /// Builds a small deterministic slot inventory.
 fn slot_specs() -> Vec<SlotSpec> {
     vec![
-        SlotSpec::new(0, SlotCapacity::new(500, 256 * 1024 * 1024, 0)),
-        SlotSpec::new(1, SlotCapacity::new(1_000, 512 * 1024 * 1024, 0)),
-        SlotSpec::new(2, SlotCapacity::new(1_500, 1024 * 1024 * 1024, 0)),
-        SlotSpec::new(3, SlotCapacity::new(2_000, 2 * 1024 * 1024 * 1024, 0)),
+        SlotSpec::new(0, SlotCapacity::new(500, 256 * 1024 * 1024)),
+        SlotSpec::new(1, SlotCapacity::new(1_000, 512 * 1024 * 1024)),
+        SlotSpec::new(2, SlotCapacity::new(1_500, 1024 * 1024 * 1024)),
+        SlotSpec::new(3, SlotCapacity::new(2_000, 2 * 1024 * 1024 * 1024)),
     ]
 }
 

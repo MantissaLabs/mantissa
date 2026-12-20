@@ -113,6 +113,28 @@ const WORKLOAD_REPAIR_HINT_INTERVAL: Duration = Duration::from_secs(30);
 /// aggregate so frequent service updates do not leave one durable progress row per generation.
 const SERVICE_PROGRESS_RETAIN_GENERATIONS: u64 = 2;
 
+/// Recheck a saved binding before committing a lease or restarting a task.
+/// A GPU at the same PCI address can have different capabilities after recovery.
+fn assigned_gpu_state<'a>(
+    snapshot: &'a crate::scheduler::SchedulerSnapshot,
+    task_id: Uuid,
+    device_id: &str,
+    request: &mantissa_client::gpu::GpuRequest,
+) -> anyhow::Result<&'a crate::scheduler::GpuDeviceState> {
+    // Inventory discovery and recovery both keep devices sorted by ID.
+    let index = snapshot
+        .gpu_devices
+        .binary_search_by(|device| device.device_id.as_str().cmp(device_id))
+        .map_err(|_| anyhow::anyhow!("task {task_id} references unknown GPU {device_id}"))?;
+    let device = &snapshot.gpu_devices[index];
+    anyhow::ensure!(
+        device.capabilities.matches(request),
+        "GPU {device_id} no longer meets the requirements for task {task_id}"
+    );
+
+    Ok(&device.state)
+}
+
 /// Failure observed while sending one best-effort workload repair hint.
 #[derive(Debug)]
 enum WorkloadRepairHintSendError {
@@ -271,11 +293,6 @@ fn validate_existing_service_shard_execution(
 ) -> Result<(), anyhow::Error> {
     let execution = &request.execution;
     let task_id = spec.id;
-    let requested_gpu_count = if execution.gpu_count == 0 {
-        request.gpu_device_ids.len() as u32
-    } else {
-        execution.gpu_count
-    };
     let mismatched = spec.resolved_execution != execution.resolved_execution
         || spec.sandbox_policy != execution.sandbox_policy
         || spec.name != request.name
@@ -284,7 +301,7 @@ fn validate_existing_service_shard_execution(
         || spec.tty != execution.tty
         || spec.cpu_millis != execution.cpu_millis
         || spec.memory_bytes != execution.memory_bytes
-        || spec.gpu_count != requested_gpu_count
+        || spec.gpu != execution.gpu
         || spec.execution_platform != request.execution_platform
         || spec.isolation_mode != request.isolation_mode
         || spec.isolation_profile.as_deref()
@@ -1081,7 +1098,7 @@ impl WorkloadManager {
                 tty: false,
                 cpu_millis,
                 memory_bytes,
-                gpu_count: 0,
+                gpu: Default::default(),
                 restart_policy,
                 termination_grace_period_secs: None,
                 pre_stop_command: None,
@@ -2276,6 +2293,22 @@ impl WorkloadManager {
         }
         specs.sort_unstable_by_key(|spec| spec.id);
         Ok(specs)
+    }
+
+    /// Let the service controller choose compatible targets before it pins
+    /// individual replicas. Only the worker can turn a proposal into a lease.
+    pub(crate) fn available_gpu_inventory(
+        &self,
+    ) -> anyhow::Result<HashMap<Uuid, crate::gpu::GpuInventory<()>>> {
+        let mut inventory = HashMap::new();
+        for digest in self.core.scheduler.scheduler_digests()? {
+            if !digest.gpu_capacity.is_empty() {
+                let gpus = crate::gpu::GpuInventory::remote(digest.available_gpus().cloned());
+                inventory.insert(digest.node_id, gpus);
+            }
+        }
+
+        Ok(inventory)
     }
 
     /// Selects service-owned tasks before copying specs so unrelated task configuration is not cloned.
@@ -3548,7 +3581,7 @@ fn format_gang_request_summary(intents: &[planner::StartIntent]) -> String {
         total.saturating_add(intent.memory_bytes)
     });
     let total_gpu_count = intents.iter().fold(0u64, |total, intent| {
-        total.saturating_add(intent.gpu_count as u64)
+        total.saturating_add(intent.gpu.count as u64)
     });
 
     format!(

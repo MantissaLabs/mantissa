@@ -7,7 +7,7 @@ use super::admission::workload_host_port_sets_conflict;
 use super::admission_group::{ServiceAdmissionGroupScope, compute_service_admission_group_id};
 use super::deployment::{DependencyGateContext, ServiceRedeploymentJob, order_task_ids};
 use super::placement::{
-    SlotTargetContext, build_placement_preference_inventory, compute_effective_slot_targets,
+    SlotTargetContext, build_placement_inventory, compute_effective_slot_targets,
 };
 use super::state::rollout_task_stopped_or_absent;
 use super::*;
@@ -81,7 +81,7 @@ struct ReplacementRequestContext<'a> {
     task_templates: &'a [TaskTemplateSpecValue],
     eligible_nodes: &'a [Uuid],
     placement_nodes: &'a [ServicePlacementNode],
-    preference_inventory: &'a PlacementPreferenceInventory,
+    placement_inventory: &'a ServicePlacementInventory,
     network_registry: &'a NetworkRegistry,
     volume_registry: &'a VolumeRegistry,
 }
@@ -370,7 +370,7 @@ fn build_replacement_requests(
         task_templates: context.task_templates,
         eligible_nodes: context.eligible_nodes,
         placement_nodes: context.placement_nodes,
-        preference_inventory: context.preference_inventory,
+        placement_inventory: context.placement_inventory,
         network_registry: context.network_registry,
         volume_registry: context.volume_registry,
     })?;
@@ -611,8 +611,19 @@ impl ServiceController {
     ) -> anyhow::Result<RolloutArtifacts> {
         let eligible_nodes = self.collect_eligible_nodes();
         let placement_nodes = self.placement_nodes_for(&eligible_nodes);
-        let preference_inventory =
-            build_placement_preference_inventory(&self.workload_manager).await?;
+        let mut placement_inventory =
+            build_placement_inventory(&self.workload_manager, service_name, task_templates).await?;
+
+        // A replacement may need to start before the old replica releases its GPUs.
+        for replacement in replace {
+            let key = SlotKey::new(
+                current_spec.id,
+                &replacement.template.name,
+                replacement.replica,
+            );
+            placement_inventory.running_gpu_slots.remove(&key);
+        }
+
         let replacement_requests = build_replacement_requests(
             ReplacementRequestContext {
                 service_name,
@@ -621,7 +632,7 @@ impl ServiceController {
                 task_templates,
                 eligible_nodes: &eligible_nodes,
                 placement_nodes: &placement_nodes,
-                preference_inventory: &preference_inventory,
+                placement_inventory: &placement_inventory,
                 network_registry: &self.network_registry,
                 volume_registry: &self.volume_registry,
             },
@@ -1434,8 +1445,12 @@ impl ServiceController {
         // converges the same way as regular reconciliation after membership changes.
         let eligible_nodes = self.collect_eligible_nodes();
         let placement_nodes = self.placement_nodes_for(&eligible_nodes);
-        let preference_inventory =
-            build_placement_preference_inventory(&self.workload_manager).await?;
+        let placement_inventory = build_placement_inventory(
+            &self.workload_manager,
+            service_name,
+            &current_spec.task_templates,
+        )
+        .await?;
         let slot_targets = compute_effective_slot_targets(&SlotTargetContext {
             service_name,
             service_id: current_spec.id,
@@ -1443,7 +1458,7 @@ impl ServiceController {
             task_templates: &current_spec.task_templates,
             eligible_nodes: &eligible_nodes,
             placement_nodes: &placement_nodes,
-            preference_inventory: &preference_inventory,
+            placement_inventory: &placement_inventory,
             network_registry: &self.network_registry,
             volume_registry: &self.volume_registry,
         })?;
@@ -1804,7 +1819,7 @@ mod tests {
                 tty: false,
                 cpu_millis: 100,
                 memory_bytes: 64 * 1_024 * 1_024,
-                gpu_count: 0,
+                gpu: Default::default(),
                 restart_policy: None,
                 termination_grace_period_secs: None,
                 pre_stop_command: None,

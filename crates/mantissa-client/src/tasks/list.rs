@@ -1,5 +1,6 @@
 use crate::config::ClientConfig;
 use crate::connection;
+use crate::gpu::GpuRequest;
 use crate::host_ports::{HostPortView, decode_host_ports};
 use crate::tasks::{uuid_short, uuid_to_string};
 use anyhow::Result;
@@ -15,7 +16,7 @@ pub struct TaskRow {
     pub slot: String,
     pub cpu_millis: u64,
     pub memory_bytes: u64,
-    pub gpu_count: u32,
+    pub gpu: GpuRequest,
     pub command: String,
     pub node: String,
     pub ports: Vec<HostPortView>,
@@ -63,7 +64,7 @@ impl TaskRow {
             slot,
             cpu_millis: spec.get_cpu_millis(),
             memory_bytes: spec.get_memory_bytes(),
-            gpu_count: spec.get_gpu_count(),
+            gpu: GpuRequest::read(spec.get_gpu()?)?,
             command: if command.is_empty() {
                 "-".to_string()
             } else {

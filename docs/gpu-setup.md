@@ -1,9 +1,57 @@
 # GPU setup for Mantissa
 
-Request whole GPUs with `gpu_count` and choose the execution platform.
+Request whole GPUs with `gpu: (count: 1)` and choose the execution platform.
 Each worker reserves CPU, memory and GPUs together. Docker uses NVIDIA
 devices managed by the host driver. Firecracker uses GPUs bound to `vfio-pci`.
 The scheduler tracks both in one inventory.
+
+## Selecting GPUs
+
+Omit `gpu` for CPU-only workloads. To request GPUs, specify a positive count.
+Each device must meet every requirement and all devices must be on one worker.
+For example, this task needs two H100s with at least 70 GiB each.
+
+```bash
+mantissa tasks start inference --image ghcr.io/org/inference:latest \
+  --cpu 2 --memory 4GiB --gpu-count 2 --gpu-model H100 \
+  --gpu-min-memory 70GiB --gpu-min-compute-capability 9.0
+```
+
+The same flags work with `jobs run` and `agents submit`. In manifests, put
+`gpu` in the service task's `resources` or the job or agent's
+`execution.resources`. Direct REST task requests put `gpu` beside `cpu_millis`.
+Standalone sandboxes do not support GPUs.
+
+```ron
+resources: (
+    cpu_millis: 2000,
+    memory_mb: 4096,
+    gpu: (
+        count: 2,
+        model: "H100",
+        min_memory: "70GiB",
+        min_compute_capability: "9.0",
+    ),
+),
+```
+
+Only `count` is required. Use `mantissa scheduler slots --details` to see
+what workers report.
+
+- `model` matches a whole word or phrase in the device name, ignoring case.
+  `H100` matches `NVIDIA H100 80GB HBM3` and `A10` never matches `A100`.
+- `min_memory` checks total device memory. It does not impose a memory limit.
+  Use the reported capacity, which can differ from the advertised size.
+- `min_compute_capability` compares the CUDA compute capability as a major
+  and minor version. A device reporting `10.0` satisfies `9.0`.
+
+Devices with a missing property can only satisfy requests that omit that
+property. Among matching devices, a worker prefers the smallest known memory
+size so larger cards remain available.
+
+Replace the old `gpu_count: 1` manifest field with `gpu: (count: 1)`.
+Upgrade clients and workers together because workload and scheduler messages
+have changed.
 
 ## Firecracker GPU passthrough
 
@@ -23,7 +71,7 @@ changes can survive a reset.
    change host driver bindings.
 3. [Install a guest release](registry.md#select-a-firecracker-guest) and check
    that `mantissa guest status` shows an NVIDIA digest. The standard guest
-   stays module-free. A positive `gpu_count` selects the signed NVIDIA guest
+   stays module-free. A GPU request selects the signed NVIDIA guest
    and reserves another 1 GiB per VM for the driver and initramfs unpacking.
    This leaves the application's memory limit unchanged.
 4. Choose how Mantissa discovers GPUs on this worker. Drain GPU workloads
@@ -41,14 +89,28 @@ another VM manager also uses VFIO. Discovery checks for busy groups at startup,
 but the worker cannot reserve devices on behalf of other software. An idle GPU
 dedicated to another manager could become available to Mantissa.
 
-For example, this worker allows one GPU. Use lowercase PCI addresses with the
-domain, bus, device and function.
+The host NVIDIA driver cannot query a GPU bound to `vfio-pci`. Count-only
+requests work with discovery alone. To enable model, memory or compute
+requirements, record the corresponding properties before binding the GPU to
+VFIO. The worker trusts these values. Update them when replacing a card.
+
+For example, this worker allows one GPU and describes its capabilities.
+Use lowercase PCI addresses with the domain, bus, device and function.
+The optional `gpu_capabilities` map only describes eligible devices. It
+does not enable devices or restrict automatic discovery.
 
 ```ron
 (
     runtimes: (
         microvm: (
             gpu_pci_addresses: ["0000:01:00.0"],
+            gpu_capabilities: {
+                "0000:01:00.0": (
+                    model: "NVIDIA H100",
+                    memory: "79GiB",
+                    compute_capability: "9.0",
+                ),
+            },
         ),
     ),
 )
@@ -71,7 +133,7 @@ mantissa tasks start inference \
 ```
 
 For a service, set `execution_platform: "microvm"` on the task and
-`gpu_count: 1` under `resources`. The guest checks the number of GPUs and
+`gpu: (count: 1)` under `resources`. The guest checks the number of GPUs and
 their drivers before starting the application. The NVIDIA guest loads
 `nvidia` and `nvidia-uvm`, disables further module loading and exposes only
 the assigned NVIDIA cards, `nvidiactl` and `nvidia-uvm` for compute.
@@ -149,8 +211,8 @@ You should see the GPU inventory. If this fails, the runtime is not configured c
 ### 4) How Mantissa maps GPUs
 
 Mantissa detects GPUs using NVML and tracks each GPU separately from CPU/memory slots. GPU
-devices are identified by their NVML UUIDs (stable across reboots). When a task requests
-`gpu_count > 0`, Mantissa reserves that many GPU device IDs and passes them to Docker via
+devices are identified by their NVML UUIDs (stable across reboots). Mantissa reserves the matching
+GPU device IDs and passes them to Docker via
 `NVIDIA_VISIBLE_DEVICES` and the Docker `DeviceRequests` API.
 
 ### 5) Optional per-device overrides
@@ -205,7 +267,7 @@ mantissa tasks start my-task \
             resources: (
                 cpu_millis: 1000,
                 memory_mb: 4096,
-                gpu_count: 1,
+                gpu: (count: 1),
             ),
         ),
     ],

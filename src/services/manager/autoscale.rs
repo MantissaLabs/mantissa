@@ -2301,7 +2301,7 @@ mod tests {
                 tty: false,
                 cpu_millis: 1_000,
                 memory_bytes: 128,
-                gpu_count: 0,
+                gpu: Default::default(),
                 restart_policy: None,
                 termination_grace_period_secs: None,
                 pre_stop_command: None,

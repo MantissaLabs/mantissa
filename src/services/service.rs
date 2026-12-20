@@ -31,6 +31,7 @@ use crate::workload::capnp_codec::{
 use crate::workload::model::WorkloadSpec;
 use crate::workload::types::{ExecutionSpec, WorkloadAdmissionPolicy};
 use capnp::{Error, struct_list};
+use mantissa_client::gpu::GpuRequest;
 use mantissa_net::source_cidrs::normalize_source_cidrs;
 use mantissa_protocol::services::{
     autoscale_metric, autoscale_policy, autoscale_signal, check_service_deploy_size,
@@ -1365,7 +1366,7 @@ fn read_task_template(reader: task_template::Reader<'_>) -> Result<TaskTemplateS
             tty: reader.get_tty(),
             cpu_millis,
             memory_bytes,
-            gpu_count: reader.get_gpu_count(),
+            gpu: GpuRequest::read(reader.get_gpu()?)?,
             restart_policy,
             termination_grace_period_secs: match reader.get_termination_grace_period_secs() {
                 0 => None,
@@ -1666,7 +1667,7 @@ fn write_task_template(
     builder.set_replicas(template.replicas);
     builder.set_cpu_millis(template.cpu_millis);
     builder.set_memory_bytes(template.memory_bytes);
-    builder.set_gpu_count(template.gpu_count);
+    template.gpu.write(|| builder.reborrow().init_gpu());
     builder.set_termination_grace_period_secs(template.termination_grace_period_secs.unwrap_or(0));
     let pre_stop = template.pre_stop_command.as_deref().unwrap_or(&[]);
     let mut pre_stop_builder = builder
@@ -1877,7 +1878,7 @@ mod tests {
                     tty: false,
                     cpu_millis: 250,
                     memory_bytes: 128 * 1024 * 1024,
-                    gpu_count: 0,
+                    gpu: Default::default(),
                     restart_policy: None,
                     termination_grace_period_secs: None,
                     pre_stop_command: None,
@@ -1927,7 +1928,7 @@ mod tests {
                 tty: false,
                 cpu_millis: 250,
                 memory_bytes: 128 * 1024 * 1024,
-                gpu_count: 0,
+                gpu: Default::default(),
                 restart_policy: None,
                 termination_grace_period_secs: None,
                 pre_stop_command: None,
@@ -2089,7 +2090,12 @@ mod tests {
                 tty: true,
                 cpu_millis: 500,
                 memory_bytes: 256 * 1024 * 1024,
-                gpu_count: 1,
+                gpu: mantissa_client::gpu::GpuRequest {
+                    count: 1,
+                    model: "H100".into(),
+                    min_memory_bytes: 70 << 30,
+                    min_compute_capability: "9.0".parse().unwrap(),
+                },
                 restart_policy: Some(TaskTemplateRestartPolicy {
                     name: TaskTemplateRestartPolicyKind::OnFailure,
                     max_retry_count: Some(5),
@@ -2183,7 +2189,7 @@ mod tests {
                     tty: false,
                     cpu_millis: 250,
                     memory_bytes: 128 * 1024 * 1024,
-                    gpu_count: 0,
+                    gpu: Default::default(),
                     restart_policy: None,
                     termination_grace_period_secs: None,
                     pre_stop_command: None,

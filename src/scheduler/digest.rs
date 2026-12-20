@@ -1,14 +1,15 @@
 use crate::gossip::Message;
-use crate::gpu::{GpuPools, VFIO_PREFIX, gpu_runtime_status};
+use crate::gpu::{GpuCapabilities, GpuCapacity, gpu_platform, gpu_runtime_status};
 use crate::store::replicated::scheduler_digests::SchedulerDigestStore;
+use crate::workload::model::ExecutionPlatform;
 use anyhow::{Result as AnyhowResult, anyhow};
 use async_channel::{Receiver, Sender};
 use capnp::Error;
+use mantissa_client::gpu::{ComputeCapability, GpuRequest};
 use mantissa_protocol::scheduling::{scheduler_digest, scheduler_digest_event};
 use mantissa_store::codec::StoreValueCodec;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::sync::Arc;
@@ -19,9 +20,10 @@ use uuid::Uuid;
 use super::{GpuDeviceState, SchedulerSnapshot, SlotState};
 
 /// Compact per-node scheduler state replicated for shortlist selection.
+/// Field order defines the canonical rank used by gossip and store compaction.
+/// A newer snapshot wins, then a later observation, then the capacity fields.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 pub struct SchedulerDigestValue {
-    pub node_id: Uuid,
     pub snapshot_version: u64,
     pub updated_at_unix_ms: u64,
     pub free_slot_count: u32,
@@ -29,22 +31,29 @@ pub struct SchedulerDigestValue {
     pub free_memory_bytes: u64,
     pub largest_free_slot_cpu_millis: u64,
     pub largest_free_slot_memory_bytes: u64,
-    pub free_gpu_count: u32,
-    pub free_vfio_gpu_count: u32,
+    pub gpu_capacity: Vec<GpuCapacity>,
     pub gpu_runtime_ready: bool,
+    pub node_id: Uuid,
 }
 
 impl SchedulerDigestValue {
-    /// Subtract dedicated VFIO devices before applying Docker's toolkit check.
-    pub(crate) fn available_gpus(&self) -> GpuPools<u32> {
-        let microvm = self.free_vfio_gpu_count.min(self.free_gpu_count);
-        let oci = if self.gpu_runtime_ready {
-            self.free_gpu_count - microvm
-        } else {
-            0
-        };
+    /// Exclude Docker devices when the container toolkit is unavailable.
+    pub(crate) fn available_gpus(&self) -> impl Iterator<Item = &GpuCapacity> {
+        self.gpu_capacity
+            .iter()
+            .filter(|group| group.platform == ExecutionPlatform::MicroVm || self.gpu_runtime_ready)
+    }
 
-        GpuPools { oci, microvm }
+    /// Reject a peer whose free devices cannot meet all requirements together.
+    pub(crate) fn can_supply(&self, platform: ExecutionPlatform, request: &GpuRequest) -> bool {
+        GpuCapacity::can_supply(self.available_gpus(), platform, request)
+    }
+
+    /// Count all free devices for diagnostics and coarse peer ranking.
+    pub(crate) fn free_gpu_count(&self) -> u32 {
+        self.gpu_capacity
+            .iter()
+            .fold(0u32, |total, group| total.saturating_add(group.count))
     }
 
     /// Builds one digest from the current scheduler snapshot for shortlist selection.
@@ -69,16 +78,28 @@ impl SchedulerDigestValue {
                 largest_free_slot_memory_bytes.max(slot.capacity.memory_bytes);
         }
 
-        let mut free_gpu_count = 0u32;
-        let mut free_vfio_gpu_count = 0u32;
+        let mut groups = std::collections::BTreeMap::new();
+        let mut has_oci = false;
         for device in &snapshot.gpu_devices {
-            if matches!(device.state, GpuDeviceState::Free) {
-                free_gpu_count = free_gpu_count.saturating_add(1);
-                if device.device_id.starts_with(VFIO_PREFIX) {
-                    free_vfio_gpu_count = free_vfio_gpu_count.saturating_add(1);
-                }
+            if device.state != GpuDeviceState::Free {
+                continue;
             }
+
+            let platform = gpu_platform(&device.device_id);
+            has_oci |= platform == ExecutionPlatform::Oci;
+            *groups
+                .entry((platform, &device.capabilities))
+                .or_insert(0u32) += 1;
         }
+
+        let gpu_capacity = groups
+            .into_iter()
+            .map(|((platform, capabilities), count)| GpuCapacity {
+                platform,
+                capabilities: capabilities.clone(),
+                count,
+            })
+            .collect();
 
         Self {
             node_id,
@@ -89,10 +110,8 @@ impl SchedulerDigestValue {
             free_memory_bytes,
             largest_free_slot_cpu_millis,
             largest_free_slot_memory_bytes,
-            free_gpu_count,
-            free_vfio_gpu_count,
-            gpu_runtime_ready: free_gpu_count == free_vfio_gpu_count
-                || gpu_runtime_status().is_ready(),
+            gpu_capacity,
+            gpu_runtime_ready: !has_oci || gpu_runtime_status().is_ready(),
         }
     }
 }
@@ -172,7 +191,7 @@ impl SchedulerDigestRegistry {
                 return Ok(false);
             }
 
-            if !compare_scheduler_digest_values(&value, &current).is_gt() {
+            if value <= current {
                 // Older digest gossip only refreshes local observation time. Writing it would
                 // create another actor-local MVReg version and move the scheduler digest MST.
                 self.record_observed_now(node_id);
@@ -205,7 +224,7 @@ impl SchedulerDigestRegistry {
             .store
             .get_snapshot(&key)
             .map_err(|e| anyhow!("scheduler digest lookup failed: {e}"))?;
-        Ok(snapshot.and_then(|values| select_best_scheduler_digest(values.as_slice())))
+        Ok(snapshot.and_then(|values| values.as_slice().iter().max().cloned()))
     }
 
     /// Reads the canonical digest for one node together with the local ingest timestamp.
@@ -228,7 +247,7 @@ impl SchedulerDigestRegistry {
 
         let mut values = Vec::with_capacity(entries.len());
         for (_key, snapshot) in entries {
-            if let Some(value) = select_best_scheduler_digest(snapshot.as_slice()) {
+            if let Some(value) = snapshot.as_slice().iter().max().cloned() {
                 values.push(value);
             }
         }
@@ -370,8 +389,7 @@ pub fn should_replace_scheduler_digest_event(
         (SchedulerDigestEvent::Upsert(_), SchedulerDigestEvent::Remove(_))
         | (SchedulerDigestEvent::Remove(_), SchedulerDigestEvent::Remove(_)) => true,
         (SchedulerDigestEvent::Upsert(current), SchedulerDigestEvent::Upsert(candidate)) => {
-            !scheduler_digest_state_matches(candidate, current)
-                && compare_scheduler_digest_values(candidate, current).is_gt()
+            !scheduler_digest_state_matches(candidate, current) && candidate > current
         }
     }
 }
@@ -389,15 +407,52 @@ pub(crate) fn write_scheduler_digest(
     builder.set_free_memory_bytes(value.free_memory_bytes);
     builder.set_largest_free_slot_cpu_millis(value.largest_free_slot_cpu_millis);
     builder.set_largest_free_slot_memory_bytes(value.largest_free_slot_memory_bytes);
-    builder.set_free_gpu_count(value.free_gpu_count);
-    builder.set_free_vfio_gpu_count(value.free_vfio_gpu_count);
     builder.set_gpu_runtime_ready(value.gpu_runtime_ready);
+
+    if value.gpu_capacity.is_empty() {
+        return;
+    }
+
+    let mut groups = builder.init_gpu_capacity(value.gpu_capacity.len() as u32);
+    for (index, group) in value.gpu_capacity.iter().enumerate() {
+        let mut entry = groups.reborrow().get(index as u32);
+        entry.set_vfio(group.platform == ExecutionPlatform::MicroVm);
+        entry.set_model(&group.capabilities.model);
+        entry.set_memory_bytes(group.capabilities.memory_bytes);
+        entry.set_compute_capability(String::from(group.capabilities.compute_capability));
+        entry.set_count(group.count);
+    }
 }
 
 /// Deserializes one scheduler digest value from the Cap'n Proto wire representation.
 pub(crate) fn read_scheduler_digest(
     reader: scheduler_digest::Reader<'_>,
 ) -> std::result::Result<SchedulerDigestValue, Error> {
+    // A summary cannot describe more devices than the worker can store.
+    let mut remaining = super::codec::MAX_SCHEDULER_STORE_GPU_DEVICES;
+    let mut gpu_capacity = Vec::new();
+    for entry in reader.get_gpu_capacity()? {
+        let model = entry.get_model()?.to_str()?;
+        if model.len() > 128 || entry.get_count() == 0 || entry.get_count() > remaining {
+            return Err(Error::failed("invalid GPU capacity group".into()));
+        }
+
+        remaining -= entry.get_count();
+        gpu_capacity.push(GpuCapacity {
+            platform: if entry.get_vfio() {
+                ExecutionPlatform::MicroVm
+            } else {
+                ExecutionPlatform::Oci
+            },
+            capabilities: GpuCapabilities {
+                model: model.to_owned(),
+                memory_bytes: entry.get_memory_bytes(),
+                compute_capability: ComputeCapability::read(entry.get_compute_capability()?)?,
+            },
+            count: entry.get_count(),
+        });
+    }
+
     Ok(SchedulerDigestValue {
         node_id: read_uuid(reader.get_node_id()?)?,
         snapshot_version: reader.get_snapshot_version(),
@@ -407,8 +462,7 @@ pub(crate) fn read_scheduler_digest(
         free_memory_bytes: reader.get_free_memory_bytes(),
         largest_free_slot_cpu_millis: reader.get_largest_free_slot_cpu_millis(),
         largest_free_slot_memory_bytes: reader.get_largest_free_slot_memory_bytes(),
-        free_gpu_count: reader.get_free_gpu_count(),
-        free_vfio_gpu_count: reader.get_free_vfio_gpu_count(),
+        gpu_capacity,
         gpu_runtime_ready: reader.get_gpu_runtime_ready(),
     })
 }
@@ -445,47 +499,6 @@ pub(crate) fn read_scheduler_digest_event(
     }
 }
 
-/// Selects the canonical digest value from one MVReg snapshot.
-fn select_best_scheduler_digest(values: &[SchedulerDigestValue]) -> Option<SchedulerDigestValue> {
-    let mut best: Option<&SchedulerDigestValue> = None;
-    for value in values {
-        match best {
-            None => best = Some(value),
-            Some(current) => {
-                if compare_scheduler_digest_values(value, current).is_gt() {
-                    best = Some(value);
-                }
-            }
-        }
-    }
-    best.cloned()
-}
-
-/// Compares two digest rows to choose a deterministic canonical value.
-fn compare_scheduler_digest_values(
-    left: &SchedulerDigestValue,
-    right: &SchedulerDigestValue,
-) -> Ordering {
-    left.snapshot_version
-        .cmp(&right.snapshot_version)
-        .then(left.updated_at_unix_ms.cmp(&right.updated_at_unix_ms))
-        .then(left.free_slot_count.cmp(&right.free_slot_count))
-        .then(left.free_cpu_millis.cmp(&right.free_cpu_millis))
-        .then(left.free_memory_bytes.cmp(&right.free_memory_bytes))
-        .then(
-            left.largest_free_slot_cpu_millis
-                .cmp(&right.largest_free_slot_cpu_millis),
-        )
-        .then(
-            left.largest_free_slot_memory_bytes
-                .cmp(&right.largest_free_slot_memory_bytes),
-        )
-        .then(left.free_gpu_count.cmp(&right.free_gpu_count))
-        .then(left.free_vfio_gpu_count.cmp(&right.free_vfio_gpu_count))
-        .then(left.gpu_runtime_ready.cmp(&right.gpu_runtime_ready))
-        .then(left.node_id.cmp(&right.node_id))
-}
-
 /// Borrowed digest projection used for timestamp-only no-op checks.
 ///
 /// The conversion intentionally destructures `SchedulerDigestValue` without `..`. Adding a new
@@ -500,8 +513,7 @@ struct SchedulerDigestState<'a> {
     free_memory_bytes: &'a u64,
     largest_free_slot_cpu_millis: &'a u64,
     largest_free_slot_memory_bytes: &'a u64,
-    free_gpu_count: &'a u32,
-    free_vfio_gpu_count: &'a u32,
+    gpu_capacity: &'a [GpuCapacity],
     gpu_runtime_ready: &'a bool,
 }
 
@@ -517,8 +529,7 @@ impl<'a> From<&'a SchedulerDigestValue> for SchedulerDigestState<'a> {
             free_memory_bytes,
             largest_free_slot_cpu_millis,
             largest_free_slot_memory_bytes,
-            free_gpu_count,
-            free_vfio_gpu_count,
+            gpu_capacity,
             gpu_runtime_ready,
         } = value;
 
@@ -530,8 +541,7 @@ impl<'a> From<&'a SchedulerDigestValue> for SchedulerDigestState<'a> {
             free_memory_bytes,
             largest_free_slot_cpu_millis,
             largest_free_slot_memory_bytes,
-            free_gpu_count,
-            free_vfio_gpu_count,
+            gpu_capacity,
             gpu_runtime_ready,
         }
     }
@@ -592,8 +602,11 @@ mod tests {
             free_memory_bytes: 2_048,
             largest_free_slot_cpu_millis: 500,
             largest_free_slot_memory_bytes: 1_024,
-            free_gpu_count: 1,
-            free_vfio_gpu_count: 0,
+            gpu_capacity: vec![crate::gpu::GpuCapacity {
+                platform: crate::workload::model::ExecutionPlatform::Oci,
+                capabilities: Default::default(),
+                count: 1,
+            }],
             gpu_runtime_ready: true,
         }
     }
@@ -604,7 +617,7 @@ mod tests {
             version,
             slots: vec![ResourceSlot {
                 slot_id: 1,
-                capacity: SlotCapacity::new(1_000, 2_048, 0),
+                capacity: SlotCapacity::new(1_000, 2_048),
                 state: SlotState::Free,
             }],
             gpu_devices: Vec::new(),
@@ -624,8 +637,7 @@ mod tests {
             free_memory_bytes: 4_096,
             largest_free_slot_cpu_millis: 1_000,
             largest_free_slot_memory_bytes: 2_048,
-            free_gpu_count: 0,
-            free_vfio_gpu_count: 0,
+            gpu_capacity: Vec::new(),
             gpu_runtime_ready: false,
         }));
         let candidate = SchedulerDigestEvent::Upsert(Box::new(SchedulerDigestValue {
@@ -637,8 +649,7 @@ mod tests {
             free_memory_bytes: 2_048,
             largest_free_slot_cpu_millis: 1_000,
             largest_free_slot_memory_bytes: 2_048,
-            free_gpu_count: 0,
-            free_vfio_gpu_count: 0,
+            gpu_capacity: Vec::new(),
             gpu_runtime_ready: false,
         }));
 
@@ -658,8 +669,7 @@ mod tests {
             free_memory_bytes: 4_096,
             largest_free_slot_cpu_millis: 1_000,
             largest_free_slot_memory_bytes: 2_048,
-            free_gpu_count: 0,
-            free_vfio_gpu_count: 0,
+            gpu_capacity: Vec::new(),
             gpu_runtime_ready: false,
         }));
         let candidate = SchedulerDigestEvent::Remove(node_id);
@@ -707,8 +717,7 @@ mod tests {
                 free_memory_bytes: 2_048,
                 largest_free_slot_cpu_millis: 500,
                 largest_free_slot_memory_bytes: 1_024,
-                free_gpu_count: 0,
-                free_vfio_gpu_count: 0,
+                gpu_capacity: Vec::new(),
                 gpu_runtime_ready: true,
             })
             .await

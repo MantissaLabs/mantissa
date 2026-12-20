@@ -100,7 +100,7 @@ impl TaskSpecInput {
             slot_ids,
             cpu_millis: self.numbers[1],
             memory_bytes: self.numbers[2],
-            gpu_count: bounded_u32(self.numbers[3], u32::MAX),
+            gpu: mantissa_client::gpu::GpuRequest::count(bounded_u32(self.numbers[3], u32::MAX)),
             gpu_device_ids: self.gpu_device_ids(),
             restart_policy: self.flag(6).then(|| self.restart_policy(0)),
             termination_grace_period_secs: self
@@ -359,7 +359,7 @@ fn assert_task_spec_eq(left: &TaskSpec, right: &TaskSpec) {
     assert_eq!(left.slot_id, right.slot_id);
     assert_eq!(left.cpu_millis, right.cpu_millis);
     assert_eq!(left.memory_bytes, right.memory_bytes);
-    assert_eq!(left.gpu_count, right.gpu_count);
+    assert_eq!(left.gpu, right.gpu);
     assert_eq!(left.gpu_device_ids, right.gpu_device_ids);
     assert_eq!(left.restart_policy, right.restart_policy);
     assert_eq!(

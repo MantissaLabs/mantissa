@@ -66,9 +66,6 @@ struct SlotDetail {
 
   taskId @5 :Data;
   # 16-byte UUID of the task using the slot (empty if unassigned).
-
-  gpuCount @6 :UInt32;
-  # Number of GPUs attached to this slot.
 }
 
 struct GpuDeviceDetail {
@@ -95,6 +92,9 @@ struct GpuDeviceDetail {
 
   taskId @7 :Data;
   # 16-byte UUID of the task using the GPU (empty if unassigned).
+
+  computeCapability @8 :Text;
+  # CUDA major.minor version. Empty when unknown.
 }
 
 struct Summary {
@@ -138,6 +138,23 @@ struct Summary {
   # Diagnostic message when GPU runtime readiness is false.
 }
 
+struct GpuCapacity {
+  model @0 :Text;
+  # Device model reported by the worker. Empty when unknown.
+
+  memoryBytes @1 :UInt64;
+  # Total memory per device. Zero when unknown.
+
+  computeCapability @2 :Text;
+  # CUDA major.minor version. Empty when unknown.
+
+  vfio @3 :Bool;
+  # True for devices dedicated to Firecracker.
+
+  count @4 :UInt32;
+  # Number of free devices with these capabilities on this runtime.
+}
+
 struct SchedulerDigest {
   nodeId @0 :Data;
   # 16-byte UUID of the node that produced the digest.
@@ -163,14 +180,11 @@ struct SchedulerDigest {
   largestFreeSlotMemoryBytes @7 :UInt64;
   # Largest single-slot memory capacity still available.
 
-  freeGpuCount @8 :UInt32;
-  # Number of GPU devices currently free on the node.
+  gpuCapacity @8 :List(GpuCapacity);
+  # Free devices grouped by runtime and capabilities. Device IDs stay local.
 
   gpuRuntimeReady @9 :Bool;
   # Whether the NVIDIA container runtime is ready for OCI workloads.
-
-  freeVfioGpuCount @10 :UInt32;
-  # Subset of freeGpuCount dedicated to microVMs through VFIO.
 }
 
 struct SchedulerDigestEvent {
@@ -232,17 +246,14 @@ struct SchedulerStoreSlot {
   memoryBytes @2 :UInt64;
   # Memory reservation in bytes for the slot.
 
-  gpuCount @3 :UInt32;
-  # Deprecated GPU capacity kept for existing slot capacity semantics.
-
   union {
-    free @4 :Void;
+    free @3 :Void;
     # Slot is available for scheduling.
 
-    leased @5 :SchedulerStoreLeaseReservation;
+    leased @4 :SchedulerStoreLeaseReservation;
     # Slot is held by a prepared lease.
 
-    reserved @6 :SchedulerStoreSlotReservation;
+    reserved @5 :SchedulerStoreSlotReservation;
     # Slot is committed to a running workload.
   }
 }
@@ -276,6 +287,9 @@ struct SchedulerStoreGpuDevice {
     reserved @8 :SchedulerStoreGpuDeviceReservation;
     # GPU device is committed to a running workload.
   }
+
+  computeCapability @9 :Text;
+  # CUDA major.minor version. Empty when unknown.
 }
 
 struct SchedulerStoreSnapshot {
@@ -307,8 +321,8 @@ struct LeaseIntent {
   memoryBytes @2 :UInt64;
   # Requested memory reservation in bytes.
 
-  gpuCount @3 :UInt32;
-  # Requested number of GPU devices.
+  gpu @3 :Workload.GpuRequest;
+  # Whole GPUs required by this workload. Each device must satisfy every constraint.
 
   networks @4 :List(Data);
   # Required 16-byte network UUIDs that must be locally realized before prepare succeeds.

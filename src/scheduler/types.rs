@@ -56,17 +56,14 @@ pub enum GpuDeviceState {
 pub struct SlotCapacity {
     pub cpu_millis: u64,
     pub memory_bytes: u64,
-    /// Deprecated GPU capacity kept for backward compatibility; GPU scheduling is now separate.
-    pub gpu_count: u32,
 }
 
 impl SlotCapacity {
-    /// Builds one slot capacity vector using milli-CPU, memory, and legacy GPU fields.
-    pub const fn new(cpu_millis: u64, memory_bytes: u64, gpu_count: u32) -> Self {
+    /// Describe the CPU and memory that one scheduler slot can reserve.
+    pub const fn new(cpu_millis: u64, memory_bytes: u64) -> Self {
         Self {
             cpu_millis,
             memory_bytes,
-            gpu_count,
         }
     }
 }
@@ -89,9 +86,7 @@ pub struct GpuDevice {
     #[serde(default)]
     pub pci_bus_id: Option<String>,
     #[serde(default)]
-    pub name: String,
-    #[serde(default)]
-    pub memory_total_bytes: u64,
+    pub capabilities: crate::gpu::GpuCapabilities,
     pub state: GpuDeviceState,
 }
 
@@ -125,8 +120,7 @@ pub struct GpuDeviceSpec {
     pub index: u32,
     pub uuid: Option<String>,
     pub pci_bus_id: Option<String>,
-    pub name: String,
-    pub memory_total_bytes: u64,
+    pub capabilities: crate::gpu::GpuCapabilities,
 }
 
 impl GpuDeviceSpec {
@@ -144,8 +138,11 @@ impl GpuDeviceSpec {
             index,
             uuid,
             pci_bus_id,
-            name: name.into(),
-            memory_total_bytes,
+            capabilities: crate::gpu::GpuCapabilities {
+                model: name.into(),
+                memory_bytes: memory_total_bytes,
+                ..Default::default()
+            },
         }
     }
 }
@@ -175,7 +172,7 @@ pub struct TaskLeaseIntent {
     pub task_id: Uuid,
     pub cpu_millis: u64,
     pub memory_bytes: u64,
-    pub gpu_count: u32,
+    pub gpu: mantissa_client::gpu::GpuRequest,
 }
 
 /// Exact lease intent used when a planner has already chosen local bindings.

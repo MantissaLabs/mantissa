@@ -550,6 +550,11 @@ impl RuntimeBackend for FirecrackerRuntimeBackend {
         &self.inner.gpu_addresses
     }
 
+    /// Look up the operator's measurements for an isolated GPU without rebinding its driver.
+    fn vfio_gpu_capabilities(&self, address: &str) -> Option<&crate::gpu::GpuCapabilities> {
+        self.inner.config.gpu_capabilities.get(address)
+    }
+
     /// Protect pending launches and recovered instances from premature GPU release.
     fn owned_gpus(&self) -> BTreeMap<String, Uuid> {
         self.inner.catalog.read().gpus.clone()

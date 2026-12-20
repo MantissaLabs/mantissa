@@ -504,7 +504,7 @@ local_test!(workload_manager_resolves_pinned_environment_and_files, {
         node_id,
     } = harness;
 
-    let slot = SlotSpec::new(1, SlotCapacity::new(500, 256 * 1_024 * 1_024, 0));
+    let slot = SlotSpec::new(1, SlotCapacity::new(500, 256 * 1_024 * 1_024));
     scheduler
         .init_slots(vec![slot.clone()])
         .await
@@ -549,7 +549,7 @@ local_test!(workload_manager_resolves_pinned_environment_and_files, {
             tty: false,
             cpu_millis: 200,
             memory_bytes: 64 * 1_024 * 1_024,
-            gpu_count: 0,
+            gpu: Default::default(),
             restart_policy: None,
             termination_grace_period_secs: None,
             pre_stop_command: None,
@@ -670,7 +670,7 @@ local_test!(workload_manager_rejects_missing_secret_reference, {
         ..
     } = harness;
 
-    let slot = SlotSpec::new(1, SlotCapacity::new(500, 256 * 1_024 * 1_024, 0));
+    let slot = SlotSpec::new(1, SlotCapacity::new(500, 256 * 1_024 * 1_024));
     scheduler
         .init_slots(vec![slot.clone()])
         .await
@@ -686,7 +686,7 @@ local_test!(workload_manager_rejects_missing_secret_reference, {
             tty: false,
             cpu_millis: 100,
             memory_bytes: 32 * 1_024 * 1_024,
-            gpu_count: 0,
+            gpu: Default::default(),
             restart_policy: None,
             termination_grace_period_secs: None,
             pre_stop_command: None,
@@ -1154,7 +1154,7 @@ fn registry_auth_request(name: &str, version_id: Option<Uuid>) -> WorkloadStartR
             tty: false,
             cpu_millis: 200,
             memory_bytes: 64 * 1_024 * 1_024,
-            gpu_count: 0,
+            gpu: Default::default(),
             restart_policy: None,
             termination_grace_period_secs: None,
             pre_stop_command: None,
@@ -1346,7 +1346,7 @@ local_test!(registry_auth_secret_reaches_only_image_pull, {
         .scheduler
         .init_slots(vec![SlotSpec::new(
             1,
-            SlotCapacity::new(500, 256 * 1_024 * 1_024, 0),
+            SlotCapacity::new(500, 256 * 1_024 * 1_024),
         )])
         .await
         .expect("initialize registry test slots");
@@ -1400,9 +1400,9 @@ local_test!(registry_auth_latest_version_follows_rotation, {
     harness
         .scheduler
         .init_slots(vec![
-            SlotSpec::new(1, SlotCapacity::new(500, 256 * 1_024 * 1_024, 0)),
-            SlotSpec::new(2, SlotCapacity::new(500, 256 * 1_024 * 1_024, 0)),
-            SlotSpec::new(3, SlotCapacity::new(500, 256 * 1_024 * 1_024, 0)),
+            SlotSpec::new(1, SlotCapacity::new(500, 256 * 1_024 * 1_024)),
+            SlotSpec::new(2, SlotCapacity::new(500, 256 * 1_024 * 1_024)),
+            SlotSpec::new(3, SlotCapacity::new(500, 256 * 1_024 * 1_024)),
         ])
         .await
         .expect("initialize rotation test slots");
@@ -1455,7 +1455,7 @@ local_test!(registry_auth_invalid_secrets_fail_before_runtime_launch, {
         .scheduler
         .init_slots(vec![SlotSpec::new(
             1,
-            SlotCapacity::new(500, 256 * 1_024 * 1_024, 0),
+            SlotCapacity::new(500, 256 * 1_024 * 1_024),
         )])
         .await
         .expect("initialize invalid-secret test slots");

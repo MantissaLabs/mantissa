@@ -308,7 +308,7 @@ fn collect_nvidia_gpus() -> Option<GpuInfo> {
             Err(_) => continue,
         };
 
-        let name = device.name().unwrap_or_else(|_| "Unknown".to_string());
+        let name = device.name().unwrap_or_default();
         let uuid = device.uuid().ok();
         let pci_bus_id = device.pci_info().ok().map(|info| info.bus_id);
         let memory = device.memory_info().ok();
@@ -317,8 +317,11 @@ fn collect_nvidia_gpus() -> Option<GpuInfo> {
             None => (0, 0),
         };
 
-        // NVML compute capability reporting varies across driver versions; keep it optional.
-        let compute_capability = None;
+        // Older drivers may omit the capability. Keep the card usable for unconstrained requests.
+        let compute_capability = device
+            .cuda_compute_capability()
+            .ok()
+            .map(|version| format!("{}.{}", version.major, version.minor));
 
         devices.push(GpuDevice {
             index,

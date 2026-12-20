@@ -314,7 +314,7 @@ pub(super) fn seeded_task_value(
         networks: Vec::new(),
         cpu_millis: 100,
         memory_bytes: 64 * 1_024 * 1_024,
-        gpu_count: 0,
+        gpu: Default::default(),
         gpu_device_ids: Vec::new(),
         termination_grace_period_secs: None,
         pre_stop_command: None,
@@ -674,7 +674,12 @@ local_test!(rest_tasks_inspect_preserves_runtime_configuration, {
     });
     task.sandbox_policy = Some(RuntimeSandboxPolicy::default());
 
-    task.gpu_count = 1;
+    task.gpu = mantissa_client::gpu::GpuRequest {
+        count: 1,
+        model: "H100".into(),
+        min_memory_bytes: 70 << 30,
+        min_compute_capability: "9.0".parse().unwrap(),
+    };
     task.gpu_device_ids = vec!["GPU-test".into()];
     task.termination_grace_period_secs = Some(45);
     task.pre_stop_command = Some(vec!["sh".into(), "-c".into(), "sync; echo done".into()]);
@@ -771,7 +776,15 @@ local_test!(rest_tasks_inspect_preserves_runtime_configuration, {
             }
         })
     );
-    assert_eq!(value["gpu_count"], 1);
+    assert_eq!(
+        value["gpu"],
+        json!({
+            "count": 1,
+            "model": "H100",
+            "min_memory": "70GiB",
+            "min_compute_capability": "9.0"
+        })
+    );
     assert_eq!(value["gpu_device_ids"], json!(["GPU-test"]));
     assert_eq!(value["termination_grace_period_secs"], 45);
     assert_eq!(

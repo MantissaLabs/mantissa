@@ -1,5 +1,6 @@
 use crate::config::ClientConfig;
 use crate::connection;
+use crate::gpu::GpuRequest;
 use crate::runtime_contract::{
     DEFAULT_EXECUTION_PLATFORM, normalize_execution_platform, normalize_isolation_mode,
     normalize_isolation_profile,
@@ -19,7 +20,7 @@ pub struct TaskStartOptions<'a> {
     pub command: &'a [String],
     pub cpu_millis: u64,
     pub memory_bytes: u64,
-    pub gpu_count: u32,
+    pub gpu: GpuRequest,
     pub volumes: &'a [String],
 }
 
@@ -85,7 +86,7 @@ pub async fn start(cfg: &ClientConfig, options: &TaskStartOptions<'_>) -> Result
         }
         builder.set_cpu_millis(options.cpu_millis);
         builder.set_memory_bytes(options.memory_bytes);
-        builder.set_gpu_count(options.gpu_count);
+        options.gpu.write(|| builder.reborrow().init_gpu());
         builder.reborrow().init_slot_ids(0);
         builder.reborrow().init_gpu_device_ids(0);
         let mut volume_builder = builder

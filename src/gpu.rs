@@ -1,3 +1,5 @@
+use mantissa_client::gpu::{ComputeCapability, GpuRequest, memory, read_model};
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 use tracing::warn;
@@ -302,6 +304,201 @@ impl<T> GpuPools<T> {
             ExecutionPlatform::Oci => &mut self.oci,
             ExecutionPlatform::MicroVm => &mut self.microvm,
         }
+    }
+}
+
+/// A GPU's stable hardware properties. Missing measurements cannot satisfy a minimum.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GpuCapabilities {
+    #[serde(
+        default,
+        rename = "memory",
+        with = "memory",
+        skip_serializing_if = "memory::unspecified"
+    )]
+    pub memory_bytes: u64,
+    #[serde(
+        default,
+        deserialize_with = "read_model",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub model: String,
+    #[serde(default, skip_serializing_if = "ComputeCapability::is_unknown")]
+    pub compute_capability: ComputeCapability,
+}
+
+impl GpuCapabilities {
+    /// Compare all constraints against the same physical device.
+    pub(crate) fn matches(&self, request: &GpuRequest) -> bool {
+        if self.memory_bytes < request.min_memory_bytes
+            || self.compute_capability < request.min_compute_capability
+        {
+            return false;
+        }
+
+        if request.model.is_empty() {
+            return true;
+        }
+
+        // Match whole model names inside vendor descriptions such as
+        // "NVIDIA H100 80GB HBM3". A request for A10 must never select an A100.
+        let model = request.model.as_bytes();
+        let name = self.model.as_bytes();
+        name.windows(model.len())
+            .enumerate()
+            .any(|(start, candidate)| {
+                let end = start + model.len();
+                (start == 0 || !name[start - 1].is_ascii_alphanumeric())
+                    && (end == name.len() || !name[end].is_ascii_alphanumeric())
+                    && candidate.eq_ignore_ascii_case(model)
+            })
+    }
+}
+
+/// Place model-specific requests first so a flexible workload cannot take
+/// the only matching card. Prefer the larger minimums within each group.
+pub(crate) fn gpu_priority(request: &GpuRequest) -> impl Ord + use<> {
+    std::cmp::Reverse((
+        !request.model.is_empty(),
+        request.min_memory_bytes,
+        request.min_compute_capability,
+    ))
+}
+
+/// Free GPUs that are interchangeable for placement on one runtime.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct GpuCapacity {
+    pub platform: ExecutionPlatform,
+    pub capabilities: GpuCapabilities,
+    pub count: u32,
+}
+
+impl GpuCapacity {
+    /// Stop once enough devices match all requirements on the requested runtime.
+    pub(crate) fn can_supply<'a>(
+        groups: impl Iterator<Item = &'a Self>,
+        platform: ExecutionPlatform,
+        request: &GpuRequest,
+    ) -> bool {
+        let mut remaining = request.count;
+        if remaining == 0 {
+            return true;
+        }
+
+        for group in groups {
+            if group.matches(platform, request) {
+                if group.count >= remaining {
+                    return true;
+                }
+                remaining -= group.count;
+            }
+        }
+
+        false
+    }
+
+    /// Keep a runtime's devices separate even when both platforms report the same model.
+    fn matches(&self, platform: ExecutionPlatform, request: &GpuRequest) -> bool {
+        self.platform == platform && self.capabilities.matches(request)
+    }
+}
+
+/// An exact inventory carries a local ID or snapshot index for each device.
+/// A remote candidate consumes the same capacity in groups without learning IDs.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct GpuInventory<T> {
+    offers: Vec<(GpuCapacity, Option<T>)>,
+}
+
+impl<T> GpuInventory<T> {
+    /// Preserve device ID order for ties. Prefer the smallest known memory size
+    /// so a small job leaves larger cards available for a later request.
+    pub fn local<'a>(devices: impl Iterator<Item = (&'a str, &'a GpuCapabilities, T)>) -> Self {
+        let offers = devices.map(|(id, capabilities, binding)| {
+            let capacity = GpuCapacity {
+                platform: gpu_platform(id),
+                capabilities: capabilities.clone(),
+                count: 1,
+            };
+            (capacity, Some(binding))
+        });
+
+        Self::sorted(offers)
+    }
+
+    /// Simulate placement against remote capacity without expanding counts into devices.
+    pub fn remote(capacity: impl Iterator<Item = GpuCapacity>) -> Self {
+        Self::sorted(capacity.map(|group| (group, None)))
+    }
+
+    /// Use the same order during planning and when the worker chooses exact bindings.
+    fn sorted(offers: impl Iterator<Item = (GpuCapacity, Option<T>)>) -> Self {
+        let mut offers: Vec<_> = offers.collect();
+        offers.sort_by(|(left, _), (right, _)| {
+            let key = |group: &GpuCapacity| {
+                let memory = group.capabilities.memory_bytes;
+                (memory == 0, memory, group.capabilities.compute_capability)
+            };
+            key(left)
+                .cmp(&key(right))
+                .then_with(|| left.capabilities.model.cmp(&right.capabilities.model))
+        });
+        Self { offers }
+    }
+
+    /// Report remaining capacity for the planner's aggregate shortlist and binpack scores.
+    pub fn counts(&self) -> GpuPools<u32> {
+        let mut totals = GpuPools::<u32>::default();
+        for (group, _) in &self.offers {
+            let total = totals.for_platform_mut(group.platform);
+            *total = total.saturating_add(group.count);
+        }
+        totals
+    }
+
+    /// Test a proposed placement without consuming devices on other candidate nodes.
+    pub fn can_supply(&self, platform: ExecutionPlatform, request: &GpuRequest) -> bool {
+        GpuCapacity::can_supply(
+            self.offers.iter().map(|(group, _)| group),
+            platform,
+            request,
+        )
+    }
+
+    /// Consume a complete request or leave the inventory unchanged for another placement.
+    pub fn allocate(
+        &mut self,
+        platform: ExecutionPlatform,
+        request: &GpuRequest,
+    ) -> Option<Vec<T>> {
+        if request.is_empty() {
+            return Some(Vec::new());
+        }
+
+        if !self.can_supply(platform, request) {
+            return None;
+        }
+
+        let mut remaining = request.count;
+        let mut devices = Vec::new();
+        for (group, device) in &mut self.offers {
+            if group.count == 0 || !group.matches(platform, request) {
+                continue;
+            }
+
+            let take = remaining.min(group.count);
+            group.count -= take;
+            if let Some(binding) = device.take() {
+                devices.push(binding);
+            }
+            remaining -= take;
+            if remaining == 0 {
+                break;
+            }
+        }
+
+        Some(devices)
     }
 }
 

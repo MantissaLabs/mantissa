@@ -264,7 +264,7 @@ fn replicated_task_value(task_id: Uuid, owner_id: Uuid, owner_name: &str) -> Tas
         networks: Vec::new(),
         cpu_millis: 100,
         memory_bytes: 64 * 1_024 * 1_024,
-        gpu_count: 0,
+        gpu: Default::default(),
         gpu_device_ids: Vec::new(),
         termination_grace_period_secs: None,
         pre_stop_command: None,

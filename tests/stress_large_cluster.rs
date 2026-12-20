@@ -7,8 +7,9 @@ use common::convergence::wait_until;
 use mantissa::cluster::ClusterViewId;
 use mantissa_client::config::ClientConfig;
 use mantissa_client::connection;
+use mantissa_client::resources::WorkloadResources;
 use mantissa_client::services::manifest::{
-    ServiceManifest, ServiceUpdateStrategy, TaskTemplateResources, TaskTemplateSpec,
+    ServiceManifest, ServiceUpdateStrategy, TaskTemplateSpec,
 };
 use mantissa_client::services::{ServiceDeploymentHandle, deploy_manifest};
 use mantissa_protocol::health::NodeStatus;
@@ -387,10 +388,10 @@ fn stress_manifest(name: &str, replicas: u16) -> ServiceManifest {
             ],
             depends_on: Vec::new(),
             replicas,
-            resources: TaskTemplateResources {
+            resources: WorkloadResources {
                 cpu_millis: STRESS_TASK_CPU_MILLIS,
                 memory_mb: STRESS_TASK_MEMORY_MB,
-                gpu_count: 0,
+                gpu: Default::default(),
             },
             autoscale: None,
             restart_policy: None,

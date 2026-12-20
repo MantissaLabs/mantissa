@@ -9,6 +9,7 @@ use mantissa_client::agents::{
         AgentVolumeMountView,
     },
 };
+use mantissa_client::gpu::GpuRequest;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -32,7 +33,8 @@ pub struct AgentSubmitResponse {
     pub image: String,
     pub cpu_millis: u64,
     pub memory_mib: u64,
-    pub gpu_count: u32,
+    #[serde(skip_serializing_if = "GpuRequest::is_empty")]
+    pub gpu: GpuRequest,
     pub execution_platform: String,
     pub isolation_mode: String,
     pub isolation_profile: Option<String>,
@@ -49,7 +51,7 @@ impl From<AgentSubmitResult> for AgentSubmitResponse {
             image: value.image,
             cpu_millis: value.cpu_millis,
             memory_mib: value.memory_bytes / (1024 * 1024),
-            gpu_count: value.gpu_count,
+            gpu: value.gpu,
             execution_platform: value.execution_platform,
             isolation_mode: value.isolation_mode,
             isolation_profile: value.isolation_profile,
@@ -177,7 +179,8 @@ pub struct AgentSession {
     pub command: Vec<String>,
     pub cpu_millis: u64,
     pub memory_bytes: u64,
-    pub gpu_count: u32,
+    #[serde(skip_serializing_if = "GpuRequest::is_empty")]
+    pub gpu: GpuRequest,
     pub created_at: String,
     pub updated_at: String,
     pub status: String,
@@ -221,7 +224,7 @@ impl From<AgentSessionSnapshotView> for AgentSession {
             command: value.command,
             cpu_millis: value.cpu_millis,
             memory_bytes: value.memory_bytes,
-            gpu_count: value.gpu_count,
+            gpu: value.gpu,
             created_at: value.created_at,
             updated_at: value.updated_at,
             status: value.status.as_str().to_string(),

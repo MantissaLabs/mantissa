@@ -68,31 +68,6 @@
         ],
         "type": "object"
       },
-      "AgentExecutionResources": {
-        "description": "Resource requests declared for one agent run template.",
-        "properties": {
-          "cpu_millis": {
-            "format": "int64",
-            "minimum": 1,
-            "type": "integer"
-          },
-          "gpu_count": {
-            "format": "int32",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "memory_mb": {
-            "format": "int64",
-            "minimum": 1,
-            "type": "integer"
-          }
-        },
-        "required": [
-          "cpu_millis",
-          "memory_mb"
-        ],
-        "type": "object"
-      },
       "AgentExecutionSpec": {
         "description": "Shared execution template copied into each run launched from the session.",
         "properties": {
@@ -150,7 +125,7 @@
             ]
           },
           "resources": {
-            "$ref": "#/components/schemas/AgentExecutionResources"
+            "$ref": "#/components/schemas/WorkloadResources"
           },
           "secret_files": {
             "items": {
@@ -512,10 +487,8 @@
           "filesystem_lifetime": {
             "$ref": "#/components/schemas/FilesystemLifetime"
           },
-          "gpu_count": {
-            "format": "int32",
-            "minimum": 0,
-            "type": "integer"
+          "gpu": {
+            "$ref": "#/components/schemas/GpuRequest"
           },
           "id": {
             "type": "string"
@@ -644,7 +617,6 @@
           "command",
           "cpu_millis",
           "memory_bytes",
-          "gpu_count",
           "created_at",
           "updated_at",
           "status",
@@ -794,10 +766,8 @@
           "filesystem_lifetime": {
             "$ref": "#/components/schemas/FilesystemLifetime"
           },
-          "gpu_count": {
-            "format": "int32",
-            "minimum": 0,
-            "type": "integer"
+          "gpu": {
+            "$ref": "#/components/schemas/GpuRequest"
           },
           "image": {
             "type": "string"
@@ -837,7 +807,6 @@
           "image",
           "cpu_millis",
           "memory_mib",
-          "gpu_count",
           "execution_platform",
           "isolation_mode"
         ],
@@ -1141,7 +1110,7 @@
             "type": "string"
           },
           "resources": {
-            "$ref": "#/components/schemas/SandboxResources"
+            "$ref": "#/components/schemas/WorkloadResources"
           },
           "timeout_secs": {
             "format": "int32",
@@ -1265,6 +1234,34 @@
         },
         "required": [
           "kind"
+        ],
+        "type": "object"
+      },
+      "GpuRequest": {
+        "additionalProperties": false,
+        "description": "A count of exclusive GPUs with the same minimum requirements on each device.",
+        "properties": {
+          "count": {
+            "description": "Omit the GPU request entirely for CPU-only workloads.",
+            "format": "int32",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "min_compute_capability": {
+            "description": "Minimum CUDA compute capability, for example 9.0.",
+            "type": "string"
+          },
+          "min_memory": {
+            "description": "Minimum memory on each GPU, for example 16GiB.",
+            "type": "string"
+          },
+          "model": {
+            "description": "Model name or family, for example H100.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "count"
         ],
         "type": "object"
       },
@@ -1750,31 +1747,6 @@
         ],
         "type": "object"
       },
-      "JobExecutionResources": {
-        "description": "Resource requests declared for one job execution template.",
-        "properties": {
-          "cpu_millis": {
-            "format": "int64",
-            "minimum": 1,
-            "type": "integer"
-          },
-          "gpu_count": {
-            "format": "int32",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "memory_mb": {
-            "format": "int64",
-            "minimum": 1,
-            "type": "integer"
-          }
-        },
-        "required": [
-          "cpu_millis",
-          "memory_mb"
-        ],
-        "type": "object"
-      },
       "JobExecutionSpec": {
         "description": "Shared execution template repeated for each job attempt.",
         "properties": {
@@ -1838,7 +1810,7 @@
             ]
           },
           "resources": {
-            "$ref": "#/components/schemas/JobExecutionResources"
+            "$ref": "#/components/schemas/WorkloadResources"
           },
           "sandbox_policy": {
             "oneOf": [
@@ -1990,10 +1962,8 @@
           "execution_platform": {
             "type": "string"
           },
-          "gpu_count": {
-            "format": "int32",
-            "minimum": 0,
-            "type": "integer"
+          "gpu": {
+            "$ref": "#/components/schemas/GpuRequest"
           },
           "id": {
             "type": "string"
@@ -2030,7 +2000,6 @@
           "image",
           "cpu_millis",
           "memory_mib",
-          "gpu_count",
           "execution_platform",
           "isolation_mode",
           "max_retries"
@@ -2074,10 +2043,8 @@
           "execution_platform": {
             "type": "string"
           },
-          "gpu_count": {
-            "format": "int32",
-            "minimum": 0,
-            "type": "integer"
+          "gpu": {
+            "$ref": "#/components/schemas/GpuRequest"
           },
           "id": {
             "type": "string"
@@ -2162,7 +2129,6 @@
           "command",
           "cpu_millis",
           "memory_bytes",
-          "gpu_count",
           "ports",
           "updated_at",
           "created_at",
@@ -3612,7 +3578,7 @@
             ]
           },
           "resources": {
-            "$ref": "#/components/schemas/SandboxResources"
+            "$ref": "#/components/schemas/WorkloadResources"
           },
           "state": {
             "type": "string"
@@ -3697,35 +3663,15 @@
         ],
         "type": "object"
       },
-      "SandboxResources": {
-        "additionalProperties": false,
-        "properties": {
-          "cpu_millis": {
-            "format": "int64",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "gpu_count": {
-            "format": "int32",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "memory_mb": {
-            "description": "Memory in MiB, matching the workload manifest.",
-            "format": "int64",
-            "minimum": 0,
-            "type": "integer"
-          }
-        },
-        "required": [
-          "cpu_millis",
-          "memory_mb"
-        ],
-        "type": "object"
-      },
       "SchedulerGpuDetail": {
         "description": "REST-facing scheduler GPU detail.",
         "properties": {
+          "compute_capability": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "device_id": {
             "type": "string"
           },
@@ -4758,10 +4704,8 @@
             "minimum": 0,
             "type": "integer"
           },
-          "gpu_count": {
-            "format": "int32",
-            "minimum": 0,
-            "type": "integer"
+          "gpu": {
+            "$ref": "#/components/schemas/GpuRequest"
           },
           "memory_bytes": {
             "format": "int64",
@@ -4771,8 +4715,7 @@
         },
         "required": [
           "cpu_millis",
-          "memory_bytes",
-          "gpu_count"
+          "memory_bytes"
         ],
         "type": "object"
       },
@@ -5234,10 +5177,8 @@
               "null"
             ]
           },
-          "gpu_count": {
-            "format": "int32",
-            "minimum": 0,
-            "type": "integer"
+          "gpu": {
+            "$ref": "#/components/schemas/GpuRequest"
           },
           "gpu_device_ids": {
             "items": {
@@ -5423,7 +5364,6 @@
           "slot_ids",
           "cpu_millis",
           "memory_bytes",
-          "gpu_count",
           "gpu_device_ids",
           "pre_stop_command",
           "networks",
@@ -5748,10 +5688,8 @@
               "null"
             ]
           },
-          "gpu_count": {
-            "format": "int32",
-            "minimum": 0,
-            "type": "integer"
+          "gpu": {
+            "$ref": "#/components/schemas/GpuRequest"
           },
           "image": {
             "type": "string"
@@ -5825,10 +5763,8 @@
           "created_at": {
             "type": "string"
           },
-          "gpu_count": {
-            "format": "int32",
-            "minimum": 0,
-            "type": "integer"
+          "gpu": {
+            "$ref": "#/components/schemas/GpuRequest"
           },
           "id": {
             "type": "string"
@@ -5867,7 +5803,6 @@
           "slot",
           "cpu_millis",
           "memory_mib",
-          "gpu_count",
           "command",
           "node",
           "ports",
@@ -6054,30 +5989,6 @@
         ],
         "type": "object"
       },
-      "TaskTemplateResources": {
-        "properties": {
-          "cpu_millis": {
-            "format": "int64",
-            "minimum": 1,
-            "type": "integer"
-          },
-          "gpu_count": {
-            "format": "int32",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "memory_mb": {
-            "format": "int64",
-            "minimum": 1,
-            "type": "integer"
-          }
-        },
-        "required": [
-          "cpu_millis",
-          "memory_mb"
-        ],
-        "type": "object"
-      },
       "TaskTemplateRestartPolicy": {
         "properties": {
           "max_retry_count": {
@@ -6231,7 +6142,7 @@
             "type": "integer"
           },
           "resources": {
-            "$ref": "#/components/schemas/TaskTemplateResources"
+            "$ref": "#/components/schemas/WorkloadResources"
           },
           "restart_policy": {
             "oneOf": [
@@ -7052,6 +6963,30 @@
             "$ref": "#/components/schemas/WorkloadAdmissionMode"
           }
         },
+        "type": "object"
+      },
+      "WorkloadResources": {
+        "additionalProperties": false,
+        "description": "Shared resource requirements for one replica, job attempt, agent run or sandbox.",
+        "properties": {
+          "cpu_millis": {
+            "format": "int64",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "gpu": {
+            "$ref": "#/components/schemas/GpuRequest"
+          },
+          "memory_mb": {
+            "format": "int64",
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "cpu_millis",
+          "memory_mb"
+        ],
         "type": "object"
       }
     },

@@ -1,3 +1,4 @@
+use mantissa_client::gpu::GpuRequest;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -11,7 +12,7 @@ use rand::seq::SliceRandom;
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::gpu::{GpuPools, gpu_platform, gpu_runtime_status};
+use crate::gpu::{GpuInventory, GpuPools, gpu_platform, gpu_runtime_status};
 use crate::network::types::NetworkServiceDependencyRequirement;
 use crate::runtime::types::{RuntimeInstanceRef, RuntimeSupportProfile};
 use crate::scheduler::digest::SchedulerDigestValue;
@@ -87,7 +88,7 @@ type SeedLocalPlans<'a> = (
     Assignment,
     Vec<&'a StartIntent>,
     Vec<SlotChoice>,
-    GpuPools<VecDeque<String>>,
+    GpuInventory<String>,
 );
 
 struct LocalPlacementPrereqs<'a> {
@@ -134,7 +135,7 @@ pub(super) struct BatchStartPlan {
     pub(super) slots: Vec<SlotChoice>,
     pub(super) requested_cpu_millis: u64,
     pub(super) requested_memory_bytes: u64,
-    pub(super) requested_gpu_count: u32,
+    pub(super) requested_gpu: GpuRequest,
     pub(super) gpu_device_ids: Vec<String>,
     pub(super) instance_id: Option<RuntimeInstanceRef>,
     pub(super) created_at: DateTime<Utc>,
@@ -176,7 +177,7 @@ pub(super) struct StartIntent {
     pub(super) tty: bool,
     pub(super) cpu_millis: u64,
     pub(super) memory_bytes: u64,
-    pub(super) gpu_count: u32,
+    pub(super) gpu: GpuRequest,
     pub(super) gpu_device_ids: Vec<String>,
     pub(super) execution_platform: ExecutionPlatform,
     pub(super) isolation_mode: IsolationMode,
@@ -278,7 +279,7 @@ impl StartIntent {
                 self.cpu_millis,
                 self.memory_bytes,
                 self.execution_platform == ExecutionPlatform::MicroVm,
-                self.gpu_count > 0,
+                self.gpu.count > 0,
             ) {
                 return Some(crate::workload::execution::ExecutionAssignment {
                     platform: None,
@@ -354,7 +355,7 @@ struct Candidate {
     location: CandidateLocation,
     placement: PlacementNode,
     slots: Vec<SlotChoice>,
-    gpu_devices: GpuPools<VecDeque<String>>,
+    gpu_devices: GpuInventory<String>,
     schedulable_networks: Arc<HashSet<Uuid>>,
     ready_networks: HashSet<Uuid>,
     occupied_host_ports: Vec<HostPortKey>,
@@ -362,7 +363,6 @@ struct Candidate {
     free_slot_count: u32,
     free_cpu_millis: u64,
     free_memory_bytes: u64,
-    free_gpus: GpuPools<u32>,
     largest_free_slot_cpu_millis: u64,
     largest_free_slot_memory_bytes: u64,
 }
@@ -372,7 +372,7 @@ impl Candidate {
     fn new_local(
         placement: PlacementNode,
         slots: Vec<SlotChoice>,
-        gpu_devices: GpuPools<VecDeque<String>>,
+        gpu_devices: GpuInventory<String>,
         schedulable_networks: Arc<HashSet<Uuid>>,
         ready_networks: HashSet<Uuid>,
         occupied_host_ports: Vec<HostPortKey>,
@@ -393,7 +393,6 @@ impl Candidate {
                 free_slot_count: 0,
                 free_cpu_millis: 0,
                 free_memory_bytes: 0,
-                free_gpus: GpuPools::default(),
                 largest_free_slot_cpu_millis: 0,
                 largest_free_slot_memory_bytes: 0,
             };
@@ -419,7 +418,7 @@ impl Candidate {
                 location: CandidateLocation::Remote { peer_id },
                 placement,
                 slots: Vec::new(),
-                gpu_devices: GpuPools::default(),
+                gpu_devices: GpuInventory::remote(digest.available_gpus().cloned()),
                 schedulable_networks,
                 ready_networks,
                 occupied_host_ports,
@@ -427,7 +426,6 @@ impl Candidate {
                 free_slot_count: digest.free_slot_count,
                 free_cpu_millis: digest.free_cpu_millis,
                 free_memory_bytes: digest.free_memory_bytes,
-                free_gpus: digest.available_gpus(),
                 largest_free_slot_cpu_millis: digest.largest_free_slot_cpu_millis,
                 largest_free_slot_memory_bytes: digest.largest_free_slot_memory_bytes,
             })
@@ -443,10 +441,6 @@ impl Candidate {
         self.free_memory_bytes = self.slots.iter().fold(0u64, |total, slot| {
             total.saturating_add(slot.capacity.memory_bytes)
         });
-        self.free_gpus = GpuPools {
-            oci: self.gpu_devices.oci.len() as u32,
-            microvm: self.gpu_devices.microvm.len() as u32,
-        };
         self.largest_free_slot_cpu_millis = self
             .slots
             .iter()
@@ -526,22 +520,21 @@ impl Candidate {
         &mut self,
         cpu_millis: u64,
         memory_bytes: u64,
-        gpu_count: u32,
+        gpu: &GpuRequest,
         platform: ExecutionPlatform,
     ) -> Option<ResourceAllocation> {
         let required_slots = self.required_remote_slot_count(cpu_millis, memory_bytes)?;
         if self.free_slot_count < required_slots
             || self.free_cpu_millis < cpu_millis
             || self.free_memory_bytes < memory_bytes
-            || *self.free_gpus.for_platform(platform) < gpu_count
         {
             return None;
         }
 
+        self.gpu_devices.allocate(platform, gpu)?;
         self.free_slot_count -= required_slots;
         self.free_cpu_millis -= cpu_millis;
         self.free_memory_bytes -= memory_bytes;
-        *self.free_gpus.for_platform_mut(platform) -= gpu_count;
         self.largest_free_slot_cpu_millis =
             self.largest_free_slot_cpu_millis.min(self.free_cpu_millis);
         self.largest_free_slot_memory_bytes = self
@@ -555,30 +548,22 @@ impl Candidate {
         })
     }
 
-    /// Attempts to reserve enough slots to satisfy the requested CPU, memory, and GPU counts.
-    /// A greedy selection is used: for each iteration we pick the slot that
-    /// contributes the largest share of the remaining requirement. The
-    /// allocation only succeeds when the accumulated capacity fully covers the
-    /// requested resources.
+    /// Select CPU and memory slots and matching GPUs together. A failed
+    /// request must leave all resources available to the next candidate.
     fn allocate_resources(
         &mut self,
         cpu_millis: u64,
         memory_bytes: u64,
-        gpu_count: u32,
+        gpu: &GpuRequest,
         platform: ExecutionPlatform,
     ) -> Option<ResourceAllocation> {
         if cpu_millis == 0 || memory_bytes == 0 {
             return None;
         }
         if matches!(self.location, CandidateLocation::Remote { .. }) {
-            return self.allocate_remote(cpu_millis, memory_bytes, gpu_count, platform);
+            return self.allocate_remote(cpu_millis, memory_bytes, gpu, platform);
         }
         if self.slots.is_empty() {
-            return None;
-        }
-
-        let available_gpus = self.gpu_devices.for_platform_mut(platform);
-        if available_gpus.len() < gpu_count as usize {
             return None;
         }
 
@@ -622,6 +607,8 @@ impl Candidate {
             available_indices.retain(|&idx| idx != best_idx);
         }
 
+        // Commit the slot choices only after every requested GPU can be bound.
+        let selected_gpu_ids = self.gpu_devices.allocate(platform, gpu)?;
         selected_indices.sort_unstable_by(|a, b| b.cmp(a));
         let mut allocated = Vec::with_capacity(selected_indices.len());
         for idx in selected_indices {
@@ -629,7 +616,6 @@ impl Candidate {
         }
         allocated.reverse();
 
-        let selected_gpu_ids = available_gpus.drain(..gpu_count as usize).collect();
         self.refresh_local_capacity();
 
         Some(ResourceAllocation {
@@ -651,7 +637,7 @@ impl Candidate {
         let mut allocation = self.allocate_resources(
             resources.reserved_cpu_millis,
             resources.reserved_memory_bytes,
-            intent.gpu_count,
+            &intent.gpu,
             intent.execution_platform,
         )?;
         allocation.execution_assignment = Some(execution_assignment);
@@ -669,7 +655,7 @@ impl Candidate {
             free_slot_count: self.free_slot_count,
             free_cpu_millis: self.free_cpu_millis,
             free_memory_bytes: self.free_memory_bytes,
-            free_gpus: self.free_gpus,
+            free_gpus: self.gpu_devices.counts(),
         }
     }
 
@@ -727,7 +713,7 @@ impl WorkloadDemand {
                     }),
             );
             let gpus = demand.gpus.for_platform_mut(intent.execution_platform);
-            *gpus = gpus.saturating_add(intent.gpu_count);
+            *gpus = gpus.saturating_add(intent.gpu.count);
         }
         demand
     }
@@ -1227,10 +1213,7 @@ fn digest_can_host_intent(
         && intent.placement.matches(placement)
         && digest.free_cpu_millis >= resources.reserved_cpu_millis
         && digest.free_memory_bytes >= resources.reserved_memory_bytes
-        && *digest
-            .available_gpus()
-            .for_platform(intent.execution_platform)
-            >= intent.gpu_count
+        && digest.can_supply(intent.execution_platform, &intent.gpu)
         && intent
             .networks
             .iter()
@@ -1269,7 +1252,7 @@ pub(super) struct RemoteStartPlan {
     pub(super) tty: bool,
     pub(super) cpu_millis: u64,
     pub(super) memory_bytes: u64,
-    pub(super) gpu_count: u32,
+    pub(super) gpu: GpuRequest,
     pub(super) peer_id: Uuid,
     pub(super) restart_policy: Option<WorkloadRestartPolicy>,
     pub(super) termination_grace_period_secs: Option<u32>,
@@ -1303,7 +1286,7 @@ pub(super) struct PreparedRemoteStartPlan {
     pub(super) tty: bool,
     pub(super) cpu_millis: u64,
     pub(super) memory_bytes: u64,
-    pub(super) gpu_count: u32,
+    pub(super) gpu: GpuRequest,
     pub(super) slot_ids: Vec<SlotId>,
     pub(super) gpu_device_ids: Vec<String>,
     pub(super) peer_id: Uuid,
@@ -1373,12 +1356,7 @@ impl WorkloadManager {
                 execution.memory_bytes,
             )?;
 
-            let resolved_gpu_count = if execution.gpu_count == 0 {
-                gpu_device_ids.len() as u32
-            } else {
-                execution.gpu_count
-            };
-
+            let gpu_count = execution.gpu.count;
             if slot_ids.is_empty() {
                 anyhow::ensure!(
                     gpu_device_ids.is_empty(),
@@ -1386,12 +1364,8 @@ impl WorkloadManager {
                 );
             } else {
                 anyhow::ensure!(
-                    crate::gpu::valid_gpu_bindings(
-                        execution_platform,
-                        resolved_gpu_count,
-                        &gpu_device_ids
-                    ),
-                    "preassigned task '{name}' requires {resolved_gpu_count} distinct GPUs for {} execution",
+                    crate::gpu::valid_gpu_bindings(execution_platform, gpu_count, &gpu_device_ids),
+                    "preassigned task '{name}' requires {gpu_count} distinct GPUs for {} execution",
                     execution_platform.as_str(),
                 );
             }
@@ -1420,8 +1394,7 @@ impl WorkloadManager {
                 .map(str::to_string)
             });
 
-            let mut required_runtime_features =
-                execution.required_runtime_features(resolved_gpu_count);
+            let mut required_runtime_features = execution.required_runtime_features();
             if let Some(WorkloadOwner::Sandbox { .. }) = &owner {
                 required_runtime_features.extend([
                     mantissa_sandbox_policy::SANDBOX_SESSION.to_owned(),
@@ -1441,7 +1414,7 @@ impl WorkloadManager {
                 tty: execution.tty,
                 cpu_millis: execution.cpu_millis,
                 memory_bytes: execution.memory_bytes,
-                gpu_count: resolved_gpu_count,
+                gpu: execution.gpu,
                 gpu_device_ids,
                 execution_platform,
                 isolation_mode,
@@ -1630,27 +1603,31 @@ impl WorkloadManager {
             }
         }
 
-        // The snapshot is ordered by device ID. Keep that order within each pool.
-        let mut gpu_lookup = HashMap::new();
-        let mut available_local_gpus = GpuPools::<VecDeque<String>>::default();
-        for device in &snapshot.gpu_devices {
-            gpu_lookup.insert(&device.device_id, device);
-            if device.state == GpuDeviceState::Free {
-                let pool = available_local_gpus.for_platform_mut(gpu_platform(&device.device_id));
-                pool.push_back(device.device_id.clone());
-            }
-        }
-
         let docker_gpu_error = intents
             .iter()
             .any(|intent| {
-                intent.execution_platform == ExecutionPlatform::Oci && intent.gpu_count > 0
+                intent.execution_platform == ExecutionPlatform::Oci && intent.gpu.count > 0
             })
             .then(|| gpu_runtime_status().reason())
             .flatten();
-        if docker_gpu_error.is_some() {
-            available_local_gpus.oci.clear();
-        }
+
+        let available_local_gpus = GpuInventory::local(
+            snapshot
+                .gpu_devices
+                .iter()
+                .filter(|device| device.state == GpuDeviceState::Free)
+                .filter(|device| {
+                    docker_gpu_error.is_none()
+                        || gpu_platform(&device.device_id) != ExecutionPlatform::Oci
+                })
+                .map(|device| {
+                    (
+                        device.device_id.as_str(),
+                        &device.capabilities,
+                        device.device_id.clone(),
+                    )
+                }),
+        );
 
         let mut local_plans = Vec::new();
         for intent in intents.iter() {
@@ -1666,7 +1643,7 @@ impl WorkloadManager {
             }
 
             if intent.execution_platform == ExecutionPlatform::Oci
-                && intent.gpu_count > 0
+                && intent.gpu.count > 0
                 && let Some(reason) = docker_gpu_error
             {
                 return Err(anyhow!(
@@ -1763,11 +1740,9 @@ impl WorkloadManager {
             // Preassigned plans skip local reservations. Selecting another
             // free GPU here would let two tasks start with the same device.
             for id in &intent.gpu_device_ids {
-                let device = gpu_lookup
-                    .get(id)
-                    .ok_or_else(|| anyhow!("unknown preassigned GPU {id}"))?;
+                let state = super::assigned_gpu_state(snapshot, intent.id, id, &intent.gpu)?;
                 anyhow::ensure!(
-                    matches!(&device.state, GpuDeviceState::Reserved(reservation)
+                    matches!(state, GpuDeviceState::Reserved(reservation)
                         if reservation.owner == self.local_node_id
                             && reservation.task_id == Some(intent.id)),
                     "task '{}' does not own GPU {id}",
@@ -1791,7 +1766,7 @@ impl WorkloadManager {
                 slots: chosen_slots,
                 requested_cpu_millis: intent.cpu_millis,
                 requested_memory_bytes: intent.memory_bytes,
-                requested_gpu_count: intent.gpu_count,
+                requested_gpu: intent.gpu.clone(),
                 gpu_device_ids: intent.gpu_device_ids.clone(),
                 instance_id: None,
                 created_at: Utc::now(),
@@ -1817,10 +1792,11 @@ impl WorkloadManager {
             local: local_plans,
             remote: Vec::new(),
         };
-        let remaining_intents: Vec<&StartIntent> = intents
+        let mut remaining_intents: Vec<&StartIntent> = intents
             .iter()
             .filter(|intent| intent.preassigned_slots.is_empty())
             .collect();
+        remaining_intents.sort_by_key(|intent| crate::gpu::gpu_priority(&intent.gpu));
 
         Ok((
             assignment,
@@ -1936,7 +1912,7 @@ impl WorkloadManager {
     fn build_candidate_queue(
         &self,
         local_slots: Vec<SlotChoice>,
-        local_gpus: GpuPools<VecDeque<String>>,
+        local_gpus: GpuInventory<String>,
         context: SchedulerCandidateBuildInputs<'_>,
         intents: &[&StartIntent],
     ) -> Result<VecDeque<Candidate>, anyhow::Error> {
@@ -1944,7 +1920,7 @@ impl WorkloadManager {
         let mut provided_capacity = CandidateCapacity::default();
         let has_hard_constraints = intents
             .iter()
-            .any(|intent| !intent.placement.is_unconstrained());
+            .any(|intent| !intent.placement.is_unconstrained() || intent.gpu.is_constrained());
         let local_runtime_support = self.runtime.runtime_set.advertised_support();
         let local_placement = PlacementNode::new(
             self.local_node_id,
@@ -2471,7 +2447,7 @@ impl WorkloadManager {
                     slots: allocation.slots,
                     requested_cpu_millis: intent.cpu_millis,
                     requested_memory_bytes: intent.memory_bytes,
-                    requested_gpu_count: intent.gpu_count,
+                    requested_gpu: intent.gpu.clone(),
                     gpu_device_ids: allocation.gpu_device_ids,
                     instance_id: None,
                     created_at: Utc::now(),
@@ -2507,7 +2483,7 @@ impl WorkloadManager {
                     tty: intent.tty,
                     cpu_millis: intent.cpu_millis,
                     memory_bytes: intent.memory_bytes,
-                    gpu_count: intent.gpu_count,
+                    gpu: intent.gpu.clone(),
                     peer_id,
                     restart_policy: intent.restart_policy.clone(),
                     termination_grace_period_secs: intent.termination_grace_period_secs,
@@ -2582,7 +2558,7 @@ mod tests {
         build_public_host_ports, capacity_covers_workload, digest_can_host_intent,
         host_ports_available,
     };
-    use crate::gpu::GpuPools;
+    use crate::gpu::{GpuInventory, GpuPools};
     use crate::runtime::types::RuntimeSupportProfile;
     use crate::scheduler::digest::SchedulerDigestValue;
     use crate::scheduler::placement::PlacementNode;
@@ -2592,6 +2568,7 @@ mod tests {
     };
     use crate::workload::model::{ExecutionPlatform, IsolationMode};
     use crate::workload::types::{ExecutionSpec, WorkloadPortBinding, WorkloadPortProtocol};
+    use mantissa_client::gpu::GpuRequest;
     use std::collections::HashSet;
     use std::sync::Arc;
     use uuid::Uuid;
@@ -2612,7 +2589,7 @@ mod tests {
             tty: false,
             cpu_millis: 500,
             memory_bytes: 256 * 1_024 * 1_024,
-            gpu_count: 1,
+            gpu: GpuRequest::count(1),
             gpu_device_ids: Vec::new(),
             execution_platform: ExecutionPlatform::Oci,
             isolation_mode: IsolationMode::Standard,
@@ -2645,8 +2622,11 @@ mod tests {
             free_memory_bytes: 512 * 1_024 * 1_024,
             largest_free_slot_cpu_millis: 500,
             largest_free_slot_memory_bytes: 256 * 1_024 * 1_024,
-            free_gpu_count: 1,
-            free_vfio_gpu_count: 0,
+            gpu_capacity: vec![crate::gpu::GpuCapacity {
+                platform: crate::workload::model::ExecutionPlatform::Oci,
+                capabilities: Default::default(),
+                count: 1,
+            }],
             gpu_runtime_ready: false,
         };
 
@@ -2685,7 +2665,7 @@ mod tests {
         let mut vfio_digest = digest.clone();
         vfio_digest.free_memory_bytes = 2 << 30;
         vfio_digest.largest_free_slot_memory_bytes = 2 << 30;
-        vfio_digest.free_vfio_gpu_count = 1;
+        vfio_digest.gpu_capacity[0].platform = ExecutionPlatform::MicroVm;
         let mut vm = intent.clone();
         vm.execution_platform = ExecutionPlatform::MicroVm;
         vm.required_runtime_features = vec!["gpu".into()];
@@ -2750,7 +2730,7 @@ mod tests {
             tty: false,
             cpu_millis: 250,
             memory_bytes: 128 * 1_024 * 1_024,
-            gpu_count: 0,
+            gpu: Default::default(),
             gpu_device_ids: Vec::new(),
             execution_platform: ExecutionPlatform::MicroVm,
             isolation_mode: IsolationMode::Sandboxed,
@@ -2783,8 +2763,7 @@ mod tests {
             free_memory_bytes: 512 * 1_024 * 1_024,
             largest_free_slot_cpu_millis: 500,
             largest_free_slot_memory_bytes: 512 * 1_024 * 1_024,
-            free_gpu_count: 0,
-            free_vfio_gpu_count: 0,
+            gpu_capacity: Vec::new(),
             gpu_runtime_ready: true,
         };
         let incompatible = RuntimeSupportProfile::new(
@@ -2850,12 +2829,14 @@ mod tests {
         let docker = "GPU-docker";
         let slots = [1, 2].map(|slot_id| super::SlotChoice {
             slot_id,
-            capacity: super::SlotCapacity::new(500, 512 << 20, 0),
+            capacity: super::SlotCapacity::new(500, 512 << 20),
         });
-        let devices = GpuPools {
-            oci: [docker.to_owned()].into(),
-            microvm: [vfio.to_owned()].into(),
-        };
+        let capabilities = Default::default();
+        let devices = GpuInventory::local(
+            [docker, vfio]
+                .into_iter()
+                .map(|id| (id, &capabilities, id.to_owned())),
+        );
         let mut candidate = Candidate::new_local(
             PlacementNode::default(),
             slots.into(),
@@ -2868,17 +2849,32 @@ mod tests {
         .expect("mixed GPU inventory");
 
         let guest = candidate
-            .allocate_resources(250, 128 << 20, 1, ExecutionPlatform::MicroVm)
+            .allocate_resources(
+                250,
+                128 << 20,
+                &GpuRequest::count(1),
+                ExecutionPlatform::MicroVm,
+            )
             .expect("one free VFIO GPU");
         assert_eq!(guest.gpu_device_ids, [vfio]);
         assert!(
             candidate
-                .allocate_resources(250, 128 << 20, 1, ExecutionPlatform::MicroVm)
+                .allocate_resources(
+                    250,
+                    128 << 20,
+                    &GpuRequest::count(1),
+                    ExecutionPlatform::MicroVm
+                )
                 .is_none()
         );
 
         let container = candidate
-            .allocate_resources(250, 128 << 20, 1, ExecutionPlatform::Oci)
+            .allocate_resources(
+                250,
+                128 << 20,
+                &GpuRequest::count(1),
+                ExecutionPlatform::Oci,
+            )
             .expect("the container GPU remains free");
         assert_eq!(container.gpu_device_ids, [docker]);
     }
@@ -2946,7 +2942,7 @@ mod tests {
                     tty: false,
                     cpu_millis: 100,
                     memory_bytes: 64 * 1_024 * 1_024,
-                    gpu_count: 0,
+                    gpu: Default::default(),
                     restart_policy: None,
                     termination_grace_period_secs: None,
                     pre_stop_command: None,
@@ -3002,8 +2998,14 @@ mod tests {
                 free_memory_bytes: 1536 * 1_024 * 1_024,
                 largest_free_slot_cpu_millis: 750,
                 largest_free_slot_memory_bytes: 768 * 1_024 * 1_024,
-                free_gpu_count: 1,
-                free_vfio_gpu_count: 0,
+                gpu_capacity: vec![crate::gpu::GpuCapacity {
+                    platform: ExecutionPlatform::Oci,
+                    capabilities: crate::gpu::GpuCapabilities {
+                        model: "NVIDIA H100".into(),
+                        ..Default::default()
+                    },
+                    count: 1,
+                }],
                 gpu_runtime_ready: true,
             },
             Arc::new(HashSet::new()),
@@ -3013,9 +3015,19 @@ mod tests {
         )
         .expect("remote candidate");
 
+        let mut request = GpuRequest::count(1);
+        request.model = "A100".into();
+        let mismatch =
+            candidate.allocate_resources(500, 512 << 20, &request, ExecutionPlatform::Oci);
+        assert!(
+            mismatch.is_none(),
+            "a free H100 cannot satisfy an A100 request"
+        );
+
+        request.model = "H100".into();
         let allocation = candidate
-            .allocate_resources(500, 512 * 1_024 * 1_024, 1, ExecutionPlatform::Oci)
-            .expect("first remote placement should fit");
+            .allocate_resources(500, 512 << 20, &request, ExecutionPlatform::Oci)
+            .expect("the failed match must leave all resources available");
         assert!(allocation.slots.is_empty());
         assert!(allocation.gpu_device_ids.is_empty());
 
@@ -3042,8 +3054,7 @@ mod tests {
                 free_memory_bytes: 1024 * 1_024 * 1_024,
                 largest_free_slot_cpu_millis: 500,
                 largest_free_slot_memory_bytes: 1024 * 1_024 * 1_024,
-                free_gpu_count: 0,
-                free_vfio_gpu_count: 0,
+                gpu_capacity: Vec::new(),
                 gpu_runtime_ready: true,
             },
             Arc::new(HashSet::new()),
@@ -3055,7 +3066,12 @@ mod tests {
 
         assert!(
             candidate
-                .allocate_resources(900, 128 * 1_024 * 1_024, 0, ExecutionPlatform::Oci)
+                .allocate_resources(
+                    900,
+                    128 * 1_024 * 1_024,
+                    &GpuRequest::count(0),
+                    ExecutionPlatform::Oci
+                )
                 .is_none()
         );
     }

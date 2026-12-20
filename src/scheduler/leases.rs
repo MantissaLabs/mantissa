@@ -1,9 +1,9 @@
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use uuid::Uuid;
 
-use crate::gpu::{GpuPools, gpu_platform, gpu_runtime_status};
+use crate::gpu::{GpuInventory, gpu_priority, gpu_runtime_status};
 use crate::workload::model::ExecutionPlatform;
 
 use super::state::{SchedulerState, ptr_eq_option};
@@ -12,6 +12,16 @@ use super::{
     LeaseReservation, PreparedTaskLease, PreparedTaskLeaseBatch, Scheduler, SchedulerError,
     SchedulerSnapshot, SlotId, SlotReservation, SlotState, TaskLeaseIntent, current_unix_ms,
 };
+
+impl TaskLeaseIntent {
+    /// An intent without an explicit assignment uses the default OCI runtime.
+    fn platform(&self) -> ExecutionPlatform {
+        self.execution_assignment
+            .as_ref()
+            .map(|assignment| assignment.contract.execution_platform)
+            .unwrap_or_default()
+    }
+}
 
 impl Scheduler {
     /// Releases every prepared lease whose expiry is at or before `now_unix_ms`.
@@ -77,21 +87,6 @@ impl Scheduler {
             .enumerate()
             .filter_map(|(idx, slot)| matches!(slot.state, SlotState::Free).then_some(idx))
             .collect()
-    }
-
-    /// Partition the free inventory once per batch so a lease can only consume
-    /// devices the chosen platform can attach.
-    fn free_gpu_indices(snapshot: &SchedulerSnapshot) -> GpuPools<VecDeque<usize>> {
-        let mut pools = GpuPools::<VecDeque<usize>>::default();
-        for (index, device) in snapshot.gpu_devices.iter().enumerate() {
-            if device.state == GpuDeviceState::Free {
-                pools
-                    .for_platform_mut(gpu_platform(&device.device_id))
-                    .push_back(index);
-            }
-        }
-
-        pools
     }
 
     /// Selects exact free slot indices that satisfy one resource-vector request.
@@ -370,6 +365,41 @@ impl Scheduler {
             .await
     }
 
+    /// Choose GPUs in the same order as the planner. Index by request position
+    /// so CPU allocation and the lease response stay in the caller's order.
+    fn select_batch_gpus(
+        snapshot: &SchedulerSnapshot,
+        intents: &[TaskLeaseIntent],
+    ) -> HashMap<usize, Vec<usize>> {
+        let mut requests: Vec<_> = intents
+            .iter()
+            .enumerate()
+            .filter(|(_, intent)| !intent.gpu.is_empty())
+            .collect();
+        if requests.is_empty() {
+            return HashMap::new();
+        }
+
+        requests.sort_by_key(|(_, intent)| gpu_priority(&intent.gpu));
+        let mut gpus = GpuInventory::local(
+            snapshot
+                .gpu_devices
+                .iter()
+                .enumerate()
+                .filter(|(_, device)| device.state == GpuDeviceState::Free)
+                .map(|(index, device)| (device.device_id.as_str(), &device.capabilities, index)),
+        );
+
+        let mut bindings = HashMap::with_capacity(requests.len());
+        for (index, intent) in requests {
+            if let Some(indices) = gpus.allocate(intent.platform(), &intent.gpu) {
+                bindings.insert(index, indices);
+            }
+        }
+
+        bindings
+    }
+
     /// Shared prepare implementation used by both task-local and grouped lease paths.
     async fn prepare_task_leases_with_group(
         &self,
@@ -408,17 +438,14 @@ impl Scheduler {
             let expires_at_unix_ms = now_unix_ms.saturating_add(ttl_ms);
             let mut free_slot_indices = Self::free_slot_indices(&new_snapshot);
             self.refresh_gpu_devices(&mut new_snapshot.gpu_devices);
-            let mut free_gpu_indices = Self::free_gpu_indices(&new_snapshot);
+            let mut gpu_bindings = Self::select_batch_gpus(&new_snapshot, &intents);
             let mut leases = Vec::with_capacity(intents.len());
-            let mut failed_tasks = Vec::new();
 
             let runtime_set = self.runtime_set.read().clone();
             let docker_gpu_ready = std::cell::LazyCell::new(|| gpu_runtime_status().is_ready());
-            for intent in &intents {
+            for (index, intent) in intents.iter().enumerate() {
                 let assignment = intent.execution_assignment.as_ref();
-                let platform = assignment
-                    .map(|assignment| assignment.contract.execution_platform)
-                    .unwrap_or_default();
+                let platform = intent.platform();
 
                 if let Some(runtimes) = &runtime_set {
                     let valid = match assignment {
@@ -434,7 +461,7 @@ impl Scheduler {
                     };
 
                     let gpu_ready = match platform {
-                        _ if intent.gpu_count == 0 => true,
+                        _ if intent.gpu.count == 0 => true,
                         ExecutionPlatform::Oci => *docker_gpu_ready,
                         ExecutionPlatform::MicroVm => assignment.is_some_and(|assignment| {
                             assignment
@@ -459,15 +486,21 @@ impl Scheduler {
                 let memory_bytes = assignment.map_or(intent.memory_bytes, |assignment| {
                     assignment.resources.reserved_memory_bytes
                 });
-                let Some(slot_indices) = Self::select_slot_indices(
+                let slots = Self::select_slot_indices(
                     &new_snapshot,
                     &free_slot_indices,
                     cpu_millis,
                     memory_bytes,
-                ) else {
-                    failed_tasks.push(intent.task_id);
+                );
+                let gpu_indices = if intent.gpu.is_empty() {
+                    Some(Vec::new())
+                } else {
+                    gpu_bindings.remove(&index)
+                };
+
+                let (Some(mut slot_indices), Some(gpu_indices)) = (slots, gpu_indices) else {
                     let error = SchedulerError::InsufficientResources {
-                        task_ids: failed_tasks,
+                        task_ids: vec![intent.task_id],
                         snapshot: current.snapshot.clone(),
                     };
                     crate::observability::metrics::record_scheduler_prepare(
@@ -477,22 +510,6 @@ impl Scheduler {
                     return Err(error);
                 };
 
-                let available_gpus = free_gpu_indices.for_platform_mut(platform);
-                let required = intent.gpu_count as usize;
-                if available_gpus.len() < required {
-                    failed_tasks.push(intent.task_id);
-                    let error = SchedulerError::InsufficientResources {
-                        task_ids: failed_tasks,
-                        snapshot: current.snapshot.clone(),
-                    };
-                    crate::observability::metrics::record_scheduler_prepare(
-                        "failure",
-                        crate::observability::metrics::scheduler_error_reason(&error),
-                    );
-                    return Err(error);
-                };
-
-                let mut slot_indices = slot_indices;
                 let lease_id = Uuid::new_v4();
                 let reservation = LeaseReservation {
                     lease_id,
@@ -510,8 +527,8 @@ impl Scheduler {
                 }
                 slot_ids.sort_unstable();
 
-                let mut gpu_device_ids = Vec::with_capacity(required);
-                for idx in available_gpus.drain(..required) {
+                let mut gpu_device_ids = Vec::with_capacity(gpu_indices.len());
+                for idx in gpu_indices {
                     let device = &mut new_snapshot.gpu_devices[idx];
                     device.state = GpuDeviceState::Leased(reservation.clone());
                     gpu_device_ids.push(device.device_id.clone());

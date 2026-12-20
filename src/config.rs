@@ -961,6 +961,9 @@ pub struct MicrovmRuntimeConfig {
         skip_serializing_if = "Option::is_none"
     )]
     pub gpu_pci_addresses: Option<Vec<String>>,
+    /// Operator measurements for VFIO devices that cannot be queried through NVML.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub gpu_capabilities: std::collections::BTreeMap<String, crate::gpu::GpuCapabilities>,
     pub state_root: std::path::PathBuf,
     pub cache_root: std::path::PathBuf,
     pub max_parallel_preparations: usize,
@@ -1003,6 +1006,7 @@ impl Default for MicrovmRuntimeConfig {
             firecracker: "firecracker".into(),
             jailer: "jailer".into(),
             gpu_pci_addresses: None,
+            gpu_capabilities: Default::default(),
             state_root: "/var/lib/mantissa/microvm".into(),
             cache_root: "/var/cache/mantissa/microvm".into(),
             max_parallel_preparations: 2,
@@ -1135,6 +1139,21 @@ impl RuntimeRegistryConfig {
             anyhow::ensure!(
                 addresses.insert(address),
                 "duplicate microVM GPU PCI address '{address}'"
+            );
+        }
+
+        for (address, capabilities) in &microvm.gpu_capabilities {
+            anyhow::ensure!(
+                crate::gpu::valid_pci_address(address),
+                "invalid microVM GPU capability address '{address}'"
+            );
+            anyhow::ensure!(
+                microvm.gpu_pci_addresses.is_none() || addresses.contains(address),
+                "GPU capabilities refer to a PCI address outside gpu_pci_addresses: {address}"
+            );
+            anyhow::ensure!(
+                capabilities != &crate::gpu::GpuCapabilities::default(),
+                "missing GPU capabilities for {address}"
             );
         }
 
@@ -3075,6 +3094,38 @@ mod tests {
             );
         }
 
+        Ok(())
+    }
+
+    /// Describing a VFIO card must leave automatic discovery and the PCI allowlist intact.
+    #[test]
+    fn microvm_gpu_capabilities_require_an_eligible_address() -> Result<()> {
+        let mut config: RuntimeRegistryConfig = ron::from_str(
+            r#"(
+            microvm: (
+                gpu_capabilities: {
+                    "0000:01:00.0": (model: "H100", memory: "79GiB", compute_capability: "9.0"),
+                },
+            ),
+        )"#,
+        )?;
+        config.validate()?;
+        assert!(config.microvm.gpu_pci_addresses.is_none());
+        let properties = &config.microvm.gpu_capabilities["0000:01:00.0"];
+        assert_eq!(properties.memory_bytes, 79 << 30);
+        assert_eq!(properties.compute_capability, "9.0".parse().unwrap());
+
+        let saved = ron::to_string(&config.microvm)?;
+        assert_eq!(
+            ron::from_str::<MicrovmRuntimeConfig>(&saved)?,
+            config.microvm
+        );
+
+        config.microvm.gpu_pci_addresses = Some(vec!["0000:02:00.0".into()]);
+        let error = config
+            .validate()
+            .expect_err("capabilities outside the allowlist");
+        assert!(error.to_string().contains("outside gpu_pci_addresses"));
         Ok(())
     }
 

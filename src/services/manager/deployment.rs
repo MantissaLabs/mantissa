@@ -8,7 +8,7 @@ use super::admission_group::{
 };
 use super::placement::{
     SlotTargetContext, allow_untargeted_fallback, build_missing_template_requests,
-    build_placement_preference_inventory, build_start_requests, compute_effective_slot_targets,
+    build_placement_inventory, build_start_requests, compute_effective_slot_targets,
     is_volume_unavailable_error, requests_require_pinned_targets,
 };
 use super::sharding::{
@@ -787,8 +787,9 @@ impl ServiceController {
         let service_id = compute_service_id(&service_name);
         let eligible_nodes = self.collect_eligible_nodes();
         let placement_nodes = self.placement_nodes_for(&eligible_nodes);
-        let preference_inventory =
-            build_placement_preference_inventory(&self.workload_manager).await?;
+        let placement_inventory =
+            build_placement_inventory(&self.workload_manager, &service_name, &task_templates)
+                .await?;
         let requests = build_start_requests(SlotTargetContext {
             service_name: &service_name,
             service_id,
@@ -796,7 +797,7 @@ impl ServiceController {
             task_templates: &task_templates,
             eligible_nodes: &eligible_nodes,
             placement_nodes: &placement_nodes,
-            preference_inventory: &preference_inventory,
+            placement_inventory: &placement_inventory,
             network_registry: &self.network_registry,
             volume_registry: &self.volume_registry,
         })?;
@@ -987,8 +988,9 @@ impl ServiceController {
         }
 
         let placement_nodes = self.placement_nodes_for(&eligible_nodes);
-        let preference_inventory =
-            build_placement_preference_inventory(&self.workload_manager).await?;
+        let placement_inventory =
+            build_placement_inventory(&self.workload_manager, &service_name, &task_templates)
+                .await?;
         let slot_targets = compute_effective_slot_targets(&SlotTargetContext {
             service_name: &service_name,
             service_id,
@@ -996,7 +998,7 @@ impl ServiceController {
             task_templates: &task_templates,
             eligible_nodes: &eligible_nodes,
             placement_nodes: &placement_nodes,
-            preference_inventory: &preference_inventory,
+            placement_inventory: &placement_inventory,
             network_registry: &self.network_registry,
             volume_registry: &self.volume_registry,
         })?;

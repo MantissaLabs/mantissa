@@ -898,7 +898,7 @@ async fn submit_job_with_deployment_policy(
         execution.set_tty(false);
         execution.set_cpu_millis(250);
         execution.set_memory_bytes(128 * 1024 * 1024);
-        execution.set_gpu_count(0);
+
         execution.reborrow().init_command(0);
         execution.reborrow().init_env(0);
         execution.reborrow().init_secret_files(0);
@@ -950,7 +950,7 @@ async fn submit_job_with_admission_resources(
         execution.set_tty(false);
         execution.set_cpu_millis(cpu_millis);
         execution.set_memory_bytes(memory_bytes);
-        execution.set_gpu_count(0);
+
         execution.reborrow().init_command(0);
         execution.reborrow().init_env(0);
         execution.reborrow().init_secret_files(0);
@@ -993,7 +993,7 @@ async fn submit_job_with_spec(
         execution.set_tty(false);
         execution.set_cpu_millis(250);
         execution.set_memory_bytes(128 * 1024 * 1024);
-        execution.set_gpu_count(0);
+
         execution.reborrow().init_command(0);
         execution.reborrow().init_env(0);
         execution.reborrow().init_secret_files(0);
@@ -1202,7 +1202,7 @@ fn task_spec_to_value(spec: &WorkloadSpec) -> TaskValue {
         slot_id: spec.slot_id,
         cpu_millis: spec.cpu_millis,
         memory_bytes: spec.memory_bytes,
-        gpu_count: spec.gpu_count,
+        gpu: spec.gpu.clone(),
         gpu_device_ids: spec.gpu_device_ids.clone(),
         restart_policy: spec.restart_policy.clone(),
         termination_grace_period_secs: spec.termination_grace_period_secs,

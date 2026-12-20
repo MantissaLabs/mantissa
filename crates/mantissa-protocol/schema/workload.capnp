@@ -5,6 +5,20 @@ using VolumeSchema = import "volumes.capnp";
 using import "network.capnp".NetworkDriver;
 using import "network.capnp".NetworkRealizationSelection;
 
+struct GpuRequest {
+  count @0 :UInt32;
+  # Number of exclusive devices. Zero means no GPU.
+
+  model @1 :Text;
+  # NVIDIA model required on every device. Empty accepts any model.
+
+  minMemoryBytes @2 :UInt64;
+  # Minimum total memory on each device. Zero leaves memory unrestricted.
+
+  minComputeCapability @3 :Text;
+  # Minimum CUDA major.minor version. Empty leaves compute capability unrestricted.
+}
+
 interface Workload {
   stop @0 (request :WorkloadStopRequest) -> (spec :WorkloadSpec);
   # Stop one workload instance identified by its durable UUID.
@@ -450,8 +464,8 @@ struct WorkloadSpec {
   updatedAt @16 :Text;
   # RFC3339 timestamp when the workload was last updated.
 
-  gpuCount @17 :UInt32;
-  # Allocated GPU count.
+  gpu @17 :GpuRequest;
+  # Whole GPUs required by this workload. Each device must satisfy every constraint.
 
   gpuDeviceIds @18 :List(Text);
   # Allocated GPU device identifiers (UUIDs preferred).
@@ -600,8 +614,8 @@ struct WorkloadStartRequest {
   memoryBytes @6 :UInt64;
   # Requested memory in bytes.
 
-  gpuCount @7 :UInt32;
-  # Requested GPU count.
+  gpu @7 :GpuRequest;
+  # Whole GPUs required by this workload. Each device must satisfy every constraint.
 
   gpuDeviceIds @8 :List(Text);
   # Optional concrete GPU device identifiers.

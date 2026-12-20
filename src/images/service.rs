@@ -246,7 +246,7 @@ impl ImageService {
             ImageTarget::SandboxedAgent => ExecutionPlatform::MicroVm,
         };
         let boot_reference = if platform == ExecutionPlatform::MicroVm {
-            Some(self.selected_guest_reference(execution.gpu_count > 0)?)
+            Some(self.selected_guest_reference(execution.gpu.count > 0)?)
         } else {
             None
         };

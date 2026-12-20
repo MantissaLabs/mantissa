@@ -1294,7 +1294,7 @@ async fn submit_agent_session_with_options(
         builder.set_tty(false);
         builder.set_cpu_millis(options.cpu_millis.unwrap_or(250));
         builder.set_memory_bytes(options.memory_bytes.unwrap_or(128 * 1024 * 1024));
-        builder.set_gpu_count(0);
+
         builder.set_isolation_profile(options.isolation_profile.unwrap_or_default());
         builder.set_pending_input(options.initial_input.unwrap_or_default());
         builder.reborrow().init_command(0);
@@ -1596,7 +1596,7 @@ fn task_spec_to_value(spec: &WorkloadSpec) -> TaskValue {
         slot_id: spec.slot_id,
         cpu_millis: spec.cpu_millis,
         memory_bytes: spec.memory_bytes,
-        gpu_count: spec.gpu_count,
+        gpu: spec.gpu.clone(),
         gpu_device_ids: spec.gpu_device_ids.clone(),
         restart_policy: spec.restart_policy.clone(),
         termination_grace_period_secs: spec.termination_grace_period_secs,

@@ -80,14 +80,23 @@ fn render_gpu_details(gpus: &[mantissa_client::scheduler::SchedulerGpuDetail]) -
     }
 
     let mut tw = TabWriter::new(Vec::new());
-    writeln!(&mut tw, "GPU_ID\tNAME\tMEMORY\tSTATE\tOWNER\tTASK")?;
+    writeln!(&mut tw, "GPU_ID\tNAME\tMEMORY\tCOMPUTE\tSTATE\tOWNER\tTASK")?;
     for device in gpus {
         writeln!(
             &mut tw,
-            "{}\t{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}",
             device.device_id,
-            device.name,
-            format_bytes(device.memory_total_bytes),
+            if device.name.is_empty() {
+                "-"
+            } else {
+                &device.name
+            },
+            if device.memory_total_bytes == 0 {
+                "-".to_owned()
+            } else {
+                format_bytes(device.memory_total_bytes)
+            },
+            device.compute_capability.as_deref().unwrap_or("-"),
             gpu_state_label(device.state),
             optional_uuid(device.owner),
             optional_uuid(device.task_id),

@@ -165,8 +165,7 @@ fn scheduler_digest(node_id: Uuid, snapshot_version: u64) -> SchedulerDigestValu
         free_memory_bytes: snapshot_version.saturating_mul(2_048),
         largest_free_slot_cpu_millis: snapshot_version.saturating_mul(500),
         largest_free_slot_memory_bytes: snapshot_version.saturating_mul(1_024),
-        free_gpu_count: 0,
-        free_vfio_gpu_count: 0,
+        gpu_capacity: Vec::new(),
         gpu_runtime_ready: true,
     }
 }
@@ -209,7 +208,7 @@ fn workload_value(id: Uuid, node_id: Uuid, version: u64) -> WorkloadValue {
         networks: Vec::new(),
         cpu_millis: 100,
         memory_bytes: 128 * 1024 * 1024,
-        gpu_count: 0,
+        gpu: Default::default(),
         gpu_device_ids: Vec::new(),
         termination_grace_period_secs: None,
         pre_stop_command: None,
@@ -239,7 +238,7 @@ fn execution_spec() -> ResolvedExecutionSpec {
         tty: false,
         cpu_millis: 100,
         memory_bytes: 128 * 1024 * 1024,
-        gpu_count: 0,
+        gpu: Default::default(),
         restart_policy: None,
         termination_grace_period_secs: None,
         pre_stop_command: None,

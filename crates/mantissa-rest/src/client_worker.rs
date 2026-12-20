@@ -2544,7 +2544,7 @@ async fn start_task(
         command: &request.command,
         cpu_millis: request.cpu_millis,
         memory_bytes: request.memory_bytes,
-        gpu_count: request.gpu_count,
+        gpu: request.gpu.clone(),
         volumes: &request.volumes,
     };
     tasks::start(config, &options)

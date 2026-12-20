@@ -1,5 +1,6 @@
 @0xeac4a0b0116f358c;
 
+using Workload = import "workload.capnp";
 using Task = import "task.capnp";
 
 interface Sandboxes {
@@ -51,8 +52,8 @@ struct Resources {
   memoryMb @1 :UInt64;
   # Memory in MiB, matching the workload manifest.
 
-  gpuCount @2 :UInt32;
-  # Requested GPU count. Standalone sandboxes currently require zero.
+  gpu @2 :Workload.GpuRequest;
+  # Standalone sandbox policies currently prohibit GPU access.
 }
 
 struct Sandbox {

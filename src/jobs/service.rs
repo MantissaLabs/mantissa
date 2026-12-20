@@ -14,6 +14,7 @@ use crate::workload::model::{ExecutionPlatform, IsolationMode, WorkloadPhase, Wo
 use crate::workload::network_prerequisites::WorkloadNetworkRequirement;
 use crate::workload::types::{ResolvedExecutionSpec, WorkloadAdmissionPolicy};
 use capnp::Error;
+use mantissa_client::gpu::GpuRequest;
 use mantissa_protocol::gossip::gossip_message;
 use mantissa_protocol::jobs::{
     job_attempt_snapshot, job_detail, job_event, job_execution, job_record, job_retry_policy,
@@ -222,7 +223,7 @@ fn write_job_execution(
     builder.set_tty(execution.tty);
     builder.set_cpu_millis(execution.cpu_millis);
     builder.set_memory_bytes(execution.memory_bytes);
-    builder.set_gpu_count(execution.gpu_count);
+    execution.gpu.write(|| builder.reborrow().init_gpu());
 
     let mut env = builder.reborrow().init_env(execution.env.len() as u32);
     encode_env_vars(&mut env, &execution.env);
@@ -314,7 +315,7 @@ fn read_job_execution(reader: job_execution::Reader<'_>) -> Result<ResolvedExecu
         tty: reader.get_tty(),
         cpu_millis: reader.get_cpu_millis(),
         memory_bytes: reader.get_memory_bytes(),
-        gpu_count: reader.get_gpu_count(),
+        gpu: GpuRequest::read(reader.get_gpu()?)?,
         restart_policy: None,
         termination_grace_period_secs,
         pre_stop_command: (!pre_stop_command.is_empty()).then_some(pre_stop_command),
@@ -723,7 +724,12 @@ mod tests {
             tty: false,
             cpu_millis: 250,
             memory_bytes: 128 * 1024 * 1024,
-            gpu_count: 0,
+            gpu: mantissa_client::gpu::GpuRequest {
+                count: 1,
+                model: "H100".into(),
+                min_memory_bytes: 70 << 30,
+                min_compute_capability: "9.0".parse().unwrap(),
+            },
             restart_policy: None,
             termination_grace_period_secs: Some(30),
             pre_stop_command: None,

@@ -2,6 +2,7 @@ use super::FilesystemLifetime;
 use crate::agents::manifest::AgentDeploymentPolicySpec;
 use crate::config::ClientConfig;
 use crate::connection;
+use crate::gpu::GpuRequest;
 use crate::jobs::manifest::{EnvironmentVariable, LivenessProbe, SecretFileProjection};
 use crate::runtime_contract::{
     normalize_execution_platform, normalize_isolation_mode, normalize_isolation_profile,
@@ -36,7 +37,7 @@ pub struct AgentSubmitOptions<'a> {
     pub tty: bool,
     pub cpu_millis: u64,
     pub memory_bytes: u64,
-    pub gpu_count: u32,
+    pub gpu: GpuRequest,
     pub execution_platform: &'a str,
     pub isolation_mode: &'a str,
     pub isolation_profile: Option<&'a str>,
@@ -67,7 +68,7 @@ pub struct AgentSubmitResult {
     pub image: String,
     pub cpu_millis: u64,
     pub memory_bytes: u64,
-    pub gpu_count: u32,
+    pub gpu: GpuRequest,
     pub execution_platform: String,
     pub isolation_mode: String,
     pub isolation_profile: Option<String>,
@@ -98,7 +99,7 @@ pub(crate) struct PreparedAgentExecution {
     pub tty: bool,
     pub cpu_millis: u64,
     pub memory_bytes: u64,
-    pub gpu_count: u32,
+    pub gpu: GpuRequest,
     pub termination_grace_period_secs: Option<u32>,
     pub pre_stop_command: Option<Vec<String>>,
     pub env: Vec<EnvironmentVariable>,
@@ -189,7 +190,7 @@ async fn prepare_raw_submit_spec(
             tty: options.tty,
             cpu_millis: options.cpu_millis,
             memory_bytes: options.memory_bytes,
-            gpu_count: options.gpu_count,
+            gpu: options.gpu.clone(),
             termination_grace_period_secs: None,
             pre_stop_command: None,
             env: Vec::new(),
@@ -284,7 +285,7 @@ pub(crate) async fn submit_prepared_session(
         image: spec.execution.image.clone(),
         cpu_millis: spec.execution.cpu_millis,
         memory_bytes: spec.execution.memory_bytes,
-        gpu_count: spec.execution.gpu_count,
+        gpu: spec.execution.gpu.clone(),
         execution_platform: spec.execution_platform.clone(),
         isolation_mode: spec.isolation_mode.clone(),
         isolation_profile: spec.isolation_profile.clone(),
@@ -339,7 +340,7 @@ fn write_agent_execution(
     builder.set_tty(execution.tty);
     builder.set_cpu_millis(execution.cpu_millis);
     builder.set_memory_bytes(execution.memory_bytes);
-    builder.set_gpu_count(execution.gpu_count);
+    execution.gpu.write(|| builder.reborrow().init_gpu());
     builder.set_termination_grace_period_secs(
         execution.termination_grace_period_secs.unwrap_or_default(),
     );

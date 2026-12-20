@@ -132,7 +132,7 @@ fn template_attributes_changed(
         || current.command != desired.command
         || current.cpu_millis != desired.cpu_millis
         || current.memory_bytes != desired.memory_bytes
-        || current.gpu_count != desired.gpu_count
+        || current.gpu != desired.gpu
         || current.restart_policy != desired.restart_policy
         || current.termination_grace_period_secs != desired.termination_grace_period_secs
         || current.pre_stop_command != desired.pre_stop_command
@@ -171,7 +171,7 @@ mod tests {
                 tty: false,
                 cpu_millis: 100,
                 memory_bytes: 64 * 1_024 * 1_024,
-                gpu_count: 0,
+                gpu: Default::default(),
                 restart_policy: None,
                 termination_grace_period_secs: None,
                 pre_stop_command: None,
@@ -197,6 +197,26 @@ mod tests {
             placement_preferences: Vec::new(),
             autoscale: None,
         }
+    }
+
+    /// Keeping the same GPU count cannot hide a change of hardware requirements.
+    #[test]
+    fn gpu_model_change_replaces_service_replica() {
+        let mut current = template("inference");
+        current.execution.gpu.count = 1;
+        current.execution.gpu.model = "A100".into();
+        let mut desired = current.clone();
+        desired.execution.gpu.model = "H100".into();
+
+        let assignment = ServiceReplicaAssignment {
+            task_id: Uuid::new_v4(),
+            template: "inference".to_owned(),
+            replica: 1,
+        };
+        let plan = compute_change_plan(&[current], &[desired], vec![assignment]);
+
+        assert!(plan.retain.is_empty());
+        assert_eq!(plan.replace.len(), 1);
     }
 
     /// Changing static host ports should replace existing service replicas.

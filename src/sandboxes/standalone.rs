@@ -6,6 +6,7 @@ use crate::store::local::sandboxes::{self as receipts, Claim};
 use crate::workload::manager::WorkloadStartRequest;
 use crate::workload::model::{ExecutionPlatform, IsolationMode, WorkloadOwner};
 use crate::workload::types::ResolvedExecutionSpec;
+use mantissa_client::gpu::GpuRequest;
 use mantissa_client::sandboxes::{Code, SandboxError};
 use mantissa_protocol::sandboxes_capnp::create_request;
 use mantissa_sandbox_policy::{
@@ -59,7 +60,7 @@ impl Submission {
 
         // Device access needs explicit policy grants on both platforms.
         anyhow::ensure!(
-            resources.get_gpu_count() == 0,
+            GpuRequest::read(resources.get_gpu()?)?.is_empty(),
             "standalone sandboxes do not support GPU access yet"
         );
 
@@ -126,7 +127,7 @@ impl Submission {
                 tty: false,
                 cpu_millis: self.cpu_millis,
                 memory_bytes: self.memory_bytes,
-                gpu_count: 0,
+                gpu: Default::default(),
                 restart_policy: None,
                 termination_grace_period_secs: None,
                 pre_stop_command: None,

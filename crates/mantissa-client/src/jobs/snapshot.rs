@@ -1,5 +1,6 @@
 use crate::config::ClientConfig;
 use crate::connection;
+use crate::gpu::GpuRequest;
 use crate::host_ports::{HostPortView, decode_host_ports};
 use crate::tasks::uuid_to_string;
 use anyhow::Result;
@@ -65,7 +66,7 @@ pub struct JobSnapshotView {
     pub command: Vec<String>,
     pub cpu_millis: u64,
     pub memory_bytes: u64,
-    pub gpu_count: u32,
+    pub gpu: GpuRequest,
     pub ports: Vec<HostPortView>,
     pub updated_at: String,
     pub created_at: String,
@@ -103,7 +104,7 @@ impl JobSnapshotView {
             command,
             cpu_millis: execution.get_cpu_millis(),
             memory_bytes: execution.get_memory_bytes(),
-            gpu_count: execution.get_gpu_count(),
+            gpu: GpuRequest::read(execution.get_gpu()?)?,
             ports,
             updated_at: reader.get_updated_at()?.to_str()?.to_string(),
             created_at: reader.get_created_at()?.to_str()?.to_string(),

@@ -22,7 +22,6 @@ pub struct SchedulerSlotDetail {
     pub slot_id: SlotId,
     pub cpu_millis: u64,
     pub memory_bytes: u64,
-    pub gpu_count: u32,
     pub state: SchedulerSlotState,
     pub owner: Option<Uuid>,
     pub task_id: Option<Uuid>,
@@ -33,8 +32,7 @@ pub struct SchedulerGpuDeviceDetail {
     pub device_id: String,
     pub uuid: Option<String>,
     pub pci_bus_id: Option<String>,
-    pub name: String,
-    pub memory_total_bytes: u64,
+    pub capabilities: crate::gpu::GpuCapabilities,
     pub state: SchedulerGpuState,
     pub owner: Option<Uuid>,
     pub task_id: Option<Uuid>,
@@ -98,7 +96,6 @@ impl SchedulerSummary {
                     slot_id: slot.slot_id,
                     cpu_millis: slot.capacity.cpu_millis,
                     memory_bytes: slot.capacity.memory_bytes,
-                    gpu_count: 0,
                     state: match &slot.state {
                         SlotState::Free => SchedulerSlotState::Free,
                         SlotState::Leased(_) | SlotState::Reserved(_) => {
@@ -151,8 +148,7 @@ impl SchedulerSummary {
                     device_id: device.device_id.clone(),
                     uuid: device.uuid.clone(),
                     pci_bus_id: device.pci_bus_id.clone(),
-                    name: device.name.clone(),
-                    memory_total_bytes: device.memory_total_bytes,
+                    capabilities: device.capabilities.clone(),
                     state: match &device.state {
                         super::GpuDeviceState::Free => SchedulerGpuState::Free,
                         super::GpuDeviceState::Leased(_) | super::GpuDeviceState::Reserved(_) => {
@@ -239,7 +235,6 @@ impl SchedulerSummary {
                 slot_id,
                 cpu_millis: detail.get_cpu_millis(),
                 memory_bytes: detail.get_memory_bytes(),
-                gpu_count: detail.get_gpu_count(),
                 state,
                 owner,
                 task_id,
@@ -283,8 +278,13 @@ impl SchedulerSummary {
                 } else {
                     Some(pci_bus_id)
                 },
-                name,
-                memory_total_bytes: device.get_memory_total_bytes(),
+                capabilities: crate::gpu::GpuCapabilities {
+                    model: name,
+                    memory_bytes: device.get_memory_total_bytes(),
+                    compute_capability: mantissa_client::gpu::ComputeCapability::read(
+                        device.get_compute_capability()?,
+                    )?,
+                },
                 state,
                 owner,
                 task_id,
@@ -334,7 +334,6 @@ impl SchedulerSummary {
             slot_builder.set_slot_id(detail.slot_id);
             slot_builder.set_cpu_millis(detail.cpu_millis);
             slot_builder.set_memory_bytes(detail.memory_bytes);
-            slot_builder.set_gpu_count(detail.gpu_count);
             slot_builder.set_state(match detail.state {
                 SchedulerSlotState::Free => scheduling::SlotState::Free,
                 SchedulerSlotState::Reserved => scheduling::SlotState::Reserved,
@@ -361,8 +360,9 @@ impl SchedulerSummary {
             entry.set_device_id(&device.device_id);
             entry.set_uuid(device.uuid.as_deref().unwrap_or(""));
             entry.set_pci_bus_id(device.pci_bus_id.as_deref().unwrap_or(""));
-            entry.set_name(&device.name);
-            entry.set_memory_total_bytes(device.memory_total_bytes);
+            entry.set_name(&device.capabilities.model);
+            entry.set_memory_total_bytes(device.capabilities.memory_bytes);
+            entry.set_compute_capability(String::from(device.capabilities.compute_capability));
             entry.set_state(match device.state {
                 SchedulerGpuState::Free => scheduling::GpuState::Free,
                 SchedulerGpuState::Reserved => scheduling::GpuState::Reserved,

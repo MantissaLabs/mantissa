@@ -1,4 +1,5 @@
 use crate::types::common::HostPort;
+use mantissa_client::gpu::GpuRequest;
 use mantissa_client::jobs::{
     manifest::JobManifest,
     run::JobRunResult,
@@ -22,7 +23,8 @@ pub struct JobSubmitResponse {
     pub image: String,
     pub cpu_millis: u64,
     pub memory_mib: u64,
-    pub gpu_count: u32,
+    #[serde(skip_serializing_if = "GpuRequest::is_empty")]
+    pub gpu: GpuRequest,
     pub execution_platform: String,
     pub isolation_mode: String,
     pub isolation_profile: Option<String>,
@@ -38,7 +40,7 @@ impl From<JobRunResult> for JobSubmitResponse {
             image: value.image,
             cpu_millis: value.cpu_millis,
             memory_mib: value.memory_bytes / (1024 * 1024),
-            gpu_count: value.gpu_count,
+            gpu: value.gpu,
             execution_platform: value.execution_platform,
             isolation_mode: value.isolation_mode,
             isolation_profile: value.isolation_profile,
@@ -73,7 +75,8 @@ pub struct JobSummary {
     pub command: Vec<String>,
     pub cpu_millis: u64,
     pub memory_bytes: u64,
-    pub gpu_count: u32,
+    #[serde(skip_serializing_if = "GpuRequest::is_empty")]
+    pub gpu: GpuRequest,
     pub ports: Vec<HostPort>,
     pub updated_at: String,
     pub created_at: String,
@@ -103,7 +106,7 @@ impl From<JobSnapshotView> for JobSummary {
             command: value.command,
             cpu_millis: value.cpu_millis,
             memory_bytes: value.memory_bytes,
-            gpu_count: value.gpu_count,
+            gpu: value.gpu,
             ports: value.ports.into_iter().map(HostPort::from).collect(),
             updated_at: value.updated_at,
             created_at: value.created_at,

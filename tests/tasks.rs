@@ -40,7 +40,7 @@ fn replicated_service_task_value(task_id: Uuid, owner_id: Uuid, owner_name: &str
         networks: Vec::new(),
         cpu_millis: 250,
         memory_bytes: 128 * 1_024 * 1_024,
-        gpu_count: 0,
+        gpu: Default::default(),
         gpu_device_ids: Vec::new(),
         termination_grace_period_secs: None,
         pre_stop_command: None,
@@ -110,7 +110,7 @@ async fn start_task_via_cli_path(client_config: &ClientConfig, name: &str) {
             command: &command,
             cpu_millis: 250,
             memory_bytes: 128 * 1_024 * 1_024,
-            gpu_count: 0,
+            gpu: Default::default(),
             volumes: &volumes,
         },
     )
@@ -164,7 +164,7 @@ local_test!(task_start_rejects_missing_resource_request, {
             command: &command,
             cpu_millis: 0,
             memory_bytes: 0,
-            gpu_count: 0,
+            gpu: Default::default(),
             volumes: &volumes,
         },
     )
@@ -330,7 +330,7 @@ local_test!(task_client_sends_registry_auth_secret_reference, {
         command: &command,
         cpu_millis: 250,
         memory_bytes: 128 * 1_024 * 1_024,
-        gpu_count: 0,
+        gpu: Default::default(),
         volumes: &[],
     };
 

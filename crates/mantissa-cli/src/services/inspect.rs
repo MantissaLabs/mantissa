@@ -330,8 +330,9 @@ fn render_template(
     if out.details {
         resources.push_str(&format!(" ({} bytes)", template.get_memory_bytes()));
     }
-    if template.get_gpu_count() != 0 || out.details {
-        resources.push_str(&format!(", GPU count {}", template.get_gpu_count()));
+    let gpu = mantissa_client::gpu::GpuRequest::read(template.get_gpu()?)?;
+    if !gpu.is_empty() || out.details {
+        resources.push_str(&format!(", GPUs {gpu}"));
     }
 
     out.field("Resources", resources)?;

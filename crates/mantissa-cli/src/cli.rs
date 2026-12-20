@@ -6,6 +6,44 @@ use std::path::PathBuf;
 use std::time::Duration;
 use uuid::Uuid;
 
+/// Use the same GPU requirements on direct tasks, job attempts and agent runs.
+#[derive(Args, Debug)]
+pub struct GpuArgs {
+    /// Number of exclusive GPUs to reserve
+    #[arg(long, value_name = "COUNT", value_parser = clap::value_parser!(u32).range(1..))]
+    gpu_count: Option<u32>,
+
+    /// Required NVIDIA model on every device, for example H100
+    #[arg(long, requires = "gpu_count", value_name = "MODEL", value_parser = parse_gpu_model)]
+    gpu_model: Option<String>,
+
+    /// Minimum memory on each GPU, for example 16GiB
+    #[arg(long, requires = "gpu_count", value_name = "QUANTITY", value_parser = parse_bytes)]
+    gpu_min_memory: Option<u64>,
+
+    /// Minimum CUDA compute capability on each GPU, for example 9.0
+    #[arg(long, requires = "gpu_count", value_name = "MAJOR.MINOR")]
+    gpu_min_compute_capability: Option<mantissa_client::gpu::ComputeCapability>,
+}
+
+/// Reject invalid models before connecting to the daemon.
+fn parse_gpu_model(value: &str) -> Result<String, String> {
+    mantissa_client::gpu::validate_model(value)?;
+    Ok(value.to_owned())
+}
+
+impl From<GpuArgs> for mantissa_client::gpu::GpuRequest {
+    /// Leave unrequested capabilities unrestricted.
+    fn from(args: GpuArgs) -> Self {
+        Self {
+            count: args.gpu_count.unwrap_or_default(),
+            model: args.gpu_model.unwrap_or_default(),
+            min_memory_bytes: args.gpu_min_memory.unwrap_or_default(),
+            min_compute_capability: args.gpu_min_compute_capability.unwrap_or_default(),
+        }
+    }
+}
+
 /// Parses CLI durations used by maintenance commands, defaulting bare integers to seconds.
 fn parse_cli_duration(raw: &str) -> Result<Duration, String> {
     let trimmed = raw.trim();
@@ -691,7 +729,7 @@ pub enum TasksCommand {
 
     /// Start a task
     #[command(alias = "run")]
-    Start(TasksStartArgs),
+    Start(Box<TasksStartArgs>),
 
     /// Stop a task
     Stop(TasksStopArgs),
@@ -890,9 +928,8 @@ pub struct TasksStartArgs {
     )]
     pub memory_bytes: u64,
 
-    /// GPU count requested
-    #[arg(long = "gpu-count", value_name = "COUNT", default_value = "0")]
-    pub gpu_count: u32,
+    #[command(flatten)]
+    pub gpu: GpuArgs,
 
     /// Named volume mount in SOURCE:TARGET[:ro|rw] form (repeat flag to add multiple mounts)
     #[arg(long = "volume", value_name = "MOUNT", action = ArgAction::Append)]
@@ -902,7 +939,12 @@ pub struct TasksStartArgs {
 #[derive(Args, Debug)]
 pub struct JobsRunArgs {
     /// Path to one job manifest in RON format
-    #[arg(short = 'f', long = "file", value_name = "PATH")]
+    #[arg(
+        short = 'f',
+        long = "file",
+        value_name = "PATH",
+        conflicts_with = "GpuArgs"
+    )]
     pub manifest: Option<PathBuf>,
 
     /// Friendly name for the job
@@ -959,9 +1001,8 @@ pub struct JobsRunArgs {
     )]
     pub memory_bytes: Option<u64>,
 
-    /// GPU count requested
-    #[arg(long = "gpu-count", value_name = "COUNT", conflicts_with = "manifest")]
-    pub gpu_count: Option<u32>,
+    #[command(flatten)]
+    pub gpu: GpuArgs,
 
     /// Maximum number of retries after the initial attempt fails
     #[arg(
@@ -1209,9 +1250,8 @@ pub struct AgentsSubmitArgs {
     )]
     pub memory_bytes: u64,
 
-    /// GPU count requested
-    #[arg(long = "gpu-count", value_name = "COUNT", default_value = "0")]
-    pub gpu_count: u32,
+    #[command(flatten)]
+    pub gpu: GpuArgs,
 
     /// Execution platform requested for agent runs (`oci` or `microvm`)
     #[arg(
@@ -2720,6 +2760,63 @@ mod tests {
         }
     }
 
+    /// The three ad hoc submission commands must produce the same GPU requirements.
+    #[test]
+    fn workload_gpu_requirements_parse_consistently() {
+        for (group, command) in [("tasks", "start"), ("jobs", "run"), ("agents", "submit")] {
+            let parsed = MantissaCli::try_parse_from([
+                "mantissa",
+                group,
+                command,
+                "demo",
+                "--image",
+                "inference",
+                "--gpu-count",
+                "4",
+                "--gpu-model",
+                "H100",
+                "--gpu-min-memory",
+                "70GiB",
+                "--gpu-min-compute-capability",
+                "9.0",
+            ])
+            .unwrap();
+
+            let gpu: mantissa_client::gpu::GpuRequest = match parsed.cmd {
+                Command::Tasks {
+                    cmd: TasksCommand::Start(args),
+                } => args.gpu.into(),
+                Command::Jobs {
+                    cmd: JobsCommand::Run(args),
+                } => args.gpu.into(),
+                Command::Agents {
+                    cmd: AgentsCommand::Submit(args),
+                } => args.gpu.into(),
+                _ => panic!("unexpected workload command"),
+            };
+
+            assert_eq!(gpu.count, 4);
+            assert_eq!(gpu.model, "H100");
+            assert_eq!(gpu.min_memory_bytes, 70 << 30);
+            assert_eq!(gpu.min_compute_capability, "9.0".parse().unwrap());
+
+            let missing_count = MantissaCli::try_parse_from([
+                "mantissa",
+                group,
+                command,
+                "demo",
+                "--image",
+                "inference",
+                "--gpu-model",
+                "H100",
+            ]);
+            assert_eq!(
+                missing_count.unwrap_err().kind(),
+                clap::error::ErrorKind::MissingRequiredArgument
+            );
+        }
+    }
+
     /// Renaming flags must preserve default requests and the separation from manifest resources.
     #[test]
     fn workload_resource_defaults_and_manifest_conflicts_are_preserved() {
@@ -2754,7 +2851,14 @@ mod tests {
             }
         }
 
-        for (flag, value) in [("--cpu", "500m"), ("--memory", "1GiB")] {
+        MantissaCli::try_parse_from(["mantissa", "agents", "run", "--file", "agent.ron"])
+            .expect("an agent manifest supplies its own resource requirements");
+
+        for (flag, value) in [
+            ("--cpu", "500m"),
+            ("--memory", "1GiB"),
+            ("--gpu-count", "1"),
+        ] {
             let parsed = MantissaCli::try_parse_from([
                 "mantissa", "jobs", "run", "--file", "job.ron", flag, value,
             ]);

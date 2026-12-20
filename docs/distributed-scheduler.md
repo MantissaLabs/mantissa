@@ -102,12 +102,14 @@ Each node publishes a digest that summarizes coarse capacity:
 - free slot count,
 - free CPU and memory,
 - largest free slot shape,
-- total free GPUs and how many of those GPUs are dedicated to Firecracker,
-- whether Docker can use the remaining GPUs,
+- free GPU counts grouped by runtime, model, total device memory and CUDA
+  compute capability,
+- whether Docker is ready to use its GPUs,
 - the local snapshot version.
 
-The planner uses digests only for shortlisting and coarse accounting. They are
-advisory, not authoritative.
+The planner checks how many devices match each request and subtracts those
+devices when placing the rest of the batch. The worker checks its current
+inventory and chooses the device IDs when preparing leases.
 
 ## Normal Scheduling Flow
 

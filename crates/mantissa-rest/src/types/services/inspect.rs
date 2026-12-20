@@ -6,6 +6,7 @@ use crate::types::common::{
     HostPort, TaskSecretFile, TaskVolumeMount, env, secret_files, text_list, uuid_to_string,
     volumes,
 };
+use mantissa_client::gpu::GpuRequest;
 use mantissa_client::services::{
     list::ServiceRow, manifest as config, rollout::classify_rollout_outcome,
 };
@@ -301,7 +302,7 @@ impl ServiceTaskTemplate {
             resources: ServiceTaskResources {
                 cpu_millis: template.get_cpu_millis(),
                 memory_bytes: template.get_memory_bytes(),
-                gpu_count: template.get_gpu_count(),
+                gpu: GpuRequest::read(template.get_gpu()?)?,
             },
             tty: template.get_tty(),
             restart_policy,
@@ -330,7 +331,8 @@ impl ServiceTaskTemplate {
 pub struct ServiceTaskResources {
     pub cpu_millis: u64,
     pub memory_bytes: u64,
-    pub gpu_count: u32,
+    #[serde(skip_serializing_if = "GpuRequest::is_empty")]
+    pub gpu: GpuRequest,
 }
 
 /// Transport protocols served by a template's public port.

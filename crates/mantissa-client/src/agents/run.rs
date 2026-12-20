@@ -114,7 +114,7 @@ fn prepared_execution_from_manifest(
         tty: manifest.execution.tty,
         cpu_millis: manifest.execution.resources.cpu_millis,
         memory_bytes: manifest.execution.resources.memory_bytes(),
-        gpu_count: manifest.execution.resources.gpu_count,
+        gpu: manifest.execution.resources.gpu.clone(),
         termination_grace_period_secs: manifest.execution.termination_grace_period_secs,
         pre_stop_command: manifest.execution.pre_stop_command.clone(),
         env: manifest.execution.env.clone(),

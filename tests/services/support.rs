@@ -206,7 +206,7 @@ pub(crate) fn empty_service_execution(
         tty: false,
         cpu_millis: 100,
         memory_bytes: 64 * 1_024 * 1_024,
-        gpu_count: 0,
+        gpu: Default::default(),
         restart_policy: None,
         termination_grace_period_secs: None,
         pre_stop_command: None,
@@ -1918,7 +1918,7 @@ pub(crate) fn task_spec_to_value(spec: &WorkloadSpec) -> TaskValue {
         slot_id: spec.slot_id,
         cpu_millis: spec.cpu_millis,
         memory_bytes: spec.memory_bytes,
-        gpu_count: spec.gpu_count,
+        gpu: spec.gpu.clone(),
         gpu_device_ids: spec.gpu_device_ids.clone(),
         restart_policy: spec.restart_policy.clone(),
         termination_grace_period_secs: None,
@@ -2316,7 +2316,7 @@ pub(crate) fn manifest_to_task_templates(manifest: &ServiceManifest) -> Vec<Task
                     tty: false,
                     cpu_millis: task.resources.cpu_millis,
                     memory_bytes: task.resources.memory_bytes(),
-                    gpu_count: 0,
+                    gpu: Default::default(),
                     restart_policy: task.restart_policy.as_ref().map(|policy| {
                         TaskTemplateRestartPolicy {
                             name: match policy.name {

@@ -46,6 +46,7 @@ pub struct SchedulerGpuDetail {
     pub device_id: String,
     pub name: String,
     pub memory_total_bytes: u64,
+    pub compute_capability: Option<String>,
     pub state: SchedulerGpuState,
     pub owner: Option<Uuid>,
     pub task_id: Option<Uuid>,
@@ -116,6 +117,10 @@ pub async fn slots(
             device_id: device.get_device_id()?.to_str()?.to_string(),
             name: device.get_name()?.to_str()?.to_string(),
             memory_total_bytes: device.get_memory_total_bytes(),
+            compute_capability: match device.get_compute_capability()?.to_str()? {
+                "" => None,
+                version => Some(version.to_owned()),
+            },
             state: match device.get_state()? {
                 scheduling::GpuState::Free => SchedulerGpuState::Free,
                 scheduling::GpuState::Reserved => SchedulerGpuState::Reserved,

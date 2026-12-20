@@ -181,8 +181,8 @@ struct TaskTemplate {
   publicIngressPool @25 :Text;
   # Ingress pool name when publicIngress is ingressPool.
 
-  gpuCount @14 :UInt32;
-  # Requested GPU count per replica.
+  gpu @14 :Workload.GpuRequest;
+  # Whole GPUs required by this workload. Each device must satisfy every constraint.
 
   terminationGracePeriodSecs @15 :UInt32;
   # Optional graceful shutdown timeout in seconds, 0 uses the runtime default.

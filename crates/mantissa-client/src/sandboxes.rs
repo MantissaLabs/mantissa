@@ -2,6 +2,8 @@
 
 use crate::config::ClientConfig;
 use crate::connection;
+use crate::gpu::GpuRequest;
+use crate::resources::WorkloadResources;
 use anyhow::{Context, Result, bail};
 use mantissa_protocol::sandboxes_capnp::{self as wire, sandbox_result, sandboxes};
 use mantissa_protocol::task::{task_exec_session, task_log_sink};
@@ -13,22 +15,11 @@ pub use wire::failure::Code;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
-pub struct SandboxResources {
-    pub cpu_millis: u64,
-    /// Memory in MiB, matching the workload manifest.
-    pub memory_mb: u64,
-    #[serde(default)]
-    pub gpu_count: u32,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[serde(deny_unknown_fields)]
 pub struct CreateSandbox {
     pub request_id: Uuid,
     pub image: String,
     pub execution_platform: String,
-    pub resources: SandboxResources,
+    pub resources: WorkloadResources,
     #[serde(default = "default_timeout")]
     pub timeout_secs: u32,
 }
@@ -45,7 +36,7 @@ pub struct Sandbox {
     pub node_id: Uuid,
     pub image: String,
     pub execution_platform: String,
-    pub resources: SandboxResources,
+    pub resources: WorkloadResources,
     pub expires_at: u64,
     pub state: &'static str,
     pub reason: Option<String>,
@@ -107,7 +98,7 @@ pub async fn create(client: &sandboxes::Client, spec: &CreateSandbox) -> Result<
     let mut resources = body.init_resources();
     resources.set_cpu_millis(spec.resources.cpu_millis);
     resources.set_memory_mb(spec.resources.memory_mb);
-    resources.set_gpu_count(spec.resources.gpu_count);
+    spec.resources.gpu.write(|| resources.reborrow().init_gpu());
 
     let response = request.send().promise.await?;
     let result = response.get()?.get_result()?;
@@ -214,10 +205,10 @@ fn read_sandbox(value: wire::sandbox::Reader<'_>) -> Result<Sandbox> {
         node_id: Uuid::from_slice(value.get_node_id()?)?,
         image: value.get_image()?.to_str()?.to_owned(),
         execution_platform: value.get_execution_platform()?.to_str()?.to_owned(),
-        resources: SandboxResources {
+        resources: WorkloadResources {
             cpu_millis: resources.get_cpu_millis(),
             memory_mb: resources.get_memory_mb(),
-            gpu_count: resources.get_gpu_count(),
+            gpu: GpuRequest::read(resources.get_gpu()?)?,
         },
         expires_at: value.get_expires_at(),
         state: match value.get_state()? {

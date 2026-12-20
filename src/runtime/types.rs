@@ -589,6 +589,11 @@ pub trait RuntimeBackend {
         &[]
     }
 
+    /// Report hardware properties only for addresses the backend can actually attach.
+    fn vfio_gpu_capabilities(&self, _address: &str) -> Option<&crate::gpu::GpuCapabilities> {
+        None
+    }
+
     /// Retains GPU assignments while the VM or its cleanup still owns the devices.
     fn owned_gpus(&self) -> std::collections::BTreeMap<String, uuid::Uuid> {
         Default::default()

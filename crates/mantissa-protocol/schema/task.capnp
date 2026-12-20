@@ -246,8 +246,8 @@ struct TaskSpec {
   updatedAt @15 :Text;
   # RFC3339 timestamp when the task was last updated.
 
-  gpuCount @16 :UInt32;
-  # Allocated GPU count.
+  gpu @16 :Workload.GpuRequest;
+  # Whole GPUs required by this workload. Each device must satisfy every constraint.
 
   gpuDeviceIds @17 :List(Text);
   # Allocated GPU device identifiers (UUIDs preferred).
@@ -347,8 +347,8 @@ struct TaskStartRequest {
   networks @10 :List(Data);
   # Required networks as 16-byte UUIDs.
 
-  gpuCount @11 :UInt32;
-  # Requested GPU count.
+  gpu @11 :Workload.GpuRequest;
+  # Whole GPUs required by this workload. Each device must satisfy every constraint.
 
   gpuDeviceIds @12 :List(Text);
   # Requested GPU device identifiers (UUIDs preferred).

@@ -84,8 +84,8 @@ struct AgentSessionSpec {
   memoryBytes @6 :UInt64;
   # Requested memory in bytes.
 
-  gpuCount @7 :UInt32;
-  # Requested GPU count.
+  gpu @7 :Workload.GpuRequest;
+  # Whole GPUs required by this workload. Each device must satisfy every constraint.
 
   restartPolicy @8 :Workload.RestartPolicy;
   # Shared execution restart policy. Current controller rejects non-empty values.
@@ -234,8 +234,8 @@ struct AgentRunSpec {
   memoryBytes @7 :UInt64;
   # Requested memory in bytes.
 
-  gpuCount @8 :UInt32;
-  # Requested GPU count.
+  gpu @8 :Workload.GpuRequest;
+  # Whole GPUs required by this workload. Each device must satisfy every constraint.
 
   restartPolicy @9 :Workload.RestartPolicy;
   # Shared execution restart policy. Current controller rejects non-empty values.

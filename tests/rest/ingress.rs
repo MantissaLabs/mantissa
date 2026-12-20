@@ -220,7 +220,7 @@ fn rest_ingress_endpoint_service(network_id: Uuid) -> ServiceSpecValue {
             tty: false,
             cpu_millis: 100,
             memory_bytes: 64 * 1024 * 1024,
-            gpu_count: 0,
+            gpu: Default::default(),
             restart_policy: None,
             termination_grace_period_secs: None,
             pre_stop_command: None,

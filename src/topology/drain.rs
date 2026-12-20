@@ -1,4 +1,4 @@
-use crate::gpu::{GpuPools, gpu_platform};
+use crate::gpu::GpuInventory;
 use crate::scheduler::SlotCapacity;
 use crate::scheduler::summary::{SchedulerGpuState, SchedulerSlotState, SchedulerSummary};
 use crate::services::types::{ServiceSpecValue, ServiceStatus};
@@ -20,7 +20,7 @@ struct LocalVolumeDrainBlocker {
 #[derive(Clone, Debug)]
 struct DrainCapacityCandidate {
     slots: Vec<SlotCapacity>,
-    free_gpus: GpuPools<u32>,
+    free_gpus: GpuInventory<()>,
 }
 
 /// Active work that still belongs to a node being drained.
@@ -66,22 +66,22 @@ impl DrainCapacityCandidate {
             .details
             .iter()
             .filter(|detail| detail.state == SchedulerSlotState::Free)
-            .map(|detail| SlotCapacity::new(detail.cpu_millis, detail.memory_bytes, 0))
+            .map(|detail| SlotCapacity::new(detail.cpu_millis, detail.memory_bytes))
             .collect();
-        let mut free_gpus = GpuPools::<u32>::default();
-        for device in &summary.gpu_devices {
-            if device.state == SchedulerGpuState::Free {
-                *free_gpus.for_platform_mut(gpu_platform(&device.device_id)) += 1;
-            }
-        }
+        let free_gpus = GpuInventory::local(
+            summary
+                .gpu_devices
+                .iter()
+                .filter(|device| device.state == SchedulerGpuState::Free)
+                .map(|device| (device.device_id.as_str(), &device.capabilities, ())),
+        );
 
         Self { slots, free_gpus }
     }
 
     /// Count a replacement only when its slots and runtime can serve the same task.
     fn allocate(&mut self, task: &WorkloadValue) -> bool {
-        let free_gpus = self.free_gpus.for_platform_mut(task.execution_platform);
-        if self.slots.is_empty() || *free_gpus < task.gpu_count {
+        if self.slots.is_empty() {
             return false;
         }
 
@@ -126,11 +126,18 @@ impl DrainCapacityCandidate {
             }
         }
 
+        if self
+            .free_gpus
+            .allocate(task.execution_platform, &task.gpu)
+            .is_none()
+        {
+            return false;
+        }
+
         selected_indices.sort_unstable_by(|left, right| right.cmp(left));
         for idx in selected_indices {
             self.slots.remove(idx);
         }
-        *free_gpus -= task.gpu_count;
         true
     }
 }
@@ -464,9 +471,9 @@ impl Topology {
 
         let mut remaining = service_tasks.to_vec();
         remaining.sort_unstable_by(|left, right| {
-            right
-                .gpu_count
-                .cmp(&left.gpu_count)
+            crate::gpu::gpu_priority(&left.gpu)
+                .cmp(&crate::gpu::gpu_priority(&right.gpu))
+                .then_with(|| right.gpu.count.cmp(&left.gpu.count))
                 .then_with(|| right.cpu_millis.cmp(&left.cpu_millis))
                 .then_with(|| right.memory_bytes.cmp(&left.memory_bytes))
         });

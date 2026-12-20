@@ -456,7 +456,7 @@ fn write_sandbox(mut out: wire::sandbox::Builder<'_>, spec: &WorkloadSpec) {
     let mut resources = out.init_resources();
     resources.set_cpu_millis(spec.cpu_millis);
     resources.set_memory_mb(spec.memory_bytes / (1024 * 1024));
-    resources.set_gpu_count(spec.gpu_count);
+    spec.gpu.write(|| resources.reborrow().init_gpu());
 }
 
 /// Keep storage failures separate from unavailable worker sessions.

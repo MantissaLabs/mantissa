@@ -107,7 +107,7 @@ fn privileged_nodeport_overlay_task_template(
             tty: false,
             cpu_millis: 200,
             memory_bytes: 64 * 1024 * 1024,
-            gpu_count: 0,
+            gpu: Default::default(),
             restart_policy: None,
             termination_grace_period_secs: None,
             pre_stop_command: None,

@@ -7,7 +7,8 @@ use mantissa::runtime::set::RuntimeSet;
 use mantissa::runtime::testing::{IN_MEMORY_RUNTIME_BACKEND_KIND, InMemoryRuntimeBackend};
 use mantissa::runtime::types::{RuntimeBackend, RuntimeListScope};
 use mantissa::server::headless::{HeadlessConfig, HeadlessKeys, HeadlessNode};
-use mantissa_client::sandboxes::{self, Code, CreateSandbox, SandboxError, SandboxResources};
+use mantissa_client::resources::WorkloadResources;
+use mantissa_client::sandboxes::{self, Code, CreateSandbox, SandboxError};
 use mantissa_net::noise::NoiseKeys;
 use mantissa_protocol::sandboxes_capnp::sandboxes::Client;
 use mantissa_store::database::Database;
@@ -21,10 +22,10 @@ fn submission() -> CreateSandbox {
         request_id: Uuid::new_v4(),
         execution_platform: "oci".into(),
         image: "busybox:1.37.0".into(),
-        resources: SandboxResources {
+        resources: WorkloadResources {
             cpu_millis: 250,
             memory_mb: 128,
-            gpu_count: 0,
+            gpu: Default::default(),
         },
         timeout_secs: 120,
     }
@@ -167,13 +168,13 @@ local_test!(sandbox_validates_before_placement, {
     assert_code(error, Code::InvalidRequest);
 
     request.timeout_secs = 120;
-    request.resources.gpu_count = 1;
+    request.resources.gpu.count = 1;
     let error = sandboxes::create(client, &request)
         .await
         .expect_err("GPU access requires a device policy");
     assert_code(error, Code::InvalidRequest);
 
-    request.resources.gpu_count = 0;
+    request.resources.gpu.count = 0;
     request.resources.memory_mb = 1 << 40;
     let error = sandboxes::create(client, &request)
         .await

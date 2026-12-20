@@ -33,7 +33,6 @@ struct GeneratedSlot {
     slot_id: u64,
     cpu_millis: u64,
     memory_bytes: u64,
-    gpu_count: u32,
     state: GeneratedSlotState,
 }
 
@@ -130,7 +129,6 @@ fn assert_malformed_lease_uuid_fields_are_rejected(input: &MalformedSnapshot) {
         slot.set_slot_id(input.slot_id);
         slot.set_cpu_millis(1);
         slot.set_memory_bytes(1);
-        slot.set_gpu_count(0);
 
         let mut lease = slot.reborrow().init_leased();
         lease.set_lease_id(&bounded_bytes(&input.lease_id));
@@ -180,7 +178,7 @@ fn build_snapshot(input: &GeneratedSnapshot) -> SchedulerSnapshot {
 fn build_slot(input: &GeneratedSlot) -> ResourceSlot {
     ResourceSlot {
         slot_id: input.slot_id,
-        capacity: SlotCapacity::new(input.cpu_millis, input.memory_bytes, input.gpu_count),
+        capacity: SlotCapacity::new(input.cpu_millis, input.memory_bytes),
         state: build_slot_state(&input.state),
     }
 }
@@ -203,8 +201,11 @@ fn build_gpu_device(input: &GeneratedGpuDevice) -> GpuDevice {
         index: input.index,
         uuid: input.uuid.as_deref().map(bounded_token),
         pci_bus_id: input.pci_bus_id.as_deref().map(bounded_token),
-        name: bounded_token(&input.name),
-        memory_total_bytes: input.memory_total_bytes,
+        capabilities: mantissa::gpu::GpuCapabilities {
+            model: bounded_token(&input.name),
+            memory_bytes: input.memory_total_bytes,
+            ..Default::default()
+        },
         state: build_gpu_state(&input.state),
     }
 }

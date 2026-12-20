@@ -22,6 +22,7 @@ use crate::workload::model::{
 };
 use crate::workload::types::ResolvedExecutionSpec;
 use capnp::Error;
+use mantissa_client::gpu::GpuRequest;
 use mantissa_protocol::gossip::gossip_message;
 use mantissa_protocol::workload::{
     AdmissionGroupPhase as ProtoAdmissionGroupPhase,
@@ -628,7 +629,7 @@ pub fn write_spec(mut builder: workload_spec::Builder<'_>, spec: &WorkloadSpec) 
 
     builder.set_cpu_millis(spec.cpu_millis);
     builder.set_memory_bytes(spec.memory_bytes);
-    builder.set_gpu_count(spec.gpu_count);
+    spec.gpu.write(|| builder.reborrow().init_gpu());
     builder.set_termination_grace_period_secs(spec.termination_grace_period_secs.unwrap_or(0));
 
     let pre_stop = spec.pre_stop_command.as_deref().unwrap_or(&[]);
@@ -762,7 +763,7 @@ pub fn read_spec(reader: workload_spec::Reader<'_>) -> Result<WorkloadSpec, Erro
         slot_id,
         cpu_millis: reader.get_cpu_millis(),
         memory_bytes: reader.get_memory_bytes(),
-        gpu_count: reader.get_gpu_count(),
+        gpu: GpuRequest::read(reader.get_gpu()?)?,
         gpu_device_ids,
         restart_policy: if reader.has_restart_policy() {
             Some(decode_task_restart_policy(reader.get_restart_policy()?)?)
@@ -829,7 +830,10 @@ pub(crate) fn write_start_request(
     builder.set_tty(request.execution.tty);
     builder.set_cpu_millis(request.execution.cpu_millis);
     builder.set_memory_bytes(request.execution.memory_bytes);
-    builder.set_gpu_count(request.execution.gpu_count);
+    request
+        .execution
+        .gpu
+        .write(|| builder.reborrow().init_gpu());
     builder.set_execution_platform(request.execution_platform.as_str());
     builder.set_isolation_mode(request.isolation_mode.as_str());
     builder.set_isolation_profile(request.isolation_profile.as_deref().unwrap_or(""));
@@ -995,7 +999,7 @@ fn read_start_request(
             tty: reader.get_tty(),
             cpu_millis: reader.get_cpu_millis(),
             memory_bytes: reader.get_memory_bytes(),
-            gpu_count: reader.get_gpu_count(),
+            gpu: GpuRequest::read(reader.get_gpu()?)?,
             restart_policy: if reader.has_restart_policy() {
                 Some(decode_task_restart_policy(reader.get_restart_policy()?)?)
             } else {
@@ -1556,7 +1560,12 @@ mod tests {
             networks: vec![Uuid::new_v4()],
             cpu_millis: 1_500,
             memory_bytes: 512 * 1024 * 1024,
-            gpu_count: 1,
+            gpu: mantissa_client::gpu::GpuRequest {
+                count: 1,
+                model: "H100".into(),
+                min_memory_bytes: 70 << 30,
+                min_compute_capability: "9.0".parse().unwrap(),
+            },
             gpu_device_ids: vec!["gpu-0".to_string()],
             termination_grace_period_secs: Some(30),
             pre_stop_command: Some(vec!["/bin/drain".to_string()]),

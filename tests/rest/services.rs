@@ -502,8 +502,7 @@ local_test!(rest_services_list_and_inspect_deployed_service, {
         value["task_templates"][0]["resources"],
         json!({
             "cpu_millis": 250,
-            "memory_bytes": 134_217_728,
-            "gpu_count": 0
+            "memory_bytes": 134_217_728
         })
     );
     assert_eq!(value["task_templates"][0]["env"], json!([]));

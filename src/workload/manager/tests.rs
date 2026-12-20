@@ -1097,7 +1097,7 @@ async fn saved_gpu_task(manager: &WorkloadManager) -> Result<(WorkloadSpec, u64)
         .core
         .scheduler
         .init_resources(
-            [SlotSpec::new(1, SlotCapacity::new(1000, 64 << 20, 0))],
+            [SlotSpec::new(1, SlotCapacity::new(1000, 64 << 20))],
             [GpuDeviceSpec::new(
                 TEST_VM_GPU,
                 0,
@@ -1112,10 +1112,26 @@ async fn saved_gpu_task(manager: &WorkloadManager) -> Result<(WorkloadSpec, u64)
     let mut task = test_task_spec(manager, "saved-vm");
     task.execution_platform = ExecutionPlatform::MicroVm;
     task.slot_ids = vec![1];
-    task.gpu_count = 1;
+    task.gpu.count = 1;
     task.gpu_device_ids = vec![TEST_VM_GPU.into()];
 
     Ok((task, initial.version))
+}
+
+/// Recovery must recheck the hardware behind a saved ID before reserving any slots.
+#[tokio::test]
+async fn recovered_gpu_task_rejects_an_unverified_model() -> Result<()> {
+    let (manager, scheduler, _runtime, _networks) = setup_manager().await;
+    let (mut task, version) = saved_gpu_task(&manager).await?;
+    task.gpu.model = "H100".into();
+
+    let error = manager
+        .ensure_task_reservations(&task)
+        .await
+        .expect_err("unknown GPU model");
+    assert!(error.to_string().contains("no longer meets"), "{error}");
+    assert_eq!(scheduler.snapshot().await?.unwrap().version, version);
+    Ok(())
 }
 
 /// Recovery must acquire the saved GPU and slots together, even after a
@@ -1540,7 +1556,7 @@ async fn local_agent_launch_preserves_typed_sandbox_policy() {
             tty: false,
             cpu_millis: 250,
             memory_bytes: 128 * 1024 * 1024,
-            gpu_count: 0,
+            gpu: &Default::default(),
             gpu_device_ids: &gpu_device_ids,
             env: &env,
             secret_files: &[],
@@ -1848,7 +1864,7 @@ fn test_task_spec(manager: &WorkloadManager, name: &str) -> WorkloadSpec {
         slot_id: None,
         cpu_millis: 100,
         memory_bytes: 64 * 1024 * 1024,
-        gpu_count: 0,
+        gpu: Default::default(),
         gpu_device_ids: Vec::new(),
         restart_policy: None,
         termination_grace_period_secs: None,
@@ -2292,7 +2308,7 @@ async fn coordinate_service_shard_assignments_starts_and_reuses_rows() {
     scheduler
         .init_slots(vec![SlotSpec::new(
             1,
-            SlotCapacity::new(500, 128 * 1_024 * 1_024, 0),
+            SlotCapacity::new(500, 128 * 1_024 * 1_024),
         )])
         .await
         .expect("init slots");
@@ -2460,7 +2476,7 @@ async fn materialize_remote_specs_persists_for_sync_repair_without_gossip() {
         tty: false,
         cpu_millis: 100,
         memory_bytes: 64 * 1024 * 1024,
-        gpu_count: 0,
+        gpu: Default::default(),
         slot_ids: vec![1],
         gpu_device_ids: Vec::new(),
         peer_id,
@@ -2518,7 +2534,7 @@ fn empty_resolved_execution(image: &str) -> ResolvedExecutionSpec {
         tty: false,
         cpu_millis: 200,
         memory_bytes: 64 * 1_024 * 1_024,
-        gpu_count: 0,
+        gpu: Default::default(),
         restart_policy: None,
         termination_grace_period_secs: None,
         pre_stop_command: None,
@@ -2548,7 +2564,7 @@ fn networked_service_template(name: &str, network_id: Uuid) -> TaskTemplateSpecV
             tty: false,
             cpu_millis: 200,
             memory_bytes: 64 * 1_024 * 1_024,
-            gpu_count: 0,
+            gpu: Default::default(),
             restart_policy: None,
             termination_grace_period_secs: None,
             pre_stop_command: None,
@@ -2599,12 +2615,12 @@ fn build_start_intents_requires_microvm_gpu_support_and_rejects_host_ports() {
     );
 
     let mut gpu_request = request.clone();
-    gpu_request.execution.gpu_count = 1;
+    gpu_request.execution.gpu.count = 1;
 
     let intents =
         WorkloadManager::build_start_intents(vec![gpu_request]).expect("normalize a GPU request");
 
-    assert_eq!(intents[0].gpu_count, 1);
+    assert_eq!(intents[0].gpu.count, 1);
     assert!(
         intents[0]
             .required_runtime_features
@@ -2704,7 +2720,7 @@ fn standalone_volume_task_request(volume: &VolumeSpecValue, target: &str) -> Wor
 async fn start_workload_reserves_slot_and_records_resources() {
     let (manager, scheduler, mock_cm, _network_registry) = setup_manager().await;
 
-    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024, 0));
+    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024));
     let slot_id = slot_spec.slot_id;
     scheduler
         .init_slots(vec![slot_spec])
@@ -2765,7 +2781,7 @@ async fn running_service_task_on_draining_node_marks_failed_instead_of_restart_p
         slot_id: None,
         cpu_millis: 100,
         memory_bytes: 64 * 1024 * 1024,
-        gpu_count: 0,
+        gpu: Default::default(),
         gpu_device_ids: Vec::new(),
         restart_policy: Some(WorkloadRestartPolicy {
             name: WorkloadRestartPolicyKind::Always,
@@ -2845,7 +2861,7 @@ async fn pending_service_task_on_draining_node_does_not_launch_locally() {
         slot_id: None,
         cpu_millis: 100,
         memory_bytes: 64 * 1024 * 1024,
-        gpu_count: 0,
+        gpu: Default::default(),
         gpu_device_ids: Vec::new(),
         restart_policy: Some(WorkloadRestartPolicy {
             name: WorkloadRestartPolicyKind::Always,
@@ -2924,7 +2940,7 @@ async fn pull_image_for_task_retries_and_tracks_phase_progress() {
         slot_id: Some(1),
         cpu_millis: 100,
         memory_bytes: 64 * 1_024 * 1_024,
-        gpu_count: 0,
+        gpu: Default::default(),
         gpu_device_ids: Vec::new(),
         restart_policy: None,
         termination_grace_period_secs: None,
@@ -3005,7 +3021,7 @@ async fn same_state_pulling_progress_stays_local_only() {
         slot_id: Some(1),
         cpu_millis: 100,
         memory_bytes: 64 * 1_024 * 1_024,
-        gpu_count: 0,
+        gpu: Default::default(),
         gpu_device_ids: Vec::new(),
         restart_policy: None,
         termination_grace_period_secs: None,
@@ -3227,7 +3243,7 @@ async fn pull_image_for_task_skips_pull_when_image_exists_locally() {
         slot_id: Some(1),
         cpu_millis: 100,
         memory_bytes: 64 * 1_024 * 1_024,
-        gpu_count: 0,
+        gpu: Default::default(),
         gpu_device_ids: Vec::new(),
         restart_policy: None,
         termination_grace_period_secs: None,
@@ -3304,7 +3320,7 @@ async fn reconcile_rejects_missing_slot_assignments() {
 async fn reconcile_pending_task_reserves_assigned_slots_before_launch() {
     let (manager, scheduler, mock_cm, _network_registry) = setup_manager().await;
 
-    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024, 0));
+    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024));
     scheduler
         .init_slots(vec![slot_spec.clone()])
         .await
@@ -3333,7 +3349,7 @@ async fn reconcile_pending_task_reserves_assigned_slots_before_launch() {
         slot_id: Some(slot_spec.slot_id),
         cpu_millis: 100,
         memory_bytes: 64 * 1_024 * 1_024,
-        gpu_count: 0,
+        gpu: Default::default(),
         gpu_device_ids: Vec::new(),
         restart_policy: None,
         termination_grace_period_secs: None,
@@ -3384,7 +3400,7 @@ async fn reconcile_pending_task_reserves_assigned_slots_before_launch() {
 async fn pending_group_workload_rows_are_not_adopted() {
     let (manager, scheduler, mock_cm, _network_registry) = setup_manager().await;
 
-    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024, 0));
+    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024));
     scheduler
         .init_slots(vec![slot_spec.clone()])
         .await
@@ -3437,7 +3453,7 @@ async fn expired_pending_group_workload_rows_are_aborted_and_removed() {
     scheduler
         .init_slots(vec![SlotSpec::new(
             1,
-            SlotCapacity::new(500, 128 * 1_024 * 1_024, 0),
+            SlotCapacity::new(500, 128 * 1_024 * 1_024),
         )])
         .await
         .expect("init slots");
@@ -3454,7 +3470,7 @@ async fn expired_pending_group_workload_rows_are_aborted_and_removed() {
                 task_id,
                 cpu_millis: 100,
                 memory_bytes: 64 * 1_024 * 1_024,
-                gpu_count: 0,
+                gpu: Default::default(),
             }],
         )
         .await
@@ -3508,7 +3524,7 @@ async fn committed_group_workload_rows_become_adoptable() {
     scheduler
         .init_slots(vec![SlotSpec::new(
             1,
-            SlotCapacity::new(500, 128 * 1_024 * 1_024, 0),
+            SlotCapacity::new(500, 128 * 1_024 * 1_024),
         )])
         .await
         .expect("init slots");
@@ -3525,7 +3541,7 @@ async fn committed_group_workload_rows_become_adoptable() {
                 task_id,
                 cpu_millis: 100,
                 memory_bytes: 64 * 1_024 * 1_024,
-                gpu_count: 0,
+                gpu: Default::default(),
             }],
         )
         .await
@@ -3577,7 +3593,7 @@ async fn committed_group_workload_rows_become_adoptable() {
 async fn committed_group_reconcile_reacquires_free_slots_with_group_id() {
     let (manager, scheduler, mock_cm, _network_registry) = setup_manager().await;
 
-    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024, 0));
+    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024));
     scheduler
         .init_slots(vec![slot_spec.clone()])
         .await
@@ -3625,7 +3641,7 @@ async fn committed_group_reconcile_reacquires_free_slots_with_group_id() {
 async fn group_committed_without_admission_record_is_not_adopted() {
     let (manager, scheduler, mock_cm, _network_registry) = setup_manager().await;
 
-    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024, 0));
+    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024));
     scheduler
         .init_slots(vec![slot_spec.clone()])
         .await
@@ -3665,7 +3681,7 @@ async fn pending_group_with_commit_decision_is_promoted_and_started() {
     scheduler
         .init_slots(vec![SlotSpec::new(
             1,
-            SlotCapacity::new(500, 128 * 1_024 * 1_024, 0),
+            SlotCapacity::new(500, 128 * 1_024 * 1_024),
         )])
         .await
         .expect("init slots");
@@ -3682,7 +3698,7 @@ async fn pending_group_with_commit_decision_is_promoted_and_started() {
                 task_id,
                 cpu_millis: 100,
                 memory_bytes: 64 * 1_024 * 1_024,
-                gpu_count: 0,
+                gpu: Default::default(),
             }],
         )
         .await
@@ -3737,7 +3753,7 @@ async fn expired_preparing_admission_group_aborts_member_and_releases_lease() {
     scheduler
         .init_slots(vec![SlotSpec::new(
             1,
-            SlotCapacity::new(500, 128 * 1_024 * 1_024, 0),
+            SlotCapacity::new(500, 128 * 1_024 * 1_024),
         )])
         .await
         .expect("init slots");
@@ -3754,7 +3770,7 @@ async fn expired_preparing_admission_group_aborts_member_and_releases_lease() {
                 task_id,
                 cpu_millis: 100,
                 memory_bytes: 64 * 1_024 * 1_024,
-                gpu_count: 0,
+                gpu: Default::default(),
             }],
         )
         .await
@@ -3815,7 +3831,7 @@ async fn abort_decision_removes_committed_member_and_releases_reservation() {
     scheduler
         .init_slots(vec![SlotSpec::new(
             1,
-            SlotCapacity::new(500, 128 * 1_024 * 1_024, 0),
+            SlotCapacity::new(500, 128 * 1_024 * 1_024),
         )])
         .await
         .expect("init slots");
@@ -3832,7 +3848,7 @@ async fn abort_decision_removes_committed_member_and_releases_reservation() {
                 task_id,
                 cpu_millis: 100,
                 memory_bytes: 64 * 1_024 * 1_024,
-                gpu_count: 0,
+                gpu: Default::default(),
             }],
         )
         .await
@@ -3886,7 +3902,7 @@ async fn abort_decision_removes_committed_member_and_releases_reservation() {
 async fn reconcile_uses_latest_persisted_slot_assignment() {
     let (manager, scheduler, mock_cm, _network_registry) = setup_manager().await;
 
-    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024, 0));
+    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024));
     scheduler
         .init_slots(vec![slot_spec.clone()])
         .await
@@ -3915,7 +3931,7 @@ async fn reconcile_uses_latest_persisted_slot_assignment() {
         slot_id: Some(slot_spec.slot_id),
         cpu_millis: 100,
         memory_bytes: 64 * 1_024 * 1_024,
-        gpu_count: 0,
+        gpu: Default::default(),
         gpu_device_ids: Vec::new(),
         restart_policy: None,
         termination_grace_period_secs: None,
@@ -3977,7 +3993,7 @@ async fn reconcile_uses_latest_persisted_slot_assignment() {
 async fn update_task_phase_ignores_stale_regression_from_running() {
     let (manager, scheduler, mock_cm, _network_registry) = setup_manager().await;
 
-    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024, 0));
+    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024));
     scheduler
         .init_slots(vec![slot_spec])
         .await
@@ -4046,7 +4062,7 @@ async fn update_task_phase_ignores_stale_regression_from_creating_to_pulling() {
         slot_id: Some(1),
         cpu_millis: 100,
         memory_bytes: 64 * 1_024 * 1_024,
-        gpu_count: 0,
+        gpu: Default::default(),
         gpu_device_ids: Vec::new(),
         restart_policy: None,
         termination_grace_period_secs: None,
@@ -4123,7 +4139,7 @@ fn compare_task_causality_prefers_epoch_then_phase_version() {
         networks: Vec::new(),
         cpu_millis: 100,
         memory_bytes: 64 * 1_024 * 1_024,
-        gpu_count: 0,
+        gpu: Default::default(),
         gpu_device_ids: Vec::new(),
         termination_grace_period_secs: None,
         pre_stop_command: None,
@@ -4165,7 +4181,7 @@ fn compare_task_causality_prefers_epoch_then_phase_version() {
         networks: Vec::new(),
         cpu_millis: 100,
         memory_bytes: 64 * 1_024 * 1_024,
-        gpu_count: 0,
+        gpu: Default::default(),
         gpu_device_ids: Vec::new(),
         termination_grace_period_secs: None,
         pre_stop_command: None,
@@ -4211,7 +4227,7 @@ fn compare_task_causality_prefers_epoch_then_phase_version() {
         networks: Vec::new(),
         cpu_millis: 100,
         memory_bytes: 64 * 1_024 * 1_024,
-        gpu_count: 0,
+        gpu: Default::default(),
         gpu_device_ids: Vec::new(),
         termination_grace_period_secs: None,
         pre_stop_command: None,
@@ -4257,7 +4273,7 @@ fn compare_task_causality_prefers_epoch_then_phase_version() {
         networks: Vec::new(),
         cpu_millis: 100,
         memory_bytes: 64 * 1_024 * 1_024,
-        gpu_count: 0,
+        gpu: Default::default(),
         gpu_device_ids: Vec::new(),
         termination_grace_period_secs: None,
         pre_stop_command: None,
@@ -4310,7 +4326,7 @@ fn select_best_workload_value_ignores_stale_timestamp_when_phase_is_older() {
         networks: Vec::new(),
         cpu_millis: 100,
         memory_bytes: 64 * 1_024 * 1_024,
-        gpu_count: 0,
+        gpu: Default::default(),
         gpu_device_ids: Vec::new(),
         termination_grace_period_secs: None,
         pre_stop_command: None,
@@ -4352,7 +4368,7 @@ fn select_best_workload_value_ignores_stale_timestamp_when_phase_is_older() {
         networks: Vec::new(),
         cpu_millis: 100,
         memory_bytes: 64 * 1_024 * 1_024,
-        gpu_count: 0,
+        gpu: Default::default(),
         gpu_device_ids: Vec::new(),
         termination_grace_period_secs: None,
         pre_stop_command: None,
@@ -4385,7 +4401,7 @@ fn select_best_workload_value_ignores_stale_timestamp_when_phase_is_older() {
 async fn reconcile_stale_pending_input_does_not_repull_running_task() {
     let (manager, scheduler, mock_cm, _network_registry) = setup_manager().await;
 
-    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024, 0));
+    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024));
     scheduler
         .init_slots(vec![slot_spec])
         .await
@@ -4439,7 +4455,7 @@ async fn reconcile_local_tasks_does_not_duplicate_batch_launch_in_progress() {
     let (manager, scheduler, mock_cm, network_registry) =
         setup_manager_with_forwarding(None, Some(attachment.clone())).await;
 
-    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024, 0));
+    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024));
     scheduler
         .init_slots(vec![slot_spec])
         .await
@@ -4525,7 +4541,7 @@ async fn begin_shutdown_waits_for_complete_local_launch_publication() {
     scheduler
         .init_slots(vec![SlotSpec::new(
             1,
-            SlotCapacity::new(500, 128 * 1_024 * 1_024, 0),
+            SlotCapacity::new(500, 128 * 1_024 * 1_024),
         )])
         .await
         .expect("init slots");
@@ -4629,7 +4645,7 @@ async fn begin_shutdown_waits_for_complete_local_launch_publication() {
 async fn reconcile_running_task_restarts_when_container_is_missing() {
     let (manager, scheduler, mock_cm, _network_registry) = setup_manager().await;
 
-    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024, 0));
+    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024));
     scheduler
         .init_slots(vec![slot_spec])
         .await
@@ -4669,7 +4685,7 @@ async fn reconcile_running_task_restarts_when_container_is_missing() {
 async fn reconcile_running_task_marks_exited_when_container_exits_without_restart_policy() {
     let (manager, scheduler, mock_cm, _network_registry) = setup_manager().await;
 
-    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024, 0));
+    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024));
     scheduler
         .init_slots(vec![slot_spec])
         .await
@@ -4750,7 +4766,7 @@ async fn reconcile_running_task_honors_durable_restart_limit_and_deadline() {
 
     let (manager, scheduler, runtime, _) = setup_manager().await;
     scheduler
-        .init_slots(vec![SlotSpec::new(1, SlotCapacity::new(500, 128 << 20, 0))])
+        .init_slots(vec![SlotSpec::new(1, SlotCapacity::new(500, 128 << 20))])
         .await
         .expect("initialize restart capacity");
     let policy = WorkloadRestartPolicy {
@@ -4933,7 +4949,7 @@ async fn record_mock_exit(runtime: &MockRuntimeBackend, code: i32) {
 async fn reconcile_running_task_does_not_overwrite_newer_failed_state() {
     let (manager, scheduler, mock_cm, _network_registry) = setup_manager().await;
 
-    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024, 0));
+    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024));
     scheduler
         .init_slots(vec![slot_spec])
         .await
@@ -4993,7 +5009,7 @@ async fn reconcile_running_task_does_not_overwrite_newer_failed_state() {
 async fn reconcile_running_task_keeps_running_when_list_finds_container() {
     let (manager, scheduler, mock_cm, _network_registry) = setup_manager().await;
 
-    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024, 0));
+    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024));
     scheduler
         .init_slots(vec![slot_spec])
         .await
@@ -5042,7 +5058,7 @@ async fn reconcile_running_task_keeps_running_when_list_finds_container() {
 async fn reconcile_running_task_executes_liveness_probe_once_per_interval() {
     let (manager, scheduler, mock_cm, _network_registry) = setup_manager().await;
 
-    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024, 0));
+    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024));
     scheduler
         .init_slots(vec![slot_spec])
         .await
@@ -5129,7 +5145,7 @@ async fn reconcile_running_task_executes_liveness_probe_once_per_interval() {
 async fn reconcile_running_task_executes_http_liveness_probe_without_container_exec() {
     let (manager, scheduler, mock_cm, network_registry) = setup_manager().await;
 
-    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024, 0));
+    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024));
     scheduler
         .init_slots(vec![slot_spec])
         .await
@@ -5216,7 +5232,7 @@ async fn reconcile_running_task_executes_http_liveness_probe_without_container_e
 async fn reconcile_running_task_executes_tcp_liveness_probe_without_container_exec() {
     let (manager, scheduler, mock_cm, network_registry) = setup_manager().await;
 
-    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024, 0));
+    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024));
     scheduler
         .init_slots(vec![slot_spec])
         .await
@@ -5292,7 +5308,7 @@ async fn reconcile_running_task_executes_tcp_liveness_probe_without_container_ex
 async fn reconcile_running_task_skips_liveness_probe_during_start_period() {
     let (manager, scheduler, mock_cm, _network_registry) = setup_manager().await;
 
-    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024, 0));
+    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024));
     scheduler
         .init_slots(vec![slot_spec])
         .await
@@ -5349,7 +5365,7 @@ async fn reconcile_running_task_skips_liveness_probe_during_start_period() {
 async fn reconcile_running_task_restarts_after_liveness_threshold_failures() {
     let (manager, scheduler, mock_cm, _network_registry) = setup_manager().await;
 
-    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024, 0));
+    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024));
     scheduler
         .init_slots(vec![slot_spec])
         .await
@@ -5470,7 +5486,7 @@ async fn reconcile_running_task_restarts_after_liveness_threshold_failures() {
 async fn reconcile_running_task_retries_create_after_stale_name_conflict() {
     let (manager, scheduler, mock_cm, _network_registry) = setup_manager().await;
 
-    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024, 0));
+    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024));
     scheduler
         .init_slots(vec![slot_spec])
         .await
@@ -5518,7 +5534,7 @@ async fn reconcile_running_task_retries_create_after_stale_name_conflict() {
 async fn reconcile_local_tasks_uses_runtime_inventory_for_running_tasks() {
     let (manager, scheduler, mock_cm, _network_registry) = setup_manager().await;
 
-    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024, 0));
+    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024));
     scheduler
         .init_slots(vec![slot_spec])
         .await
@@ -5607,9 +5623,9 @@ async fn service_replica_metadata_defers_runtime_inspection_until_sampling() {
 async fn reconcile_local_slot_reservations_releases_stale_local_slots() {
     let (manager, scheduler, _mock_cm, _network_registry) = setup_manager().await;
 
-    let slot_a = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024, 0));
-    let slot_b = SlotSpec::new(2, SlotCapacity::new(500, 128 * 1_024 * 1_024, 0));
-    let remote_slot = SlotSpec::new(3, SlotCapacity::new(500, 128 * 1_024 * 1_024, 0));
+    let slot_a = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024));
+    let slot_b = SlotSpec::new(2, SlotCapacity::new(500, 128 * 1_024 * 1_024));
+    let remote_slot = SlotSpec::new(3, SlotCapacity::new(500, 128 * 1_024 * 1_024));
     let initial = scheduler
         .init_slots(vec![slot_a.clone(), slot_b.clone(), remote_slot.clone()])
         .await
@@ -5734,7 +5750,7 @@ async fn reconcile_local_slot_reservations_releases_stale_local_slots() {
 async fn reconcile_local_slot_reservations_demotes_conflicting_local_task_claims() {
     let (manager, scheduler, _mock_cm, _network_registry) = setup_manager().await;
 
-    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024, 0));
+    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024));
     scheduler
         .init_slots(vec![slot_spec])
         .await
@@ -5771,7 +5787,7 @@ async fn reconcile_local_slot_reservations_demotes_conflicting_local_task_claims
         slot_id: Some(contested_slot),
         cpu_millis: 200,
         memory_bytes: 64 * 1_024 * 1_024,
-        gpu_count: 0,
+        gpu: Default::default(),
         gpu_device_ids: Vec::new(),
         restart_policy: None,
         termination_grace_period_secs: None,
@@ -5845,8 +5861,8 @@ async fn reconcile_local_slot_reservations_demotes_conflicting_local_task_claims
 async fn start_workload_reserves_multiple_slots_when_needed() {
     let (manager, scheduler, mock_cm, _network_registry) = setup_manager().await;
 
-    let slot_a = SlotSpec::new(1, SlotCapacity::new(200, 64 * 1_024 * 1_024, 0));
-    let slot_b = SlotSpec::new(2, SlotCapacity::new(200, 64 * 1_024 * 1_024, 0));
+    let slot_a = SlotSpec::new(1, SlotCapacity::new(200, 64 * 1_024 * 1_024));
+    let slot_b = SlotSpec::new(2, SlotCapacity::new(200, 64 * 1_024 * 1_024));
     scheduler
         .init_slots(vec![slot_a.clone(), slot_b.clone()])
         .await
@@ -5869,7 +5885,7 @@ async fn start_workload_reserves_multiple_slots_when_needed() {
 async fn request_task_stop_releases_slot_and_clears_resources() {
     let (manager, scheduler, mock_cm, _network_registry) = setup_manager().await;
 
-    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024, 0));
+    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024));
     scheduler
         .init_slots(vec![slot_spec])
         .await
@@ -5906,7 +5922,7 @@ async fn request_task_stop_uses_task_termination_grace_period() {
     scheduler
         .init_slots(vec![SlotSpec::new(
             1,
-            SlotCapacity::new(500, 128 * 1_024 * 1_024, 0),
+            SlotCapacity::new(500, 128 * 1_024 * 1_024),
         )])
         .await
         .expect("init slots");
@@ -5941,7 +5957,7 @@ async fn request_task_stop_uses_drain_task_stop_timeout_override() {
     scheduler
         .init_slots(vec![SlotSpec::new(
             1,
-            SlotCapacity::new(500, 128 * 1_024 * 1_024, 0),
+            SlotCapacity::new(500, 128 * 1_024 * 1_024),
         )])
         .await
         .expect("init slots");
@@ -5977,7 +5993,7 @@ async fn request_task_stop_runs_pre_stop_hook_with_shared_shutdown_budget() {
     scheduler
         .init_slots(vec![SlotSpec::new(
             1,
-            SlotCapacity::new(500, 128 * 1_024 * 1_024, 0),
+            SlotCapacity::new(500, 128 * 1_024 * 1_024),
         )])
         .await
         .expect("init slots");
@@ -6029,7 +6045,7 @@ async fn request_task_stop_continues_after_pre_stop_hook_failure() {
     scheduler
         .init_slots(vec![SlotSpec::new(
             1,
-            SlotCapacity::new(500, 128 * 1_024 * 1_024, 0),
+            SlotCapacity::new(500, 128 * 1_024 * 1_024),
         )])
         .await
         .expect("init slots");
@@ -6069,7 +6085,7 @@ async fn reconcile_inventory_uses_drain_stop_timeout_for_unowned_runtime() {
     scheduler
         .init_slots(vec![SlotSpec::new(
             1,
-            SlotCapacity::new(500, 128 * 1_024 * 1_024, 0),
+            SlotCapacity::new(500, 128 * 1_024 * 1_024),
         )])
         .await
         .expect("init slots");
@@ -6311,7 +6327,7 @@ async fn reconcile_inventory_restores_microvm_service_traffic_after_guest_reconn
 async fn request_task_stop_uses_container_name_when_cache_missing() {
     let (manager, scheduler, _mock_cm, _network_registry) = setup_manager().await;
 
-    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024, 0));
+    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024));
     scheduler
         .init_slots(vec![slot_spec])
         .await
@@ -6347,7 +6363,7 @@ async fn request_task_stop_uses_container_name_when_cache_missing() {
 async fn request_task_stop_is_idempotent_while_stopping() {
     let (manager, scheduler, mock_cm, _network_registry) = setup_manager().await;
 
-    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024, 0));
+    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024));
     scheduler
         .init_slots(vec![slot_spec])
         .await
@@ -6429,7 +6445,7 @@ async fn agent_volume_loss_cannot_replay_a_prompt() -> Result<()> {
     scheduler
         .init_slots(vec![SlotSpec::new(
             1,
-            SlotCapacity::new(500, 128 * 1_024 * 1_024, 0),
+            SlotCapacity::new(500, 128 * 1_024 * 1_024),
         )])
         .await?;
 
@@ -6467,7 +6483,7 @@ async fn volume_failure_does_not_overwrite_concurrent_stop() {
     scheduler
         .init_slots(vec![SlotSpec::new(
             1,
-            SlotCapacity::new(500, 128 * 1_024 * 1_024, 0),
+            SlotCapacity::new(500, 128 * 1_024 * 1_024),
         )])
         .await
         .expect("init slots");
@@ -6505,7 +6521,7 @@ async fn volume_failure_does_not_overwrite_concurrent_stop() {
 async fn reconcile_requested_stop_removes_instance_less_stopping_task() {
     let (manager, scheduler, mock_cm, _network_registry) = setup_manager().await;
 
-    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024, 0));
+    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024));
     let slot_id = slot_spec.slot_id;
     scheduler
         .init_slots(vec![slot_spec])
@@ -6584,7 +6600,7 @@ async fn reconcile_requested_stop_removes_instance_less_stopping_task() {
 async fn reconcile_requested_stop_treats_non_running_instance_as_instance_less() {
     let (manager, scheduler, _mock_cm, _network_registry) = setup_manager().await;
 
-    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024, 0));
+    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024));
     scheduler
         .init_slots(vec![slot_spec])
         .await
@@ -6626,7 +6642,7 @@ async fn reconcile_requested_stop_treats_non_running_instance_as_instance_less()
 async fn request_task_stop_only_updates_replicated_state() {
     let (manager, scheduler, mock_cm, _network_registry) = setup_manager().await;
 
-    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024, 0));
+    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024));
     scheduler
         .init_slots(vec![slot_spec])
         .await
@@ -6657,7 +6673,7 @@ async fn request_task_stop_only_updates_replicated_state() {
 async fn reconcile_stopping_task_stops_immediately() {
     let (manager, scheduler, mock_cm, _network_registry) = setup_manager().await;
 
-    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024, 0));
+    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024));
     scheduler
         .init_slots(vec![slot_spec])
         .await
@@ -6692,7 +6708,7 @@ async fn reconcile_stopping_task_stops_immediately() {
 async fn reconcile_stopping_task_retries_after_grace_window() {
     let (manager, scheduler, mock_cm, _network_registry) = setup_manager().await;
 
-    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024, 0));
+    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024));
     scheduler
         .init_slots(vec![slot_spec])
         .await
@@ -6727,7 +6743,7 @@ async fn reconcile_stopping_task_retries_after_grace_window() {
 async fn reconcile_stopping_task_serializes_duplicate_stop_attempts() {
     let (manager, scheduler, mock_cm, _network_registry) = setup_manager().await;
 
-    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024, 0));
+    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024));
     scheduler
         .init_slots(vec![slot_spec])
         .await
@@ -6778,7 +6794,7 @@ async fn reconcile_stopping_task_serializes_duplicate_stop_attempts() {
 async fn reconcile_stopping_task_retries_after_stop_timeout() {
     let (manager, scheduler, mock_cm, _network_registry) = setup_manager().await;
 
-    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024, 0));
+    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024));
     scheduler
         .init_slots(vec![slot_spec])
         .await
@@ -6834,7 +6850,7 @@ async fn reconcile_stopping_task_retries_after_stop_timeout() {
 async fn reconcile_stopping_task_retries_after_remove_timeout() {
     let (manager, scheduler, mock_cm, _network_registry) = setup_manager().await;
 
-    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024, 0));
+    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024));
     scheduler
         .init_slots(vec![slot_spec])
         .await
@@ -6889,7 +6905,7 @@ async fn reconcile_stopping_task_retries_after_remove_timeout() {
 async fn list_tasks_respects_filters() {
     let (manager, scheduler, _mock_cm, _network_registry) = setup_manager().await;
 
-    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024, 0));
+    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024));
     scheduler
         .init_slots(vec![slot_spec])
         .await
@@ -7005,7 +7021,7 @@ async fn start_workload_fails_when_no_matching_slot() {
     scheduler
         .init_slots(vec![SlotSpec::new(
             1,
-            SlotCapacity::new(100, 32 * 1_024 * 1_024, 0),
+            SlotCapacity::new(100, 32 * 1_024 * 1_024),
         )])
         .await
         .expect("init slots");
@@ -7022,7 +7038,7 @@ async fn start_tasks_batch_reserves_every_slot() {
     let (manager, scheduler, mock_cm, _network_registry) = setup_manager().await;
 
     let slots: Vec<_> = (1..=3)
-        .map(|id| SlotSpec::new(id, SlotCapacity::new(200, 64 * 1_024 * 1_024, 0)))
+        .map(|id| SlotSpec::new(id, SlotCapacity::new(200, 64 * 1_024 * 1_024)))
         .collect();
     scheduler.init_slots(slots).await.expect("init slots");
 
@@ -7071,7 +7087,7 @@ async fn start_tasks_batch_reserves_every_slot() {
 async fn start_tasks_batch_respects_existing_reservations() {
     let (manager, scheduler, mock_cm, _network_registry) = setup_manager().await;
 
-    let slot_spec = SlotSpec::new(1, SlotCapacity::new(400, 128 * 1_024 * 1_024, 0));
+    let slot_spec = SlotSpec::new(1, SlotCapacity::new(400, 128 * 1_024 * 1_024));
     scheduler
         .init_slots(vec![slot_spec.clone()])
         .await
@@ -7128,7 +7144,7 @@ async fn start_workloads_gang_insufficient_capacity_admits_zero_workloads() {
     scheduler
         .init_slots(vec![SlotSpec::new(
             1,
-            SlotCapacity::new(100, 32 * 1_024 * 1_024, 0),
+            SlotCapacity::new(100, 32 * 1_024 * 1_024),
         )])
         .await
         .expect("init slots");
@@ -7192,7 +7208,7 @@ async fn start_workloads_gang_runtime_failure_after_commit_cleans_local_reservat
     scheduler
         .init_slots(vec![SlotSpec::new(
             1,
-            SlotCapacity::new(500, 128 * 1_024 * 1_024, 0),
+            SlotCapacity::new(500, 128 * 1_024 * 1_024),
         )])
         .await
         .expect("init slots");
@@ -7262,7 +7278,7 @@ async fn rollback_committed_gang_group_releases_local_reservation_and_rows() {
     scheduler
         .init_slots(vec![SlotSpec::new(
             1,
-            SlotCapacity::new(500, 128 * 1_024 * 1_024, 0),
+            SlotCapacity::new(500, 128 * 1_024 * 1_024),
         )])
         .await
         .expect("init slots");
@@ -7279,7 +7295,7 @@ async fn rollback_committed_gang_group_releases_local_reservation_and_rows() {
                 task_id,
                 cpu_millis: 100,
                 memory_bytes: 64 * 1_024 * 1_024,
-                gpu_count: 0,
+                gpu: Default::default(),
             }],
         )
         .await
@@ -7326,7 +7342,7 @@ async fn task_owned_locally_detects_remote_entries() {
     scheduler
         .init_slots(vec![SlotSpec::new(
             1,
-            SlotCapacity::new(500, 128 * 1_024 * 1_024, 0),
+            SlotCapacity::new(500, 128 * 1_024 * 1_024),
         )])
         .await
         .expect("init slots");
@@ -7367,7 +7383,7 @@ async fn task_owned_locally_detects_remote_entries() {
         networks: Vec::new(),
         cpu_millis: 100,
         memory_bytes: 64 * 1_024 * 1_024,
-        gpu_count: 0,
+        gpu: Default::default(),
         gpu_device_ids: Vec::new(),
         termination_grace_period_secs: None,
         pre_stop_command: None,
@@ -7428,7 +7444,7 @@ async fn stream_local_task_logs_forwards_frames_and_options() {
         slot_id: None,
         cpu_millis: 100,
         memory_bytes: 64 * 1_024 * 1_024,
-        gpu_count: 0,
+        gpu: Default::default(),
         gpu_device_ids: Vec::new(),
         restart_policy: None,
         termination_grace_period_secs: None,
@@ -7545,7 +7561,7 @@ async fn attach_local_task_forwards_input_output_and_options() {
         slot_id: None,
         cpu_millis: 100,
         memory_bytes: 64 * 1_024 * 1_024,
-        gpu_count: 0,
+        gpu: Default::default(),
         gpu_device_ids: Vec::new(),
         restart_policy: None,
         termination_grace_period_secs: None,
@@ -7688,7 +7704,7 @@ async fn attach_local_task_uses_runtime_tty_when_persisted_spec_is_stale() {
         slot_id: None,
         cpu_millis: 100,
         memory_bytes: 64 * 1_024 * 1_024,
-        gpu_count: 0,
+        gpu: Default::default(),
         gpu_device_ids: Vec::new(),
         restart_policy: None,
         termination_grace_period_secs: None,
@@ -7793,7 +7809,7 @@ async fn exec_local_task_forwards_input_output_and_options() {
         slot_id: None,
         cpu_millis: 100,
         memory_bytes: 64 * 1_024 * 1_024,
-        gpu_count: 0,
+        gpu: Default::default(),
         gpu_device_ids: Vec::new(),
         restart_policy: None,
         termination_grace_period_secs: None,
@@ -7916,8 +7932,8 @@ async fn start_tasks_batch_is_atomic_on_capacity_failure() {
 
     scheduler
         .init_slots(vec![
-            SlotSpec::new(1, SlotCapacity::new(400, 128 * 1_024 * 1_024, 0)),
-            SlotSpec::new(2, SlotCapacity::new(400, 128 * 1_024 * 1_024, 0)),
+            SlotSpec::new(1, SlotCapacity::new(400, 128 * 1_024 * 1_024)),
+            SlotSpec::new(2, SlotCapacity::new(400, 128 * 1_024 * 1_024)),
         ])
         .await
         .expect("init slots");
@@ -7987,7 +8003,7 @@ async fn runtime_attachments_created_and_removed_on_stop() {
     scheduler
         .init_slots(vec![SlotSpec::new(
             1,
-            SlotCapacity::new(500, 128 * 1_024 * 1_024, 0),
+            SlotCapacity::new(500, 128 * 1_024 * 1_024),
         )])
         .await
         .expect("init slots");
@@ -8080,8 +8096,8 @@ async fn runtime_attachments_avoid_overlay_ip_collisions() {
 
     scheduler
         .init_slots(vec![
-            SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024, 0)),
-            SlotSpec::new(2, SlotCapacity::new(500, 128 * 1_024 * 1_024, 0)),
+            SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024)),
+            SlotSpec::new(2, SlotCapacity::new(500, 128 * 1_024 * 1_024)),
         ])
         .await
         .expect("init slots");
@@ -8176,7 +8192,7 @@ async fn service_runtime_attachments_start_unpublished_until_controller_publishe
     scheduler
         .init_slots(vec![SlotSpec::new(
             1,
-            SlotCapacity::new(500, 128 * 1_024 * 1_024, 0),
+            SlotCapacity::new(500, 128 * 1_024 * 1_024),
         )])
         .await
         .expect("init slots");
@@ -8283,7 +8299,7 @@ async fn set_task_traffic_published_reports_missing_attachments() {
         networks: vec![network_id],
         cpu_millis: 100,
         memory_bytes: 64 * 1024 * 1024,
-        gpu_count: 0,
+        gpu: Default::default(),
         gpu_device_ids: Vec::new(),
         termination_grace_period_secs: None,
         pre_stop_command: None,
@@ -8373,7 +8389,7 @@ async fn publish_task_traffic_when_ready_waits_for_ready_late_attachment() {
         networks: vec![network.id],
         cpu_millis: 100,
         memory_bytes: 64 * 1024 * 1024,
-        gpu_count: 0,
+        gpu: Default::default(),
         gpu_device_ids: Vec::new(),
         termination_grace_period_secs: None,
         pre_stop_command: None,
@@ -8517,7 +8533,7 @@ async fn ensure_task_service_traffic_ready_requires_local_network_readiness() {
         networks: vec![network.id],
         cpu_millis: 100,
         memory_bytes: 64 * 1024 * 1024,
-        gpu_count: 0,
+        gpu: Default::default(),
         gpu_device_ids: Vec::new(),
         termination_grace_period_secs: None,
         pre_stop_command: None,
@@ -8842,7 +8858,7 @@ async fn ensure_task_service_traffic_ready_uses_attachment_node_peer_readiness()
         networks: vec![network.id],
         cpu_millis: 100,
         memory_bytes: 64 * 1024 * 1024,
-        gpu_count: 0,
+        gpu: Default::default(),
         gpu_device_ids: Vec::new(),
         termination_grace_period_secs: None,
         pre_stop_command: None,
@@ -9029,7 +9045,7 @@ async fn stop_withdraws_attachment_traffic_before_runtime_stop() {
     scheduler
         .init_slots(vec![SlotSpec::new(
             1,
-            SlotCapacity::new(500, 128 * 1_024 * 1_024, 0),
+            SlotCapacity::new(500, 128 * 1_024 * 1_024),
         )])
         .await
         .expect("init slots");
@@ -9138,7 +9154,7 @@ async fn request_task_stop_cleans_up_after_teardown_failure() {
     scheduler
         .init_slots(vec![SlotSpec::new(
             1,
-            SlotCapacity::new(500, 128 * 1_024 * 1_024, 0),
+            SlotCapacity::new(500, 128 * 1_024 * 1_024),
         )])
         .await
         .expect("init slots");
@@ -9889,7 +9905,7 @@ async fn teardown_published_local_attachment_emits_publication_refresh() {
 async fn duplicate_remove_event_does_not_poison_future_epoch_upsert() {
     let (manager, scheduler, _mock_cm, _network_registry) = setup_manager().await;
 
-    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024, 0));
+    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024));
     scheduler
         .init_slots(vec![slot_spec])
         .await
@@ -9942,7 +9958,7 @@ async fn duplicate_remove_event_does_not_poison_future_epoch_upsert() {
 async fn repeated_remove_spec_does_not_move_removed_task_root() {
     let (manager, scheduler, _mock_cm, _network_registry) = setup_manager().await;
 
-    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024, 0));
+    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024));
     scheduler
         .init_slots(vec![slot_spec])
         .await
@@ -9986,7 +10002,7 @@ async fn repeated_remove_spec_does_not_move_removed_task_root() {
 async fn next_epoch_after_remove_uses_durable_removal() {
     let (manager, scheduler, _mock_cm, _network_registry) = setup_manager().await;
 
-    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024, 0));
+    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024));
     scheduler
         .init_slots(vec![slot_spec])
         .await
@@ -10092,7 +10108,7 @@ async fn next_epoch_after_conflicting_concurrent_assignment_uses_snapshot_max() 
 async fn stale_remove_event_does_not_delete_active_local_task() {
     let (manager, scheduler, _mock_cm, _network_registry) = setup_manager().await;
 
-    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024, 0));
+    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024));
     scheduler
         .init_slots(vec![slot_spec])
         .await
@@ -10129,7 +10145,7 @@ async fn stale_remove_event_does_not_delete_active_local_task() {
 async fn stale_upsert_after_durable_remove_is_ignored_until_newer_epoch() {
     let (manager, scheduler, _mock_cm, _network_registry) = setup_manager().await;
 
-    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024, 0));
+    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024));
     scheduler
         .init_slots(vec![slot_spec])
         .await
@@ -10187,7 +10203,7 @@ async fn stale_upsert_after_durable_remove_is_ignored_until_newer_epoch() {
 async fn durable_removal_rejects_stale_upsert_without_memory_cache() {
     let (manager, scheduler, _mock_cm, _network_registry) = setup_manager().await;
 
-    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024, 0));
+    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024));
     scheduler
         .init_slots(vec![slot_spec])
         .await
@@ -10238,7 +10254,7 @@ async fn durable_removal_rejects_stale_upsert_without_memory_cache() {
 async fn durable_removal_rejects_a_late_local_write_from_the_same_epoch() {
     let (manager, scheduler, _mock_cm, _network_registry) = setup_manager().await;
 
-    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024, 0));
+    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024));
     scheduler
         .init_slots(vec![slot_spec])
         .await
@@ -10276,7 +10292,7 @@ async fn durable_removal_rejects_a_late_local_write_from_the_same_epoch() {
 async fn durable_removal_rejects_the_whole_late_local_batch() {
     let (manager, scheduler, _mock_cm, _network_registry) = setup_manager().await;
 
-    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024, 0));
+    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024));
     scheduler
         .init_slots(vec![slot_spec])
         .await
@@ -10324,7 +10340,7 @@ async fn durable_removal_rejects_the_whole_late_local_batch() {
 async fn stale_delta_after_durable_remove_does_not_recreate_row() {
     let (manager, scheduler, _mock_cm, _network_registry) = setup_manager().await;
 
-    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024, 0));
+    let slot_spec = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024));
     scheduler
         .init_slots(vec![slot_spec])
         .await
@@ -10364,7 +10380,7 @@ async fn stale_delta_after_durable_remove_does_not_recreate_row() {
         networks: Vec::new(),
         cpu_millis: 100,
         memory_bytes: 64 * 1_024 * 1_024,
-        gpu_count: 0,
+        gpu: Default::default(),
         gpu_device_ids: Vec::new(),
         termination_grace_period_secs: None,
         pre_stop_command: None,
@@ -10516,7 +10532,7 @@ fn build_remote_task_spec(
         slot_id: Some(1),
         cpu_millis: 100,
         memory_bytes: 64 * 1_024 * 1_024,
-        gpu_count: 0,
+        gpu: Default::default(),
         gpu_device_ids: Vec::new(),
         restart_policy: None,
         termination_grace_period_secs: None,
@@ -11394,7 +11410,7 @@ async fn stale_delta_write_does_not_override_newer_gossip_upsert() {
         networks: Vec::new(),
         cpu_millis: 100,
         memory_bytes: 64 * 1_024 * 1_024,
-        gpu_count: 0,
+        gpu: Default::default(),
         gpu_device_ids: Vec::new(),
         termination_grace_period_secs: None,
         pre_stop_command: None,
@@ -11542,7 +11558,7 @@ async fn repair_runtime_attachments_purges_unowned_local_rows() {
         networks: vec![network_id],
         cpu_millis: 100,
         memory_bytes: 64 * 1_024 * 1_024,
-        gpu_count: 0,
+        gpu: Default::default(),
         gpu_device_ids: Vec::new(),
         termination_grace_period_secs: None,
         pre_stop_command: None,
@@ -11632,7 +11648,7 @@ async fn repair_runtime_attachments_purges_rows_without_a_runtime_instance() {
         networks: vec![network_id],
         cpu_millis: 100,
         memory_bytes: 64 * 1_024 * 1_024,
-        gpu_count: 0,
+        gpu: Default::default(),
         gpu_device_ids: Vec::new(),
         termination_grace_period_secs: None,
         pre_stop_command: None,
@@ -11700,7 +11716,7 @@ async fn attachment_ready_triggers_forwarding_event() {
     scheduler
         .init_slots(vec![SlotSpec::new(
             1,
-            SlotCapacity::new(500, 128 * 1_024 * 1_024, 0),
+            SlotCapacity::new(500, 128 * 1_024 * 1_024),
         )])
         .await
         .expect("init slots");
@@ -11774,7 +11790,7 @@ async fn runtime_attachments_reconcile_removes_stale_entries() {
     scheduler
         .init_slots(vec![SlotSpec::new(
             1,
-            SlotCapacity::new(500, 128 * 1_024 * 1_024, 0),
+            SlotCapacity::new(500, 128 * 1_024 * 1_024),
         )])
         .await
         .expect("init slots");
@@ -11894,7 +11910,7 @@ async fn runtime_attachments_retry_transient_provision_errors() {
     scheduler
         .init_slots(vec![SlotSpec::new(
             1,
-            SlotCapacity::new(500, 128 * 1_024 * 1_024, 0),
+            SlotCapacity::new(500, 128 * 1_024 * 1_024),
         )])
         .await
         .expect("init slots");
@@ -12000,7 +12016,7 @@ async fn provision_workload_on_test_bridge() -> Result<()> {
     scheduler
         .init_slots(vec![SlotSpec::new(
             1,
-            SlotCapacity::new(500, 128 * 1_024 * 1_024, 0),
+            SlotCapacity::new(500, 128 * 1_024 * 1_024),
         )])
         .await
         .expect("init slots");
@@ -12104,7 +12120,7 @@ fn scheduling_retry_budget_stays_wide_for_untargeted_starts() {
         tty: false,
         cpu_millis: 100,
         memory_bytes: 64 * 1_024 * 1_024,
-        gpu_count: 0,
+        gpu: Default::default(),
         gpu_device_ids: Vec::new(),
         execution_platform: ExecutionPlatform::Oci,
         isolation_mode: crate::workload::model::IsolationMode::Standard,
@@ -12146,7 +12162,7 @@ fn scheduling_retry_budget_is_shorter_for_targeted_starts() {
         tty: false,
         cpu_millis: 100,
         memory_bytes: 64 * 1_024 * 1_024,
-        gpu_count: 0,
+        gpu: Default::default(),
         gpu_device_ids: Vec::new(),
         execution_platform: ExecutionPlatform::Oci,
         isolation_mode: crate::workload::model::IsolationMode::Standard,
@@ -12217,7 +12233,7 @@ async fn workload_start_retryable_includes_capacity_shortage_for_controllers() {
     scheduler
         .init_slots(vec![SlotSpec::new(
             1,
-            SlotCapacity::new(500, 256 * 1_024 * 1_024, 0),
+            SlotCapacity::new(500, 256 * 1_024 * 1_024),
         )])
         .await
         .expect("init slots");
@@ -12287,7 +12303,7 @@ async fn workload_start_service_requeue_excludes_capacity_shortage() {
     scheduler
         .init_slots(vec![SlotSpec::new(
             1,
-            SlotCapacity::new(500, 256 * 1_024 * 1_024, 0),
+            SlotCapacity::new(500, 256 * 1_024 * 1_024),
         )])
         .await
         .expect("init slots");
@@ -12416,7 +12432,7 @@ async fn start_tasks_batch_rejects_unsupported_local_execution_platform() {
     scheduler
         .init_slots(vec![SlotSpec::new(
             1,
-            SlotCapacity::new(500, 128 * 1_024 * 1_024, 0),
+            SlotCapacity::new(500, 128 * 1_024 * 1_024),
         )])
         .await
         .expect("init slots");
@@ -12542,8 +12558,7 @@ async fn remote_prepare_rejection_updates_digest_cache_and_backoff() {
             free_memory_bytes: 512 * 1024 * 1024,
             largest_free_slot_cpu_millis: 500,
             largest_free_slot_memory_bytes: 512 * 1024 * 1024,
-            free_gpu_count: 0,
-            free_vfio_gpu_count: 0,
+            gpu_capacity: Vec::new(),
             gpu_runtime_ready: true,
         },
     };
@@ -12577,7 +12592,7 @@ async fn local_volume_wait_for_first_consumer_binds_on_first_start() {
     scheduler
         .init_slots(vec![SlotSpec::new(
             1,
-            SlotCapacity::new(500, 128 * 1_024 * 1_024, 0),
+            SlotCapacity::new(500, 128 * 1_024 * 1_024),
         )])
         .await
         .expect("init slots");
@@ -12661,7 +12676,7 @@ async fn one_workload_binding_uses_one_id_for_all_new_volumes() {
     scheduler
         .init_slots(vec![SlotSpec::new(
             1,
-            SlotCapacity::new(500, 128 * 1_024 * 1_024, 0),
+            SlotCapacity::new(500, 128 * 1_024 * 1_024),
         )])
         .await
         .expect("init slots");
@@ -12752,7 +12767,7 @@ async fn drained_replicated_binding_moves_to_an_active_copy_before_reservation()
         tty: false,
         cpu_millis: 100,
         memory_bytes: 64 * 1_024 * 1_024,
-        gpu_count: 0,
+        gpu: Default::default(),
         gpu_device_ids: Vec::new(),
         execution_platform: ExecutionPlatform::Oci,
         isolation_mode: crate::workload::model::IsolationMode::Standard,
@@ -12794,7 +12809,7 @@ async fn drained_replicated_binding_moves_to_an_active_copy_before_reservation()
             tty: false,
             cpu_millis: 100,
             memory_bytes: 64 * 1_024 * 1_024,
-            gpu_count: 0,
+            gpu: Default::default(),
             peer_id: next_node,
             restart_policy: None,
             termination_grace_period_secs: None,
@@ -13058,7 +13073,7 @@ async fn setup_replicated_shutdown_test(
 ) {
     let (mut manager, scheduler, mock_runtime, _network_registry) = setup_manager().await;
     let slots: Vec<_> = (1..=slot_count)
-        .map(|slot_id| SlotSpec::new(slot_id, SlotCapacity::new(500, 128 * 1_024 * 1_024, 0)))
+        .map(|slot_id| SlotSpec::new(slot_id, SlotCapacity::new(500, 128 * 1_024 * 1_024)))
         .collect();
     scheduler.init_slots(slots).await.expect("init slots");
     set_local_drain_requested(&manager, false, None).await;
@@ -13707,7 +13722,7 @@ async fn daemon_shutdown_finds_untracked_container_using_replicated_mount() {
 #[tokio::test]
 async fn replicated_mount_failure_returns_one_blocked_task_and_keeps_its_slots_for_retry() {
     let (mut manager, scheduler, _mock_cm, _network_registry) = setup_manager().await;
-    let slot = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024, 0));
+    let slot = SlotSpec::new(1, SlotCapacity::new(500, 128 * 1_024 * 1_024));
     let slot_id = slot.slot_id;
     scheduler.init_slots(vec![slot]).await.expect("init slots");
     set_local_drain_requested(&manager, false, None).await;
@@ -13905,7 +13920,7 @@ async fn task_restart_preserves_local_volume_mount() {
     scheduler
         .init_slots(vec![SlotSpec::new(
             1,
-            SlotCapacity::new(500, 128 * 1_024 * 1_024, 0),
+            SlotCapacity::new(500, 128 * 1_024 * 1_024),
         )])
         .await
         .expect("init slots");
@@ -14050,7 +14065,7 @@ async fn setup_staged_network_launch() -> (
     let (manager, scheduler, backend, registry) =
         setup_manager_with_forwarding(None, Some(provisioner.clone())).await;
     scheduler
-        .init_slots(vec![SlotSpec::new(1, SlotCapacity::new(2_000, 1 << 30, 0))])
+        .init_slots(vec![SlotSpec::new(1, SlotCapacity::new(2_000, 1 << 30))])
         .await
         .unwrap();
 
@@ -14251,7 +14266,7 @@ async fn runtime_network_configuration_failure_rolls_back_launch() {
 #[tokio::test]
 async fn reconcile_keeps_boot_failure_for_task_inspection() {
     let (manager, scheduler, backend, _registry) = setup_manager().await;
-    let slot = SlotSpec::new(1, SlotCapacity::new(500, 128 << 20, 0));
+    let slot = SlotSpec::new(1, SlotCapacity::new(500, 128 << 20));
     scheduler.init_slots(vec![slot.clone()]).await.unwrap();
 
     let mut spec = test_task_spec(&manager, "rejected-boot-source");

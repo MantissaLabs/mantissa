@@ -35,8 +35,8 @@ struct JobExecution {
   memoryBytes @4 :UInt64;
   # Requested memory in bytes.
 
-  gpuCount @5 :UInt32;
-  # Requested GPU count.
+  gpu @5 :Workload.GpuRequest;
+  # Whole GPUs required by this workload. Each device must satisfy every constraint.
 
   env @6 :List(Workload.EnvironmentVar);
   # Environment variables shared with the execution template.

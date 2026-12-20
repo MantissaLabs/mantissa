@@ -1,5 +1,6 @@
 use crate::config::ClientConfig;
 use crate::connection;
+use crate::gpu::GpuRequest;
 use crate::jobs::manifest::{
     EnvironmentVariable, JobDeploymentPolicySpec, JobManifest, LivenessProbe, SecretFileProjection,
     load_manifest_from_path, validate_job_sandbox_policy,
@@ -32,9 +33,6 @@ const DEFAULT_CPU_MILLIS: u64 = 1_000;
 /// Default memory request used by the raw `jobs run` CLI flow.
 const DEFAULT_MEMORY_BYTES: u64 = 536_870_912;
 
-/// Default GPU request used by the raw `jobs run` CLI flow.
-const DEFAULT_GPU_COUNT: u32 = 0;
-
 /// Default controller retry count used by the raw `jobs run` CLI flow.
 const DEFAULT_MAX_RETRIES: u32 = 0;
 
@@ -51,7 +49,7 @@ pub struct JobRunOptions<'a> {
     pub tty: bool,
     pub cpu_millis: Option<u64>,
     pub memory_bytes: Option<u64>,
-    pub gpu_count: Option<u32>,
+    pub gpu: GpuRequest,
     pub max_retries: Option<u32>,
     pub retry_backoff_secs: Option<u32>,
     pub execution_platform: &'a str,
@@ -69,7 +67,7 @@ pub struct JobRunResult {
     pub image: String,
     pub cpu_millis: u64,
     pub memory_bytes: u64,
-    pub gpu_count: u32,
+    pub gpu: GpuRequest,
     pub execution_platform: String,
     pub isolation_mode: String,
     pub isolation_profile: Option<String>,
@@ -97,7 +95,7 @@ struct PreparedJobExecution {
     tty: bool,
     cpu_millis: u64,
     memory_bytes: u64,
-    gpu_count: u32,
+    gpu: GpuRequest,
     termination_grace_period_secs: Option<u32>,
     pre_stop_command: Option<Vec<String>>,
     env: Vec<EnvironmentVariable>,
@@ -150,7 +148,7 @@ async fn submit_prepared_job(
         image: prepared.execution.image,
         cpu_millis: prepared.execution.cpu_millis,
         memory_bytes: prepared.execution.memory_bytes,
-        gpu_count: prepared.execution.gpu_count,
+        gpu: prepared.execution.gpu,
         execution_platform: prepared.execution_platform,
         isolation_mode: prepared.isolation_mode,
         isolation_profile: prepared.isolation_profile,
@@ -208,7 +206,7 @@ async fn prepare_raw_submit_spec(
             tty: options.tty,
             cpu_millis: options.cpu_millis.unwrap_or(DEFAULT_CPU_MILLIS),
             memory_bytes: options.memory_bytes.unwrap_or(DEFAULT_MEMORY_BYTES),
-            gpu_count: options.gpu_count.unwrap_or(DEFAULT_GPU_COUNT),
+            gpu: options.gpu.clone(),
             termination_grace_period_secs: None,
             pre_stop_command: None,
             env: Vec::new(),
@@ -301,7 +299,7 @@ fn prepared_execution_from_manifest(
         tty: execution.tty,
         cpu_millis: execution.resources.cpu_millis,
         memory_bytes: execution.resources.memory_bytes(),
-        gpu_count: execution.resources.gpu_count,
+        gpu: execution.resources.gpu.clone(),
         termination_grace_period_secs: execution.termination_grace_period_secs,
         pre_stop_command: execution.pre_stop_command.clone(),
         env: execution.env.clone(),
@@ -356,7 +354,7 @@ fn write_job_execution(
     builder.set_tty(execution.tty);
     builder.set_cpu_millis(execution.cpu_millis);
     builder.set_memory_bytes(execution.memory_bytes);
-    builder.set_gpu_count(execution.gpu_count);
+    execution.gpu.write(|| builder.reborrow().init_gpu());
     builder.set_termination_grace_period_secs(execution.termination_grace_period_secs.unwrap_or(0));
 
     if let Some(policy) = &execution.sandbox_policy {

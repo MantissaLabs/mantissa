@@ -91,7 +91,6 @@ fn service_inspection_preserves_empty_settings_and_exact_resources() {
         json!({
             "cpu_millis": 250,
             "memory_bytes": 134_217_729,
-            "gpu_count": 0,
         })
     );
 
@@ -167,7 +166,7 @@ fn service_inspection_preserves_configuration_and_failure_progress() {
         .get_task_templates()
         .expect("edit fixture template")
         .get(0);
-    template.set_gpu_count(1);
+    template.reborrow().init_gpu().set_count(1);
     template.set_tty(true);
     template.set_termination_grace_period_secs(15);
 
@@ -300,7 +299,7 @@ fn service_inspection_preserves_configuration_and_failure_progress() {
     assert_eq!(template["command"], json!(command));
     assert_eq!(template["depends_on"], json!(["database"]));
 
-    assert_eq!(template["resources"]["gpu_count"], 1);
+    assert_eq!(template["resources"]["gpu"]["count"], 1);
     assert_eq!(template["tty"], true);
     assert_eq!(
         template["restart_policy"],

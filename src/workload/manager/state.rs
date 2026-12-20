@@ -865,20 +865,7 @@ impl WorkloadManager {
         }
 
         for device_id in &spec.gpu_device_ids {
-            let device = snapshot
-                .gpu_devices
-                .iter()
-                .find(|device| device.device_id == *device_id)
-                .ok_or_else(|| {
-                    anyhow!(
-                        "task {} ({}) references unknown gpu device {}",
-                        spec.name,
-                        spec.id,
-                        device_id
-                    )
-                })?;
-
-            match &device.state {
+            match super::assigned_gpu_state(&snapshot, spec.id, device_id, &spec.gpu)? {
                 GpuDeviceState::Reserved(reservation)
                     if reservation.owner == self.local_node_id
                         && reservation.task_id == Some(spec.id) => {}
@@ -949,7 +936,7 @@ impl WorkloadManager {
         anyhow::ensure!(
             crate::gpu::valid_gpu_bindings(
                 spec.execution_platform,
-                spec.gpu_count,
+                spec.gpu.count,
                 &spec.gpu_device_ids,
             ),
             "task {} has invalid GPU assignments for {} execution",
@@ -1061,15 +1048,7 @@ impl WorkloadManager {
 
             let mut gpu_requests = Vec::new();
             for device_id in &spec.gpu_device_ids {
-                let device = snapshot
-                    .gpu_devices
-                    .iter()
-                    .find(|device| device.device_id == *device_id)
-                    .ok_or_else(|| {
-                        anyhow!("task {} references unknown GPU {device_id}", spec.id)
-                    })?;
-
-                match &device.state {
+                match super::assigned_gpu_state(&snapshot, spec.id, device_id, &spec.gpu)? {
                     GpuDeviceState::Free => gpu_requests.push(GpuReservationRequest {
                         device_id: device_id.clone(),
                         owner: self.local_node_id,
@@ -3459,7 +3438,7 @@ impl WorkloadManager {
                 tty: working.tty,
                 cpu_millis: working.cpu_millis,
                 memory_bytes: working.memory_bytes,
-                gpu_count: working.gpu_count,
+                gpu: &working.gpu,
                 gpu_device_ids: &working.gpu_device_ids,
                 env: &working.env,
                 secret_files: &working.secret_files,
@@ -5631,7 +5610,7 @@ pub(super) fn runtime_requirements(spec: &WorkloadSpec) -> RuntimeSupportContrac
                     .as_ref()
                     .is_some_and(|resolved| resolved.sandbox_policy.is_some()),
             ports: !spec.ports.is_empty(),
-            gpu: spec.gpu_count > 0,
+            gpu: spec.gpu.count > 0,
         },
     ))
 }

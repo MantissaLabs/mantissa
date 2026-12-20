@@ -1365,7 +1365,7 @@ pub(crate) async fn start_volume_task_via_public_api_with_state(
         task.reborrow().init_command(1).set(0, "/bin/true");
         task.set_cpu_millis(100);
         task.set_memory_bytes(32 * 1_024 * 1_024);
-        task.set_gpu_count(0);
+
         task.reborrow().init_slot_ids(0);
         task.reborrow().init_gpu_device_ids(0);
         let mut mount = task.reborrow().init_volumes(1).get(0);
@@ -4470,7 +4470,7 @@ pub(crate) fn standalone_volume_task_request(
             tty: false,
             cpu_millis: 100,
             memory_bytes: 32 * 1_024 * 1_024,
-            gpu_count: 0,
+            gpu: Default::default(),
             restart_policy: None,
             termination_grace_period_secs: None,
             pre_stop_command: None,

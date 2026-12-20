@@ -138,7 +138,7 @@ fn write_snapshot(mut snapshot: services::service_status_snapshot::Builder<'_>, 
     template.set_replicas(3);
     template.set_cpu_millis(500);
     template.set_memory_bytes(536_870_912);
-    template.set_gpu_count(1);
+    template.reborrow().init_gpu().set_count(1);
     template.set_tty(true);
 
     let mut command = template.reborrow().init_command(3);
@@ -321,7 +321,7 @@ async fn services_inspect_reports_configuration_and_progress() {
                 "Command sh",
                 "Arguments -c",
                 "echo 'two words'",
-                "500m CPU, 512 MiB memory (536870912 bytes), GPU count 1",
+                "500m CPU, 512 MiB memory (536870912 bytes), GPUs 1",
                 "Depends on database",
                 "TTY enabled",
                 "Grace period 15s",

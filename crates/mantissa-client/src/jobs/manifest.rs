@@ -1,3 +1,4 @@
+use crate::resources::WorkloadResources;
 use crate::runtime_contract::{
     DEFAULT_EXECUTION_PLATFORM, normalize_execution_platform, normalize_isolation_mode,
     normalize_isolation_profile,
@@ -45,26 +46,6 @@ pub struct JobManifest {
     pub deployment: JobDeploymentPolicySpec,
     #[serde(default)]
     pub admission: WorkloadAdmissionPolicy,
-}
-
-/// Resource requests declared for one job execution template.
-#[derive(Debug, Deserialize, Clone)]
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-pub struct JobExecutionResources {
-    #[cfg_attr(feature = "openapi", schema(minimum = 1))]
-    pub cpu_millis: u64,
-    #[cfg_attr(feature = "openapi", schema(minimum = 1))]
-    pub memory_mb: u64,
-    #[serde(default)]
-    pub gpu_count: u32,
-}
-
-impl JobExecutionResources {
-    /// Returns the resource request converted into bytes for the jobs wire contract.
-    pub fn memory_bytes(&self) -> u64 {
-        const MB: u64 = 1_048_576;
-        self.memory_mb.saturating_mul(MB)
-    }
 }
 
 /// Controller-owned retry settings declared by one job manifest.
@@ -274,7 +255,7 @@ pub struct JobExecutionSpec {
     pub command: Vec<String>,
     #[serde(default)]
     pub tty: bool,
-    pub resources: JobExecutionResources,
+    pub resources: WorkloadResources,
     #[serde(default)]
     pub termination_grace_period_secs: Option<u32>,
     #[serde(default)]
@@ -801,10 +782,10 @@ mod tests {
                 sandbox_policy: None,
                 command: vec!["echo".to_string(), "hello".to_string()],
                 tty: false,
-                resources: JobExecutionResources {
+                resources: WorkloadResources {
                     cpu_millis: 250,
                     memory_mb: 128,
-                    gpu_count: 0,
+                    gpu: Default::default(),
                 },
                 termination_grace_period_secs: Some(30),
                 pre_stop_command: None,

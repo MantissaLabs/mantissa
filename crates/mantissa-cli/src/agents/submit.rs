@@ -38,7 +38,7 @@ pub(super) fn render_submit(result: &AgentSubmitResult) -> Result<String> {
         result.image,
         format_cpu(result.cpu_millis),
         format_bytes(result.memory_bytes),
-        result.gpu_count,
+        result.gpu,
         result.execution_platform,
         result.isolation_mode,
         result.isolation_profile.as_deref().unwrap_or("default"),

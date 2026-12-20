@@ -1,5 +1,6 @@
 use crate::config::ClientConfig;
 use crate::connection;
+use crate::gpu::GpuRequest;
 use crate::tasks::uuid_to_string;
 use anyhow::Result;
 use capnp::Error as CapnpError;
@@ -113,7 +114,7 @@ pub struct AgentSessionSnapshotView {
     pub command: Vec<String>,
     pub cpu_millis: u64,
     pub memory_bytes: u64,
-    pub gpu_count: u32,
+    pub gpu: GpuRequest,
     pub created_at: String,
     pub updated_at: String,
     pub status: AgentSessionStatusView,
@@ -173,7 +174,7 @@ impl AgentSessionSnapshotView {
             command,
             cpu_millis: reader.get_cpu_millis(),
             memory_bytes: reader.get_memory_bytes(),
-            gpu_count: reader.get_gpu_count(),
+            gpu: GpuRequest::read(reader.get_gpu()?)?,
             created_at: reader.get_created_at()?.to_str()?.to_string(),
             updated_at: reader.get_updated_at()?.to_str()?.to_string(),
             status: match reader.get_status()? {
@@ -530,7 +531,7 @@ mod tests {
             command: Vec::new(),
             cpu_millis: 250,
             memory_bytes: 128 * 1024 * 1024,
-            gpu_count: 0,
+            gpu: Default::default(),
             created_at: "2026-01-01T00:00:00Z".to_string(),
             updated_at: "2026-01-01T00:00:00Z".to_string(),
             status,

@@ -16,6 +16,7 @@ use crate::workload::manager::{WorkloadManager, WorkloadStartRequest, match_task
 use crate::workload::model::{IsolationMode, WorkloadPhase, WorkloadSpec};
 use crate::workload::types::ResolvedExecutionSpec;
 use capnp::Error;
+use mantissa_client::gpu::GpuRequest;
 use mantissa_protocol::task::{
     TaskLogStream as CapnpTaskLogStream, TaskStateFilter as CapnpTaskStateFilter, task,
     task_attach_options, task_attach_session, task_exec_options, task_exec_session,
@@ -124,7 +125,7 @@ pub fn write_spec(mut builder: task_spec::Builder, spec: &TaskSpec) {
     }
     builder.set_cpu_millis(spec.cpu_millis);
     builder.set_memory_bytes(spec.memory_bytes);
-    builder.set_gpu_count(spec.gpu_count);
+    spec.gpu.write(|| builder.reborrow().init_gpu());
     builder.set_termination_grace_period_secs(spec.termination_grace_period_secs.unwrap_or(0));
     let pre_stop = spec.pre_stop_command.as_deref().unwrap_or(&[]);
     let mut pre_stop_builder = builder
@@ -227,7 +228,7 @@ pub fn read_spec(reader: task_spec::Reader) -> Result<TaskSpec, Error> {
     }
     let cpu_millis = reader.get_cpu_millis();
     let memory_bytes = reader.get_memory_bytes();
-    let gpu_count = reader.get_gpu_count();
+    let gpu = GpuRequest::read(reader.get_gpu()?)?;
     let termination_grace_period_secs = match reader.get_termination_grace_period_secs() {
         0 => None,
         value => Some(value),
@@ -320,7 +321,7 @@ pub fn read_spec(reader: task_spec::Reader) -> Result<TaskSpec, Error> {
         slot_id,
         cpu_millis,
         memory_bytes,
-        gpu_count,
+        gpu,
         gpu_device_ids,
         restart_policy,
         termination_grace_period_secs,
@@ -1086,7 +1087,7 @@ fn read_task_start_request(
     let image = reader.get_image()?.to_str()?.to_string();
     let cpu_millis = reader.get_cpu_millis();
     let memory_bytes = reader.get_memory_bytes();
-    let gpu_count = reader.get_gpu_count();
+    let gpu = GpuRequest::read(reader.get_gpu()?)?;
 
     let mut command = Vec::new();
     for arg in reader.get_command()?.iter() {
@@ -1174,7 +1175,7 @@ fn read_task_start_request(
             tty: false,
             cpu_millis,
             memory_bytes,
-            gpu_count,
+            gpu,
             restart_policy,
             termination_grace_period_secs,
             pre_stop_command,

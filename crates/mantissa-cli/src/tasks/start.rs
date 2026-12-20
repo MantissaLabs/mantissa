@@ -30,7 +30,7 @@ fn render_started_task(row: &TaskRow) -> Result<String> {
         row.image,
         format_cpu(row.cpu_millis),
         format_bytes(row.memory_bytes),
-        row.gpu_count,
+        row.gpu,
         row.command,
         row.node,
         row.state,

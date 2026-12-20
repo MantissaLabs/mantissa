@@ -100,12 +100,20 @@ impl RuntimeSet {
     }
 
     /// Include only enabled backends when preparing the node's VFIO inventory.
-    pub(crate) fn vfio_gpu_addresses(&self) -> impl Iterator<Item = &String> {
+    pub(crate) fn vfio_gpus(&self) -> impl Iterator<Item = (&String, crate::gpu::GpuCapabilities)> {
         self.entries
             .iter()
             .filter(|entry| entry.disabled.is_none())
             .filter_map(|entry| entry.backend.as_ref())
-            .flat_map(|backend| backend.vfio_gpu_addresses())
+            .flat_map(|backend| {
+                backend.vfio_gpu_addresses().iter().map(|address| {
+                    let capabilities = backend
+                        .vfio_gpu_capabilities(address)
+                        .cloned()
+                        .unwrap_or_default();
+                    (address, capabilities)
+                })
+            })
     }
 
     /// Require every runtime to confirm that a GPU is unused before releasing it.

@@ -3,7 +3,8 @@
 use crate::cli::SandboxesCommand;
 use anyhow::{Context, Result, bail, ensure};
 use mantissa_client::config::ClientConfig;
-use mantissa_client::sandboxes::{self, CreateSandbox, Sandbox, SandboxResources};
+use mantissa_client::resources::WorkloadResources;
+use mantissa_client::sandboxes::{self, CreateSandbox, Sandbox};
 use mantissa_protocol::sandboxes_capnp::sandboxes::Client;
 use std::time::Duration;
 use uuid::Uuid;
@@ -35,10 +36,10 @@ pub(crate) async fn run(cfg: &ClientConfig, command: SandboxesCommand) -> Result
                 request_id: request_id.unwrap_or_else(Uuid::new_v4),
                 image,
                 execution_platform,
-                resources: SandboxResources {
+                resources: WorkloadResources {
                     cpu_millis,
                     memory_mb: memory_bytes / (1024 * 1024),
-                    gpu_count: 0,
+                    gpu: Default::default(),
                 },
                 timeout_secs: timeout
                     .as_secs()

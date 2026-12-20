@@ -2,6 +2,7 @@ use crate::jobs::manifest::{
     EnvironmentVariable, LivenessKind, LivenessProbe, SecretFileProjection, VolumeAccessMode,
     VolumeBindingMode, VolumeDriver, VolumeLabel, VolumeMount, VolumeReclaimPolicy,
 };
+use crate::resources::WorkloadResources;
 use crate::runtime_contract::{
     DEFAULT_EXECUTION_PLATFORM, normalize_execution_platform, normalize_isolation_mode,
     normalize_isolation_profile,
@@ -117,26 +118,6 @@ pub struct AgentManifest {
     pub admission: WorkloadAdmissionPolicy,
 }
 
-/// Resource requests declared for one agent run template.
-#[derive(Debug, Deserialize, Clone)]
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-pub struct AgentExecutionResources {
-    #[cfg_attr(feature = "openapi", schema(minimum = 1))]
-    pub cpu_millis: u64,
-    #[cfg_attr(feature = "openapi", schema(minimum = 1))]
-    pub memory_mb: u64,
-    #[serde(default)]
-    pub gpu_count: u32,
-}
-
-impl AgentExecutionResources {
-    /// Returns the resource request converted into bytes for the agents wire contract.
-    pub fn memory_bytes(&self) -> u64 {
-        const MB: u64 = 1_048_576;
-        self.memory_mb.saturating_mul(MB)
-    }
-}
-
 /// Top-level declared volume for one agent manifest.
 #[derive(Debug, Deserialize, Clone)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -164,7 +145,7 @@ pub struct AgentExecutionSpec {
     pub command: Vec<String>,
     #[serde(default)]
     pub tty: bool,
-    pub resources: AgentExecutionResources,
+    pub resources: WorkloadResources,
     #[serde(default)]
     pub termination_grace_period_secs: Option<u32>,
     #[serde(default)]
@@ -860,10 +841,10 @@ mod tests {
                 image: "ghcr.io/demo/codex:latest".to_string(),
                 command: vec!["codex".to_string(), "exec".to_string()],
                 tty: false,
-                resources: AgentExecutionResources {
+                resources: WorkloadResources {
                     cpu_millis: 500,
                     memory_mb: 512,
-                    gpu_count: 0,
+                    gpu: Default::default(),
                 },
                 termination_grace_period_secs: Some(30),
                 pre_stop_command: None,

@@ -56,12 +56,13 @@ async fn main() -> Result<()> {
                 tty: false,
                 cpu_millis: None,
                 memory_bytes: None,
-                gpu_count: None,
+                gpu: Default::default(),
                 max_retries: None,
                 retry_backoff_secs: None,
-                execution_platform: "standard",
-                isolation_mode: "default",
+                execution_platform: "oci",
+                isolation_mode: "standard",
                 isolation_profile: None,
+                sandbox_policy: None,
                 volumes: &[],
             };
 

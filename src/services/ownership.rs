@@ -17,6 +17,15 @@ pub(super) struct SlotKey {
     replica: u16,
 }
 
+/// A service must keep its running GPU replicas in place even when their
+/// reservations leave no free devices in the latest scheduler digest.
+#[derive(Default)]
+pub(super) struct ServicePlacementInventory {
+    pub(super) preferences: PlacementPreferenceInventory,
+    pub(super) free_gpus: HashMap<Uuid, crate::gpu::GpuInventory<()>>,
+    pub(super) running_gpu_slots: HashMap<SlotKey, Uuid>,
+}
+
 /// Associates placement labels and architecture with the runtime contracts on the same node.
 pub(super) struct ServicePlacementNode {
     pub(super) placement: PlacementNode,
@@ -151,7 +160,7 @@ pub(super) fn compute_slot_targets(
         task_templates,
         eligible_nodes,
         &[],
-        &PlacementPreferenceInventory::default(),
+        &ServicePlacementInventory::default(),
     )
     .unwrap_or_default()
 }
@@ -163,7 +172,7 @@ pub(super) fn compute_slot_targets_with_placement(
     task_templates: &[TaskTemplateSpecValue],
     eligible_nodes: &[Uuid],
     placement_nodes: &[ServicePlacementNode],
-    existing_preferences: &PlacementPreferenceInventory,
+    inventory: &ServicePlacementInventory,
 ) -> anyhow::Result<HashMap<SlotKey, Uuid>> {
     let mut targets = HashMap::new();
     if eligible_nodes.is_empty() {
@@ -189,9 +198,7 @@ pub(super) fn compute_slot_targets_with_placement(
     let mut slots: Vec<(&TaskTemplateSpecValue, u16)> = Vec::new();
     let mut template_candidates: HashMap<String, Vec<Uuid>> = HashMap::new();
     for template in task_templates {
-        let features = template
-            .execution
-            .required_runtime_features(template.gpu_count);
+        let features = template.execution.required_runtime_features();
         let candidates = if placement_nodes.is_empty() {
             eligible_nodes.to_vec()
         } else {
@@ -226,16 +233,19 @@ pub(super) fn compute_slot_targets_with_placement(
         }
     }
     slots.sort_by(|(left, left_replica), (right, right_replica)| {
-        left.name
-            .cmp(&right.name)
+        crate::gpu::gpu_priority(&left.gpu)
+            .cmp(&crate::gpu::gpu_priority(&right.gpu))
+            .then_with(|| left.name.cmp(&right.name))
             .then(left_replica.cmp(right_replica))
     });
 
     let mut total_counts: HashMap<Uuid, usize> = HashMap::new();
+
     // Template names come from `task_templates` and remain valid throughout
     // planning. Borrow them so candidate checks do not allocate new Strings.
     let mut template_counts: HashMap<(Uuid, &str), usize> = HashMap::new();
-    let mut preference_inventory = existing_preferences.clone();
+    let mut preferences = inventory.preferences.clone();
+    let mut free_gpus = inventory.free_gpus.clone();
 
     for (template, replica) in slots {
         let key = SlotKey::new(service_id, &template.name, replica);
@@ -243,6 +253,21 @@ pub(super) fn compute_slot_targets_with_placement(
             .get(&template.name)
             .map(Vec::as_slice)
             .unwrap_or(eligible_nodes);
+
+        // An existing replica already owns its GPUs. Only new slots consume
+        // the advisory free capacity while choosing targets for this batch.
+        let running = inventory
+            .running_gpu_slots
+            .get(&key)
+            .copied()
+            .filter(|node| candidates.contains(node));
+        let candidates = candidates.iter().copied().filter(|node| {
+            template.gpu.is_empty()
+                || free_gpus
+                    .get(node)
+                    .is_some_and(|gpus| gpus.can_supply(template.execution_platform, &template.gpu))
+        });
+
         let strategy = template.placement().strategy;
         let context = SlotTargetingContext {
             service_id,
@@ -252,7 +277,7 @@ pub(super) fn compute_slot_targets_with_placement(
             preferences: template.placement_preferences(),
             total_counts: &total_counts,
             template_counts: &template_counts,
-            preference_inventory: &preference_inventory,
+            preference_inventory: &preferences,
         };
         let spread_limits = SpreadLimits {
             service_max,
@@ -261,15 +286,26 @@ pub(super) fn compute_slot_targets_with_placement(
                 .copied()
                 .unwrap_or(service_max),
         };
-        let Some(node_id) = choose_slot_target(&context, strategy, candidates, spread_limits)
+        let Some(node_id) =
+            running.or_else(|| choose_slot_target(&context, strategy, candidates, spread_limits))
         else {
             continue;
         };
 
+        if running.is_none() && !template.gpu.is_empty() {
+            let allocation = free_gpus
+                .get_mut(&node_id)
+                .and_then(|gpus| gpus.allocate(template.execution_platform, &template.gpu));
+            anyhow::ensure!(
+                allocation.is_some(),
+                "GPU capacity changed during service placement"
+            );
+        }
+
         *total_counts.entry(node_id).or_insert(0) += 1;
         let template_key = (node_id, template.name.as_str());
         *template_counts.entry(template_key).or_insert(0) += 1;
-        preference_inventory.record_service_replica(node_id, service_name, &template.name);
+        preferences.record_service_replica(node_id, service_name, &template.name);
         targets.insert(key, node_id);
     }
 
@@ -280,7 +316,7 @@ pub(super) fn compute_slot_targets_with_placement(
 fn choose_slot_target(
     context: &SlotTargetingContext<'_>,
     strategy: PlacementStrategy,
-    candidates: &[Uuid],
+    candidates: impl Iterator<Item = Uuid>,
     spread_limits: SpreadLimits,
 ) -> Option<Uuid> {
     match strategy {
@@ -448,7 +484,7 @@ fn binpack_prefers_candidate(
 /// entire deployment shape rather than a single template slice.
 fn choose_spread_slot_target(
     context: &SlotTargetingContext<'_>,
-    candidates: &[Uuid],
+    candidates: impl Iterator<Item = Uuid>,
     limits: SpreadLimits,
 ) -> Option<Uuid> {
     if !context.preferences.is_empty() {
@@ -458,7 +494,7 @@ fn choose_spread_slot_target(
         // to co-locate or separate replicas deliberately.
         let mut best: Option<SlotTargetCandidate> = None;
 
-        for node_id in candidates.iter().copied() {
+        for node_id in candidates {
             let candidate = slot_target_candidate(context, node_id);
 
             match best {
@@ -479,7 +515,7 @@ fn choose_spread_slot_target(
     let mut best_with_service_capacity: Option<SlotTargetCandidate> = None;
     let mut best_without_capacity: Option<SlotTargetCandidate> = None;
 
-    for node_id in candidates.iter().copied() {
+    for node_id in candidates {
         let candidate = slot_target_candidate(context, node_id);
         let service_has_capacity = candidate.total_count < limits.service_max;
         let template_has_capacity = candidate.template_count < limits.template_cap;
@@ -529,11 +565,11 @@ fn choose_spread_slot_target(
 /// current packing level is identical.
 fn choose_binpack_slot_target(
     context: &SlotTargetingContext<'_>,
-    candidates: &[Uuid],
+    candidates: impl Iterator<Item = Uuid>,
 ) -> Option<Uuid> {
     let mut best: Option<SlotTargetCandidate> = None;
 
-    for node_id in candidates.iter().copied() {
+    for node_id in candidates {
         let candidate = slot_target_candidate(context, node_id);
 
         match best {
@@ -774,13 +810,13 @@ fn deployment_coordinator_score(
 #[cfg(test)]
 mod tests {
     use super::{
-        ServicePlacementNode, SlotKey, SlotTargetCandidate, compute_slot_targets_with_placement,
-        rendezvous_prefers_candidate, select_autoscale_owner,
+        ServicePlacementInventory, ServicePlacementNode, SlotKey, SlotTargetCandidate,
+        compute_slot_targets_with_placement, rendezvous_prefers_candidate, select_autoscale_owner,
     };
     use crate::runtime::support::{RuntimeSupportContract, RuntimeSupportProfile};
     use crate::scheduler::placement::{
         PlacementConstraint, PlacementConstraintSelector, PlacementNode, PlacementPolicy,
-        PlacementPreferenceInventory, PlacementStrategy, ServicePlacementPreference,
+        PlacementStrategy, ServicePlacementPreference,
     };
     use crate::services::types::TaskTemplateSpecValue;
     use crate::topology::peers::PeerLabel;
@@ -823,7 +859,7 @@ mod tests {
             &[template],
             &[east, west],
             &[placement_node(east, "east"), placement_node(west, "west")],
-            &PlacementPreferenceInventory::default(),
+            &ServicePlacementInventory::default(),
         )
         .expect("placement-filtered slot targets should build");
 
@@ -884,7 +920,7 @@ mod tests {
             &templates,
             &eligible_nodes,
             &nodes,
-            &PlacementPreferenceInventory::default(),
+            &ServicePlacementInventory::default(),
         )
         .expect("target both supported templates");
 
@@ -906,7 +942,7 @@ mod tests {
             &templates,
             &eligible_nodes,
             &nodes,
-            &PlacementPreferenceInventory::default(),
+            &ServicePlacementInventory::default(),
         )
         .expect("retain eligible container targets after Firecracker support is withdrawn");
 
@@ -939,7 +975,7 @@ mod tests {
             &[template],
             &[east],
             &[placement_node(east, "east")],
-            &PlacementPreferenceInventory::default(),
+            &ServicePlacementInventory::default(),
         )
         .expect_err("unsatisfied placement constraints should fail");
 
@@ -966,7 +1002,7 @@ mod tests {
             &[template.clone()],
             &candidates,
             &[],
-            &PlacementPreferenceInventory::default(),
+            &ServicePlacementInventory::default(),
         )
         .expect("binpack targets");
         let reversed_targets = compute_slot_targets_with_placement(
@@ -975,13 +1011,65 @@ mod tests {
             &[template],
             &reversed,
             &[],
-            &PlacementPreferenceInventory::default(),
+            &ServicePlacementInventory::default(),
         )
         .expect("reversed binpack targets");
 
         assert_eq!(targets, reversed_targets);
         let first_target = targets.values().next().copied().expect("target");
         assert!(targets.values().all(|node_id| *node_id == first_target));
+    }
+
+    /// A busy worker keeps its existing GPU replica. New replicas can only
+    /// target nodes with enough free cards of the requested model.
+    #[test]
+    fn gpu_service_targets_respect_running_replicas_and_remaining_devices() {
+        use crate::gpu::{GpuCapabilities, GpuCapacity, GpuInventory};
+
+        let service_id = Uuid::new_v4();
+        let [busy, compatible, other] = [1, 2, 3].map(Uuid::from_u128);
+        let mut template = template_with_constraints("inference", 3, Vec::new());
+        template.execution.gpu = mantissa_client::gpu::GpuRequest {
+            count: 1,
+            model: "H100".into(),
+            ..Default::default()
+        };
+        let mut inventory = ServicePlacementInventory::default();
+        let slot = |replica| SlotKey::new(service_id, "inference", replica);
+        inventory.running_gpu_slots.insert(slot(1), busy);
+        for (node_id, model) in [
+            (compatible, "NVIDIA H100 80GB HBM3"),
+            (other, "NVIDIA A100"),
+        ] {
+            let group = GpuCapacity {
+                platform: ExecutionPlatform::Oci,
+                capabilities: GpuCapabilities {
+                    model: model.into(),
+                    ..Default::default()
+                },
+                count: 1,
+            };
+            inventory
+                .free_gpus
+                .insert(node_id, GpuInventory::remote(std::iter::once(group)));
+        }
+
+        let targets = compute_slot_targets_with_placement(
+            service_id,
+            "demo",
+            &[template],
+            &[busy, compatible, other],
+            &[],
+            &inventory,
+        )
+        .expect("choose GPU targets");
+
+        assert_eq!(targets.get(&slot(1)), Some(&busy));
+        assert_eq!(targets.get(&slot(2)), Some(&compatible));
+        assert!(
+            !targets.contains_key(&slot(3)),
+            "the same H100 was counted twice"
+        );
     }
 
     /// Service affinity should remain more important than rendezvous score.
@@ -991,8 +1079,10 @@ mod tests {
         let other = Uuid::from_u128(1);
         let preferred = Uuid::from_u128(2);
         let template = template_with_constraints("backend", 1, Vec::new());
-        let mut inventory = PlacementPreferenceInventory::default();
-        inventory.record_service_replica(preferred, "demo-service", "other-template");
+        let mut inventory = ServicePlacementInventory::default();
+        inventory
+            .preferences
+            .record_service_replica(preferred, "demo-service", "other-template");
 
         let targets = compute_slot_targets_with_placement(
             service_id,
@@ -1043,7 +1133,7 @@ mod tests {
             &[template],
             &candidates,
             &placement_nodes,
-            &PlacementPreferenceInventory::default(),
+            &ServicePlacementInventory::default(),
         )
         .expect("constrained targets");
 
@@ -1089,7 +1179,7 @@ mod tests {
                 tty: false,
                 cpu_millis: 0,
                 memory_bytes: 0,
-                gpu_count: 0,
+                gpu: Default::default(),
                 restart_policy: None,
                 termination_grace_period_secs: None,
                 pre_stop_command: None,

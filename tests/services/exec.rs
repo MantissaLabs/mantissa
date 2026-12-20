@@ -59,7 +59,7 @@ fn backend_task(id: u128, replica: u16, generation: u64, state: WorkloadPhase) -
         networks: Vec::new(),
         cpu_millis: 100,
         memory_bytes: 64 * 1024 * 1024,
-        gpu_count: 0,
+        gpu: Default::default(),
         gpu_device_ids: Vec::new(),
         termination_grace_period_secs: None,
         pre_stop_command: None,

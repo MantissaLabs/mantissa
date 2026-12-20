@@ -91,7 +91,7 @@ mod tests {
             networks: Vec::new(),
             cpu_millis: 0,
             memory_bytes: 0,
-            gpu_count: 0,
+            gpu: Default::default(),
             gpu_device_ids: Vec::new(),
             termination_grace_period_secs: None,
             pre_stop_command: None,

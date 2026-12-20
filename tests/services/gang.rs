@@ -524,7 +524,7 @@ fn crash_scenario_workload_value(
         networks: Vec::new(),
         cpu_millis: CRASH_SCENARIO_CPU_MILLIS,
         memory_bytes: CRASH_SCENARIO_MEMORY_BYTES,
-        gpu_count: 0,
+        gpu: Default::default(),
         gpu_device_ids: Vec::new(),
         termination_grace_period_secs: None,
         pre_stop_command: None,
@@ -568,7 +568,7 @@ async fn prepare_crash_scenario_group_member(
                 task_id,
                 cpu_millis: CRASH_SCENARIO_CPU_MILLIS,
                 memory_bytes: CRASH_SCENARIO_MEMORY_BYTES,
-                gpu_count: 0,
+                gpu: Default::default(),
             }],
         )
         .await

@@ -1,3 +1,4 @@
+use mantissa_client::gpu::GpuRequest;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use uuid::Uuid;
@@ -90,7 +91,7 @@ pub struct ExecutionSpec<N> {
     pub cpu_millis: u64,
     pub memory_bytes: u64,
     #[serde(default)]
-    pub gpu_count: u32,
+    pub gpu: GpuRequest,
     #[serde(default)]
     pub restart_policy: Option<WorkloadRestartPolicy>,
     #[serde(default)]
@@ -117,7 +118,7 @@ pub struct ExecutionSpec<N> {
 
 impl<N> ExecutionSpec<N> {
     /// Keeps controller placement and workload admission on the same runtime feature checks.
-    pub(crate) fn required_runtime_features(&self, gpu_count: u32) -> Vec<String> {
+    pub(crate) fn required_runtime_features(&self) -> Vec<String> {
         required_runtime_features(
             self.pre_stop_command.as_deref(),
             self.liveness.as_ref(),
@@ -132,7 +133,7 @@ impl<N> ExecutionSpec<N> {
                         .as_ref()
                         .is_some_and(|resolved| resolved.sandbox_policy.is_some()),
                 ports: !self.ports.is_empty(),
-                gpu: gpu_count > 0,
+                gpu: !self.gpu.is_empty(),
             },
         )
     }
@@ -150,7 +151,7 @@ impl<N> ExecutionSpec<N> {
             tty: self.tty,
             cpu_millis: self.cpu_millis,
             memory_bytes: self.memory_bytes,
-            gpu_count: self.gpu_count,
+            gpu: self.gpu.clone(),
             restart_policy: self.restart_policy.clone(),
             termination_grace_period_secs: self.termination_grace_period_secs,
             pre_stop_command: self.pre_stop_command.clone(),

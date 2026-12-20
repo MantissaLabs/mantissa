@@ -1,3 +1,4 @@
+use mantissa_client::gpu::GpuRequest;
 use std::collections::HashSet;
 use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -88,8 +89,7 @@ impl SchedulerService {
             free_memory_bytes: 0,
             largest_free_slot_cpu_millis: 0,
             largest_free_slot_memory_bytes: 0,
-            free_gpu_count: 0,
-            free_vfio_gpu_count: 0,
+            gpu_capacity: Vec::new(),
             gpu_runtime_ready: false,
         }
     }
@@ -372,7 +372,7 @@ impl scheduler::Server for SchedulerService {
                 task_id,
                 cpu_millis: intent.get_cpu_millis(),
                 memory_bytes: intent.get_memory_bytes(),
-                gpu_count: intent.get_gpu_count(),
+                gpu: GpuRequest::read(intent.get_gpu()?)?,
             });
         }
 
@@ -471,7 +471,7 @@ impl scheduler::Server for SchedulerService {
                 task_id,
                 cpu_millis: intent.get_cpu_millis(),
                 memory_bytes: intent.get_memory_bytes(),
-                gpu_count: intent.get_gpu_count(),
+                gpu: GpuRequest::read(intent.get_gpu()?)?,
             });
         }
 
@@ -637,7 +637,6 @@ mod tests {
             intent.set_task_id(Uuid::new_v4().as_bytes());
             intent.set_cpu_millis(500);
             intent.set_memory_bytes(512 * 1024 * 1024);
-            intent.set_gpu_count(0);
         }
 
         let response = request.send().promise.await.expect("call prepareLeases");
@@ -661,7 +660,7 @@ mod tests {
                 assert_eq!(digest.free_slot_count, 0);
                 assert_eq!(digest.free_cpu_millis, 0);
                 assert_eq!(digest.free_memory_bytes, 0);
-                assert_eq!(digest.free_gpu_count, 0);
+                assert_eq!(digest.free_gpu_count(), 0);
             }
             _ => panic!("prepareLeases should reject uninitialized schedulers"),
         }
@@ -672,10 +671,7 @@ mod tests {
     async fn prepare_leases_returns_structured_capacity_rejection_with_digest() {
         let (client, scheduler, node_id, _dir) = make_scheduler_client().await;
         scheduler
-            .init_slots([SlotSpec::new(
-                1,
-                SlotCapacity::new(500, 512 * 1024 * 1024, 0),
-            )])
+            .init_slots([SlotSpec::new(1, SlotCapacity::new(500, 512 * 1024 * 1024))])
             .await
             .expect("init scheduler");
 
@@ -689,7 +685,6 @@ mod tests {
             intent.set_task_id(Uuid::new_v4().as_bytes());
             intent.set_cpu_millis(1_500);
             intent.set_memory_bytes(1536 * 1024 * 1024);
-            intent.set_gpu_count(0);
         }
 
         let response = request.send().promise.await.expect("call prepareLeases");
@@ -713,7 +708,7 @@ mod tests {
                 assert_eq!(digest.free_slot_count, 1);
                 assert_eq!(digest.free_cpu_millis, 500);
                 assert_eq!(digest.free_memory_bytes, 512 * 1024 * 1024);
-                assert_eq!(digest.free_gpu_count, 0);
+                assert_eq!(digest.free_gpu_count(), 0);
             }
             _ => panic!("prepareLeases should reject oversized batches"),
         }
@@ -724,10 +719,7 @@ mod tests {
     async fn lease_group_rpc_prepares_and_commits_group_reservations() {
         let (client, scheduler, coordinator, _dir) = make_scheduler_client().await;
         scheduler
-            .init_slots([SlotSpec::new(
-                1,
-                SlotCapacity::new(500, 512 * 1024 * 1024, 0),
-            )])
+            .init_slots([SlotSpec::new(1, SlotCapacity::new(500, 512 * 1024 * 1024))])
             .await
             .expect("init scheduler");
 
@@ -744,7 +736,6 @@ mod tests {
             intent.set_task_id(task_id.as_bytes());
             intent.set_cpu_millis(100);
             intent.set_memory_bytes(64 * 1024 * 1024);
-            intent.set_gpu_count(0);
         }
 
         let prepare_response = prepare

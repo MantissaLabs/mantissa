@@ -13,7 +13,7 @@
             resources: (
                 cpu_millis: 500,
                 memory_mb: 512,
-                gpu_count: 1,
+                gpu: (count: 1),
             ),
         ),
     ],

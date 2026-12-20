@@ -23,31 +23,12 @@ impl TableSet for SchedulerDigestTables {
 pub struct SchedulerDigestRank;
 
 impl MvRegCompactionRanker<SchedulerDigestValue, Uuid> for SchedulerDigestRank {
-    type Rank = (u64, u64, u32, u64, u64, u64, u64, u32, u32, bool, Uuid);
+    type Rank = SchedulerDigestValue;
 
-    /// Ranks one scheduler digest entry by the existing canonical freshness order.
+    /// Use the same version, timestamp and capacity ordering as gossip.
     fn rank(entry: &MvRegEntry<SchedulerDigestValue, Uuid>) -> Self::Rank {
-        scheduler_digest_compaction_rank(entry.value())
+        entry.value().clone()
     }
-}
-
-/// Builds the deterministic ordering key used for scheduler digest compaction.
-fn scheduler_digest_compaction_rank(
-    value: &SchedulerDigestValue,
-) -> (u64, u64, u32, u64, u64, u64, u64, u32, u32, bool, Uuid) {
-    (
-        value.snapshot_version,
-        value.updated_at_unix_ms,
-        value.free_slot_count,
-        value.free_cpu_millis,
-        value.free_memory_bytes,
-        value.largest_free_slot_cpu_millis,
-        value.largest_free_slot_memory_bytes,
-        value.free_gpu_count,
-        value.free_vfio_gpu_count,
-        value.gpu_runtime_ready,
-        value.node_id,
-    )
 }
 
 /// Specialized MST/CRDT store for per-node scheduler digest rows.
@@ -96,8 +77,7 @@ mod tests {
             free_memory_bytes: snapshot_version.saturating_mul(2048),
             largest_free_slot_cpu_millis: snapshot_version.saturating_mul(500),
             largest_free_slot_memory_bytes: snapshot_version.saturating_mul(1024),
-            free_gpu_count: 0,
-            free_vfio_gpu_count: 0,
+            gpu_capacity: Vec::new(),
             gpu_runtime_ready: true,
         }
     }

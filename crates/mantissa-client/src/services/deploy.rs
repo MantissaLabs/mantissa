@@ -308,7 +308,10 @@ fn write_task_template(
     builder.set_replicas(template.replicas);
     builder.set_cpu_millis(template.resources.cpu_millis);
     builder.set_memory_bytes(template.resources.memory_bytes());
-    builder.set_gpu_count(template.resources.gpu_count);
+    template
+        .resources
+        .gpu
+        .write(|| builder.reborrow().init_gpu());
     builder.set_termination_grace_period_secs(template.termination_grace_period_secs.unwrap_or(0));
     let pre_stop = template.pre_stop_command.as_deref().unwrap_or(&[]);
     let mut pre_stop_builder = builder

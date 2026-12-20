@@ -103,7 +103,6 @@ impl Scheduler {
         SlotCapacity::new(
             (logical_cpus * 1_000).saturating_sub(config.reserved_cpu_millis),
             memory.saturating_sub(config.reserved_memory_bytes),
-            0,
         )
     }
 
@@ -176,7 +175,6 @@ impl Scheduler {
                 SlotCapacity::new(
                     Self::split_even_capacity(allocatable_cpu_millis, slot_idx, slot_count),
                     Self::split_even_capacity(allocatable_memory, slot_idx, slot_count),
-                    0,
                 ),
             ));
         }
@@ -261,14 +259,21 @@ impl Scheduler {
                 );
                 continue;
             }
-            specs.push(GpuDeviceSpec::new(
+            specs.push(GpuDeviceSpec {
                 device_id,
-                device.index,
+                index: device.index,
                 uuid,
-                device.pci_bus_id.clone(),
-                device.name.clone(),
-                device.memory_total_bytes,
-            ));
+                pci_bus_id: device.pci_bus_id.clone(),
+                capabilities: crate::gpu::GpuCapabilities {
+                    model: device.name.clone(),
+                    memory_bytes: device.memory_total_bytes,
+                    compute_capability: device
+                        .compute_capability
+                        .as_deref()
+                        .and_then(|version| version.parse().ok())
+                        .unwrap_or_default(),
+                },
+            });
         }
 
         specs.sort_by(|a, b| a.device_id.cmp(&b.device_id));
@@ -286,15 +291,14 @@ impl Scheduler {
 
         // A VFIO device has no host vendor driver and cannot appear in NVML.
         if let Some(runtimes) = self.runtime_set.read().as_ref() {
-            for (index, address) in runtimes.vfio_gpu_addresses().enumerate() {
-                gpu_specs.push(GpuDeviceSpec::new(
-                    format!("{VFIO_PREFIX}{address}"),
-                    index as u32,
-                    None,
-                    Some(address.clone()),
-                    format!("VFIO GPU {address}"),
-                    0,
-                ));
+            for (index, (address, capabilities)) in runtimes.vfio_gpus().enumerate() {
+                gpu_specs.push(GpuDeviceSpec {
+                    device_id: format!("{VFIO_PREFIX}{address}"),
+                    index: index as u32,
+                    uuid: None,
+                    pci_bus_id: Some(address.clone()),
+                    capabilities,
+                });
             }
         }
 
@@ -383,7 +387,7 @@ impl Scheduler {
 
 /// Count the CPU and memory that existing leases and reservations still require.
 fn occupied_capacity(slots: &[ResourceSlot]) -> SlotCapacity {
-    let mut occupied = SlotCapacity::new(0, 0, 0);
+    let mut occupied = SlotCapacity::new(0, 0);
     for slot in slots.iter().filter(|slot| slot.state != SlotState::Free) {
         occupied.cpu_millis = occupied.cpu_millis.saturating_add(slot.capacity.cpu_millis);
         occupied.memory_bytes = occupied
@@ -435,7 +439,7 @@ mod tests {
     fn worker_reserve_preserves_occupied_slots() -> Result<(), SchedulerError> {
         let leased = ResourceSlot {
             slot_id: 1,
-            capacity: SlotCapacity::new(100, 100, 0),
+            capacity: SlotCapacity::new(100, 100),
             state: SlotState::Leased(crate::scheduler::LeaseReservation {
                 lease_id: Uuid::new_v4(),
                 coordinator_node_id: Uuid::new_v4(),
@@ -448,18 +452,18 @@ mod tests {
             leased.clone(),
             ResourceSlot {
                 slot_id: 2,
-                capacity: SlotCapacity::new(100, 100, 0),
+                capacity: SlotCapacity::new(100, 100),
                 state: SlotState::Free,
             },
             ResourceSlot {
                 slot_id: 3,
-                capacity: SlotCapacity::new(100, 100, 0),
+                capacity: SlotCapacity::new(100, 100),
                 state: SlotState::Free,
             },
         ];
 
         let original = slots.clone();
-        let reduced = SlotCapacity::new(229, 251, 0);
+        let reduced = SlotCapacity::new(229, 251);
         fit_free_slots(&mut slots, reduced)?;
         let after_first_start = slots.clone();
         fit_free_slots(&mut slots, reduced)?;
@@ -478,7 +482,7 @@ mod tests {
             "reapplying the same budget must not shrink slots again"
         );
 
-        fit_free_slots(&mut slots, SlotCapacity::new(300, 300, 0))?;
+        fit_free_slots(&mut slots, SlotCapacity::new(300, 300))?;
         assert_eq!(
             slots, original,
             "removing the worker returns its full budget"

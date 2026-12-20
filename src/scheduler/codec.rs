@@ -16,7 +16,7 @@ use super::{
 };
 
 const MAX_SCHEDULER_STORE_SLOTS: u32 = SCHEDULER_MAX_SLOT_COUNT as u32;
-const MAX_SCHEDULER_STORE_GPU_DEVICES: u32 = 4_096;
+pub(super) const MAX_SCHEDULER_STORE_GPU_DEVICES: u32 = 4_096;
 const MAX_SCHEDULER_STORE_TEXT_BYTES: usize = 1_024;
 
 impl StoreValueCodec for SchedulerSnapshot {
@@ -115,7 +115,6 @@ fn write_scheduler_store_slot(mut builder: scheduler_store_slot::Builder<'_>, sl
     builder.set_slot_id(slot.slot_id);
     builder.set_cpu_millis(slot.capacity.cpu_millis);
     builder.set_memory_bytes(slot.capacity.memory_bytes);
-    builder.set_gpu_count(slot.capacity.gpu_count);
     match &slot.state {
         SlotState::Free => builder.set_free(()),
         SlotState::Leased(lease) => {
@@ -148,7 +147,6 @@ fn read_scheduler_store_slot(
         capacity: SlotCapacity {
             cpu_millis: reader.get_cpu_millis(),
             memory_bytes: reader.get_memory_bytes(),
-            gpu_count: reader.get_gpu_count(),
         },
         state,
     })
@@ -163,8 +161,9 @@ fn write_scheduler_store_gpu_device(
     builder.set_index(device.index);
     builder.set_uuid(device.uuid.as_deref().unwrap_or(""));
     builder.set_pci_bus_id(device.pci_bus_id.as_deref().unwrap_or(""));
-    builder.set_name(&device.name);
-    builder.set_memory_total_bytes(device.memory_total_bytes);
+    builder.set_name(&device.capabilities.model);
+    builder.set_memory_total_bytes(device.capabilities.memory_bytes);
+    builder.set_compute_capability(String::from(device.capabilities.compute_capability));
     match &device.state {
         GpuDeviceState::Free => builder.set_free(()),
         GpuDeviceState::Leased(lease) => {
@@ -197,8 +196,13 @@ fn read_scheduler_store_gpu_device(
         index: reader.get_index(),
         uuid: read_optional_store_text(reader.get_uuid()?, "gpu uuid")?,
         pci_bus_id: read_optional_store_text(reader.get_pci_bus_id()?, "gpu pci bus id")?,
-        name: read_required_store_text(reader.get_name()?, "gpu name")?,
-        memory_total_bytes: reader.get_memory_total_bytes(),
+        capabilities: crate::gpu::GpuCapabilities {
+            model: read_required_store_text(reader.get_name()?, "GPU model")?,
+            memory_bytes: reader.get_memory_total_bytes(),
+            compute_capability: mantissa_client::gpu::ComputeCapability::read(
+                reader.get_compute_capability()?,
+            )?,
+        },
         state,
     })
 }

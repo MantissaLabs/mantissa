@@ -37,8 +37,7 @@ pub(super) fn inventory(specs: impl IntoIterator<Item = GpuDeviceSpec>) -> Vec<G
             index: spec.index,
             uuid: spec.uuid,
             pci_bus_id: spec.pci_bus_id,
-            name: spec.name,
-            memory_total_bytes: spec.memory_total_bytes,
+            capabilities: spec.capabilities,
             state: GpuDeviceState::Free,
         })
         .collect();
@@ -79,9 +78,12 @@ fn reconcile(devices: &mut Vec<GpuDevice>, detected: &[GpuDevice]) -> bool {
     let mut addresses = HashSet::new();
     let mut unknown_address = false;
     let mut holds_vfio = false;
-    for device in devices.iter() {
+    for (index, device) in devices.iter_mut().enumerate() {
+        // Keep ownership even when discovery lost the device, but never
+        // approve a new launch using capabilities from an earlier boot.
+        device.capabilities = Default::default();
         let address = pci_address(device);
-        held.insert(device.device_id.clone(), address.clone());
+        held.insert(device.device_id.clone(), (index, address.clone()));
         holds_vfio |= device.device_id.starts_with(VFIO_PREFIX);
         match address {
             Some(address) => {
@@ -94,8 +96,15 @@ fn reconcile(devices: &mut Vec<GpuDevice>, detected: &[GpuDevice]) -> bool {
     let mut retained = 0;
     for device in detected {
         let address = pci_address(device);
-        if let Some(previous) = held.get(&device.device_id) {
-            retained += usize::from(previous == &address);
+        if let Some((index, previous)) = held.get(&device.device_id) {
+            // A lease can outlive a driver or inventory change. Refresh its
+            // capabilities before another launch or a later release.
+            if previous == &address {
+                devices[*index]
+                    .capabilities
+                    .clone_from(&device.capabilities);
+                retained += 1;
+            }
             continue;
         }
 
@@ -126,10 +135,9 @@ fn retained_device(id: String, detected: &[GpuDevice]) -> GpuDevice {
     GpuDevice {
         pci_bus_id: id.strip_prefix(VFIO_PREFIX).map(str::to_owned),
         device_id: id,
-        name: "Retained GPU".to_owned(),
+        capabilities: Default::default(),
         index: 0,
         uuid: None,
-        memory_total_bytes: 0,
         state: GpuDeviceState::Free,
     }
 }

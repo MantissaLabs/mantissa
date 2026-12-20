@@ -1,6 +1,7 @@
 use crate::types::common::{
     self, HostPort, TaskSecretFile, TaskVolumeMount, text_list, uuid_to_string,
 };
+use mantissa_client::gpu::GpuRequest;
 use mantissa_client::tasks::{RuntimeSandboxPolicy, TaskExecutionMetadata, TaskRow};
 use mantissa_client::{
     host_ports::decode_host_ports, services::manifest as config,
@@ -19,7 +20,8 @@ pub struct TaskSummary {
     pub slot: String,
     pub cpu_millis: u64,
     pub memory_mib: u64,
-    pub gpu_count: u32,
+    #[serde(skip_serializing_if = "GpuRequest::is_empty")]
+    pub gpu: GpuRequest,
     pub command: String,
     pub node: String,
     pub ports: Vec<HostPort>,
@@ -37,7 +39,7 @@ impl From<TaskRow> for TaskSummary {
             slot: value.slot,
             cpu_millis: value.cpu_millis,
             memory_mib: value.memory_bytes / (1024 * 1024),
-            gpu_count: value.gpu_count,
+            gpu: value.gpu,
             command: value.command,
             node: value.node,
             ports: value.ports.into_iter().map(HostPort::from).collect(),
@@ -70,7 +72,8 @@ pub struct TaskDetail {
     pub slot_ids: Vec<u64>,
     pub cpu_millis: u64,
     pub memory_bytes: u64,
-    pub gpu_count: u32,
+    #[serde(skip_serializing_if = "GpuRequest::is_empty")]
+    pub gpu: GpuRequest,
     pub gpu_device_ids: Vec<String>,
     pub restart_policy: Option<config::TaskTemplateRestartPolicy>,
     pub termination_grace_period_secs: Option<u32>,
@@ -154,7 +157,7 @@ impl TaskDetail {
             slot_ids: spec.get_slot_ids()?.iter().collect(),
             cpu_millis: spec.get_cpu_millis(),
             memory_bytes: spec.get_memory_bytes(),
-            gpu_count: spec.get_gpu_count(),
+            gpu: GpuRequest::read(spec.get_gpu()?)?,
             gpu_device_ids: text_list(spec.get_gpu_device_ids()?)?,
             restart_policy,
             termination_grace_period_secs: (grace != 0).then_some(grace),
@@ -220,8 +223,8 @@ pub struct TaskStartRequest {
     pub cpu_millis: u64,
     #[schema(minimum = 1)]
     pub memory_bytes: u64,
-    #[serde(default)]
-    pub gpu_count: u32,
+    #[serde(default, deserialize_with = "GpuRequest::requested")]
+    pub gpu: GpuRequest,
     #[serde(default)]
     pub volumes: Vec<String>,
 }

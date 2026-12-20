@@ -61,7 +61,7 @@ fn openapi_spec_documents_complete_service_inspection() {
     let schemas = &value["components"]["schemas"];
     assert_required(
         &schemas["ServiceTaskResources"],
-        &["cpu_millis", "memory_bytes", "gpu_count"],
+        &["cpu_millis", "memory_bytes"],
     );
     assert_required(
         &schemas["ServiceDetail"],
@@ -237,26 +237,20 @@ fn openapi_spec_requires_workload_resource_bounds() {
         &schemas["TaskTemplateSpec"],
         &["name", "image", "resources"],
     );
-    assert_required(
-        &schemas["TaskTemplateResources"],
-        &["cpu_millis", "memory_mb"],
-    );
-    assert_field_minimum(&schemas["TaskTemplateResources"], "cpu_millis", 1);
-    assert_field_minimum(&schemas["TaskTemplateResources"], "memory_mb", 1);
+    assert_required(&schemas["WorkloadResources"], &["cpu_millis", "memory_mb"]);
+    assert_field_minimum(&schemas["WorkloadResources"], "cpu_millis", 1);
+    assert_field_minimum(&schemas["WorkloadResources"], "memory_mb", 1);
     assert_required(&schemas["JobExecutionSpec"], &["image", "resources"]);
-    assert_required(
-        &schemas["JobExecutionResources"],
-        &["cpu_millis", "memory_mb"],
-    );
-    assert_field_minimum(&schemas["JobExecutionResources"], "cpu_millis", 1);
-    assert_field_minimum(&schemas["JobExecutionResources"], "memory_mb", 1);
     assert_required(&schemas["AgentExecutionSpec"], &["image", "resources"]);
-    assert_required(
-        &schemas["AgentExecutionResources"],
-        &["cpu_millis", "memory_mb"],
-    );
-    assert_field_minimum(&schemas["AgentExecutionResources"], "cpu_millis", 1);
-    assert_field_minimum(&schemas["AgentExecutionResources"], "memory_mb", 1);
+
+    assert_required(&schemas["GpuRequest"], &["count"]);
+    assert_field_minimum(&schemas["GpuRequest"], "count", 1);
+    for schema in ["TaskStartRequest", "WorkloadResources"] {
+        assert_eq!(
+            schemas[schema]["properties"]["gpu"]["$ref"], "#/components/schemas/GpuRequest",
+            "{schema} must use the shared GPU request"
+        );
+    }
 }
 
 /// Ensures docs renderers get short titles and separate descriptive text.

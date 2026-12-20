@@ -169,7 +169,7 @@ fn remote_prepare_rejection_message(
         rejection.digest.free_slot_count,
         rejection.digest.free_cpu_millis,
         rejection.digest.free_memory_bytes,
-        rejection.digest.free_gpu_count,
+        rejection.digest.free_gpu_count(),
     )
 }
 
@@ -1078,7 +1078,7 @@ impl WorkloadManager {
                 }
                 entry.set_cpu_millis(plan.cpu_millis);
                 entry.set_memory_bytes(plan.memory_bytes);
-                entry.set_gpu_count(plan.gpu_count);
+                plan.gpu.write(|| entry.reborrow().init_gpu());
                 let mut networks = entry.reborrow().init_networks(plan.networks.len() as u32);
                 for (network_idx, network_id) in plan.networks.iter().enumerate() {
                     networks.set(network_idx as u32, network_id.as_bytes());
@@ -1130,7 +1130,7 @@ impl WorkloadManager {
                 }
                 entry.set_cpu_millis(plan.cpu_millis);
                 entry.set_memory_bytes(plan.memory_bytes);
-                entry.set_gpu_count(plan.gpu_count);
+                plan.gpu.write(|| entry.reborrow().init_gpu());
                 let mut networks = entry.reborrow().init_networks(plan.networks.len() as u32);
                 for (network_idx, network_id) in plan.networks.iter().enumerate() {
                     networks.set(network_idx as u32, network_id.as_bytes());
@@ -1186,12 +1186,12 @@ impl WorkloadManager {
             anyhow::ensure!(
                 crate::gpu::valid_gpu_bindings(
                     plan.execution_platform,
-                    plan.gpu_count,
+                    plan.gpu.count,
                     &binding.gpu_device_ids,
                 ),
                 "peer {peer_id} returned invalid GPU bindings for task {} requesting {} GPUs for {} execution",
                 plan.id,
-                plan.gpu_count,
+                plan.gpu.count,
                 plan.execution_platform.as_str(),
             );
 
@@ -1216,7 +1216,7 @@ impl WorkloadManager {
                 tty: plan.tty,
                 cpu_millis: plan.cpu_millis,
                 memory_bytes: plan.memory_bytes,
-                gpu_count: plan.gpu_count,
+                gpu: plan.gpu.clone(),
                 slot_ids: binding.slot_ids,
                 gpu_device_ids: binding.gpu_device_ids,
                 peer_id: plan.peer_id,
@@ -1682,7 +1682,7 @@ impl WorkloadManager {
                 slot_id: slot_ids.first().copied(),
                 cpu_millis: plan.cpu_millis,
                 memory_bytes: plan.memory_bytes,
-                gpu_count: plan.gpu_count,
+                gpu: plan.gpu.clone(),
                 gpu_device_ids: plan.gpu_device_ids.clone(),
                 restart_policy: plan.restart_policy.clone(),
                 termination_grace_period_secs: plan.termination_grace_period_secs,

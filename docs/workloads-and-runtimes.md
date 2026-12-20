@@ -180,7 +180,7 @@ completely in how the higher-level controller reacts to success, failure, or
 missing readiness.
 
 The execution template carries runtime-local concerns such as image, command,
-TTY behavior, CPU and memory requests, GPU count, restart policy, termination
+TTY behavior, CPU and memory requests, GPU requirements, restart policy, termination
 grace period, pre-stop hooks, liveness probes, environment variables, secret
 files, volume mounts, and networks.
 
@@ -188,8 +188,9 @@ CPU and memory requests are mandatory for every schedulable workload: direct
 tasks, service replicas, job attempts, and agent runs. Mantissa rejects zero
 `cpu_millis` or zero `memory_bytes` before scheduler admission so a workload
 cannot reserve only a placeholder slot or reach a container runtime without
-limits. GPU remains optional and is accounted separately through `gpu_count`
-and explicit GPU device reservations.
+limits. The optional [GPU request](gpu-setup.md#selecting-gpus) specifies
+the device count and any model, memory or compute requirements. Workers
+reserve each matching device separately from CPU and memory slots.
 
 By contrast, the following policy stays above the execution layer:
 

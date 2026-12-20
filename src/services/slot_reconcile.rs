@@ -3,7 +3,7 @@ use super::deployment::{
 };
 use super::inventory::{ServiceReplicaSnapshot, TaskInventory};
 use super::placement::{
-    SlotTargetContext, build_placement_preference_inventory, compute_effective_slot_targets,
+    SlotTargetContext, build_placement_inventory, compute_effective_slot_targets,
     is_volume_unavailable_error, mounted_volumes_require_pinned_target,
 };
 use super::state::{
@@ -291,8 +291,12 @@ impl ServiceController {
 
         let slots = build_replica_slots(&spec);
         let placement_nodes = self.placement_nodes_for(eligible_nodes);
-        let preference_inventory =
-            build_placement_preference_inventory(&self.workload_manager).await?;
+        let placement_inventory = build_placement_inventory(
+            &self.workload_manager,
+            &spec.service_name,
+            &spec.task_templates,
+        )
+        .await?;
         let slot_targets = compute_effective_slot_targets(&SlotTargetContext {
             service_name: &spec.service_name,
             service_id: spec.id,
@@ -300,7 +304,7 @@ impl ServiceController {
             task_templates: &spec.task_templates,
             eligible_nodes,
             placement_nodes: &placement_nodes,
-            preference_inventory: &preference_inventory,
+            placement_inventory: &placement_inventory,
             network_registry: &self.network_registry,
             volume_registry: &self.volume_registry,
         })?;
