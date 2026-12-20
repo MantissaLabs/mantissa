@@ -20,10 +20,9 @@ mantissa tasks start inference --image ghcr.io/org/inference:latest \
 The same flags work with `jobs run` and `agents submit`. In manifests, put
 `gpu` in the service task's `resources` or the job or agent's
 `execution.resources`. Direct REST task requests put `gpu` beside `cpu_millis`.
-For sandboxed agents, use Firecracker with a guest that supports
-[sandboxed GPU access](#sandboxed-gpu-access). Docker's sandbox policy
-does not grant GPU access. Standalone sandboxes reject GPU requests on
-both platforms.
+Sandboxed agents can request GPUs on [Firecracker](#sandboxed-gpu-access)
+or [Docker](#sandboxed-docker-workloads). Standalone sandboxes still reject
+GPU requests on both platforms.
 
 ```ron
 resources: (
@@ -231,10 +230,35 @@ You should see the GPU inventory. If this fails, the runtime is not configured c
 
 ### 4) How Mantissa maps GPUs
 
-Mantissa detects GPUs using NVML and tracks each GPU separately from CPU/memory slots. GPU
-devices are identified by their NVML UUIDs (stable across reboots). Mantissa reserves the matching
-GPU device IDs and passes them to Docker via
-`NVIDIA_VISIBLE_DEVICES` and the Docker `DeviceRequests` API.
+Mantissa detects GPUs with NVML. The worker sends the same device IDs to
+Docker's `DeviceRequests` API and to `NVIDIA_VISIBLE_DEVICES`. It requests
+the `compute` and `utility` driver capabilities. Without a GPU reservation
+the worker sets `NVIDIA_VISIBLE_DEVICES=void`, even for CUDA images that
+request all GPUs by default.
+
+These settings override the image and workload environment. Mantissa also
+removes requests for MIG management devices and IMEX channels. Applications
+can still use `CUDA_VISIBLE_DEVICES` to select among assigned GPUs.
+
+### Sandboxed Docker workloads
+
+Install the matching `mantissa-sandbox-init` on each Docker worker. The
+worker looks up the reserved cards by full UUID through local NVML. A
+missing UUID or an unavailable driver prevents the launch. The worker uses
+the driver's device numbers for the sandbox, even when an operator uses
+numeric IDs for scheduling.
+
+The sandbox grants read and write access to the assigned `/dev/nvidiaN`
+files, `/dev/nvidiactl` and `/dev/nvidia-uvm`. It grants read access to
+`/proc/devices` and `/proc/driver/nvidia/params`. Docker supplies the driver
+libraries through the NVIDIA Container Toolkit.
+
+Before creating the workload, Mantissa runs the helper in a disposable
+container with the same devices, image and policy. The helper checks that
+the image user can open the expected character devices. Later `exec`
+commands reuse the stored policy and check the device identities again.
+Verify `nvidia-smi -L` and a CUDA computation under the workload's policy
+on each worker before relying on GPU access.
 
 ### 5) Optional per-device overrides
 
@@ -257,7 +281,7 @@ Selectors:
 
 Actions:
 - `disable` or `disabled` (exclude the device)
-- `id:<device_id>` (override the device ID passed to Docker)
+- `id:<device_id>` (override the scheduling ID and standard Docker binding)
 
 Notes:
 - The override `id` must be accepted by the NVIDIA container runtime (typically a GPU UUID or index).

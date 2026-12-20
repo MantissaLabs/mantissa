@@ -36,8 +36,9 @@ pub(super) fn initialize() -> Result<()> {
     // The guest has no udev. Resolve the UVM major for this boot and use
     // the card minors assigned by the driver, independent of host PCI order.
     let devices = fs::read_to_string("/proc/devices")?;
-    let uvm = uvm_major(&devices)?;
-    create_device("nvidia-uvm", uvm, 0)?;
+    let uvm = NvidiaComputeDevices::uvm_major(&devices)
+        .context("NVIDIA unified memory driver did not register a device")?;
+    create_device("nvidia-uvm", uvm.into(), 0)?;
     create_device("nvidiactl", 195, 255)?;
 
     for minor in card_minors(Path::new("/proc/driver/nvidia/gpus"))? {
@@ -78,15 +79,12 @@ pub(crate) fn grant_gpu_access(policy: &mut RuntimeSandboxPolicy, devices: &Nvid
         return;
     }
 
-    devices.grant_access(policy);
-
     let read = RuntimeSandboxAccessMode::Read;
     policy.filesystem.extend([
         RuntimeSandboxPathRule::directory("/mantissa-nvidia", read),
         RuntimeSandboxPathRule::directory("/proc/driver/nvidia/gpus", read),
-        RuntimeSandboxPathRule::file("/proc/driver/nvidia/params", read),
-        RuntimeSandboxPathRule::file("/proc/devices", read),
     ]);
+    devices.grant_access(policy);
 }
 
 /// Checks that every assigned PCI card has a driver and a distinct compute
@@ -138,20 +136,6 @@ fn card_minors(gpus: &Path) -> Result<Vec<u32>> {
     );
 
     Ok(minors)
-}
-
-/// Identifies the dynamic character device registered by the unified memory driver.
-fn uvm_major(devices: &str) -> Result<u64> {
-    devices
-        .lines()
-        .find_map(|line| {
-            let mut fields = line.split_whitespace();
-            let major = fields.next()?;
-            (fields.next()? == "nvidia-uvm").then_some(major)
-        })
-        .context("NVIDIA unified memory driver did not register a device")?
-        .parse()
-        .context("invalid NVIDIA unified memory major")
 }
 
 /// Reads the GPU minor from the driver's report and excludes the control device.
@@ -242,10 +226,10 @@ mod tests {
         let devices = "Character devices:\n235 nvidia-uvm-tools\n241 nvidia-uvm\n";
         let information = "Model: Test GPU\nDevice Minor: \t 7\n";
 
-        assert_eq!(uvm_major(devices)?, 241);
+        assert_eq!(NvidiaComputeDevices::uvm_major(devices), Some(241));
         assert_eq!(card_minor(information)?, 7);
 
-        assert!(uvm_major("235 nvidia-uvm-tools").is_err());
+        assert!(NvidiaComputeDevices::uvm_major("235 nvidia-uvm-tools").is_none());
         assert!(card_minor("Device Minor: 255").is_err());
         Ok(())
     }

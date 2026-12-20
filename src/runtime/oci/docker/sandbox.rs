@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::env;
 use std::path::{Path, PathBuf};
 
+use bollard::models::ContainerCreateBody;
 use bollard::query_parameters::InspectContainerOptions;
 
 use mantissa_sandbox_policy::{
@@ -20,16 +21,6 @@ use mantissa_sandbox_policy::{
 use crate::runtime::types::{RuntimeError, RuntimeResult, RuntimeSandboxPolicy};
 
 use super::{DockerRuntimeBackend, MANTISSA_SANDBOX_ENABLED_LABEL};
-
-/// Fully prepared Docker create settings after optional `nono` helper injection.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct PreparedSandboxedCreate {
-    pub(super) entrypoint: Option<Vec<String>>,
-    pub(super) command: Option<Vec<String>>,
-    pub(super) env_vars: Option<Vec<String>>,
-    pub(super) labels: Option<HashMap<String, String>>,
-    pub(super) volumes: Option<Vec<String>>,
-}
 
 /// Fully prepared Docker exec settings after optional `nono` helper injection.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -71,58 +62,45 @@ impl DockerRuntimeBackend {
             .find_map(Self::canonical_nono_helper_path)
     }
 
-    /// Rewrites one container create request so the helper becomes PID 1 when sandboxing is active.
+    /// Wraps the workload command and saves the effective policy in Docker
+    /// so later exec commands inherit the same permissions after a restart.
     pub(super) async fn prepare_sandboxed_create(
         &self,
+        config: &mut ContainerCreateBody,
         image_entrypoint: Option<&str>,
-        command: Option<Vec<String>>,
-        env_vars: Option<Vec<String>>,
-        labels: Option<HashMap<String, String>>,
-        volumes: Option<Vec<String>>,
-        sandbox_policy: Option<RuntimeSandboxPolicy>,
-    ) -> RuntimeResult<PreparedSandboxedCreate> {
-        let Some(policy) = sandbox_policy else {
-            return Ok(PreparedSandboxedCreate {
-                entrypoint: None,
-                command,
-                env_vars,
-                labels,
-                volumes,
-            });
-        };
-
+        policy: &RuntimeSandboxPolicy,
+    ) -> RuntimeResult<()> {
         let helper_path = self.ensure_nono_helper_host_path()?;
         let command = match image_entrypoint {
             Some(image) => {
-                self.resolve_effective_sandbox_command(image, command.as_deref())
+                self.resolve_effective_sandbox_command(image, config.cmd.as_deref())
                     .await?
             }
-            None => command
+            None => config
+                .cmd
+                .take()
                 .ok_or_else(|| RuntimeError::OperationFailed("missing sandbox command".into()))?,
         };
+
         let encoded_policy = policy
             .encode_env_value()
             .map_err(|err| RuntimeError::OperationFailed(err.to_string()))?;
+        set_policy(config.env.get_or_insert_default(), encoded_policy);
+        config
+            .labels
+            .get_or_insert_default()
+            .insert(MANTISSA_SANDBOX_ENABLED_LABEL.into(), "true".into());
 
-        Ok(PreparedSandboxedCreate {
-            entrypoint: Some(vec![MANTISSA_SANDBOX_HELPER_PATH.to_string()]),
-            command: Some(command),
-            env_vars: Some(merge_env_var(
-                env_vars.unwrap_or_default(),
-                MANTISSA_SANDBOX_POLICY_ENV_VAR,
-                encoded_policy,
-            )),
-            labels: Some(merge_label(
-                labels.unwrap_or_default(),
-                MANTISSA_SANDBOX_ENABLED_LABEL,
-                "true",
-            )),
-            volumes: Some(merge_bind_mount(
-                volumes.unwrap_or_default(),
-                &helper_path,
-                MANTISSA_SANDBOX_HELPER_PATH,
-            )?),
-        })
+        let mounts = config
+            .host_config
+            .get_or_insert_default()
+            .binds
+            .get_or_insert_default();
+        bind_helper(mounts, &helper_path)?;
+        config.entrypoint = Some(vec![MANTISSA_SANDBOX_HELPER_PATH.into()]);
+        config.cmd = Some(command);
+
+        Ok(())
     }
 
     /// Reads the container's sandbox marker so exec preserves its policy after inventory adoption.
@@ -279,46 +257,28 @@ fn collect_non_empty_command_parts(parts: Option<&[String]>) -> Vec<String> {
         .collect()
 }
 
-/// Adds or replaces one environment variable in Docker's `NAME=value` list representation.
-fn merge_env_var(mut env_vars: Vec<String>, name: &str, value: String) -> Vec<String> {
-    let prefix = format!("{name}=");
-    env_vars.retain(|entry| !entry.starts_with(&prefix) && entry != name);
-    env_vars.push(format!("{prefix}{value}"));
-    env_vars
-}
-
-/// Adds or replaces one label inside Docker's string map representation.
-fn merge_label(
-    mut labels: HashMap<String, String>,
-    name: &str,
-    value: &str,
-) -> HashMap<String, String> {
-    labels.insert(name.to_string(), value.to_string());
-    labels
+/// Keep one trusted policy even when a caller repeats the reserved variable.
+fn set_policy(env: &mut Vec<String>, encoded: String) {
+    env.retain(|entry| entry.split('=').next() != Some(MANTISSA_SANDBOX_POLICY_ENV_VAR));
+    env.push(format!("{MANTISSA_SANDBOX_POLICY_ENV_VAR}={encoded}"));
 }
 
 /// Reserves the helper path so a workload mount cannot replace the sandbox launcher.
-fn merge_bind_mount(
-    mut mounts: Vec<String>,
-    host_path: &Path,
-    container_path: &str,
-) -> RuntimeResult<Vec<String>> {
+fn bind_helper(mounts: &mut Vec<String>, host_path: &Path) -> RuntimeResult<()> {
     if mounts
         .iter()
-        .any(|mount| bind_mount_targets_path(mount, container_path))
+        .any(|mount| mount.split(':').nth(1) == Some(MANTISSA_SANDBOX_HELPER_PATH))
     {
         return Err(RuntimeError::OperationFailed(format!(
-            "sandbox helper mount path {container_path} is reserved"
+            "sandbox helper mount path {MANTISSA_SANDBOX_HELPER_PATH} is reserved"
         )));
     }
 
-    mounts.push(format!("{}:{container_path}:ro", host_path.display()));
-    Ok(mounts)
-}
-
-/// Returns whether one Docker bind mount string already targets the provided container path.
-fn bind_mount_targets_path(mount: &str, container_path: &str) -> bool {
-    mount.split(':').nth(1) == Some(container_path)
+    mounts.push(format!(
+        "{}:{MANTISSA_SANDBOX_HELPER_PATH}:ro",
+        host_path.display()
+    ));
+    Ok(())
 }
 
 /// Returns the value of one `NAME=value` environment entry when present.
@@ -342,12 +302,9 @@ mod tests {
     /// A declared mount must not replace the helper that enforces the policy.
     #[test]
     fn sandbox_rejects_replacing_helper_mount() {
-        let error = merge_bind_mount(
-            vec!["/tmp/replacement:/mantissa-sandbox-init:rw".to_string()],
-            Path::new("/trusted/helper"),
-            MANTISSA_SANDBOX_HELPER_PATH,
-        )
-        .expect_err("helper path must be reserved");
+        let mut mounts = vec!["/tmp/replacement:/mantissa-sandbox-init:rw".to_string()];
+        let error = bind_helper(&mut mounts, Path::new("/trusted/helper"))
+            .expect_err("helper path must be reserved");
 
         assert!(error.to_string().contains("reserved"));
     }
@@ -355,15 +312,13 @@ mod tests {
     /// Duplicate environment entries must not override the policy recorded by Mantissa.
     #[test]
     fn sandbox_policy_replaces_all_environment_duplicates() {
-        let env = merge_env_var(
-            vec![
-                "MANTISSA_SANDBOX_POLICY=old".to_string(),
-                "KEEP=value".to_string(),
-                "MANTISSA_SANDBOX_POLICY=other".to_string(),
-            ],
-            MANTISSA_SANDBOX_POLICY_ENV_VAR,
-            "current".to_string(),
-        );
+        let mut env = vec![
+            "MANTISSA_SANDBOX_POLICY=old".to_string(),
+            "KEEP=value".to_string(),
+            "MANTISSA_SANDBOX_POLICY=other".to_string(),
+        ];
+
+        set_policy(&mut env, "current".into());
 
         assert_eq!(env, vec!["KEEP=value", "MANTISSA_SANDBOX_POLICY=current"]);
     }

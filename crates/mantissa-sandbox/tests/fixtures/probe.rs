@@ -62,6 +62,18 @@ fn main() {
         ErrorKind::PermissionDenied
     );
     if root == Path::new("/") {
+        // Both the main process and exec after a daemon restart must see
+        // the CPU reservation even when the image requests every GPU.
+        assert_eq!(std::env::var("NVIDIA_VISIBLE_DEVICES").unwrap(), "void");
+        assert_eq!(std::env::var("CUDA_VISIBLE_DEVICES").unwrap(), "0");
+        for name in [
+            "NVIDIA_DRIVER_CAPABILITIES",
+            "NVIDIA_IMEX_CHANNELS",
+            "NVIDIA_MIG_MONITOR_DEVICES",
+        ] {
+            assert!(std::env::var_os(name).is_none(), "unexpected {name}");
+        }
+
         assert_eq!(
             fs::read_to_string("/etc/ssl/openssl.cnf").unwrap(),
             "test OpenSSL configuration"

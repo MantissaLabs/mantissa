@@ -73,7 +73,7 @@ impl DockerRuntimeBackend {
         };
         let mut command = vec![check.to_string()];
         command.extend(workload.cmd.clone().unwrap_or_default());
-        let host_config = workload.host_config.clone().unwrap_or_default();
+        let host_config = workload.host_config.as_ref();
         let config = ContainerCreateBody {
             image: workload.image.clone(),
             entrypoint: workload.entrypoint.clone(),
@@ -84,7 +84,8 @@ impl DockerRuntimeBackend {
                 "true".to_string(),
             )])),
             host_config: Some(HostConfig {
-                binds: host_config.binds,
+                binds: host_config.and_then(|host| host.binds.clone()),
+                device_requests: host_config.and_then(|host| host.device_requests.clone()),
                 network_mode: Some("none".to_string()),
                 ..Default::default()
             }),
@@ -357,6 +358,48 @@ mod tests {
         };
 
         (backend, rx, server)
+    }
+
+    /// The disposable helper needs the same device injection as the workload
+    /// even though the check has no network access.
+    #[tokio::test]
+    async fn docker_sandbox_check_receives_the_assigned_gpu() {
+        let (backend, mut requests, server) = check_docker(Some(0)).await;
+        let mut env = Vec::new();
+        let device_requests = super::super::gpu::configure(vec!["GPU-abc".into()], &mut env, None)
+            .await
+            .expect("prepare Docker GPU request");
+        let mut workload = ContainerCreateBody {
+            image: Some("test-image".into()),
+            cmd: Some(vec!["/bin/tool".into()]),
+            env: Some(env),
+            host_config: Some(HostConfig {
+                device_requests,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut policy = RuntimeSandboxPolicy::default();
+        mantissa_sandbox_policy::NvidiaComputeDevices::from_minors(&[7]).grant_access(&mut policy);
+
+        backend
+            .prepare_sandboxed_create(&mut workload, Some("test-image"), &policy)
+            .await
+            .expect("prepare sandbox policy");
+        backend.check_sandbox(&workload).await.expect("run check");
+
+        let Some(CheckRequest::Create(check)) = requests.recv().await else {
+            panic!("missing disposable check");
+        };
+        let launch = serde_json::to_value(workload).unwrap();
+        let devices = &check["HostConfig"]["DeviceRequests"];
+        assert_eq!(devices[0]["DeviceIDs"], serde_json::json!(["GPU-abc"]));
+        assert_eq!(devices, &launch["HostConfig"]["DeviceRequests"]);
+        assert_eq!(check["HostConfig"]["NetworkMode"], "none");
+        assert_eq!(check["Env"], launch["Env"]);
+
+        server.abort();
+        let _ = server.await;
     }
 
     /// Failed and cancelled checks must prevent launch and remove their containers and volumes.

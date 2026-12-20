@@ -115,12 +115,12 @@ const SERVICE_PROGRESS_RETAIN_GENERATIONS: u64 = 2;
 
 /// Recheck a saved binding before committing a lease or restarting a task.
 /// A GPU at the same PCI address can have different capabilities after recovery.
-fn assigned_gpu_state<'a>(
+fn assigned_gpu<'a>(
     snapshot: &'a crate::scheduler::SchedulerSnapshot,
     task_id: Uuid,
     device_id: &str,
     request: &mantissa_client::gpu::GpuRequest,
-) -> anyhow::Result<&'a crate::scheduler::GpuDeviceState> {
+) -> anyhow::Result<&'a crate::scheduler::GpuDevice> {
     // Inventory discovery and recovery both keep devices sorted by ID.
     let index = snapshot
         .gpu_devices
@@ -132,7 +132,7 @@ fn assigned_gpu_state<'a>(
         "GPU {device_id} no longer meets the requirements for task {task_id}"
     );
 
-    Ok(&device.state)
+    Ok(device)
 }
 
 /// Failure observed while sending one best-effort workload repair hint.
@@ -4204,34 +4204,6 @@ impl Drop for ReconcileTaskGuard {
             handle.spawn(async move {
                 inflight.lock().await.remove(&task_id);
             });
-        }
-    }
-}
-
-/// Tell the NVIDIA container runtime which GPUs Docker reserved for this workload.
-pub(super) fn append_nvidia_visible_devices(
-    env_vars: &mut Option<zeroize::Zeroizing<Vec<String>>>,
-    device_ids: &[String],
-) {
-    if device_ids.is_empty() {
-        return;
-    }
-
-    let rendered = device_ids.join(",");
-    let entry = format!("NVIDIA_VISIBLE_DEVICES={rendered}");
-
-    match env_vars {
-        Some(vars) => {
-            if vars
-                .iter()
-                .any(|var| var.starts_with("NVIDIA_VISIBLE_DEVICES="))
-            {
-                return;
-            }
-            vars.push(entry);
-        }
-        None => {
-            *env_vars = Some(zeroize::Zeroizing::new(vec![entry]));
         }
     }
 }

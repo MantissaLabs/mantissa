@@ -412,13 +412,12 @@ async fn docker_create_selects_sandboxing_from_each_request() {
         serde_json::json!(["/mantissa-sandbox-init"])
     );
     assert_eq!(sandboxed["Labels"]["mantissa.sandbox.enabled"], "true");
-    let encoded = sandboxed["Env"][0].as_str().expect("policy environment");
-    let policy = RuntimeSandboxPolicy::decode_env_value(
-        encoded
-            .strip_prefix("MANTISSA_SANDBOX_POLICY=")
-            .expect("policy prefix"),
-    )
-    .expect("stored policy");
+    let env = sandboxed["Env"].as_array().expect("sandbox environment");
+    let encoded = env
+        .iter()
+        .find_map(|value| value.as_str()?.strip_prefix("MANTISSA_SANDBOX_POLICY="))
+        .expect("policy environment");
+    let policy = RuntimeSandboxPolicy::decode_env_value(encoded).expect("stored policy");
     assert_eq!(policy, RuntimeSandboxPolicy::default());
     assert_eq!(
         sandboxed["HostConfig"]["Binds"],

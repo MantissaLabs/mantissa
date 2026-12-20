@@ -998,12 +998,12 @@ fn sandboxed_gpu_commands_use_only_the_assigned_devices() -> anyhow::Result<()> 
     request.validate()?;
 
     expected.filesystem.extend([
+        RuntimeSandboxPathRule::directory("/mantissa-nvidia", read),
+        RuntimeSandboxPathRule::directory("/proc/driver/nvidia/gpus", read),
         RuntimeSandboxPathRule::file("/dev/nvidia2", read_write),
         RuntimeSandboxPathRule::file("/dev/nvidia7", read_write),
         RuntimeSandboxPathRule::file("/dev/nvidiactl", read_write),
         RuntimeSandboxPathRule::file("/dev/nvidia-uvm", read_write),
-        RuntimeSandboxPathRule::directory("/mantissa-nvidia", read),
-        RuntimeSandboxPathRule::directory("/proc/driver/nvidia/gpus", read),
         RuntimeSandboxPathRule::file("/proc/driver/nvidia/params", read),
         RuntimeSandboxPathRule::file("/proc/devices", read),
     ]);

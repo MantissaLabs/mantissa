@@ -4,8 +4,8 @@ Sandbox policy types shared by the Mantissa daemon, clients, and runtimes.
 
 `RuntimeSandboxPolicy` describes the restrictions for a workload. The
 daemon passes the policy to the OCI runtime or Firecracker guest. For
-[sandboxed GPU workloads](../../docs/gpu-setup.md#sandboxed-gpu-access),
-the guest adds permissions for its assigned NVIDIA devices and driver.
+[sandboxed GPU workloads](../../docs/gpu-setup.md), Docker workers and
+Firecracker guests add permissions for the assigned NVIDIA devices.
 `mantissa-sandbox-init` applies the resulting policy before each command.
 [Sandbox helper and enforcement tests](../mantissa-sandbox/README.md)
 

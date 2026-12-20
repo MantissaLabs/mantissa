@@ -40,6 +40,13 @@ pub enum SandboxInitError {
     #[error("sandbox working directory is not readable under the declared policy: {0}")]
     WorkingDirectoryNotAllowed(String),
 
+    #[cfg(target_os = "linux")]
+    #[error("sandbox cannot use NVIDIA device {path}: {source}")]
+    GpuDevice {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+
     #[error("sandbox initialization failed: {0}")]
     Sandbox(#[from] nono::NonoError),
 
@@ -91,6 +98,9 @@ where
     let executable = resolve_executable(&command[0])?;
     apply_runtime_sandbox_policy(&policy, &executable)?;
 
+    #[cfg(target_os = "linux")]
+    verify_compute_devices(&policy, check_only)?;
+
     if check_only {
         return Ok(());
     }
@@ -103,6 +113,69 @@ where
     }
 
     exec_target_command(&executable, &command)
+}
+
+/// Verify Docker or the guest exposed the expected character devices. A
+/// regular file or symlink at a device path must never satisfy a GPU grant.
+#[cfg(target_os = "linux")]
+fn verify_compute_devices(
+    policy: &RuntimeSandboxPolicy,
+    check_only: bool,
+) -> Result<(), SandboxInitError> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
+
+    use mantissa_sandbox_policy::NvidiaComputeDevices;
+    use nix::libc;
+
+    for rule in &policy.filesystem {
+        let Some(suffix) = rule
+            .path
+            .to_str()
+            .and_then(|path| path.strip_prefix("/dev/nvidia"))
+        else {
+            continue;
+        };
+        let failure = |source| SandboxInitError::GpuDevice {
+            path: rule.path.clone(),
+            source,
+        };
+        let (major, minor) = match suffix {
+            "ctl" => (195, 255),
+            "-uvm" => {
+                let devices = std::fs::read_to_string("/proc/devices")?;
+                let major = NvidiaComputeDevices::uvm_major(&devices).ok_or_else(|| {
+                    failure(std::io::Error::other(
+                        "unified memory driver is unavailable",
+                    ))
+                })?;
+                (major, 0)
+            }
+            number => match number.parse::<u32>() {
+                Ok(minor) if minor < 255 => (195, minor),
+                _ => continue,
+            },
+        };
+
+        let node = std::fs::symlink_metadata(&rule.path).map_err(failure)?;
+        if !node.file_type().is_char_device() || node.rdev() != libc::makedev(major, minor) {
+            return Err(failure(std::io::Error::other(format!(
+                "expected character device {major}:{minor}"
+            ))));
+        }
+
+        // Test the image user's access under the active sandbox before Docker
+        // creates the workload. Ordinary execs need only check the identity.
+        if check_only {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&rule.path)
+                .map_err(failure)?;
+        }
+    }
+
+    Ok(())
 }
 
 /// Loads one serialized runtime sandbox policy from the helper environment.

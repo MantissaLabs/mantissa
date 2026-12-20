@@ -107,19 +107,43 @@ impl NvidiaComputeDevices {
         Self { paths }
     }
 
+    /// Finds the unified memory driver in Linux's device registry. Its
+    /// major number is assigned when the module loads and can vary by boot.
+    pub fn uvm_major(devices: &str) -> Option<u32> {
+        devices.lines().find_map(|line| {
+            let mut fields = line.split_whitespace();
+            let major = fields.next()?;
+            if fields.next()? == "nvidia-uvm" {
+                major.parse().ok()
+            } else {
+                None
+            }
+        })
+    }
+
     /// Gives the runtime the exact files to verify and expose to the workload.
     pub fn paths(&self) -> &[String] {
         &self.paths
     }
 
-    /// Grants device operations on the selected files while keeping the
-    /// rest of the device directory outside the grant.
+    /// Grants the compute devices and the driver metadata needed to look up
+    /// device numbers and parameters. Each runtime controls card discovery.
     pub fn grant_access(&self, policy: &mut RuntimeSandboxPolicy) {
+        if self.paths.is_empty() {
+            return;
+        }
+
         policy.filesystem.extend(
             self.paths.iter().map(|path| {
                 RuntimeSandboxPathRule::file(path, RuntimeSandboxAccessMode::ReadWrite)
             }),
         );
+
+        let read = RuntimeSandboxAccessMode::Read;
+        policy.filesystem.extend([
+            RuntimeSandboxPathRule::file("/proc/driver/nvidia/params", read),
+            RuntimeSandboxPathRule::file("/proc/devices", read),
+        ]);
     }
 }
 

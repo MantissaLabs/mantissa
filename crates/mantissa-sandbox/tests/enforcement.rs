@@ -132,7 +132,11 @@ impl Fixture {
         std::os::unix::fs::symlink("/private/secret", self.root.join("workspace/link")).unwrap();
         std::fs::write(
             self.directory.path().join("Dockerfile"),
-            "FROM busybox:1.37.0\nCOPY rootfs/ /\nWORKDIR /\n",
+            "FROM busybox:1.37.0
+ENV NVIDIA_VISIBLE_DEVICES=all NVIDIA_DRIVER_CAPABILITIES=all NVIDIA_IMEX_CHANNELS=1
+COPY rootfs/ /
+WORKDIR /
+",
         )
         .unwrap();
 
@@ -277,6 +281,15 @@ async fn docker_enforces_policy_after_backend_restart() {
             image: image.clone().into(),
             isolation_mode: IsolationMode::Sandboxed,
             sandbox_policy: Some(Fixture::policy(Path::new("/"), network)),
+            env_vars: Some(
+                vec![
+                    "NVIDIA_VISIBLE_DEVICES=all".into(),
+                    "NVIDIA_VISIBLE_DEVICES=0".into(),
+                    "NVIDIA_MIG_MONITOR_DEVICES=all".into(),
+                    "CUDA_VISIBLE_DEVICES=0".into(),
+                ]
+                .into(),
+            ),
             command: Some(vec![
                 "/app/probe".to_string(),
                 "/".to_string(),
@@ -362,6 +375,10 @@ async fn docker_enforces_policy_after_backend_restart() {
         .args([
             "run",
             "--rm",
+            "--env",
+            "NVIDIA_VISIBLE_DEVICES=void",
+            "--env",
+            "NVIDIA_IMEX_CHANNELS",
             "--security-opt",
             &format!("seccomp={}", seccomp.display()),
             "--volume",
@@ -381,6 +398,51 @@ async fn docker_enforces_policy_after_backend_restart() {
         .unwrap();
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("Landlock"));
+}
+
+/// A character device mounted at a reserved card path cannot impersonate
+/// the NVIDIA card, even when the image user can open it.
+#[tokio::test]
+#[ignore = "requires Docker, busybox:1.37.0, and Linux Landlock"]
+async fn docker_sandbox_rejects_a_substituted_gpu_device() {
+    use mantissa::runtime::records::{RuntimeAttachment, RuntimeAttachmentSource};
+
+    let mut fixture = Fixture::new();
+    fixture.build_image();
+    let backend = DockerRuntimeBackend::new().await.expect("Docker backend");
+    let card = PathBuf::from("/dev/nvidia7");
+    let policy = RuntimeSandboxPolicy {
+        filesystem: vec![RuntimeSandboxPathRule::file(
+            &card,
+            RuntimeSandboxAccessMode::ReadWrite,
+        )],
+        ..Default::default()
+    };
+    let request = RuntimeCreateRequest {
+        image: fixture.image.clone().unwrap().into(),
+        isolation_mode: IsolationMode::Sandboxed,
+        sandbox_policy: Some(policy),
+        command: Some(vec!["/bin/true".into()]),
+        attachments: vec![RuntimeAttachment {
+            id: Default::default(),
+            source: RuntimeAttachmentSource::HostPath("/dev/null".into()),
+            target: card,
+            read_only: false,
+        }],
+        ..Default::default()
+    };
+
+    let error = backend
+        .create_instance(request)
+        .await
+        .expect_err("Docker accepted a different device at the assigned GPU path");
+
+    assert!(
+        error
+            .to_string()
+            .contains("expected character device 195:7"),
+        "{error}"
+    );
 }
 
 /// Check the actual Docker wrapper, including policy restoration on later execs.

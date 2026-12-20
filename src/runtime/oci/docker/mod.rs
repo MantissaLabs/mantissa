@@ -16,6 +16,7 @@ use crate::runtime::types::{RuntimeError, RuntimeResult};
 
 mod conversions;
 use crate::images::credentials;
+mod gpu;
 mod images;
 mod interactive;
 #[cfg(test)]

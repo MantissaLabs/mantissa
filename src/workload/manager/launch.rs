@@ -222,7 +222,6 @@ impl WorkloadManager {
                 self.resolve_runtime_secrets(request.env, request.secret_files),
             )
             .await??;
-        let mut env_vars = (!secrets.env.is_empty()).then_some(secrets.env);
         let (attachments, block_volumes) = match request.execution_platform {
             ExecutionPlatform::MicroVm => (
                 Vec::new(),
@@ -253,27 +252,14 @@ impl WorkloadManager {
             request.execution_platform.as_str()
         );
 
-        let gpu_device_ids = (!request.gpu.is_empty()).then(|| request.gpu_device_ids.to_vec());
-
-        if request.execution_platform == ExecutionPlatform::Oci
-            && let Some(device_ids) = gpu_device_ids.as_ref()
-        {
-            let snapshot =
-                self.core.scheduler.snapshot().await?.ok_or_else(|| {
-                    anyhow!("scheduler snapshot unavailable while validating GPUs")
-                })?;
-            self.validate_gpu_ownership(&snapshot, request)?;
-
-            let status = crate::gpu::gpu_runtime_status();
-            if !status.is_ready() {
-                let reason = status
-                    .reason()
-                    .unwrap_or("GPU runtime is not ready on this node");
-                return Err(anyhow!("{reason}"));
-            }
-
-            super::append_nvidia_visible_devices(&mut env_vars, device_ids);
-        }
+        let gpu_device_ids = if request.gpu.is_empty() {
+            None
+        } else {
+            Some(match request.execution_platform {
+                ExecutionPlatform::MicroVm => request.gpu_device_ids.to_vec(),
+                ExecutionPlatform::Oci => self.docker_gpu_ids(request).await?,
+            })
+        };
 
         let mut labels = HashMap::from([
             (
@@ -353,7 +339,7 @@ impl WorkloadManager {
             // Keep stdin open so later `tasks attach` sessions can forward input into shells and
             // other interactive entrypoints after the runtime instance has already been started.
             open_stdin: true,
-            env_vars,
+            env_vars: (!secrets.env.is_empty()).then_some(secrets.env),
             secret_files: secrets.files,
             ports: request
                 .ports
@@ -538,27 +524,62 @@ impl WorkloadManager {
             );
         }
 
-        self.validate_gpu_ownership(&snapshot, request)
-    }
-
-    /// Verify that each device still matches the request and belongs to this task
-    /// before either runtime uses a plan that may have been cancelled.
-    fn validate_gpu_ownership(
-        &self,
-        snapshot: &crate::scheduler::SchedulerSnapshot,
-        request: &InstanceLaunchRequest<'_>,
-    ) -> anyhow::Result<()> {
         for id in request.gpu_device_ids {
-            let state = super::assigned_gpu_state(snapshot, request.task_id, id, request.gpu)?;
-            anyhow::ensure!(
-                matches!(state, crate::scheduler::GpuDeviceState::Reserved(owner)
-                    if owner.owner == self.local_node_id && owner.task_id == Some(request.task_id)),
-                "task {} no longer owns GPU {id}",
-                request.task_id
-            );
+            self.owned_gpu(&snapshot, request, id)?;
         }
 
         Ok(())
+    }
+
+    /// Pin sandboxed Docker launches to the physical cards in the reservation.
+    /// A numeric override can refer to a different card after driver reordering.
+    async fn docker_gpu_ids(
+        &self,
+        request: &InstanceLaunchRequest<'_>,
+    ) -> anyhow::Result<Vec<String>> {
+        if let Some(reason) = crate::gpu::gpu_runtime_status().reason() {
+            return Err(anyhow!("{reason}"));
+        }
+
+        let snapshot = self
+            .core
+            .scheduler
+            .snapshot()
+            .await?
+            .ok_or_else(|| anyhow!("scheduler snapshot unavailable while validating GPUs"))?;
+        let mut ids = Vec::with_capacity(request.gpu_device_ids.len());
+        for id in request.gpu_device_ids {
+            let device = self.owned_gpu(&snapshot, request, id)?;
+            let binding = match request.isolation_mode {
+                IsolationMode::Standard => id,
+                IsolationMode::Sandboxed => device
+                    .uuid
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("sandboxed Docker GPU {id} has no verified UUID"))?,
+            };
+            ids.push(binding.clone());
+        }
+
+        Ok(ids)
+    }
+
+    /// Verify that the card still matches the request and belongs to this task
+    /// before either runtime can use a plan that may have been cancelled.
+    fn owned_gpu<'a>(
+        &self,
+        snapshot: &'a crate::scheduler::SchedulerSnapshot,
+        request: &InstanceLaunchRequest<'_>,
+        id: &str,
+    ) -> anyhow::Result<&'a crate::scheduler::GpuDevice> {
+        let device = super::assigned_gpu(snapshot, request.task_id, id, request.gpu)?;
+        anyhow::ensure!(
+            matches!(&device.state, crate::scheduler::GpuDeviceState::Reserved(owner)
+                if owner.owner == self.local_node_id && owner.task_id == Some(request.task_id)),
+            "task {} no longer owns GPU {id}",
+            request.task_id
+        );
+
+        Ok(device)
     }
 }
 

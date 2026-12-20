@@ -1,0 +1,255 @@
+//! Keep Docker's device request, NVIDIA runtime settings and sandbox grants
+//! tied to the same worker reservation.
+
+use std::collections::HashSet;
+
+use bollard::models::DeviceRequest;
+use mantissa_sandbox_policy::NvidiaComputeDevices;
+
+use crate::runtime::types::{RuntimeError, RuntimeResult, RuntimeSandboxPolicy};
+
+/// Override image defaults even for CPU workloads. A CUDA image can request
+/// all cards when Docker uses the NVIDIA runtime by default.
+pub(super) async fn configure(
+    ids: Vec<String>,
+    env: &mut Vec<String>,
+    policy: Option<&mut RuntimeSandboxPolicy>,
+) -> RuntimeResult<Option<Vec<DeviceRequest>>> {
+    validate_ids(&ids)?;
+    set_environment(env, &ids);
+
+    if ids.is_empty() {
+        return Ok(None);
+    }
+
+    if let Some(policy) = policy {
+        let devices = sandbox_devices(ids.clone()).await?;
+        devices.grant_access(policy);
+    }
+
+    Ok(Some(vec![DeviceRequest {
+        driver: Some("nvidia".into()),
+        device_ids: Some(ids),
+        capabilities: Some(vec![vec!["gpu".into(), "compute".into(), "utility".into()]]),
+        ..Default::default()
+    }]))
+}
+
+/// Keep each reservation bound to one card. The toolkit also accepts
+/// selectors such as "all" and comma-separated lists in its environment.
+fn validate_ids(ids: &[String]) -> RuntimeResult<()> {
+    let mut seen = HashSet::with_capacity(ids.len());
+    for id in ids {
+        let uuid = id.strip_prefix("GPU-").is_some_and(|value| {
+            !value.is_empty()
+                && value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+        });
+        let index = !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit());
+        if !(uuid || index) || !seen.insert(id) {
+            return Err(RuntimeError::OperationFailed(format!(
+                "invalid or duplicate Docker GPU binding {id}"
+            )));
+        }
+    }
+
+    Ok(())
+}
+
+/// Remove every caller-supplied selector before Docker merges image defaults.
+/// A whole GPU reservation grants neither MIG management nor IMEX channels.
+fn set_environment(env: &mut Vec<String>, ids: &[String]) {
+    const EXTRA_DEVICES: [&str; 3] = [
+        "NVIDIA_MIG_CONFIG_DEVICES",
+        "NVIDIA_MIG_MONITOR_DEVICES",
+        "NVIDIA_IMEX_CHANNELS",
+    ];
+
+    env.retain(|entry| {
+        let name = entry.split('=').next().unwrap_or_default();
+        !matches!(
+            name,
+            "NVIDIA_VISIBLE_DEVICES" | "NVIDIA_DRIVER_CAPABILITIES"
+        ) && !EXTRA_DEVICES.contains(&name)
+    });
+
+    // Bare names tell Docker to omit these variables even when the image sets them.
+    env.extend(EXTRA_DEVICES.map(String::from));
+    if ids.is_empty() {
+        env.push("NVIDIA_VISIBLE_DEVICES=void".into());
+        env.push("NVIDIA_DRIVER_CAPABILITIES".into());
+    } else {
+        env.push(format!("NVIDIA_VISIBLE_DEVICES={}", ids.join(",")));
+        env.push("NVIDIA_DRIVER_CAPABILITIES=compute,utility".into());
+    }
+}
+
+/// Query the driver at launch because device minors can change between boots.
+/// NVML calls can block while the driver initializes a card.
+#[cfg(target_os = "linux")]
+async fn sandbox_devices(ids: Vec<String>) -> RuntimeResult<NvidiaComputeDevices> {
+    tokio::task::spawn_blocking(move || {
+        let nvml = nvml_wrapper::Nvml::init()
+            .map_err(|error| RuntimeError::OperationFailed(format!("initialize NVML: {error}")))?;
+
+        resolve_devices(&ids, |id| {
+            let device = nvml.device_by_uuid(id)?;
+            Ok((device.uuid()?, device.minor_number()?))
+        })
+    })
+    .await
+    .map_err(|error| RuntimeError::OperationFailed(format!("query Docker GPU devices: {error}")))?
+}
+
+/// Docker sandboxing needs a local Linux driver to verify the assigned cards.
+#[cfg(not(target_os = "linux"))]
+async fn sandbox_devices(_ids: Vec<String>) -> RuntimeResult<NvidiaComputeDevices> {
+    Err(RuntimeError::OperationFailed(
+        "sandboxed Docker GPUs require Linux and NVML".into(),
+    ))
+}
+
+/// Require a distinct physical device for every full UUID. A partial lookup
+/// or repeated minor must never grant a different set of cards than Docker.
+#[cfg(any(target_os = "linux", test))]
+fn resolve_devices(
+    ids: &[String],
+    mut lookup: impl FnMut(&str) -> anyhow::Result<(String, u32)>,
+) -> RuntimeResult<NvidiaComputeDevices> {
+    let mut seen = HashSet::with_capacity(ids.len());
+    let mut minors = Vec::with_capacity(ids.len());
+    for id in ids {
+        let (uuid, minor) = lookup(id).map_err(|error| {
+            RuntimeError::OperationFailed(format!("resolve sandboxed GPU {id}: {error}"))
+        })?;
+        if uuid != *id || !uuid.starts_with("GPU-") {
+            return Err(RuntimeError::OperationFailed(format!(
+                "sandboxed GPU {id} does not match the physical device UUID"
+            )));
+        }
+
+        if minor >= 255 || !seen.insert(minor) {
+            return Err(RuntimeError::OperationFailed(format!(
+                "invalid or duplicate NVIDIA device minor {minor} for GPU {id}"
+            )));
+        }
+
+        minors.push(minor);
+    }
+
+    Ok(NvidiaComputeDevices::from_minors(&minors))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mantissa_sandbox_policy::{
+        RuntimeSandboxAccessMode, RuntimeSandboxNetworkMode, RuntimeSandboxPathRule,
+    };
+
+    /// A caller cannot widen a device request through duplicate variables,
+    /// extra device types or driver capabilities.
+    #[tokio::test]
+    async fn docker_uses_one_gpu_assignment_for_the_toolkit_and_device_request() {
+        let ids = vec!["GPU-abc".to_string(), "GPU-def".to_string()];
+        let mut env = vec![
+            "NVIDIA_VISIBLE_DEVICES=all".into(),
+            "NVIDIA_VISIBLE_DEVICES".into(),
+            "NVIDIA_VISIBLE_DEVICES=0".into(),
+            "NVIDIA_DRIVER_CAPABILITIES=all".into(),
+            "NVIDIA_IMEX_CHANNELS=1".into(),
+            "NVIDIA_MIG_CONFIG_DEVICES=all".into(),
+            "NVIDIA_MIG_MONITOR_DEVICES=all".into(),
+            "NVIDIA_REQUIRE_CUDA=cuda>=12".into(),
+            "CUDA_VISIBLE_DEVICES=1".into(),
+        ];
+
+        let requests = configure(ids.clone(), &mut env, None)
+            .await
+            .expect("valid GPU assignment")
+            .expect("missing Docker device request");
+
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].driver.as_deref(), Some("nvidia"));
+        assert_eq!(requests[0].device_ids.as_ref(), Some(&ids));
+        assert_eq!(
+            requests[0].capabilities.as_deref().unwrap(),
+            [vec!["gpu", "compute", "utility"]]
+        );
+        assert_eq!(
+            env,
+            [
+                "NVIDIA_REQUIRE_CUDA=cuda>=12",
+                "CUDA_VISIBLE_DEVICES=1",
+                "NVIDIA_MIG_CONFIG_DEVICES",
+                "NVIDIA_MIG_MONITOR_DEVICES",
+                "NVIDIA_IMEX_CHANNELS",
+                "NVIDIA_VISIBLE_DEVICES=GPU-abc,GPU-def",
+                "NVIDIA_DRIVER_CAPABILITIES=compute,utility",
+            ]
+        );
+    }
+
+    /// The sandbox grants sparse driver minors and leaves other card
+    /// reports, host device directories and network access out of the grant.
+    #[test]
+    fn docker_gpu_policy_uses_driver_minors() {
+        let ids = ["GPU-abc".into(), "GPU-def".into()];
+        let mut policy = RuntimeSandboxPolicy {
+            network: RuntimeSandboxNetworkMode::Blocked,
+            ..Default::default()
+        };
+
+        let devices = resolve_devices(&ids, |id| {
+            let minor = if id == "GPU-abc" { 7 } else { 2 };
+            Ok((id.into(), minor))
+        })
+        .expect("resolve both cards");
+        devices.grant_access(&mut policy);
+
+        let read_write = RuntimeSandboxAccessMode::ReadWrite;
+        let read = RuntimeSandboxAccessMode::Read;
+        assert_eq!(policy.network, RuntimeSandboxNetworkMode::Blocked);
+        assert_eq!(
+            policy.filesystem,
+            [
+                RuntimeSandboxPathRule::file("/dev/nvidia7", read_write),
+                RuntimeSandboxPathRule::file("/dev/nvidia2", read_write),
+                RuntimeSandboxPathRule::file("/dev/nvidiactl", read_write),
+                RuntimeSandboxPathRule::file("/dev/nvidia-uvm", read_write),
+                RuntimeSandboxPathRule::file("/proc/driver/nvidia/params", read),
+                RuntimeSandboxPathRule::file("/proc/devices", read),
+            ]
+        );
+    }
+
+    /// Each scheduler binding must resolve to one distinct physical card.
+    #[test]
+    fn docker_rejects_ambiguous_or_missing_gpus() {
+        for invalid in ["all", "0,1", "GPU-abc,GPU-def", "vfio:0000:01:00.0", ""] {
+            assert!(
+                validate_ids(&[invalid.into()]).is_err(),
+                "accepted {invalid:?}"
+            );
+        }
+
+        let ids = ["GPU-abc".into(), "GPU-def".into()];
+        assert!(
+            resolve_devices(&ids, |_| anyhow::bail!("GPU disappeared")).is_err(),
+            "ignored a failed NVML lookup"
+        );
+        assert!(
+            resolve_devices(&ids, |_| Ok(("GPU-abcd".into(), 7))).is_err(),
+            "accepted a partial UUID"
+        );
+        assert!(
+            resolve_devices(&ids, |id| Ok((id.into(), 7))).is_err(),
+            "granted one card twice"
+        );
+        assert!(
+            resolve_devices(&ids, |id| Ok((id.into(), 255))).is_err(),
+            "accepted the control device as a card"
+        );
+    }
+}

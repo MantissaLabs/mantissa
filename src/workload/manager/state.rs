@@ -865,7 +865,7 @@ impl WorkloadManager {
         }
 
         for device_id in &spec.gpu_device_ids {
-            match super::assigned_gpu_state(&snapshot, spec.id, device_id, &spec.gpu)? {
+            match &super::assigned_gpu(&snapshot, spec.id, device_id, &spec.gpu)?.state {
                 GpuDeviceState::Reserved(reservation)
                     if reservation.owner == self.local_node_id
                         && reservation.task_id == Some(spec.id) => {}
@@ -1048,7 +1048,7 @@ impl WorkloadManager {
 
             let mut gpu_requests = Vec::new();
             for device_id in &spec.gpu_device_ids {
-                match super::assigned_gpu_state(&snapshot, spec.id, device_id, &spec.gpu)? {
+                match &super::assigned_gpu(&snapshot, spec.id, device_id, &spec.gpu)?.state {
                     GpuDeviceState::Free => gpu_requests.push(GpuReservationRequest {
                         device_id: device_id.clone(),
                         owner: self.local_node_id,

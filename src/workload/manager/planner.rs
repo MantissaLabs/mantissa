@@ -1740,9 +1740,9 @@ impl WorkloadManager {
             // Preassigned plans skip local reservations. Selecting another
             // free GPU here would let two tasks start with the same device.
             for id in &intent.gpu_device_ids {
-                let state = super::assigned_gpu_state(snapshot, intent.id, id, &intent.gpu)?;
+                let device = super::assigned_gpu(snapshot, intent.id, id, &intent.gpu)?;
                 anyhow::ensure!(
-                    matches!(state, GpuDeviceState::Reserved(reservation)
+                    matches!(&device.state, GpuDeviceState::Reserved(reservation)
                         if reservation.owner == self.local_node_id
                             && reservation.task_id == Some(intent.id)),
                     "task '{}' does not own GPU {id}",

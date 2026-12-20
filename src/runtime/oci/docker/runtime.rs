@@ -12,8 +12,8 @@ use bollard::auth::DockerCredentials;
 use bollard::container::AttachContainerResults;
 use bollard::errors::Error as BollardError;
 use bollard::models::{
-    ContainerCreateBody, ContainerMemoryStats, DeviceRequest, EventMessageTypeEnum, HostConfig,
-    PortBinding, RestartPolicy, RestartPolicyNameEnum,
+    ContainerCreateBody, ContainerMemoryStats, EventMessageTypeEnum, HostConfig, PortBinding,
+    RestartPolicy, RestartPolicyNameEnum,
 };
 use bollard::query_parameters::{
     AttachContainerOptionsBuilder, CreateContainerOptions, CreateImageOptions, EventsOptions,
@@ -95,7 +95,7 @@ impl RuntimeBackend for DockerRuntimeBackend {
             ));
         }
 
-        let sandbox_policy = match isolation_mode {
+        let mut sandbox_policy = match isolation_mode {
             IsolationMode::Standard => None,
             IsolationMode::Sandboxed => Some(sandbox_policy.ok_or_else(|| {
                 RuntimeError::OperationFailed(
@@ -103,29 +103,29 @@ impl RuntimeBackend for DockerRuntimeBackend {
                 )
             })?),
         };
+
+        let gpu_ids = gpu_device_ids.unwrap_or_default();
+        let gpu_required = required_features.iter().any(|flag| flag == "gpu");
+        let gpu_assigned = !gpu_ids.is_empty();
+        if gpu_required != gpu_assigned {
+            return Err(RuntimeError::OperationFailed(
+                "Docker GPU bindings must match the admitted GPU feature".into(),
+            ));
+        }
+
+        let mut env = env_vars.as_deref().cloned().unwrap_or_default();
+        let device_requests =
+            super::gpu::configure(gpu_ids, &mut env, sandbox_policy.as_mut()).await?;
+
         let staged = StagedSecrets::prepare(secret_files, launch).await?;
         if let Some(secrets) = &staged {
             attachments.extend(secrets.attachments.iter().cloned());
         }
 
-        let volumes = super::conversions::docker_bind_mounts(&attachments)?;
-        let env_vars = env_vars.as_deref().cloned();
-        let standalone = required_features
-            .iter()
-            .any(|flag| flag == mantissa_sandbox_policy::SANDBOX_SESSION);
-        let prepared_launch = self
-            .prepare_sandboxed_create(
-                (!standalone).then_some(&image),
-                command,
-                env_vars,
-                labels,
-                volumes,
-                sandbox_policy,
-            )
-            .await?;
-
         // Mantissa records the application result before deciding whether to run it again.
         let mut host_config = HostConfig {
+            device_requests,
+            binds: super::conversions::docker_bind_mounts(&attachments)?,
             restart_policy: Some(RestartPolicy {
                 name: Some(RestartPolicyNameEnum::NO),
                 maximum_retry_count: None,
@@ -134,27 +134,6 @@ impl RuntimeBackend for DockerRuntimeBackend {
         };
 
         super::conversions::apply_resource_limits(&mut host_config, &resource_limits)?;
-
-        if let Some(device_ids) = gpu_device_ids
-            && !device_ids.is_empty()
-        {
-            host_config.device_requests = Some(vec![DeviceRequest {
-                driver: Some("nvidia".to_string()),
-                count: None,
-                device_ids: Some(device_ids),
-                capabilities: Some(vec![vec![
-                    "gpu".to_string(),
-                    "compute".to_string(),
-                    "utility".to_string(),
-                ]]),
-                options: None,
-            }]);
-        }
-
-        // Set volumes if provided
-        if let Some(vols) = prepared_launch.volumes {
-            host_config.binds = Some(vols);
-        }
 
         if let Some(servers) = dns_servers {
             host_config.dns = Some(servers.clone());
@@ -173,23 +152,31 @@ impl RuntimeBackend for DockerRuntimeBackend {
         }
 
         // Override image labels so only disposable checks carry the check marker.
-        let mut labels = prepared_launch.labels.unwrap_or_default();
+        let mut labels = labels.unwrap_or_default();
         labels.insert(SANDBOX_CHECK_LABEL.to_string(), "false".to_string());
 
-        let config = ContainerCreateBody {
+        let mut config = ContainerCreateBody {
             image: Some(image.clone()),
             labels: Some(labels),
             tty: Some(tty),
             open_stdin: Some(open_stdin),
-            env: prepared_launch.env_vars,
-            cmd: prepared_launch.command,
-            entrypoint: prepared_launch.entrypoint,
+            env: Some(env),
+            cmd: command,
             exposed_ports: (!exposed_ports.is_empty()).then_some(exposed_ports),
             host_config: Some(host_config),
             ..Default::default()
         };
 
-        if isolation_mode == IsolationMode::Sandboxed {
+        if let Some(policy) = sandbox_policy {
+            let standalone = required_features
+                .iter()
+                .any(|flag| flag == mantissa_sandbox_policy::SANDBOX_SESSION);
+            self.prepare_sandboxed_create(
+                &mut config,
+                (!standalone).then_some(image.as_str()),
+                &policy,
+            )
+            .await?;
             self.check_sandbox(&config).await?;
         }
 
