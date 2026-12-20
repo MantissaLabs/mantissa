@@ -51,6 +51,7 @@ impl Artifact {
                 build: hash.clone(),
                 supervisor_sha256: hash.clone(),
                 sandbox_session: true,
+                sandbox_gpu: true,
                 sandbox_sha256: hash.clone(),
             },
             kernel_version: "test".into(),

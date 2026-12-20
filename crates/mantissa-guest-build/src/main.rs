@@ -171,6 +171,7 @@ fn build(output: &Path, nvidia: bool) -> Result<()> {
         build: identity[1].clone(),
         supervisor_sha256: sha256(&output.join("mantissa-guest-init"))?,
         sandbox_session: true,
+        sandbox_gpu: true,
         sandbox_sha256: sha256(&output.join("mantissa-sandbox-init"))?,
     };
     manifest.verify(output, env::consts::ARCH)?;

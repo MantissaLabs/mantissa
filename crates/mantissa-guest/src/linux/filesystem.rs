@@ -6,6 +6,7 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
+use mantissa_sandbox_policy::NvidiaComputeDevices;
 use nix::mount::{MsFlags, mount};
 use rustix::fs::{AtFlags, Mode, OFlags};
 
@@ -27,9 +28,8 @@ struct Mount {
 #[cfg(test)]
 mod tests;
 
-/// Check disk identities and GPU drivers before committing the guest configuration.
+/// Checks disk identities before the guest commits to a workload configuration.
 pub(super) fn preflight(configuration: &Configuration) -> Result<()> {
-    gpu_devices(configuration.gpu_count)?;
     let (application, attachments) = devices(configuration)?;
     existing_device_mount(&application, "/workload", false)?;
 
@@ -69,7 +69,10 @@ pub(super) fn verify(configuration: &Configuration) -> Result<()> {
 
 /// Resolves every requested disk before mounting anything, then prepares protected
 /// application paths.
-pub(super) fn configure(configuration: &Configuration) -> Result<()> {
+pub(super) fn configure(
+    configuration: &Configuration,
+    gpu_devices: &NvidiaComputeDevices,
+) -> Result<()> {
     let (application, mut attachments) = devices(configuration)?;
     attachments.sort_by_key(|(attachment, _)| Path::new(&attachment.target).components().count());
 
@@ -90,7 +93,7 @@ pub(super) fn configure(configuration: &Configuration) -> Result<()> {
 
     pseudo_filesystems(configuration.limits.memory_bytes)?;
 
-    if configuration.gpu_count > 0 {
+    if !gpu_devices.paths().is_empty() {
         // Mount the whole trusted directory so the image cannot add a library
         // to the front of the dynamic linker's search path.
         let target = directory("mantissa-nvidia")?;
@@ -102,18 +105,16 @@ pub(super) fn configure(configuration: &Configuration) -> Result<()> {
         )?;
     }
 
-    for device in gpu_devices(configuration.gpu_count)? {
-        let relative = format!("dev/{device}");
-        let target = target_file(&relative)?;
-        let source = Path::new("/dev").join(device);
+    for source in gpu_devices.paths() {
+        let target = target_file(source.trim_start_matches('/'))?;
 
         // These are private guest nodes. Give the workload user access without
         // requiring a host GPU group or granting access to the rest of devtmpfs.
-        std::os::unix::fs::chown(&source, Some(configuration.uid), Some(configuration.gid))?;
+        std::os::unix::fs::chown(source, Some(configuration.uid), Some(configuration.gid))?;
         bind_file(
-            &source,
+            Path::new(source),
             &target,
-            &format!("/workload/{relative}"),
+            &format!("/workload{source}"),
             MsFlags::MS_NOSUID | MsFlags::MS_NOEXEC,
         )?;
     }
@@ -132,77 +133,6 @@ pub(super) fn configure(configuration: &Configuration) -> Result<()> {
     }
 
     Ok(())
-}
-
-/// Select only compute devices created by the guest drivers. PCI addresses
-/// change at boot, so the guest uses its own device names and checks the count.
-fn gpu_devices(count: u32) -> Result<Vec<String>> {
-    if count == 0 {
-        return Ok(Vec::new());
-    }
-
-    let dev = Path::new("/dev");
-    let devices = gpu_device_names(Path::new("/sys/bus/pci/devices"), dev, count)?;
-    for name in &devices {
-        let node = fs::symlink_metadata(dev.join(name))?;
-        ensure!(
-            node.file_type().is_char_device(),
-            "invalid guest GPU device {name}"
-        );
-    }
-
-    Ok(devices)
-}
-
-/// Requires an NVIDIA driver for every assigned card and excludes display devices.
-fn gpu_device_names(pci: &Path, dev: &Path, count: u32) -> Result<Vec<String>> {
-    let mut detected = 0;
-    for entry in fs::read_dir(pci)? {
-        let device = entry?.path();
-        if !fs::read_to_string(device.join("class"))?.starts_with("0x03") {
-            continue;
-        }
-
-        let driver =
-            fs::read_link(device.join("driver")).context("assigned GPU has no guest driver")?;
-        ensure!(
-            driver.ends_with("nvidia"),
-            "assigned GPU requires the NVIDIA driver"
-        );
-        detected += 1;
-    }
-
-    ensure!(
-        detected == count,
-        "guest detected {detected} of {count} assigned GPUs"
-    );
-
-    let mut devices = numbered_devices(dev, "nvidia")?;
-    ensure!(
-        devices.len() == count as usize,
-        "missing NVIDIA guest GPU devices"
-    );
-    devices.push("nvidiactl".into());
-    devices.push("nvidia-uvm".into());
-
-    Ok(devices)
-}
-
-/// Match numbered GPU nodes without including control files or display outputs.
-fn numbered_devices(directory: &Path, prefix: &str) -> Result<Vec<String>> {
-    let mut names = Vec::new();
-    for entry in fs::read_dir(directory)? {
-        let name = entry?.file_name();
-        if let Some(name) = name.to_str()
-            && let Some(number) = name.strip_prefix(prefix)
-            && !number.is_empty()
-            && number.bytes().all(|byte| byte.is_ascii_digit())
-        {
-            names.push(name.to_owned());
-        }
-    }
-
-    Ok(names)
 }
 
 /// Updates the mounted root once while keeping every child inode and read-only drive intact.

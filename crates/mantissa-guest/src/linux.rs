@@ -2,6 +2,7 @@ use std::fs;
 use std::io;
 
 use anyhow::{Context, Result, ensure};
+use mantissa_sandbox_policy::NvidiaComputeDevices;
 
 use crate::model::Configuration;
 
@@ -13,6 +14,7 @@ mod validation;
 
 pub use filesystem::filesystem_uuid;
 pub(crate) use filesystem::sync_workload;
+pub(crate) use nvidia::{assigned_devices, grant_gpu_access};
 pub(crate) use process::command;
 pub(crate) use process::prepare_child;
 pub(crate) use validation::{validate, validate_command};
@@ -114,8 +116,11 @@ pub(crate) fn initialize() -> Result<()> {
 }
 
 /// Completes immutable setup before the first application or exec process may start.
-pub(crate) async fn configure(configuration: &Configuration) -> Result<()> {
-    filesystem::configure(configuration)?;
+pub(crate) async fn configure(
+    configuration: &Configuration,
+    gpu_devices: &NvidiaComputeDevices,
+) -> Result<()> {
+    filesystem::configure(configuration, gpu_devices)?;
     crate::cgroup::configure(&configuration.limits)?;
     network::configure(configuration).await
 }

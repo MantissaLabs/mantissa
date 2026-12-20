@@ -30,8 +30,9 @@ administrators should have access to the [admin API](permissions.md#trust-bounda
 
 Docker workers need a current `mantissa-sandbox-init`. Firecracker workers
 need a signed guest built with standalone sandbox support. A guest without
-that capability can still run ordinary workloads. Standalone GPU requests
-are rejected until device access is supported by this policy.
+that capability can still run ordinary workloads. Standalone sandboxes
+reject GPU requests on both platforms. See [sandboxed GPU access](gpu-setup.md#sandboxed-gpu-access)
+for Firecracker agents.
 
 Upgrade all participating nodes before creating sandboxes. Earlier binaries
 cannot decode the new sandbox workload owner.

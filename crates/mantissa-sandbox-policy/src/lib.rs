@@ -84,6 +84,45 @@ impl RuntimeSandboxPathRule {
     }
 }
 
+/// NVIDIA compute devices selected by the runtime. Only driver-assigned
+/// minor numbers can contribute paths to this list.
+#[derive(Debug, Default)]
+pub struct NvidiaComputeDevices {
+    paths: Vec<String>,
+}
+
+impl NvidiaComputeDevices {
+    /// Names the assigned cards in the workload's device namespace. They
+    /// share one control device and one unified memory device.
+    pub fn from_minors(minors: &[u32]) -> Self {
+        if minors.is_empty() {
+            return Self::default();
+        }
+
+        let mut paths = Vec::with_capacity(minors.len() + 2);
+        paths.extend(minors.iter().map(|minor| format!("/dev/nvidia{minor}")));
+        paths.push("/dev/nvidiactl".into());
+        paths.push("/dev/nvidia-uvm".into());
+
+        Self { paths }
+    }
+
+    /// Gives the runtime the exact files to verify and expose to the workload.
+    pub fn paths(&self) -> &[String] {
+        &self.paths
+    }
+
+    /// Grants device operations on the selected files while keeping the
+    /// rest of the device directory outside the grant.
+    pub fn grant_access(&self, policy: &mut RuntimeSandboxPolicy) {
+        policy.filesystem.extend(
+            self.paths.iter().map(|path| {
+                RuntimeSandboxPathRule::file(path, RuntimeSandboxAccessMode::ReadWrite)
+            }),
+        );
+    }
+}
+
 /// Selects whether the helper must block workload network access.
 #[derive(
     Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash,

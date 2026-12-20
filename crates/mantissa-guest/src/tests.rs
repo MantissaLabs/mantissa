@@ -964,6 +964,67 @@ async fn exec_input_capabilities_hold_guest_capacity_until_released() -> anyhow:
         .await
 }
 
+/// Start and exec must grant the same GPU files without changing the
+/// workspace, network restrictions or access to other devices.
+#[test]
+fn sandboxed_gpu_commands_use_only_the_assigned_devices() -> anyhow::Result<()> {
+    use mantissa_sandbox_policy::{
+        MANTISSA_SANDBOX_HELPER_PATH, MANTISSA_SANDBOX_POLICY_ENV_VAR, NvidiaComputeDevices,
+        RuntimeSandboxAccessMode, RuntimeSandboxNetworkMode, RuntimeSandboxPathRule,
+        RuntimeSandboxPolicy,
+    };
+
+    let read = RuntimeSandboxAccessMode::Read;
+    let read_write = RuntimeSandboxAccessMode::ReadWrite;
+    let mut request = configuration("run-inference");
+    request.directory = "/workspace".into();
+    request
+        .environment
+        .push(("NVIDIA_VISIBLE_DEVICES".into(), "all".into()));
+
+    let mut policy = RuntimeSandboxPolicy {
+        working_directory: Some("/workspace".into()),
+        filesystem: vec![RuntimeSandboxPathRule::directory("/workspace", read_write)],
+        network: RuntimeSandboxNetworkMode::Blocked,
+    };
+    let mut expected = policy.clone();
+    crate::linux::grant_gpu_access(&mut policy, &crate::linux::assigned_devices(0)?);
+    assert_eq!(policy, expected, "CPU workload gained driver permissions");
+
+    request.gpu_count = 2;
+    let devices = NvidiaComputeDevices::from_minors(&[2, 7]);
+    crate::linux::grant_gpu_access(&mut policy, &devices);
+    request.sandbox = Some(policy);
+    request.validate()?;
+
+    expected.filesystem.extend([
+        RuntimeSandboxPathRule::file("/dev/nvidia2", read_write),
+        RuntimeSandboxPathRule::file("/dev/nvidia7", read_write),
+        RuntimeSandboxPathRule::file("/dev/nvidiactl", read_write),
+        RuntimeSandboxPathRule::file("/dev/nvidia-uvm", read_write),
+        RuntimeSandboxPathRule::directory("/mantissa-nvidia", read),
+        RuntimeSandboxPathRule::directory("/proc/driver/nvidia/gpus", read),
+        RuntimeSandboxPathRule::file("/proc/driver/nvidia/params", read),
+        RuntimeSandboxPathRule::file("/proc/devices", read),
+    ]);
+
+    let exec = vec!["nvidia-smi".into(), "-L".into()];
+    for arguments in [&request.command, &exec] {
+        let command = crate::linux::command(arguments, &request, true)?;
+        assert_eq!(command.get_program(), MANTISSA_SANDBOX_HELPER_PATH);
+
+        let encoded = command
+            .get_envs()
+            .find(|(key, _)| *key == MANTISSA_SANDBOX_POLICY_ENV_VAR)
+            .and_then(|(_, value)| value?.to_str())
+            .expect("missing sandbox policy");
+        let actual = RuntimeSandboxPolicy::decode_env_value(encoded)?;
+        assert_eq!(actual, expected, "wrong sandbox policy for {arguments:?}");
+    }
+
+    Ok(())
+}
+
 /// Only GPU workloads see driver tools and libraries. CUDA applications
 /// retain their own runtime and framework search paths for start and exec.
 #[test]

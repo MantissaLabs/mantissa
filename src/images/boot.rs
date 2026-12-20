@@ -435,6 +435,7 @@ pub(super) async fn resolve_platforms(
     session: &RegistrySession,
     trust: &BootTrust,
     platforms: &mut Vec<ImagePlatformManifest>,
+    require_gpu_sandbox: bool,
 ) -> ImageResult<()> {
     let (_, digest, bytes) = session.manifest(&session.reference, None).await?;
     super::signatures::verify_boot(session, &digest, &bytes, trust).await?;
@@ -449,6 +450,13 @@ pub(super) async fn resolve_platforms(
         configuration
             .validate(&platform.architecture, &firecracker_version()?)
             .map_err(boot_format)?;
+
+        if require_gpu_sandbox {
+            configuration
+                .require_gpu_sandbox()
+                .map_err(|error| ImageError::Unsupported(error.to_string()))?;
+        }
+
         supported.push(ImagePlatformManifest {
             boot_manifest_digest: Some(selected.digest.clone()),
             ..platform

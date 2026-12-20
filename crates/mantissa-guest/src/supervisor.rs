@@ -140,7 +140,15 @@ impl Supervisor {
 
     /// Applies one immutable workload configuration before start is allowed.
     /// Retrying the same configuration completes any interrupted guest setup.
-    pub async fn configure(&self, configuration: Configuration) -> Result<()> {
+    pub async fn configure(&self, mut configuration: Configuration) -> Result<()> {
+        let gpu_devices = linux::assigned_devices(configuration.gpu_count)?;
+
+        // Check the final policy against the guest limits and compare that
+        // same policy on retries so device changes cannot go unnoticed.
+        if let Some(policy) = &mut configuration.sandbox {
+            linux::grant_gpu_access(policy, &gpu_devices);
+        }
+
         linux::validate(&configuration)?;
         ensure!(
             configuration.sandbox.is_none() || self.sandbox_ready(),
@@ -178,7 +186,7 @@ impl Supervisor {
         self.0.state.borrow_mut().configuration = Some(configuration.clone());
 
         if self.0.guest {
-            linux::configure(&configuration).await?;
+            linux::configure(&configuration, &gpu_devices).await?;
         }
         self.0.state.borrow_mut().status.phase = Phase::Configured;
 

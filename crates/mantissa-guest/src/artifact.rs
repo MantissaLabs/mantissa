@@ -114,6 +114,17 @@ pub struct BootConfiguration {
 }
 
 impl BootConfiguration {
+    /// Requires both the driver and a supervisor that grants sandboxed
+    /// processes access to the cards assigned to this VM.
+    pub fn require_gpu_sandbox(&self) -> Result<()> {
+        ensure!(
+            self.nvidia_driver.is_some() && self.programs.sandbox_gpu,
+            "select an NVIDIA guest release with sandboxed GPU support"
+        );
+
+        Ok(())
+    }
+
     /// Checks the artifact contract before nodes fetch its bounded kernel and initramfs
     /// blobs.
     pub fn validate(&self, architecture: &str, firecracker: &str) -> Result<()> {
@@ -254,6 +265,9 @@ pub struct Programs {
     /// Only a signed build with the persistent helper can host standalone sandboxes.
     #[serde(default)]
     pub sandbox_session: bool,
+    /// The supervisor derives sandbox rules from the guest's NVIDIA devices.
+    #[serde(default)]
+    pub sandbox_gpu: bool,
 }
 
 impl Programs {

@@ -66,6 +66,7 @@ fn main() {{
         build: "a".repeat(64),
         supervisor_sha256: sha256(&directory.join("mantissa-guest-init")).unwrap(),
         sandbox_session: true,
+        sandbox_gpu: true,
         sandbox_sha256: sha256(&directory.join("mantissa-sandbox-init")).unwrap(),
     };
     fs::write(

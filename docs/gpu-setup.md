@@ -20,7 +20,10 @@ mantissa tasks start inference --image ghcr.io/org/inference:latest \
 The same flags work with `jobs run` and `agents submit`. In manifests, put
 `gpu` in the service task's `resources` or the job or agent's
 `execution.resources`. Direct REST task requests put `gpu` beside `cpu_millis`.
-Standalone sandboxes do not support GPUs.
+For sandboxed agents, use Firecracker with a guest that supports
+[sandboxed GPU access](#sandboxed-gpu-access). Docker's sandbox policy
+does not grant GPU access. Standalone sandboxes reject GPU requests on
+both platforms.
 
 ```ron
 resources: (
@@ -158,8 +161,26 @@ print(torch.ones(8, device="cuda").sum().item())
 PYTHON
 ```
 
-After the task stops, repeat the test to check device reset
-and reuse.
+After the task stops, repeat the test to check device reset and reuse.
+
+### Sandboxed GPU access
+
+A sandboxed Firecracker workload needs a signed NVIDIA guest whose
+`programs.sandbox_gpu` flag is true. An NVIDIA digest alone confirms that
+the release includes a driver. Mantissa checks the flag at submission and
+again before launching a saved workload. If the saved guest lacks support,
+select a compatible release and resubmit the workload.
+
+The guest grants the main process and each exec command read and write
+access to the assigned cards, `/dev/nvidiactl` and `/dev/nvidia-uvm`.
+It grants read access to `/mantissa-nvidia`, `/proc/devices`,
+`/proc/driver/nvidia/params` and `/proc/driver/nvidia/gpus`. The workspace
+and network rules stay in effect. Device numbers come from the guest
+driver and can differ from host device numbers.
+
+Run the device count and CUDA checks above under the agent's sandbox
+policy before relying on GPU access. A successful VM boot alone does
+not verify that a sandboxed application can run CUDA.
 
 ## Docker with NVIDIA GPUs
 

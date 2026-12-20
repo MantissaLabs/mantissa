@@ -143,6 +143,12 @@ impl FirecrackerRuntimeBackend {
             "Firecracker GPU assignment does not match the signed guest driver"
         );
 
+        // A saved workload may still reference a guest accepted before
+        // this worker checked sandboxed GPU access at submission.
+        if !gpu_ids.is_empty() && request.sandbox_policy.is_some() {
+            boot.files.configuration.require_gpu_sandbox()?;
+        }
+
         let mut configuration = guest_configuration(&base, &request, resources)?;
         let egress = self
             .egress_for(request.networks.iter().map(|network| network.network_id))

@@ -312,7 +312,12 @@ impl ImageService {
             let trust = self.trust_for_boot(source).await?;
             tokio::time::timeout(
                 Duration::from_secs(self.configuration.deadline_secs),
-                super::boot::resolve_platforms(&session, &trust, &mut platforms),
+                super::boot::resolve_platforms(
+                    &session,
+                    &trust,
+                    &mut platforms,
+                    execution.gpu.count > 0 && execution.sandbox_policy.is_some(),
+                ),
             )
             .await
             .map_err(|_| ImageError::Transport("boot authorization deadline exceeded".into()))??;

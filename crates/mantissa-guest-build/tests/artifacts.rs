@@ -663,6 +663,41 @@ fn publisher_exposes_the_signed_release_through_the_mantissa_registry() -> anyho
     })
 }
 
+/// Sandboxed GPU workloads require the NVIDIA variant and an explicit
+/// supervisor capability in the signed guest metadata.
+#[test]
+fn sandboxed_gpu_access_requires_driver_and_supervisor_support() -> anyhow::Result<()> {
+    use mantissa_guest::artifact::BootConfiguration;
+    use mantissa_guest_build::bundle;
+
+    let directory = tempfile::tempdir()?;
+    let standard = directory.path().join("guest");
+    let nvidia = directory.path().join("guest-nvidia");
+    fs::create_dir(&standard)?;
+    fixture(&standard);
+    guest_release_build::nvidia_fixture(&standard, &nvidia)?;
+
+    assert!(
+        bundle::verify(&standard)?.require_gpu_sandbox().is_err(),
+        "accepted a guest without the NVIDIA driver"
+    );
+    let guest = bundle::verify(&nvidia)?;
+    guest.require_gpu_sandbox()?;
+
+    let mut metadata = serde_json::to_value(&guest)?;
+    metadata["programs"]
+        .as_object_mut()
+        .unwrap()
+        .remove("sandbox_gpu");
+    let older: BootConfiguration = serde_json::from_value(metadata)?;
+    assert!(
+        older.require_gpu_sandbox().is_err(),
+        "accepted a supervisor that cannot grant sandboxed GPU access"
+    );
+
+    Ok(())
+}
+
 /// The standard kernel stays module-free and a GPU guest must ship both signed
 /// modules, matching firmware and compute libraries.
 #[test]
