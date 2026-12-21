@@ -3136,6 +3136,8 @@ mod tests {
             ("duplicate", vec!["0000:01:00.0", "0000:01:00.0"]),
             ("missing domain", vec!["01:00.0"]),
             ("noncanonical", vec!["0000:AB:00.0"]),
+            ("NVML domain", vec!["00000000:01:00.0"]),
+            ("leading space", vec![" 0000:01:00.0"]),
             ("path", vec!["../../devices"]),
         ] {
             let mut config = RuntimeRegistryConfig::default();

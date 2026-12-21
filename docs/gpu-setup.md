@@ -279,6 +279,9 @@ Choose a selector for each card.
 - `pci:<bus>` / `pcibus:<bus>` / `pcibusid:<bus>`
 - `index:<n>`
 
+PCI selectors match both the Linux address `0000:81:00.0` and the
+zero-padded NVML address `00000000:81:00.0`. The first matching rule wins.
+
 Use `disable` to exclude the device or `id:<device_id>` to set its scheduler
 ID. Prefer a UUID selector because driver indexes can change across reboots.
 

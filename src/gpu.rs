@@ -48,18 +48,27 @@ pub fn read_gpu_device_overrides() -> Vec<GpuDeviceOverride> {
     }
 }
 
-/// # Description:
-///
-/// Returns the first override that matches the supplied GPU identity fields.
+/// Select the first matching rule so a specific device can take precedence
+/// over a later index rule.
 pub fn gpu_device_override_for<'a>(
     uuid: Option<&str>,
     pci_bus_id: Option<&str>,
     index: u32,
     overrides: &'a [GpuDeviceOverride],
 ) -> Option<&'a GpuDeviceOverride> {
-    overrides
-        .iter()
-        .find(|entry| selector_matches_device(&entry.selector, uuid, pci_bus_id, index))
+    if overrides.is_empty() {
+        return None;
+    }
+
+    let pci_bus_id = pci_bus_id.and_then(short_pci_address);
+
+    overrides.iter().find(|entry| match &entry.selector {
+        GpuDeviceSelector::Uuid(value) => uuid.is_some_and(|id| id.eq_ignore_ascii_case(value)),
+        GpuDeviceSelector::PciBusId(value) => pci_bus_id
+            .zip(short_pci_address(value))
+            .is_some_and(|(device, selector)| device.eq_ignore_ascii_case(selector)),
+        GpuDeviceSelector::Index(value) => *value == index,
+    })
 }
 
 /// # Description:
@@ -93,21 +102,20 @@ fn parse_gpu_device_override(entry: &str) -> Option<GpuDeviceOverride> {
     Some(GpuDeviceOverride { selector, action })
 }
 
-/// # Description:
-///
-/// Parses the selector portion of an override entry.
+/// Reject malformed selectors before matching them against discovered GPUs.
 fn parse_override_selector(raw: &str) -> Option<GpuDeviceSelector> {
-    let (kind_raw, value_raw) = raw.split_once(':')?;
-    let kind = kind_raw.trim().to_ascii_lowercase();
-    let value = value_raw.trim();
+    let (kind, value) = raw.split_once(':')?;
+    let value = value.trim();
     if value.is_empty() {
         return None;
     }
 
-    match kind.as_str() {
+    match kind.trim().to_ascii_lowercase().as_str() {
         "uuid" => Some(GpuDeviceSelector::Uuid(value.to_string())),
-        "pci" | "pcibus" | "pcibusid" => Some(GpuDeviceSelector::PciBusId(value.to_string())),
-        "index" => value.parse::<u32>().ok().map(GpuDeviceSelector::Index),
+        "pci" | "pcibus" | "pcibusid" => Some(GpuDeviceSelector::PciBusId(
+            short_pci_address(value)?.to_owned(),
+        )),
+        "index" => value.parse().ok().map(GpuDeviceSelector::Index),
         _ => None,
     }
 }
@@ -129,26 +137,6 @@ fn parse_override_action(raw: &str) -> Option<GpuDeviceOverrideAction> {
     }
 
     Some(GpuDeviceOverrideAction::OverrideId(trimmed.to_string()))
-}
-
-/// # Description:
-///
-/// Checks whether a selector matches the provided GPU identity fields.
-fn selector_matches_device(
-    selector: &GpuDeviceSelector,
-    uuid: Option<&str>,
-    pci_bus_id: Option<&str>,
-    index: u32,
-) -> bool {
-    match selector {
-        GpuDeviceSelector::Uuid(value) => uuid
-            .map(|candidate| candidate.eq_ignore_ascii_case(value))
-            .unwrap_or(false),
-        GpuDeviceSelector::PciBusId(value) => pci_bus_id
-            .map(|candidate| candidate.eq_ignore_ascii_case(value))
-            .unwrap_or(false),
-        GpuDeviceSelector::Index(value) => *value == index,
-    }
 }
 
 /// # Description:
@@ -513,34 +501,103 @@ impl<T> GpuInventory<T> {
     }
 }
 
-/// Accept canonical Linux PCI addresses before using them as path components.
-pub(crate) fn valid_pci_address(address: &str) -> bool {
-    let mut fields = address.split(':');
-    let (Some(domain), Some(bus), Some(slot), None) =
-        (fields.next(), fields.next(), fields.next(), fields.next())
-    else {
-        return false;
-    };
-    let Some((device, function)) = slot.split_once('.') else {
-        return false;
+/// Return the four-digit domain form for matching Linux and NVML devices.
+/// Only leading zeroes can be discarded without changing the PCI domain.
+pub(crate) fn short_pci_address(address: &str) -> Option<&str> {
+    let address = address.trim();
+    let address = if address.len() == "00000000:00:00.0".len() {
+        address.strip_prefix("0000")?
+    } else {
+        address
     };
 
+    let (domain, rest) = address.split_once(':')?;
+    let (bus, slot) = rest.split_once(':')?;
+    let (device, function) = slot.split_once('.')?;
     let hex = |value: &str, width| {
-        value.len() == width
-            && value
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+        value.len() == width && value.bytes().all(|byte| byte.is_ascii_hexdigit())
     };
-    hex(domain, 4)
+
+    let valid = hex(domain, 4)
         && hex(bus, 2)
         && hex(device, 2)
         && device <= "1f"
-        && matches!(function.as_bytes(), [b'0'..=b'7'])
+        && matches!(function.as_bytes(), [b'0'..=b'7']);
+
+    valid.then_some(address)
+}
+
+/// Require canonical lowercase Linux addresses before using them as path components.
+pub(crate) fn valid_pci_address(address: &str) -> bool {
+    short_pci_address(address) == Some(address)
+        && !address.bytes().any(|byte| byte.is_ascii_uppercase())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A PCI override must apply to the same card whether the operator or
+    /// the driver uses the longer NVML domain.
+    #[test]
+    fn pci_overrides_match_linux_and_nvml_addresses() {
+        let overrides = parse_gpu_device_overrides(
+            "pci:0000:81:00.0=id:inference;
+             pcibus:0000000A:AB:1F.7=disable;
+             index:0=id:fallback",
+        );
+        let action = |address| {
+            gpu_device_override_for(None, address, 0, &overrides).map(|entry| &entry.action)
+        };
+
+        for address in ["0000:81:00.0", "00000000:81:00.0"] {
+            assert_eq!(
+                action(Some(address)),
+                Some(&GpuDeviceOverrideAction::OverrideId("inference".into())),
+                "expected the configured scheduler ID for {address}"
+            );
+        }
+
+        for address in ["000a:ab:1f.7", "0000000A:AB:1F.7"] {
+            assert_eq!(
+                action(Some(address)),
+                Some(&GpuDeviceOverrideAction::Disable),
+                "expected the PCI rule to disable {address} before the index rule"
+            );
+        }
+
+        for address in [
+            None,
+            Some("0001:81:00.0"),
+            Some("0000:81:00.1"),
+            Some("00010000:81:00.0"),
+        ] {
+            assert_eq!(
+                action(address),
+                Some(&GpuDeviceOverrideAction::OverrideId("fallback".into())),
+                "expected the index rule for an unrelated or absent address {address:?}"
+            );
+        }
+    }
+
+    /// Reject malformed addresses so the override parser can report the
+    /// bad rule before the worker advertises its GPUs.
+    #[test]
+    fn pci_overrides_reject_invalid_addresses() {
+        for (case, address) in [
+            ("domain overflow", "00010000:81:00.0"),
+            ("missing domain", "81:00.0"),
+            ("invalid bus", "0000:zz:00.0"),
+            ("device out of range", "0000:81:20.0"),
+            ("function out of range", "0000:81:00.8"),
+        ] {
+            let rule = format!("pcibusid:{address}=disable");
+            assert!(
+                parse_gpu_device_override(&rule).is_none(),
+                "{case} accepted {address}"
+            );
+        }
+    }
 
     /// A peer or retry cannot supply extra devices, repeat one GPU or swap runtimes.
     #[test]

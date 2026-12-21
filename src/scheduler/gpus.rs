@@ -8,7 +8,7 @@ use super::state::SchedulerState;
 use super::{
     GpuDevice, GpuDeviceReservation, GpuDeviceSpec, GpuDeviceState, Scheduler, SchedulerError,
 };
-use crate::gpu::{VFIO_PREFIX, valid_pci_address};
+use crate::gpu::{VFIO_PREFIX, short_pci_address};
 use crate::runtime::set::RuntimeSet;
 
 /// Check the devices selected for release while new launches are excluded.
@@ -61,22 +61,14 @@ pub(super) async fn retained_gpus<'a>(
     Ok(retained)
 }
 
-/// Match NVML PCI addresses with eight domain digits to Linux PCI addresses
-/// so a driver change cannot give a second lease to the same PCI function.
+/// Use one key per PCI function so a driver change cannot allow a second lease.
 fn pci_address(device: &GpuDevice) -> Option<String> {
     let address = device
         .device_id
         .strip_prefix(VFIO_PREFIX)
         .or(device.pci_bus_id.as_deref())?;
-    let address = address.trim();
-    let address = if address.len() == "00000000:00:00.0".len() {
-        address.strip_prefix("0000")?
-    } else {
-        address
-    };
-    let address = address.to_ascii_lowercase();
 
-    valid_pci_address(&address).then_some(address)
+    short_pci_address(address).map(str::to_ascii_lowercase)
 }
 
 /// Build one inventory with at most one runtime binding per physical GPU.
