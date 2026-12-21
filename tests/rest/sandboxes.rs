@@ -1,22 +1,29 @@
 use crate::common;
 use crate::common::convergence::wait_until;
+use crate::common::testkit::vfio_gpu_worker;
 use crate::harness::RestTestHarness;
 use axum::http::{Method, StatusCode};
 use serde_json::json;
 use std::time::Duration;
 use uuid::Uuid;
 
-// The HTTP facade must keep the original assignment and close command input
-// before waiting for a command that reads until EOF.
+// The HTTP facade must preserve the GPU assignment across retries and exec,
+// and close command input before waiting for a command that reads until EOF.
 local_test!(rest_sandbox_lifecycle, {
-    let harness = RestTestHarness::new().await;
+    let harness = RestTestHarness::new_with_runtime_backend(vfio_gpu_worker()).await;
     let request = json!({
         "request_id": Uuid::new_v4(),
-        "execution_platform": "oci",
+        "execution_platform": "microvm",
         "image": "busybox:1.37.0",
         "resources": {
             "cpu_millis": 250,
-            "memory_mb": 128
+            "memory_mb": 128,
+            "gpu": {
+                "count": 1,
+                "model": "H100",
+                "min_memory": "70GiB",
+                "min_compute_capability": "9.0"
+            }
         }
     });
 
@@ -24,6 +31,9 @@ local_test!(rest_sandbox_lifecycle, {
         .json_request(Method::POST, "/v1/sandboxes", true, Some(request.clone()))
         .await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["resources"], request["resources"]);
+    assert_eq!(created["gpu_device_ids"], json!(["vfio:0000:03:00.0"]));
+
     let id = created["id"].as_str().expect("assigned sandbox ID");
     let path = format!("/v1/sandboxes/{id}");
 
@@ -33,6 +43,7 @@ local_test!(rest_sandbox_lifecycle, {
     assert_eq!(status, StatusCode::OK, "{replayed}");
     assert_eq!(replayed["id"], id);
     assert_eq!(replayed["expires_at"], created["expires_at"]);
+    assert_eq!(replayed["gpu_device_ids"], created["gpu_device_ids"]);
 
     let ready = wait_until(
         Duration::from_secs(10),
@@ -59,6 +70,10 @@ local_test!(rest_sandbox_lifecycle, {
     assert_eq!(output["exit_code"], 0);
     assert_eq!(output["truncated"], false);
 
+    let (status, current) = harness.json_request(Method::GET, &path, true, None).await;
+    assert_eq!(status, StatusCode::OK, "{current}");
+    assert_eq!(current["gpu_device_ids"], created["gpu_device_ids"]);
+
     let (status, stopped) = harness
         .json_request(Method::POST, &format!("{path}/terminate"), true, None)
         .await;
@@ -66,7 +81,7 @@ local_test!(rest_sandbox_lifecycle, {
     assert_eq!(stopped["state"], "stopping");
 });
 
-// A client typo must never weaken isolation or start an unintended sandbox.
+// The daemon owns the network policy and the worker selects GPU devices.
 local_test!(rest_sandbox_rejects_policy_overrides, {
     let harness = RestTestHarness::new().await;
     let request = json!({
@@ -76,12 +91,19 @@ local_test!(rest_sandbox_rejects_policy_overrides, {
         "resources": {
             "cpu_millis": 250,
             "memory_mb": 128
-        },
-        "network": "allow_all"
+        }
     });
 
-    let (status, body) = harness
-        .json_request(Method::POST, "/v1/sandboxes", true, Some(request))
-        .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    for (field, value) in [
+        ("network", json!("allow_all")),
+        ("gpu_device_ids", json!(["GPU-abc"])),
+    ] {
+        let mut invalid = request.clone();
+        invalid[field] = value;
+
+        let (status, body) = harness
+            .json_request(Method::POST, "/v1/sandboxes", true, Some(invalid))
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{field} returned {body}");
+    }
 });

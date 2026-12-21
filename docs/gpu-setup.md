@@ -17,12 +17,12 @@ mantissa tasks start inference --image ghcr.io/org/inference:latest \
   --gpu-min-memory 70GiB --gpu-min-compute-capability 9.0
 ```
 
-The same flags work with `jobs run` and `agents submit`. In manifests, put
+The same flags work with `jobs run`, `agents submit` and
+[`sbx create`](sandboxes.md#reserving-gpus). In manifests, put
 `gpu` in the service task's `resources` or the job or agent's
 `execution.resources`. Direct REST task requests put `gpu` beside `cpu_millis`.
-Sandboxed agents can request GPUs on [Firecracker](#sandboxed-gpu-access)
-or [Docker](#sandboxed-docker-workloads). Standalone sandboxes still reject
-GPU requests on both platforms.
+Sandboxed agents and standalone sandboxes can request GPUs on
+[Firecracker](#sandboxed-gpu-access) or [Docker](#sandboxed-docker-workloads).
 
 ```ron
 resources: (
@@ -177,7 +177,7 @@ It grants read access to `/mantissa-nvidia`, `/proc/devices`,
 and network rules stay in effect. Device numbers come from the guest
 driver and can differ from host device numbers.
 
-Run the device count and CUDA checks above under the agent's sandbox
+Run the device count and CUDA checks above under the workload's sandbox
 policy before relying on GPU access. A successful VM boot alone does
 not verify that a sandboxed application can run CUDA.
 

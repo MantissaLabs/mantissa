@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 use uuid::Uuid;
 
-/// Use the same GPU requirements on direct tasks, job attempts and agent runs.
+/// Apply the same GPU requirements to every workload submitted from the CLI.
 #[derive(Args, Debug)]
 pub struct GpuArgs {
     /// Number of exclusive GPUs to reserve
@@ -774,6 +774,8 @@ pub enum SandboxesCommand {
         /// Memory in whole MiB, for example 512MiB
         #[arg(long = "memory", value_parser = parse_bytes)]
         memory_bytes: u64,
+        #[command(flatten)]
+        gpu: GpuArgs,
         /// Total lifetime including image pull and startup
         #[arg(long, default_value = "15m", value_parser = parse_cli_duration)]
         timeout: Duration,
@@ -2760,17 +2762,29 @@ mod tests {
         }
     }
 
-    /// The three ad hoc submission commands must produce the same GPU requirements.
+    /// Every submission command must parse the same per-device requirements.
     #[test]
     fn workload_gpu_requirements_parse_consistently() {
-        for (group, command) in [("tasks", "start"), ("jobs", "run"), ("agents", "submit")] {
-            let parsed = MantissaCli::try_parse_from([
-                "mantissa",
-                group,
-                command,
-                "demo",
-                "--image",
-                "inference",
+        for command in [
+            &["tasks", "start", "demo"][..],
+            &["jobs", "run", "demo"],
+            &["agents", "submit", "demo"],
+            &[
+                "sbx",
+                "create",
+                "--execution-platform",
+                "oci",
+                "--cpu",
+                "1",
+                "--memory",
+                "4GiB",
+            ],
+        ] {
+            let args = ["mantissa"]
+                .into_iter()
+                .chain(command.iter().copied())
+                .chain(["--image", "inference"]);
+            let parsed = MantissaCli::try_parse_from(args.clone().chain([
                 "--gpu-count",
                 "4",
                 "--gpu-model",
@@ -2779,7 +2793,7 @@ mod tests {
                 "70GiB",
                 "--gpu-min-compute-capability",
                 "9.0",
-            ])
+            ]))
             .unwrap();
 
             let gpu: mantissa_client::gpu::GpuRequest = match parsed.cmd {
@@ -2792,6 +2806,9 @@ mod tests {
                 Command::Agents {
                     cmd: AgentsCommand::Submit(args),
                 } => args.gpu.into(),
+                Command::Sandboxes {
+                    cmd: SandboxesCommand::Create { gpu, .. },
+                } => gpu.into(),
                 _ => panic!("unexpected workload command"),
             };
 
@@ -2800,16 +2817,7 @@ mod tests {
             assert_eq!(gpu.min_memory_bytes, 70 << 30);
             assert_eq!(gpu.min_compute_capability, "9.0".parse().unwrap());
 
-            let missing_count = MantissaCli::try_parse_from([
-                "mantissa",
-                group,
-                command,
-                "demo",
-                "--image",
-                "inference",
-                "--gpu-model",
-                "H100",
-            ]);
+            let missing_count = MantissaCli::try_parse_from(args.chain(["--gpu-model", "H100"]));
             assert_eq!(
                 missing_count.unwrap_err().kind(),
                 clap::error::ErrorKind::MissingRequiredArgument

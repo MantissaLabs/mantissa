@@ -21,6 +21,7 @@ pub(super) struct Submission {
     image: String,
     cpu_millis: u64,
     memory_bytes: u64,
+    gpu: GpuRequest,
     timeout_secs: u32,
 }
 
@@ -33,7 +34,7 @@ pub(super) fn failure(code: Code, message: impl ToString) -> SandboxError {
 }
 
 impl Submission {
-    /// Reject unsupported resources before claiming a retry key or resolving an image.
+    /// Validate the workspace and its resource requirements before claiming a retry key.
     pub(super) fn read(request: create_request::Reader<'_>) -> anyhow::Result<Self> {
         let request_id = Uuid::from_slice(request.get_request_id()?)?;
         anyhow::ensure!(!request_id.is_nil(), "request_id must be a nonzero UUID");
@@ -58,10 +59,10 @@ impl Submission {
             memory_bytes,
         )?;
 
-        // Device access needs explicit policy grants on both platforms.
+        let gpu = GpuRequest::read(resources.get_gpu()?)?;
         anyhow::ensure!(
-            GpuRequest::read(resources.get_gpu()?)?.is_empty(),
-            "standalone sandboxes do not support GPU access yet"
+            !resources.has_gpu() || !gpu.is_empty(),
+            "gpu.count must be positive"
         );
 
         let timeout_secs = request.get_timeout_secs();
@@ -73,13 +74,22 @@ impl Submission {
             image: image.into(),
             cpu_millis,
             memory_bytes,
+            gpu,
             timeout_secs,
         })
     }
 
-    /// Hash the normalized fields in a fixed order. Only the image has variable length.
+    /// Match retries against the normalized options that determine the workspace.
     pub(super) fn claim(&self, manager: &SandboxManager) -> Result<Claim, SandboxError> {
         let mut digest = blake3::Hasher::new();
+
+        // A GPU object starts with '{', distinct from either platform name.
+        // CPU-only requests keep their original receipts across daemon upgrades.
+        if !self.gpu.is_empty() {
+            serde_json::to_writer(&mut digest, &self.gpu)
+                .map_err(|error| failure(Code::Internal, error))?;
+        }
+
         digest.update(self.platform.as_str().as_bytes());
         digest.update(&self.cpu_millis.to_le_bytes());
         digest.update(&self.memory_bytes.to_le_bytes());
@@ -127,7 +137,7 @@ impl Submission {
                 tty: false,
                 cpu_millis: self.cpu_millis,
                 memory_bytes: self.memory_bytes,
-                gpu: Default::default(),
+                gpu: self.gpu,
                 restart_policy: None,
                 termination_grace_period_secs: None,
                 pre_stop_command: None,

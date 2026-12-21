@@ -2,11 +2,12 @@
 mod common;
 
 use common::convergence::wait_until;
-use common::testkit::{RuntimeBackendOverrideGuard, TestNode};
+use common::testkit::{RuntimeBackendOverrideGuard, TestNode, vfio_gpu_worker};
 use mantissa::runtime::set::RuntimeSet;
 use mantissa::runtime::testing::{IN_MEMORY_RUNTIME_BACKEND_KIND, InMemoryRuntimeBackend};
 use mantissa::runtime::types::{RuntimeBackend, RuntimeListScope};
 use mantissa::server::headless::{HeadlessConfig, HeadlessKeys, HeadlessNode};
+use mantissa_client::gpu::GpuRequest;
 use mantissa_client::resources::WorkloadResources;
 use mantissa_client::sandboxes::{self, Code, CreateSandbox, SandboxError};
 use mantissa_net::noise::NoiseKeys;
@@ -31,12 +32,31 @@ fn submission() -> CreateSandbox {
     }
 }
 
-/// Check the protocol code independently of human-readable diagnostics.
-fn assert_code(error: anyhow::Error, expected: Code) {
+/// Request the worker's only VFIO card using its advertised capabilities.
+fn gpu_submission() -> CreateSandbox {
+    let mut request = submission();
+    request.execution_platform = "microvm".into();
+    request.resources.gpu = GpuRequest {
+        count: 1,
+        model: "H100".into(),
+        min_memory_bytes: 70 << 30,
+        min_compute_capability: "9.0".parse().expect("valid compute capability"),
+    };
+
+    request
+}
+
+/// Include the full request in failures so each rejected constraint is identifiable.
+async fn assert_rejected(client: &Client, request: &CreateSandbox, expected: Code) {
+    let result = sandboxes::create(client, request).await;
+    let Err(error) = result else {
+        panic!("expected {expected:?} for {request:?}, got {result:?}");
+    };
+
     let failure = error
         .downcast_ref::<SandboxError>()
         .expect("typed sandbox failure");
-    assert_eq!(failure.code, expected, "{failure}");
+    assert_eq!(failure.code, expected, "{request:?} failed with {failure}");
 }
 
 /// Wait for the helper to apply its policy before interacting with its workspace.
@@ -92,6 +112,7 @@ local_test!(sandbox_retries_share_one_workload, {
     assert_ne!(first_replay, second_replay);
     assert_eq!(sandbox.id, recovered.id);
     assert_eq!(sandbox.expires_at, recovered.expires_at);
+    assert!(sandbox.gpu_device_ids.is_empty());
 
     let page = sandboxes::list(client, None, 100)
         .await
@@ -101,10 +122,7 @@ local_test!(sandbox_retries_share_one_workload, {
     assert!(page.next.is_none());
 
     request.timeout_secs += 1;
-    let error = sandboxes::create(client, &request)
-        .await
-        .expect_err("changed request must conflict");
-    assert_code(error, Code::RequestConflict);
+    assert_rejected(client, &request, Code::RequestConflict).await;
 
     wait_ready(client, sandbox.id).await;
 
@@ -141,10 +159,7 @@ local_test!(sandbox_retries_share_one_workload, {
     assert!(removed, "worker did not remove the sandbox");
 
     request.timeout_secs -= 1;
-    let error = sandboxes::create(client, &request)
-        .await
-        .expect_err("removed sandbox must stay removed");
-    assert_code(error, Code::Gone);
+    assert_rejected(client, &request, Code::Gone).await;
 });
 
 // Invalid submissions must leave the retry key free and expose no workspace.
@@ -155,31 +170,23 @@ local_test!(sandbox_validates_before_placement, {
     let mut request = submission();
 
     request.resources.memory_mb = u64::MAX;
-    let error = sandboxes::create(client, &request)
-        .await
-        .expect_err("memory must fit bytes");
-    assert_code(error, Code::InvalidRequest);
+    assert_rejected(client, &request, Code::InvalidRequest).await;
 
     request.resources.memory_mb = 128;
     request.timeout_secs = 0;
-    let error = sandboxes::create(client, &request)
-        .await
-        .expect_err("timeout must be positive");
-    assert_code(error, Code::InvalidRequest);
+    assert_rejected(client, &request, Code::InvalidRequest).await;
 
     request.timeout_secs = 120;
-    request.resources.gpu.count = 1;
-    let error = sandboxes::create(client, &request)
-        .await
-        .expect_err("GPU access requires a device policy");
-    assert_code(error, Code::InvalidRequest);
+    request.resources.gpu.model = "H100".into();
+    assert_rejected(client, &request, Code::InvalidRequest).await;
 
-    request.resources.gpu.count = 0;
+    request.resources.gpu.count = 1;
+    request.resources.gpu.min_memory_bytes = u64::MAX;
+    assert_rejected(client, &request, Code::NoCapacity).await;
+
+    request.resources.gpu = GpuRequest::default();
     request.resources.memory_mb = 1 << 40;
-    let error = sandboxes::create(client, &request)
-        .await
-        .expect_err("an oversized request cannot be queued");
-    assert_code(error, Code::NoCapacity);
+    assert_rejected(client, &request, Code::NoCapacity).await;
 
     let page = sandboxes::list(client, None, 1)
         .await
@@ -187,14 +194,106 @@ local_test!(sandbox_validates_before_placement, {
     assert!(page.items.is_empty());
 });
 
+// Only an exact retry can recover a workspace. The same requirements
+// must also be checked against available hardware on a fresh submission.
+local_test!(sandbox_gpu_requirements_control_placement_and_retries, {
+    let _guard = RuntimeBackendOverrideGuard::install(vfio_gpu_worker());
+    let node = TestNode::new().await;
+    let client = &node.node.clients.cluster.sandboxes;
+    let mut request = gpu_submission();
+    let gpu = request.resources.gpu.clone();
+    let unavailable = [
+        GpuRequest {
+            count: 2,
+            ..gpu.clone()
+        },
+        GpuRequest {
+            model: "A100".into(),
+            ..gpu.clone()
+        },
+        GpuRequest {
+            min_memory_bytes: 80 << 30,
+            ..gpu.clone()
+        },
+        GpuRequest {
+            min_compute_capability: "10.0".parse().expect("valid compute capability"),
+            ..gpu.clone()
+        },
+    ];
+
+    for requirement in &unavailable {
+        request.resources.gpu = requirement.clone();
+        assert_rejected(client, &request, Code::NoCapacity).await;
+    }
+
+    request.resources.gpu = gpu;
+    let (created, _) = sandboxes::create(client, &request)
+        .await
+        .expect("reserve matching card");
+
+    for requirement in unavailable {
+        request.resources.gpu = requirement;
+        assert_rejected(client, &request, Code::RequestConflict).await;
+    }
+
+    sandboxes::terminate(client, created.id)
+        .await
+        .expect("release matching card");
+});
+
+// A reservation belongs to the workspace even when no command is running.
+local_test!(sandbox_holds_its_gpu_until_termination, {
+    let _guard = RuntimeBackendOverrideGuard::install(vfio_gpu_worker());
+    let node = TestNode::new().await;
+    let client = &node.node.clients.cluster.sandboxes;
+    let request = gpu_submission();
+    let (created, _) = sandboxes::create(client, &request)
+        .await
+        .expect("reserve GPU");
+    wait_ready(client, created.id).await;
+
+    let current = sandboxes::inspect(client, created.id)
+        .await
+        .expect("inspect GPU reservation");
+    assert_eq!(current.resources.gpu, request.resources.gpu);
+    assert_eq!(current.gpu_device_ids, ["vfio:0000:03:00.0"]);
+    assert_eq!(created.gpu_device_ids, current.gpu_device_ids);
+
+    let page = sandboxes::list(client, None, 100)
+        .await
+        .expect("list reservations");
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].gpu_device_ids, current.gpu_device_ids);
+
+    let mut competitor = gpu_submission();
+    competitor.resources.gpu = GpuRequest::count(1);
+    assert_rejected(client, &competitor, Code::NoCapacity).await;
+
+    sandboxes::terminate(client, created.id)
+        .await
+        .expect("terminate GPU sandbox");
+    wait_removed(client, created.id).await;
+
+    let (next, replayed) = sandboxes::create(client, &competitor)
+        .await
+        .expect("reserve released GPU");
+    assert!(!replayed);
+    assert_ne!(next.id, created.id);
+    assert_eq!(next.gpu_device_ids, current.gpu_device_ids);
+
+    sandboxes::terminate(client, next.id)
+        .await
+        .expect("release reused card");
+});
+
 // A stale replica must never authorize a command or stop while its worker is unreachable.
 local_test!(sandbox_routes_to_the_worker_and_reports_partitions, {
-    let _guard = RuntimeBackendOverrideGuard::install_default();
+    let _guard = RuntimeBackendOverrideGuard::install_factory(Arc::new(|| vfio_gpu_worker()));
     let nodes = TestNode::new_cluster_inproc(2)
         .await
         .expect("start sandbox cluster");
     let submitter = &nodes[0].node.clients.cluster.sandboxes;
-    let (sandbox, _) = sandboxes::create(submitter, &submission())
+    let (sandbox, _) = sandboxes::create(submitter, &gpu_submission())
         .await
         .expect("create sandbox");
     let (worker, peer) = if sandbox.node_id == nodes[0].id() {
@@ -223,7 +322,10 @@ local_test!(sandbox_routes_to_the_worker_and_reports_partitions, {
     let error = sandboxes::terminate(client, sandbox.id)
         .await
         .expect_err("stop needs the owning worker");
-    assert_code(error, Code::WorkerUnavailable);
+    let failure = error
+        .downcast_ref::<SandboxError>()
+        .expect("typed stop failure");
+    assert_eq!(failure.code, Code::WorkerUnavailable, "{failure}");
 
     peer.restore_peer_control_plane(worker, partition).await;
     let recovered = sandboxes::inspect(client, sandbox.id)
@@ -231,18 +333,19 @@ local_test!(sandbox_routes_to_the_worker_and_reports_partitions, {
         .expect("inspect original assignment");
     assert_eq!(recovered.state, "ready");
     assert_eq!(recovered.node_id, worker.id());
+    assert_eq!(recovered.gpu_device_ids, sandbox.gpu_device_ids);
 
     sandboxes::terminate(client, sandbox.id)
         .await
         .expect("route stop to worker");
 });
 
-// Expiry must reclaim the workspace even when the client has disconnected.
+// Expiry must reclaim the GPU even when the client has disconnected.
 local_test!(sandbox_worker_enforces_the_original_deadline, {
-    let _guard = RuntimeBackendOverrideGuard::install_default();
+    let _guard = RuntimeBackendOverrideGuard::install(vfio_gpu_worker());
     let node = TestNode::new().await;
     let client = &node.node.clients.cluster.sandboxes;
-    let mut request = submission();
+    let mut request = gpu_submission();
     request.timeout_secs = 2;
 
     let (sandbox, _) = sandboxes::create(client, &request)
@@ -250,10 +353,16 @@ local_test!(sandbox_worker_enforces_the_original_deadline, {
         .expect("create temporary sandbox");
     wait_removed(client, sandbox.id).await;
 
-    let error = sandboxes::create(client, &request)
+    assert_rejected(client, &request, Code::Gone).await;
+
+    let (next, _) = sandboxes::create(client, &gpu_submission())
         .await
-        .expect_err("expiry must survive create retries");
-    assert_code(error, Code::Gone);
+        .expect("reuse expired GPU");
+    assert_eq!(next.gpu_device_ids, sandbox.gpu_device_ids);
+
+    sandboxes::terminate(client, next.id)
+        .await
+        .expect("release GPU");
 });
 
 /// Identify the only workspace on a dedicated test worker so recovery
@@ -268,8 +377,7 @@ async fn workspace_runtime(runtime: &InMemoryRuntimeBackend) -> String {
     instances[0].id.clone()
 }
 
-// The submitting daemon must recover its retry key and adopt the original
-// workspace even when a client lost the first create reply.
+// A restart must recover the retry key, workspace and exclusive GPU reservation.
 local_test!(sandbox_retry_after_daemon_restart, {
     let directory = tempfile::tempdir().expect("worker directory");
     let db =
@@ -279,7 +387,7 @@ local_test!(sandbox_retry_after_daemon_restart, {
         Arc::new(NoiseKeys::from_private_bytes([1; 32])),
         ed25519_dalek::SigningKey::from_bytes(&[2; 32]),
     );
-    let runtime = Arc::new(InMemoryRuntimeBackend::default());
+    let runtime = vfio_gpu_worker();
     let config = HeadlessConfig {
         runtime_set: Some(RuntimeSet::singleton(
             IN_MEMORY_RUNTIME_BACKEND_KIND,
@@ -292,7 +400,7 @@ local_test!(sandbox_retry_after_daemon_restart, {
     let node = HeadlessNode::new_with(db.clone(), worker, keys.clone(), config.clone())
         .await
         .expect("start worker");
-    let request = submission();
+    let request = gpu_submission();
     let (created, _) = sandboxes::create(&node.clients.cluster.sandboxes, &request)
         .await
         .expect("create sandbox");
@@ -311,8 +419,12 @@ local_test!(sandbox_retry_after_daemon_restart, {
     assert!(replayed);
     assert_eq!(created.id, recovered.id);
     assert_eq!(created.expires_at, recovered.expires_at);
+    assert_eq!(recovered.resources.gpu, request.resources.gpu);
+    assert_eq!(recovered.gpu_device_ids, created.gpu_device_ids);
     wait_ready(client, recovered.id).await;
     assert_eq!(workspace_runtime(&runtime).await, original);
+
+    assert_rejected(client, &gpu_submission(), Code::NoCapacity).await;
 
     sandboxes::terminate(client, recovered.id)
         .await
@@ -344,8 +456,5 @@ local_test!(sandbox_runtime_loss_ends_the_workspace, {
         .expect("simulate loss of the runtime");
 
     wait_removed(client, sandbox.id).await;
-    let error = sandboxes::create(client, &request)
-        .await
-        .expect_err("a retry cannot replace a lost workspace");
-    assert_code(error, Code::Gone);
+    assert_rejected(client, &request, Code::Gone).await;
 });

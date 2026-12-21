@@ -294,6 +294,18 @@ fn default_runtime_backend() -> Arc<dyn RuntimeBackend + Send + Sync> {
     new_in_memory_runtime_backend()
 }
 
+/// Give a test worker one measured GPU so competing requests must wait for cleanup.
+pub fn vfio_gpu_worker() -> Arc<InMemoryRuntimeBackend> {
+    Arc::new(InMemoryRuntimeBackend::with_vfio_gpu(
+        "0000:03:00.0",
+        mantissa::gpu::GpuCapabilities {
+            model: "NVIDIA H100".into(),
+            memory_bytes: 79 << 30,
+            compute_capability: "9.0".parse().expect("H100 compute capability"),
+        },
+    ))
+}
+
 fn runtime_set_from_backend(backend: Arc<dyn RuntimeBackend + Send + Sync>) -> RuntimeSet {
     RuntimeSet::singleton(IN_MEMORY_RUNTIME_BACKEND_KIND, backend)
 }

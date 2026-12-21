@@ -31,9 +31,9 @@ pub struct InMemoryRuntimeBackend {
     default_usage: AsyncMutex<InMemoryRuntimeUsage>,
     #[cfg(test)]
     owned_slots: parking_lot::RwLock<std::collections::BTreeMap<u64, uuid::Uuid>>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testkit"))]
     pub(crate) vfio_gpu_addresses: Vec<String>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testkit"))]
     pub(crate) vfio_capabilities: HashMap<String, crate::gpu::GpuCapabilities>,
     #[cfg(test)]
     owned_gpus: parking_lot::RwLock<std::collections::BTreeMap<String, uuid::Uuid>>,
@@ -56,6 +56,36 @@ struct InMemoryRuntimeUsage {
 }
 
 impl InMemoryRuntimeBackend {
+    /// Advertise one isolated card so lifecycle tests use real scheduler
+    /// reservations without depending on the host's NVIDIA driver.
+    #[cfg(feature = "testkit")]
+    pub fn with_vfio_gpu(address: &str, capabilities: crate::gpu::GpuCapabilities) -> Self {
+        Self {
+            vfio_gpu_addresses: vec![address.into()],
+            vfio_capabilities: HashMap::from([(address.into(), capabilities)]),
+            ..Default::default()
+        }
+    }
+
+    /// Supply the disk identity expected by the VM launch contract without
+    /// allocating host files for an in-memory instance.
+    #[cfg(feature = "testkit")]
+    pub(crate) fn vm_image(image: &str) -> RuntimeResult<crate::runtime::records::RuntimeImage> {
+        use crate::runtime::records::{PreparedImage, RuntimeImage};
+        use crate::runtime::resources::RuntimeStorageBudget;
+
+        let base = PreparedImage::new(
+            image.into(),
+            std::env::consts::ARCH.into(),
+            Default::default(),
+            0,
+            image.into(),
+            RuntimeStorageBudget::new(0).reserve(0)?,
+        );
+
+        Ok(RuntimeImage::Prepared(base.into()))
+    }
+
     /// Let a privileged networking fixture attach a real backend namespace while
     /// retaining a separate workload inventory for each simulated node.
     pub fn with_network_namespace(pid: i32) -> Self {
@@ -123,13 +153,13 @@ impl RuntimeBackend for InMemoryRuntimeBackend {
     }
 
     /// Provide the worker's verified PCI addresses without requiring VFIO hardware in tests.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testkit"))]
     fn vfio_gpu_addresses(&self) -> &[String] {
         &self.vfio_gpu_addresses
     }
 
     /// Model the optional hardware inventory of a worker with isolated GPUs.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testkit"))]
     fn vfio_gpu_capabilities(&self, address: &str) -> Option<&crate::gpu::GpuCapabilities> {
         self.vfio_capabilities.get(address)
     }
@@ -487,12 +517,15 @@ impl RuntimeBackend for InMemoryRuntimeBackend {
     /// Advertise the Firecracker contract for a simulated VFIO worker and
     /// the ordinary OCI contracts for other in-memory workers.
     fn advertised_support(&self) -> RuntimeSupportProfile {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "testkit"))]
         if !self.vfio_gpu_addresses.is_empty() {
             return RuntimeSupportProfile::from_firecracker_contracts(
                 crate::config::MicrovmRuntimeConfig::default().overhead,
-                ["gpu"],
-                false,
+                self.capabilities()
+                    .feature_flags()
+                    .into_iter()
+                    .chain(["gpu".to_owned()]),
+                true,
             );
         }
 

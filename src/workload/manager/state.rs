@@ -1519,6 +1519,20 @@ impl WorkloadManager {
         );
 
         if spec.execution_platform == ExecutionPlatform::MicroVm {
+            // Only the in-memory backend can run synthetic images without boot files.
+            #[cfg(feature = "testkit")]
+            if resolved.is_none()
+                && selected.backend_kind()
+                    == crate::runtime::testing::IN_MEMORY_RUNTIME_BACKEND_KIND
+            {
+                return Ok(PreparedLaunchImage {
+                    selected,
+                    image: crate::runtime::testing::InMemoryRuntimeBackend::vm_image(&spec.image)?,
+                    boot: None,
+                    deadline,
+                });
+            }
+
             let resolved =
                 resolved.ok_or_else(|| anyhow!("microVM application image is unresolved"))?;
             let platform = spec

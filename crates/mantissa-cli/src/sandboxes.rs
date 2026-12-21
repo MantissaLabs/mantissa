@@ -19,6 +19,7 @@ pub(crate) async fn run(cfg: &ClientConfig, command: SandboxesCommand) -> Result
             execution_platform,
             cpu_millis,
             memory_bytes,
+            gpu,
             timeout,
             request_id,
             wait,
@@ -39,7 +40,7 @@ pub(crate) async fn run(cfg: &ClientConfig, command: SandboxesCommand) -> Result
                 resources: WorkloadResources {
                     cpu_millis,
                     memory_mb: memory_bytes / (1024 * 1024),
-                    gpu: Default::default(),
+                    gpu: gpu.into(),
                 },
                 timeout_secs: timeout
                     .as_secs()
@@ -62,15 +63,20 @@ pub(crate) async fn run(cfg: &ClientConfig, command: SandboxesCommand) -> Result
             println!("{id}");
         }
         SandboxesCommand::List => {
-            println!("ID\tSTATE\tPLATFORM\tIMAGE\tNODE");
+            println!("ID\tSTATE\tPLATFORM\tGPU\tIMAGE\tNODE");
             let mut cursor = None;
 
             loop {
                 let page = sandboxes::list(&client, cursor, 100).await?;
                 for item in page.items {
                     println!(
-                        "{}\t{}\t{}\t{}\t{}",
-                        item.id, item.state, item.execution_platform, item.image, item.node_id
+                        "{}\t{}\t{}\t{}\t{}\t{}",
+                        item.id,
+                        item.state,
+                        item.execution_platform,
+                        item.resources.gpu.count,
+                        item.image,
+                        item.node_id
                     );
                 }
 
@@ -93,6 +99,14 @@ pub(crate) async fn run(cfg: &ClientConfig, command: SandboxesCommand) -> Result
             println!("Platform       {}", item.execution_platform);
             println!("CPU            {}m", item.resources.cpu_millis);
             println!("Memory         {}MiB", item.resources.memory_mb);
+
+            if !item.resources.gpu.is_empty() {
+                println!("GPUs           {}", item.resources.gpu);
+            }
+            if !item.gpu_device_ids.is_empty() {
+                println!("GPU devices    {}", item.gpu_device_ids.join(", "));
+            }
+
             println!("Expiry (Unix)  {}", item.expires_at);
         }
         SandboxesCommand::Terminate { id } => {

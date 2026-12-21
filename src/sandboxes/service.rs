@@ -453,6 +453,15 @@ fn write_sandbox(mut out: wire::sandbox::Builder<'_>, spec: &WorkloadSpec) {
     out.set_state(state(spec));
     out.set_reason(spec.phase_reason.as_deref().unwrap_or_default());
 
+    if !spec.gpu_device_ids.is_empty() {
+        let mut devices = out
+            .reborrow()
+            .init_gpu_device_ids(spec.gpu_device_ids.len() as u32);
+        for (index, id) in spec.gpu_device_ids.iter().enumerate() {
+            devices.set(index as u32, id);
+        }
+    }
+
     let mut resources = out.init_resources();
     resources.set_cpu_millis(spec.cpu_millis);
     resources.set_memory_mb(spec.memory_bytes / (1024 * 1024));

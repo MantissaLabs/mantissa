@@ -30,13 +30,36 @@ administrators should have access to the [admin API](permissions.md#trust-bounda
 
 Docker workers need a current `mantissa-sandbox-init`. Firecracker workers
 need a signed guest built with standalone sandbox support. A guest without
-that capability can still run ordinary workloads. Standalone sandboxes
-reject GPU requests on both platforms. For agent GPU requirements, see
-[Firecracker](gpu-setup.md#sandboxed-gpu-access) and
-[Docker](gpu-setup.md#sandboxed-docker-workloads).
+that capability can still run ordinary workloads.
 
 Upgrade all participating nodes before creating sandboxes. Earlier binaries
 cannot decode the new sandbox workload owner.
+
+## Reserving GPUs
+
+Use `--gpu-count` to reserve whole NVIDIA GPUs on one worker. For example,
+this workspace needs one H100 with at least 70 GiB of device memory.
+
+```sh
+id=$(mantissa sbx create --image ghcr.io/org/inference:latest \
+    --execution-platform oci --cpu 2 --memory 4GiB --wait \
+    --gpu-count 1 --gpu-model H100 --gpu-min-memory 70GiB \
+    --gpu-min-compute-capability 9.0)
+
+mantissa sbx inspect "$id"
+mantissa sbx exec "$id" -- nvidia-smi -L
+mantissa sbx terminate "$id"
+```
+
+Only the count is required. The worker selects the devices and holds them
+exclusively across commands, including idle time, until cleanup completes.
+`inspect` shows the request and assigned host device IDs. Device numbers
+inside the sandbox can differ. The network stays blocked.
+
+Follow the [Docker setup](gpu-setup.md#sandboxed-docker-workloads) for
+`oci`. For `microvm`, use [isolated GPUs and a signed NVIDIA guest](gpu-setup.md#sandboxed-gpu-access)
+with both `sandbox_session` and `sandbox_gpu` support. A Firecracker worker
+needs configured device capabilities to match hardware constraints.
 
 ## Lifetime and retries
 
@@ -83,7 +106,12 @@ Submit a JSON body to `POST /v1/sandboxes`.
 }
 ```
 
-Memory is in MiB. Create returns 201 for a new assignment, 200 for a
+Memory is in MiB. To reserve a GPU, add a `gpu` object to `resources`, for
+example `"gpu": {"count": 1, "model": "H100", "min_memory": "70GiB"}`.
+Responses report the requirements in `resources.gpu` and assigned worker
+IDs in `gpu_device_ids`. Clients cannot supply device IDs.
+
+Create returns 201 for a new assignment, 200 for a
 recovered assignment, or 409 for conflicting use of a request UUID.
 If the response is `503 admission_unknown`, retry on the submitting daemon
 with the same request UUID.

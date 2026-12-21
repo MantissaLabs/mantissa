@@ -3560,6 +3560,13 @@
             "minimum": 0,
             "type": "integer"
           },
+          "gpu_device_ids": {
+            "description": "Worker inventory IDs reserved for this workspace across all commands.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "id": {
             "format": "uuid",
             "type": "string"
@@ -3590,6 +3597,7 @@
           "image",
           "execution_platform",
           "resources",
+          "gpu_device_ids",
           "expires_at",
           "state"
         ],

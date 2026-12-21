@@ -53,7 +53,8 @@ struct Resources {
   # Memory in MiB, matching the workload manifest.
 
   gpu @2 :Workload.GpuRequest;
-  # Standalone sandbox policies currently prohibit GPU access.
+  # Optional requirements for exclusive GPUs held until the worker cleans
+  # up the workspace. Each device must meet every requirement.
 }
 
 struct Sandbox {
@@ -80,6 +81,10 @@ struct Sandbox {
 
   reason @7 :Text;
   # Startup progress or failure details. Empty when no details are available.
+
+  gpuDeviceIds @8 :List(Text);
+  # Device IDs assigned by the worker's scheduler. These identify the
+  # reservation on the host. Device numbers inside the sandbox can differ.
 }
 
 enum State {

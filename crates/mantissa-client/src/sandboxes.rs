@@ -37,6 +37,8 @@ pub struct Sandbox {
     pub image: String,
     pub execution_platform: String,
     pub resources: WorkloadResources,
+    /// Worker inventory IDs reserved for this workspace across all commands.
+    pub gpu_device_ids: Vec<String>,
     pub expires_at: u64,
     pub state: &'static str,
     pub reason: Option<String>,
@@ -210,6 +212,11 @@ fn read_sandbox(value: wire::sandbox::Reader<'_>) -> Result<Sandbox> {
             memory_mb: resources.get_memory_mb(),
             gpu: GpuRequest::read(resources.get_gpu()?)?,
         },
+        gpu_device_ids: value
+            .get_gpu_device_ids()?
+            .iter()
+            .map(|id| Ok(id?.to_string()?))
+            .collect::<Result<_>>()?,
         expires_at: value.get_expires_at(),
         state: match value.get_state()? {
             wire::State::Starting => "starting",
