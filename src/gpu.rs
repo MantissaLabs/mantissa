@@ -246,6 +246,17 @@ pub fn nvidia_toolkit_present() -> bool {
     false
 }
 
+/// Accept only full physical GPU UUIDs. NVIDIA also accepts indexes and
+/// partial UUIDs whose meaning can change when the worker restarts.
+pub(crate) fn nvidia_uuid(id: &str) -> Option<uuid::Uuid> {
+    let value = id.strip_prefix("GPU-")?;
+    if value.len() != uuid::fmt::Hyphenated::LENGTH {
+        return None;
+    }
+
+    uuid::Uuid::try_parse(value).ok()
+}
+
 /// Firecracker IDs carry a host PCI address. Reserve this prefix so a Docker
 /// override cannot make a container device look like a VFIO assignment.
 pub(crate) const VFIO_PREFIX: &str = "vfio:";

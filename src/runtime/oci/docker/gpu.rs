@@ -40,16 +40,13 @@ pub(super) async fn configure(
 fn validate_ids(ids: &[String]) -> RuntimeResult<()> {
     let mut seen = HashSet::with_capacity(ids.len());
     for id in ids {
-        let uuid = id.strip_prefix("GPU-").is_some_and(|value| {
-            !value.is_empty()
-                && value
-                    .bytes()
-                    .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
-        });
-        let index = !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit());
-        if !(uuid || index) || !seen.insert(id) {
+        let uuid = crate::gpu::nvidia_uuid(id).ok_or_else(|| {
+            RuntimeError::OperationFailed(format!("invalid Docker GPU UUID {id}"))
+        })?;
+
+        if !seen.insert(uuid) {
             return Err(RuntimeError::OperationFailed(format!(
-                "invalid or duplicate Docker GPU binding {id}"
+                "duplicate Docker GPU UUID {id}"
             )));
         }
     }
@@ -152,7 +149,10 @@ mod tests {
     /// extra device types or driver capabilities.
     #[tokio::test]
     async fn docker_uses_one_gpu_assignment_for_the_toolkit_and_device_request() {
-        let ids = vec!["GPU-abc".to_string(), "GPU-def".to_string()];
+        let ids = vec![
+            format!("GPU-{}", uuid::Uuid::new_v4()),
+            format!("GPU-{}", uuid::Uuid::new_v4()),
+        ];
         let mut env = vec![
             "NVIDIA_VISIBLE_DEVICES=all".into(),
             "NVIDIA_VISIBLE_DEVICES".into(),
@@ -185,7 +185,7 @@ mod tests {
                 "NVIDIA_MIG_CONFIG_DEVICES",
                 "NVIDIA_MIG_MONITOR_DEVICES",
                 "NVIDIA_IMEX_CHANNELS",
-                "NVIDIA_VISIBLE_DEVICES=GPU-abc,GPU-def",
+                &format!("NVIDIA_VISIBLE_DEVICES={}", ids.join(",")),
                 "NVIDIA_DRIVER_CAPABILITIES=compute,utility",
             ]
         );
@@ -227,12 +227,26 @@ mod tests {
     /// Each scheduler binding must resolve to one distinct physical card.
     #[test]
     fn docker_rejects_ambiguous_or_missing_gpus() {
-        for invalid in ["all", "0,1", "GPU-abc,GPU-def", "vfio:0000:01:00.0", ""] {
+        for invalid in [
+            "all",
+            "0",
+            "0,1",
+            "GPU-abc",
+            "GPU-abc,GPU-def",
+            "vfio:0000:01:00.0",
+            "",
+        ] {
             assert!(
                 validate_ids(&[invalid.into()]).is_err(),
                 "accepted {invalid:?}"
             );
         }
+
+        let uuid = format!("GPU-{}", uuid::Uuid::new_v4());
+        assert!(
+            validate_ids(&[uuid.clone(), uuid]).is_err(),
+            "accepted a repeated card"
+        );
 
         let ids = ["GPU-abc".into(), "GPU-def".into()];
         assert!(

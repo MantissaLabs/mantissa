@@ -42,7 +42,14 @@ pub(super) fn inventory(specs: impl IntoIterator<Item = GpuDeviceSpec>) -> Vec<G
         })
         .collect();
     devices.sort_by(|a, b| a.device_id.cmp(&b.device_id));
-    devices.dedup_by(|a, b| a.device_id == b.device_id);
+    devices.dedup_by(|a, b| {
+        if a.device_id != b.device_id {
+            return false;
+        }
+
+        warn!(target: "scheduler", id = a.device_id, index = a.index, "excluding duplicate GPU ID");
+        true
+    });
 
     let mut addresses = HashSet::new();
     for device in &devices {
@@ -52,9 +59,17 @@ pub(super) fn inventory(specs: impl IntoIterator<Item = GpuDeviceSpec>) -> Vec<G
     }
 
     let mixed = !addresses.is_empty();
+    let mut uuids = HashSet::new();
     devices.retain(|device| {
         if device.device_id.starts_with(VFIO_PREFIX) {
             return true;
+        }
+
+        if let Some(uuid) = &device.uuid
+            && !uuids.insert(uuid.clone())
+        {
+            warn!(target: "scheduler", "excluding duplicate Docker GPU {uuid}");
+            return false;
         }
 
         let unique = pci_address(device).map_or(!mixed, |address| addresses.insert(address));
@@ -76,12 +91,17 @@ fn reconcile(devices: &mut Vec<GpuDevice>, detected: &[GpuDevice]) -> bool {
 
     let mut held = HashMap::new();
     let mut addresses = HashSet::new();
+    let mut uuids = HashSet::new();
     let mut unknown_address = false;
     let mut holds_vfio = false;
     for (index, device) in devices.iter_mut().enumerate() {
         // Keep ownership even when discovery lost the device, but never
         // approve a new launch using capabilities from an earlier boot.
         device.capabilities = Default::default();
+        if let Some(uuid) = &device.uuid {
+            uuids.insert(uuid.clone());
+        }
+
         let address = pci_address(device);
         held.insert(device.device_id.clone(), (index, address.clone()));
         holds_vfio |= device.device_id.starts_with(VFIO_PREFIX);
@@ -99,12 +119,22 @@ fn reconcile(devices: &mut Vec<GpuDevice>, detected: &[GpuDevice]) -> bool {
         if let Some((index, previous)) = held.get(&device.device_id) {
             // A lease can outlive a driver or inventory change. Refresh its
             // capabilities before another launch or a later release.
-            if previous == &address {
+            if previous == &address && devices[*index].uuid == device.uuid {
                 devices[*index]
                     .capabilities
                     .clone_from(&device.capabilities);
                 retained += 1;
             }
+            continue;
+        }
+
+        // A card can move to another slot and acquire a new scheduler alias
+        // while a saved reservation still owns its UUID.
+        if device
+            .uuid
+            .as_ref()
+            .is_some_and(|uuid| uuids.contains(uuid))
+        {
             continue;
         }
 

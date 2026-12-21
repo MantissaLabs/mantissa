@@ -367,7 +367,8 @@ mod tests {
     async fn docker_sandbox_check_preserves_device_and_command_restrictions() {
         let (backend, mut requests, server) = check_docker(Some(0)).await;
         let mut env = Vec::new();
-        let device_requests = super::super::gpu::configure(vec!["GPU-abc".into()], &mut env, None)
+        let uuid = format!("GPU-{}", uuid::Uuid::new_v4());
+        let device_requests = super::super::gpu::configure(vec![uuid.clone()], &mut env, None)
             .await
             .expect("prepare Docker GPU request");
         let mut workload = ContainerCreateBody {
@@ -397,7 +398,7 @@ mod tests {
         assert_eq!(check["Healthcheck"], launch["Healthcheck"]);
 
         let devices = &check["HostConfig"]["DeviceRequests"];
-        assert_eq!(devices[0]["DeviceIDs"], serde_json::json!(["GPU-abc"]));
+        assert_eq!(devices[0]["DeviceIDs"], serde_json::json!([uuid]));
         assert_eq!(devices, &launch["HostConfig"]["DeviceRequests"]);
         assert_eq!(check["HostConfig"]["NetworkMode"], "none");
         assert_eq!(check["Env"], launch["Env"]);

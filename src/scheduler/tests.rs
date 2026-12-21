@@ -1183,12 +1183,33 @@ async fn vm_gpu_ownership_repairs_missing_scheduler_reservations() -> anyhow::Re
     Ok(())
 }
 
-/// Changing the driver cannot expose a second name for a GPU before cleanup.
+/// A GPU cannot be reserved twice under different scheduler aliases, even
+/// when the worker cannot read its PCI address.
+#[test]
+fn docker_gpu_aliases_share_one_physical_card() {
+    let (mut docker, _) = gpu_driver_bindings();
+    docker.pci_bus_id = None;
+    let mut alias = docker.clone();
+    alias.device_id = "0".into();
+
+    let inventory = super::gpus::inventory([docker.clone(), alias]);
+
+    assert_eq!(inventory.len(), 1);
+    assert_eq!(inventory[0].device_id, "0");
+    assert_eq!(inventory[0].uuid, docker.uuid);
+}
+
+/// Changing the driver or alias cannot expose a second name for a GPU before cleanup.
 /// The release publishes the new binding and removes the old one atomically.
 #[tokio::test]
-async fn recovered_gpu_reservation_blocks_driver_change_until_release() -> anyhow::Result<()> {
+async fn recovered_gpu_reservation_blocks_rebinding_until_release() -> anyhow::Result<()> {
     let (docker, vfio) = gpu_driver_bindings();
+    let mut moved = docker.clone();
+    moved.device_id = "0".into();
+    moved.pci_bus_id = Some("0000:03:00.0".into());
+
     for (case, previous, next) in [
+        ("GPU moved and renamed", docker.clone(), moved),
         ("Docker to Firecracker", docker.clone(), vfio.clone()),
         ("Firecracker to Docker", vfio, docker),
     ] {

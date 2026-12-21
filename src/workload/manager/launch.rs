@@ -531,8 +531,8 @@ impl WorkloadManager {
         Ok(())
     }
 
-    /// Pin sandboxed Docker launches to the physical cards in the reservation.
-    /// A numeric override can refer to a different card after driver reordering.
+    /// Bind Docker to the reserved physical cards. A scheduler alias such as
+    /// "0" can identify a different GPU in Docker after a driver restart.
     async fn docker_gpu_ids(
         &self,
         request: &InstanceLaunchRequest<'_>,
@@ -550,14 +550,11 @@ impl WorkloadManager {
         let mut ids = Vec::with_capacity(request.gpu_device_ids.len());
         for id in request.gpu_device_ids {
             let device = self.owned_gpu(&snapshot, request, id)?;
-            let binding = match request.isolation_mode {
-                IsolationMode::Standard => id,
-                IsolationMode::Sandboxed => device
-                    .uuid
-                    .as_ref()
-                    .ok_or_else(|| anyhow!("sandboxed Docker GPU {id} has no verified UUID"))?,
-            };
-            ids.push(binding.clone());
+            let uuid = device
+                .uuid
+                .as_ref()
+                .ok_or_else(|| anyhow!("Docker GPU {id} has no verified UUID"))?;
+            ids.push(uuid.clone());
         }
 
         Ok(ids)

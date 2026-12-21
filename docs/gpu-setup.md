@@ -230,8 +230,9 @@ You should see the GPU inventory. If this fails, the runtime is not configured c
 
 ### 4) How Mantissa maps GPUs
 
-Mantissa detects GPUs with NVML. The worker sends the same device IDs to
-Docker's `DeviceRequests` API and to `NVIDIA_VISIBLE_DEVICES`. It requests
+For Docker workloads, Mantissa reserves only cards for which NVML reports
+a full GPU UUID. The worker sends the same UUIDs to Docker's
+`DeviceRequests` API and to `NVIDIA_VISIBLE_DEVICES`. It requests
 the `compute` and `utility` driver capabilities. Without a GPU reservation
 the worker sets `NVIDIA_VISIBLE_DEVICES=void`, even for CUDA images that
 request all GPUs by default.
@@ -262,30 +263,24 @@ on each worker before relying on GPU access.
 
 ### 5) Optional per-device overrides
 
-Mantissa reads per-node overrides from the config file (`gpu.device_overrides`) to disable GPUs
-or override the device IDs used for scheduling and Docker binding. Environment variables still
-override the config for backwards compatibility.
+Use `gpu.device_overrides` to exclude a card or give it a scheduler ID.
+Docker always receives the physical UUID, even when the scheduler ID is
+numeric. Separate multiple entries with a semicolon.
 
-Format (semicolon-delimited entries):
-
-```bash
+```ron
 gpu: (
-    device_overrides: "uuid:GPU-abc=id:GPU-abc; pci:0000:81:00.0=disable; index:0=id:0",
+    device_overrides: Some("pci:0000:81:00.0=id:inference"),
 )
 ```
 
-Selectors:
+Choose a selector for each card.
+
 - `uuid:<value>` (preferred, stable)
 - `pci:<bus>` / `pcibus:<bus>` / `pcibusid:<bus>`
 - `index:<n>`
 
-Actions:
-- `disable` or `disabled` (exclude the device)
-- `id:<device_id>` (override the scheduling ID and standard Docker binding)
-
-Notes:
-- The override `id` must be accepted by the NVIDIA container runtime (typically a GPU UUID or index).
-- Use UUID-based selectors whenever possible to keep bindings stable across reboots.
+Use `disable` to exclude the device or `id:<device_id>` to set its scheduler
+ID. Prefer a UUID selector because driver indexes can change across reboots.
 
 ### 6) Request GPUs in Mantissa
 

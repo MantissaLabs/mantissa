@@ -1,10 +1,10 @@
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use tracing::warn;
 
 use crate::gpu::{
-    GpuDeviceOverrideAction, VFIO_PREFIX, gpu_device_override_for, read_gpu_device_overrides,
+    GpuDeviceOverrideAction, VFIO_PREFIX, gpu_device_override_for, nvidia_uuid,
+    read_gpu_device_overrides,
 };
 
 use super::state::{SchedulerState, ptr_eq_option};
@@ -197,7 +197,8 @@ impl Scheduler {
         }
     }
 
-    /// Derives GPU device specs from node inventory so GPUs can be reserved independently of slots.
+    /// Advertise only cards that Docker can bind by their physical UUID.
+    /// An operator may give the scheduler a different name for the card.
     pub fn derive_gpu_specs(node: &crate::node::Node) -> Vec<GpuDeviceSpec> {
         let info = &node.system_info.info;
         let Some(gpu_info) = info.gpu_info.as_ref() else {
@@ -205,45 +206,24 @@ impl Scheduler {
         };
 
         let overrides = read_gpu_device_overrides();
-        let mut specs: Vec<GpuDeviceSpec> = Vec::new();
-        let mut seen_device_ids = HashSet::new();
+        let mut specs = Vec::with_capacity(gpu_info.devices.len());
         for device in &gpu_info.devices {
-            let uuid = device
-                .uuid
-                .as_ref()
-                .map(|value| value.trim().to_string())
-                .filter(|value| !value.is_empty());
-            let mut override_device_id: Option<String> = None;
-            if let Some(entry) = gpu_device_override_for(
-                uuid.as_deref(),
+            let Some(uuid) = device.uuid.as_deref().and_then(nvidia_uuid) else {
+                warn!(target: "scheduler", index = device.index, "ignoring GPU without a full NVIDIA UUID");
+                continue;
+            };
+
+            let uuid = format!("GPU-{uuid}");
+            let entry = gpu_device_override_for(
+                Some(&uuid),
                 device.pci_bus_id.as_deref(),
                 device.index,
                 &overrides,
-            ) {
-                match &entry.action {
-                    GpuDeviceOverrideAction::Disable => {
-                        continue;
-                    }
-                    GpuDeviceOverrideAction::OverrideId(id) => {
-                        if id.trim().is_empty() {
-                            warn!(
-                                target: "scheduler",
-                                "gpu override for device index {} uses an empty id; ignoring device",
-                                device.index
-                            );
-                            continue;
-                        }
-                        override_device_id = Some(id.clone());
-                    }
-                }
-            }
-
-            let device_id = match override_device_id.or_else(|| uuid.clone()) {
-                Some(id) => id,
-                None => {
-                    // Skip devices without a UUID unless an override supplied an ID.
-                    continue;
-                }
+            );
+            let device_id = match entry.map(|entry| &entry.action) {
+                Some(GpuDeviceOverrideAction::Disable) => continue,
+                Some(GpuDeviceOverrideAction::OverrideId(id)) => id.clone(),
+                None => uuid.clone(),
             };
 
             if device_id.starts_with(VFIO_PREFIX) {
@@ -251,18 +231,10 @@ impl Scheduler {
                 continue;
             }
 
-            if !seen_device_ids.insert(device_id.clone()) {
-                warn!(
-                    target: "scheduler",
-                    "duplicate gpu device id '{device_id}' detected; skipping device index {}",
-                    device.index
-                );
-                continue;
-            }
             specs.push(GpuDeviceSpec {
                 device_id,
                 index: device.index,
-                uuid,
+                uuid: Some(uuid),
                 pci_bus_id: device.pci_bus_id.clone(),
                 capabilities: crate::gpu::GpuCapabilities {
                     model: device.name.clone(),
@@ -276,7 +248,6 @@ impl Scheduler {
             });
         }
 
-        specs.sort_by(|a, b| a.device_id.cmp(&b.device_id));
         specs
     }
 
