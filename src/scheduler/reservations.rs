@@ -7,6 +7,12 @@ use super::{
     SchedulerSnapshot, SlotId, SlotReservation, SlotReservationRequest, SlotState, current_unix_ms,
 };
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReleaseMode {
+    RequireAll,
+    SkipOwned,
+}
+
 impl Scheduler {
     /// Reserves slots only (legacy path) by delegating to `reserve_resources`.
     #[allow(dead_code)]
@@ -204,7 +210,7 @@ impl Scheduler {
         }
     }
 
-    /// Releases slots only (legacy path) by delegating to `free_resources`.
+    /// Release a set of slots together once their runtime owners are gone.
     pub async fn free_slots<I>(
         &self,
         expected_version: u64,
@@ -218,13 +224,47 @@ impl Scheduler {
             .await
     }
 
-    /// Release slots and GPUs only when no runtime still owns them.
-    /// The guard prevents new launches from racing the ownership checks.
+    /// Release the entire request or leave every reservation intact.
     pub async fn free_resources(
         &self,
         expected_version: u64,
         slots: Vec<SlotId>,
         gpu_device_ids: Vec<String>,
+    ) -> Result<SchedulerSnapshot, SchedulerError> {
+        self.release_resources(
+            expected_version,
+            &slots,
+            &gpu_device_ids,
+            ReleaseMode::RequireAll,
+        )
+        .await
+    }
+
+    /// Reclaim unused reservations across workloads. A failed cleanup must
+    /// leave unrelated capacity available to the scheduler.
+    pub(crate) async fn reclaim_resources(
+        &self,
+        expected_version: u64,
+        slots: &[SlotId],
+        gpu_device_ids: &[String],
+    ) -> Result<SchedulerSnapshot, SchedulerError> {
+        self.release_resources(
+            expected_version,
+            slots,
+            gpu_device_ids,
+            ReleaseMode::SkipOwned,
+        )
+        .await
+    }
+
+    /// Keep new launches out between checking runtime ownership and
+    /// publishing the set of resources that can safely be reused.
+    async fn release_resources(
+        &self,
+        expected_version: u64,
+        slots: &[SlotId],
+        gpu_device_ids: &[String],
+        mode: ReleaseMode,
     ) -> Result<SchedulerSnapshot, SchedulerError> {
         let runtimes = self.runtime_set.read().clone();
         let _release = match &runtimes {
@@ -232,23 +272,8 @@ impl Scheduler {
             None => None,
         };
         let state_guard = self.lock_recovered_state().await?;
-        let slot_ids: BTreeSet<SlotId> = slots.into_iter().collect();
-        let gpu_ids: BTreeSet<String> = gpu_device_ids.into_iter().collect();
-
-        if let Some(runtimes) = &runtimes {
-            for slot_id in &slot_ids {
-                if runtimes
-                    .owns_slot(*slot_id)
-                    .map_err(SchedulerError::RuntimeOwnership)?
-                {
-                    return Err(SchedulerError::RuntimeOwnership(
-                        crate::runtime::types::RuntimeError::OperationFailed(format!(
-                            "slot {slot_id} remains owned until instance cleanup completes"
-                        )),
-                    ));
-                }
-            }
-        }
+        let slot_ids: BTreeSet<_> = slots.iter().copied().collect();
+        let gpu_ids: BTreeSet<_> = gpu_device_ids.iter().collect();
 
         if slot_ids.is_empty() && gpu_ids.is_empty() {
             return self
@@ -259,7 +284,6 @@ impl Scheduler {
                 .map(|state| state.snapshot.clone());
         }
 
-        // Retry loop mirroring `reserve_resources` but toggling states back to free.
         loop {
             let current_opt = self.state.load_full();
             let current_arc = match current_opt.as_ref() {
@@ -308,7 +332,7 @@ impl Scheduler {
 
             let mut unknown_gpus = Vec::new();
             let mut not_reserved_gpus = Vec::new();
-            for device_id in &gpu_ids {
+            for &device_id in &gpu_ids {
                 let Some(&idx) = current.gpu_index.get(device_id) else {
                     unknown_gpus.push(device_id.clone());
                     continue;
@@ -333,25 +357,53 @@ impl Scheduler {
                 });
             }
 
-            let devices = gpu_ids
-                .iter()
-                .map(|id| &current.snapshot.gpu_devices[current.gpu_index[id]]);
-            let retained = super::gpus::retained_gpus(runtimes.as_ref(), devices).await?;
-            if let Some(id) = gpu_ids.iter().find(|id| retained.contains(id.as_str())) {
-                return Err(SchedulerError::RuntimeOwnership(
-                    crate::runtime::types::RuntimeError::OperationFailed(format!(
-                        "GPU {id} remains owned until instance cleanup completes"
-                    )),
-                ));
-            }
-
+            let mut changed = false;
             for slot_id in &slot_ids {
+                if let Some(runtimes) = &runtimes
+                    && runtimes
+                        .owns_slot(*slot_id)
+                        .map_err(SchedulerError::RuntimeOwnership)?
+                {
+                    if mode == ReleaseMode::SkipOwned {
+                        continue;
+                    }
+
+                    return Err(SchedulerError::RuntimeOwnership(
+                        crate::runtime::types::RuntimeError::OperationFailed(format!(
+                            "slot {slot_id} remains owned until instance cleanup completes"
+                        )),
+                    ));
+                }
+
                 let idx = current.slot_index[slot_id];
                 new_snapshot.slots[idx].state = SlotState::Free;
+                changed = true;
             }
-            for device_id in &gpu_ids {
+
+            let devices = gpu_ids
+                .iter()
+                .map(|&id| &current.snapshot.gpu_devices[current.gpu_index[id]]);
+            let retained = super::gpus::retained_gpus(runtimes.as_ref(), devices, mode).await?;
+            for &device_id in &gpu_ids {
+                if retained.contains(device_id.as_str()) {
+                    if mode == ReleaseMode::SkipOwned {
+                        continue;
+                    }
+
+                    return Err(SchedulerError::RuntimeOwnership(
+                        crate::runtime::types::RuntimeError::OperationFailed(format!(
+                            "GPU {device_id} remains owned until instance cleanup completes"
+                        )),
+                    ));
+                }
+
                 let idx = current.gpu_index[device_id];
                 new_snapshot.gpu_devices[idx].state = GpuDeviceState::Free;
+                changed = true;
+            }
+
+            if !changed {
+                return Ok(current.snapshot.clone());
             }
 
             self.refresh_gpu_devices(&mut new_snapshot.gpu_devices);

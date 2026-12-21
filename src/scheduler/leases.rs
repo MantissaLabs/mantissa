@@ -6,6 +6,7 @@ use uuid::Uuid;
 use crate::gpu::{GpuInventory, gpu_priority, gpu_runtime_status};
 use crate::workload::model::ExecutionPlatform;
 
+use super::reservations::ReleaseMode;
 use super::state::{SchedulerState, ptr_eq_option};
 use super::{
     AbortTaskLeaseIntent, ExactTaskLeaseIntent, GpuDeviceReservation, GpuDeviceState,
@@ -982,8 +983,12 @@ impl Scheduler {
                 matches!(&device.state, GpuDeviceState::Reserved(owner)
                     if owner.owner == scheduler_owner && owner.group_id == Some(group_id))
             });
-            let retained =
-                super::gpus::retained_gpus(runtimes.as_ref(), group_gpus.clone()).await?;
+            let retained = super::gpus::retained_gpus(
+                runtimes.as_ref(),
+                group_gpus.clone(),
+                ReleaseMode::SkipOwned,
+            )
+            .await?;
             for device in group_gpus {
                 if retained.contains(device.device_id.as_str()) {
                     continue;

@@ -229,6 +229,7 @@ impl Fixture {
             image: RuntimeImage::Prepared(Arc::new(base)),
             boot: Some(boot),
             launch: Some(RuntimeLaunchIdentity {
+                node_id: self.node_id,
                 workload_id,
                 task_epoch: 1,
                 attempt: 1,

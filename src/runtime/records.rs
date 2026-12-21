@@ -121,6 +121,8 @@ pub struct RuntimeProcessIdentity {
 /// Workload attempt saved before a backend acquires host resources for that launch.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RuntimeLaunchIdentity {
+    /// Identifies the worker responsible for cleanup when several nodes share a runtime.
+    pub node_id: Uuid,
     pub workload_id: Uuid,
     pub task_epoch: u64,
     pub attempt: u64,

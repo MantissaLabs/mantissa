@@ -390,8 +390,7 @@ impl RuntimeBackend for InMemoryRuntimeBackend {
         let instances = self.instances.lock().await;
         let mut out = Vec::with_capacity(instances.len());
         for entry in instances.values() {
-            if scope == RuntimeListScope::Workloads
-                && !entry.labels.contains_key("mantissa.workload_id")
+            if scope != RuntimeListScope::All && !entry.labels.contains_key("mantissa.workload_id")
             {
                 continue;
             }

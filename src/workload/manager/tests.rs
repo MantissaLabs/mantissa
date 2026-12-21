@@ -209,6 +209,7 @@ struct MockRuntimeBackend {
     stop_errors: Arc<AsyncMutex<HashMap<String, String>>>,
     remove_errors: Arc<AsyncMutex<HashMap<String, String>>>,
     attached_gpus: Arc<AsyncMutex<HashMap<String, String>>>,
+    gpu_inventory_unavailable: Arc<AtomicBool>,
     removed: Arc<AsyncMutex<Vec<String>>>,
     remove_calls: Arc<AsyncMutex<Vec<(String, bool, bool)>>>,
     remove_delay: Arc<AsyncMutex<Option<std::time::Duration>>>,
@@ -315,6 +316,10 @@ impl super::volumes::ReplicatedVolumeAccess for FakeReplicatedVolumeAccess {
 impl RuntimeBackend for MockRuntimeBackend {
     /// Simulate Docker retaining physical cards until instance removal succeeds.
     async fn attached_gpu_uuids(&self) -> RuntimeResult<HashSet<String>> {
+        if self.gpu_inventory_unavailable.load(Ordering::Acquire) {
+            return Err(RuntimeError::Timeout);
+        }
+
         Ok(self.attached_gpus.lock().await.values().cloned().collect())
     }
 
@@ -1353,6 +1358,179 @@ async fn docker_gpu_stays_reserved_until_failed_launch_cleanup_succeeds() -> Res
     let released = scheduler.snapshot().await?.expect("scheduler snapshot");
     assert_eq!(released.gpu_devices[0].state, GpuDeviceState::Free);
     assert_eq!(*docker.removed.lock().await, [id]);
+
+    Ok(())
+}
+
+/// A live Docker container must block only its own GPU during cleanup.
+/// Repeating the same pass must leave the scheduler version unchanged.
+#[tokio::test]
+async fn docker_cleanup_releases_unrelated_resources() -> Result<()> {
+    use crate::scheduler::{GpuDeviceSpec, GpuDeviceState};
+
+    let (manager, scheduler, docker, _) = setup_manager().await;
+    scheduler.set_runtime_set(manager.runtime.runtime_set.clone());
+    let busy_uuid = format!("GPU-{}", Uuid::new_v4());
+    let idle_uuid = format!("GPU-{}", Uuid::new_v4());
+    let gpus = [
+        GpuDeviceSpec::new("0", 0, Some(busy_uuid.clone()), None, "A10", 24 << 30),
+        GpuDeviceSpec::new("1", 1, Some(idle_uuid), None, "A10", 24 << 30),
+    ];
+    let slots = [1, 2].map(|id| SlotSpec::new(id, SlotCapacity::new(1000, 64 << 20)));
+    scheduler.init_resources(slots, gpus).await?;
+    docker
+        .attached_gpus
+        .lock()
+        .await
+        .insert("live".into(), busy_uuid);
+
+    let mut live = test_task_spec(&manager, "failed-launch");
+    live.slot_ids = vec![1];
+    live.gpu.count = 1;
+    live.gpu_device_ids = vec!["0".into()];
+    manager.ensure_task_reservations(&live).await?;
+
+    let mut idle = test_task_spec(&manager, "stopped");
+    idle.slot_ids = vec![2];
+    idle.gpu.count = 1;
+    idle.gpu_device_ids = vec!["1".into()];
+    manager.ensure_task_reservations(&idle).await?;
+
+    let before = scheduler.snapshot().await?.expect("reserved resources");
+    let explicit = scheduler
+        .free_resources(before.version, vec![2], vec!["0".into(), "1".into()])
+        .await;
+    assert!(matches!(explicit, Err(SchedulerError::RuntimeOwnership(_))));
+    assert_eq!(scheduler.snapshot().await?.as_ref(), Some(&before));
+
+    let batch = super::reservation::ReservedResources {
+        slots: HashMap::from([(1, live.id), (2, idle.id)]),
+        gpus: HashMap::from([("0".into(), live.id), ("1".into(), idle.id)]),
+    };
+    docker
+        .gpu_inventory_unavailable
+        .store(true, Ordering::Release);
+    manager.release_local_resources(&batch).await;
+
+    let pending = scheduler
+        .snapshot()
+        .await?
+        .expect("scheduler during outage");
+    assert_eq!(pending.gpu_devices, before.gpu_devices);
+    assert!(
+        pending
+            .slots
+            .iter()
+            .all(|slot| slot.state == SlotState::Free)
+    );
+
+    docker
+        .gpu_inventory_unavailable
+        .store(false, Ordering::Release);
+    manager.cleanup_orphaned_slots().await;
+    let cleaned = scheduler
+        .snapshot()
+        .await?
+        .expect("scheduler after cleanup");
+    assert_eq!(cleaned.gpu_devices[0], before.gpu_devices[0]);
+    assert_eq!(cleaned.gpu_devices[1].state, GpuDeviceState::Free);
+    assert_eq!(cleaned.slots, pending.slots);
+
+    manager.ensure_task_reservations(&idle).await?;
+    manager.reconcile_local_slot_reservations().await?;
+    let repaired = scheduler.snapshot().await?.expect("scheduler after repair");
+    assert_eq!(repaired.gpu_devices, cleaned.gpu_devices);
+    assert_eq!(repaired.slots, cleaned.slots);
+
+    manager.reconcile_local_slot_reservations().await?;
+    assert_eq!(scheduler.snapshot().await?, Some(repaired));
+
+    Ok(())
+}
+
+/// Recover a check abandoned before Docker start without touching another
+/// worker's check or treating the running helper as the workload.
+#[tokio::test]
+async fn docker_repair_retries_abandoned_sandbox_checks() -> Result<()> {
+    use crate::scheduler::{GpuDeviceSpec, GpuDeviceState};
+
+    let (mut manager, scheduler, docker, _) = setup_manager().await;
+    manager.runtime.runtime_set = RuntimeSet::singleton("docker", docker.clone());
+    scheduler.set_runtime_set(manager.runtime.runtime_set.clone());
+    let uuid = format!("GPU-{}", Uuid::new_v4());
+    let gpu = GpuDeviceSpec::new("0", 0, Some(uuid.clone()), None, "A10", 24 << 30);
+    let slot = SlotSpec::new(1, SlotCapacity::new(1000, 64 << 20));
+    scheduler.init_resources([slot], [gpu]).await?;
+
+    let mut task = test_task_spec(&manager, "interrupted-launch");
+    task.slot_ids = vec![1];
+    task.gpu.count = 1;
+    task.gpu_device_ids = vec!["0".into()];
+    manager.ensure_task_reservations(&task).await?;
+    docker
+        .attached_gpus
+        .lock()
+        .await
+        .insert("local".into(), uuid);
+
+    let check = |id: &str, node: Uuid| {
+        let name = format!("mantissa-sandbox-check-{node}-{}", Uuid::new_v4());
+        let mut info = running_runtime_info(id, &name, &task.image);
+        info.labels
+            .insert("mantissa.workload_id".into(), task.id.to_string());
+        info.labels
+            .insert("mantissa.sandbox.check".into(), "true".into());
+        info
+    };
+    let mut local = check("local", manager.local_node_id);
+    local.state.raw_status = Some("created".into());
+    local.status = "Created".into();
+    local.state.running = Some(false);
+    let foreign = check("foreign", Uuid::new_v4());
+    let mut inherited = check("inherited", manager.local_node_id);
+    inherited.name = "unrelated-container".into();
+    docker
+        .listed
+        .lock()
+        .await
+        .extend([local, foreign, inherited]);
+
+    let launch = manager
+        .try_begin_reconcile(task.id)
+        .await
+        .expect("claim launch");
+    manager.reconcile_local_runtime_inventory().await?;
+    assert!(
+        docker.removed.lock().await.is_empty(),
+        "removed an active check"
+    );
+    drop(launch);
+
+    docker
+        .remove_errors
+        .lock()
+        .await
+        .insert("local".into(), "busy".into());
+    manager.reconcile_local_runtime_inventory().await?;
+    manager.reconcile_local_slot_reservations().await?;
+    let held = scheduler
+        .snapshot()
+        .await?
+        .expect("scheduler after failed removal");
+    assert!(matches!(
+        held.gpu_devices[0].state,
+        GpuDeviceState::Reserved(_)
+    ));
+    assert!(docker.removed.lock().await.is_empty());
+
+    manager.reconcile_local_runtime_inventory().await?;
+    manager.reconcile_local_slot_reservations().await?;
+    let released = scheduler.snapshot().await?.expect("scheduler after retry");
+    assert_eq!(released.gpu_devices[0].state, GpuDeviceState::Free);
+    assert_eq!(
+        *docker.remove_calls.lock().await,
+        [("local".into(), true, true)]
+    );
 
     Ok(())
 }
@@ -5667,7 +5845,7 @@ async fn reconcile_local_tasks_uses_runtime_inventory_for_running_tasks() {
     );
     assert_eq!(
         *mock_cm.list_scopes.lock().await,
-        vec![RuntimeListScope::Workloads],
+        vec![RuntimeListScope::WorkloadsAndChecks],
         "adoption and running-task repair must share one workload listing"
     );
 }

@@ -165,7 +165,11 @@ impl RuntimeBackend for DockerRuntimeBackend {
         super::gpu::set_labels(&mut labels, device_requests.as_deref());
         labels.insert(SANDBOX_CHECK_LABEL.into(), "false".into());
 
-        let staged = StagedSecrets::prepare(secret_files, launch).await?;
+        let staged = StagedSecrets::prepare(
+            secret_files,
+            launch.as_ref().map(|launch| launch.workload_id),
+        )
+        .await?;
         if let Some(secrets) = &staged {
             attachments.extend(secrets.attachments.iter().cloned());
         }
@@ -221,7 +225,7 @@ impl RuntimeBackend for DockerRuntimeBackend {
                 &policy,
             )
             .await?;
-            self.check_sandbox(&config).await?;
+            self.check_sandbox(&config, launch.as_ref()).await?;
         }
 
         // Set container name options
@@ -415,14 +419,13 @@ impl RuntimeBackend for DockerRuntimeBackend {
         .await
     }
 
-    /// Excludes checks from workload repair while full scans retain every volume mount user.
+    /// Include checks during repair and mount discovery, but keep workload lookups isolated.
     async fn list_instances(&self, scope: RuntimeListScope) -> RuntimeResult<Vec<RuntimeInfo>> {
         let filters = match scope {
             RuntimeListScope::All => None,
-            RuntimeListScope::Workloads => Some(HashMap::from([(
-                "label".to_string(),
-                vec![WORKLOAD_ID_LABEL.to_string()],
-            )])),
+            RuntimeListScope::Workloads | RuntimeListScope::WorkloadsAndChecks => Some(
+                HashMap::from([("label".to_string(), vec![WORKLOAD_ID_LABEL.to_string()])]),
+            ),
         };
 
         let options = ListContainersOptions {
@@ -440,10 +443,11 @@ impl RuntimeBackend for DockerRuntimeBackend {
         let result = containers
             .into_iter()
             .filter(|container| {
-                scope == RuntimeListScope::All
-                    || !container.labels.as_ref().is_some_and(|labels| {
-                        labels.get(SANDBOX_CHECK_LABEL).map(String::as_str) == Some("true")
-                    })
+                scope != RuntimeListScope::Workloads
+                    || !container
+                        .labels
+                        .as_ref()
+                        .is_some_and(super::is_sandbox_check)
             })
             .map(runtime_info_from_list_entry)
             .collect();
@@ -761,7 +765,7 @@ impl RuntimeBackend for DockerRuntimeBackend {
             let Some(attributes) = actor.attributes else {
                 continue;
             };
-            if attributes.get(SANDBOX_CHECK_LABEL).map(String::as_str) == Some("true")
+            if super::is_sandbox_check(&attributes)
                 || !attributes
                     .get(WORKLOAD_ID_LABEL)
                     .is_some_and(|value| uuid::Uuid::parse_str(value).is_ok())

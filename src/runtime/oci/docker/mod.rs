@@ -29,6 +29,7 @@ mod secrets;
 mod tests;
 
 pub(crate) use gpu::verify_gpu_binding;
+pub(crate) use sandbox_check::{is_sandbox_check, local_check_workload};
 pub(crate) use secrets::secret_staging_root;
 
 /// Label key used to persist workload ownership onto runtime instances.

@@ -17,6 +17,7 @@ use uuid::Uuid;
 use crate::cluster::ClusterViewId;
 use crate::gossip::Message;
 use crate::network::types::{NetworkAttachmentState, NetworkAttachmentValue};
+use crate::runtime::oci::docker;
 use crate::runtime::set::RuntimeDiscoveredInstance;
 use crate::runtime::types::{
     RuntimeError, RuntimeInfo, RuntimeInstanceRef, RuntimeListScope, RuntimeSupportContract,
@@ -2225,7 +2226,7 @@ impl WorkloadManager {
         Ok(!dirty.is_empty())
     }
 
-    /// Ensures that slots that no longer correspond to running instances are released.
+    /// Reclaim local slots and GPUs after their workload and runtime owners are gone.
     pub(super) async fn cleanup_orphaned_slots(&self) {
         const MAX_ATTEMPTS: usize = 5;
 
@@ -2306,7 +2307,7 @@ impl WorkloadManager {
             match self
                 .core
                 .scheduler
-                .free_resources(snapshot.version, to_free.clone(), gpu_to_free.clone())
+                .reclaim_resources(snapshot.version, &to_free, &gpu_to_free)
                 .await
             {
                 Ok(_) => return,
@@ -4176,9 +4177,35 @@ impl WorkloadManager {
         let snapshot = self
             .runtime
             .runtime_set
-            .inventory(RuntimeListScope::Workloads)
+            .inventory(RuntimeListScope::WorkloadsAndChecks)
             .await;
-        let instances = snapshot.instances;
+        let mut instances = snapshot.instances;
+
+        // A running helper must never count as a running workload, even
+        // when removal fails or the launch still owns the check.
+        for check in instances.extract_if(.., |instance| {
+            instance.runtime.backend_kind == "docker"
+                && docker::is_sandbox_check(&instance.info.labels)
+        }) {
+            let Some(task_id) = docker::local_check_workload(&check.info, self.local_node_id)
+            else {
+                continue;
+            };
+
+            // Both initial launches and restarts hold this guard while
+            // Docker creates, runs and removes their disposable check.
+            let Some(_guard) = self.try_begin_reconcile(task_id).await else {
+                continue;
+            };
+
+            if let Err(error) = self
+                .remove_instance_bounded(&check.runtime, true, true, Duration::from_secs(5))
+                .await
+            {
+                warn!(target: "task", task = %task_id, "failed to remove abandoned sandbox check: {error:#}");
+            }
+        }
+
         let task_index = self.load_workload_value_index().await?;
         let mut inventory = RuntimeInventory::from_instances(instances.iter().filter(|instance| {
             let workload =
@@ -4977,19 +5004,17 @@ impl WorkloadManager {
                 match self
                     .core
                     .scheduler
-                    .free_resources(
-                        snapshot.version,
-                        release_slots.clone(),
-                        release_gpus.clone(),
-                    )
+                    .reclaim_resources(snapshot.version, &release_slots, &release_gpus)
                     .await
                 {
-                    Ok(_) => {
-                        // Re-run against a fresh snapshot so any desired local reservations can
-                        // be reacquired with the current version in the next iteration.
+                    Ok(updated) if updated.version != snapshot.version => {
                         attempt = 0;
                         continue;
                     }
+
+                    // A runtime still owns every candidate. Repair missing
+                    // reservations now and retry cleanup on the next pass.
+                    Ok(_) => {}
                     Err(SchedulerError::SnapshotMismatch { .. })
                     | Err(SchedulerError::SlotsNotReserved { .. })
                     | Err(SchedulerError::GpuDevicesNotReserved { .. })

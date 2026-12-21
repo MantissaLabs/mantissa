@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use crate::runtime::records::{RuntimeAttachment, RuntimeLaunchIdentity, RuntimeSecretFiles};
+use crate::runtime::records::{RuntimeAttachment, RuntimeSecretFiles};
 use crate::runtime::types::{RuntimeError, RuntimeResult};
 
 /// Returns the node directory shared by Docker's bind setup and workload cleanup.
@@ -21,18 +21,18 @@ impl StagedSecrets {
     /// Stages a request only after the manager has resolved the secret versions.
     pub(super) async fn prepare(
         secrets: Option<RuntimeSecretFiles>,
-        launch: Option<RuntimeLaunchIdentity>,
+        workload_id: Option<uuid::Uuid>,
     ) -> RuntimeResult<Option<Self>> {
         let Some(secrets) = secrets.filter(|secrets| !secrets.entries.is_empty()) else {
             return Ok(None);
         };
-        let launch = launch.ok_or_else(|| {
+        let workload_id = workload_id.ok_or_else(|| {
             RuntimeError::OperationFailed(
                 "Docker secret staging requires a workload identity".into(),
             )
         })?;
 
-        tokio::task::spawn_blocking(move || stage(secrets, launch.workload_id))
+        tokio::task::spawn_blocking(move || stage(secrets, workload_id))
             .await
             .map_err(|error| RuntimeError::OperationFailed(error.to_string()))?
             .map(Some)

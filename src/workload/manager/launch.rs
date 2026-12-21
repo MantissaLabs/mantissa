@@ -326,6 +326,7 @@ impl WorkloadManager {
             boot: request.boot.cloned(),
             startup_deadline: request.deadline,
             launch: Some(crate::runtime::records::RuntimeLaunchIdentity {
+                node_id: self.local_node_id,
                 workload_id: request.task_id,
                 task_epoch: request.task_epoch,
                 attempt: request.launch_attempt,

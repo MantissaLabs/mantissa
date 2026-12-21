@@ -583,7 +583,7 @@ impl WorkloadManager {
             match self
                 .core
                 .scheduler
-                .free_resources(snapshot.version, slots, gpus)
+                .reclaim_resources(snapshot.version, &slots, &gpus)
                 .await
             {
                 Ok(_) => return,

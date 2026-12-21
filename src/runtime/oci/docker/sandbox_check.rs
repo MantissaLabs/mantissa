@@ -1,5 +1,6 @@
 //! Checks the helper against Docker's platform and the workload's actual container environment.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -10,15 +11,36 @@ use bollard::query_parameters::{
 };
 use futures::StreamExt;
 use tokio::io::AsyncReadExt;
+use uuid::Uuid;
 
 use mantissa_sandbox_policy::{
     MANTISSA_SANDBOX_CHECK_ARGUMENT, MANTISSA_SANDBOX_HELPER_BINARY_NAME,
     MANTISSA_SANDBOX_HELPER_HOST_ENV_VAR,
 };
 
-use crate::runtime::types::{RuntimeError, RuntimeResult};
+use crate::runtime::records::RuntimeLaunchIdentity;
+use crate::runtime::types::{RuntimeError, RuntimeInfo, RuntimeResult};
 
-use super::{DockerRuntimeBackend, SANDBOX_CHECK_LABEL};
+use super::{DockerRuntimeBackend, SANDBOX_CHECK_LABEL, WORKLOAD_ID_LABEL};
+
+/// Keep disposable helpers out of workload adoption and lifecycle events.
+pub(crate) fn is_sandbox_check(labels: &HashMap<String, String>) -> bool {
+    labels
+        .get(SANDBOX_CHECK_LABEL)
+        .is_some_and(|value| value == "true")
+}
+
+/// Identify the launch that must finish before this worker can remove a check.
+/// Images can supply labels, so also require the worker's generated Docker name.
+pub(crate) fn local_check_workload(check: &RuntimeInfo, node_id: Uuid) -> Option<Uuid> {
+    if check.id.is_empty() {
+        return None;
+    }
+
+    let prefix = format!("mantissa-sandbox-check-{node_id}-");
+    Uuid::parse_str(check.name.strip_prefix(&prefix)?).ok()?;
+    Uuid::parse_str(check.labels.get(WORKLOAD_ID_LABEL)?).ok()
+}
 
 impl DockerRuntimeBackend {
     /// Requires a Linux helper matching the Docker daemon, including when Docker runs remotely.
@@ -60,7 +82,11 @@ impl DockerRuntimeBackend {
     }
 
     /// Checks policy enforcement in the requested image without executing the workload command.
-    pub(super) async fn check_sandbox(&self, workload: &ContainerCreateBody) -> RuntimeResult<()> {
+    pub(super) async fn check_sandbox(
+        &self,
+        workload: &ContainerCreateBody,
+        launch: Option<&RuntimeLaunchIdentity>,
+    ) -> RuntimeResult<()> {
         // An older helper must fail the disposable check before Docker starts
         // a workspace whose main process it cannot supervise.
         let check = if workload.cmd.as_deref().is_some_and(|args| {
@@ -75,9 +101,19 @@ impl DockerRuntimeBackend {
         command.extend(workload.cmd.clone().unwrap_or_default());
         let host_config = workload.host_config.as_ref();
         let device_requests = host_config.and_then(|host| host.device_requests.clone());
-        let mut labels =
-            std::collections::HashMap::from([(SANDBOX_CHECK_LABEL.into(), "true".into())]);
+        let mut labels = HashMap::from([(SANDBOX_CHECK_LABEL.into(), "true".into())]);
         super::gpu::set_labels(&mut labels, device_requests.as_deref());
+
+        // The workload label includes the check in the worker's regular
+        // repair scan even if the daemon stops before Docker starts it.
+        let id = Uuid::new_v4();
+        let name = match launch {
+            Some(launch) => {
+                labels.insert(WORKLOAD_ID_LABEL.into(), launch.workload_id.to_string());
+                format!("mantissa-sandbox-check-{}-{id}", launch.node_id)
+            }
+            None => format!("mantissa-sandbox-check-{id}"),
+        };
 
         let config = ContainerCreateBody {
             image: workload.image.clone(),
@@ -96,7 +132,7 @@ impl DockerRuntimeBackend {
         };
         let mut check = SandboxCheckContainer {
             docker: self.docker.clone(),
-            name: Some(format!("mantissa-sandbox-check-{}", uuid::Uuid::new_v4())),
+            name: Some(name),
         };
 
         let result = tokio::time::timeout(Duration::from_secs(15), check.run(config)).await;
@@ -202,86 +238,68 @@ impl SandboxCheckContainer {
         )))
     }
 
-    /// Removes the check and any anonymous volumes created from the workload image.
+    /// Mark cleanup complete only after Docker confirms the check is gone.
+    /// A failed removal still gets the cancellation retry.
     async fn remove(&mut self) -> RuntimeResult<()> {
         if let Some(name) = self.name.as_deref() {
-            let result = tokio::time::timeout(
-                Duration::from_secs(5),
-                self.docker.remove_container(
-                    name,
-                    Some(RemoveContainerOptions {
-                        force: true,
-                        v: true,
-                        ..Default::default()
-                    }),
-                ),
-            )
-            .await
-            .map_err(|_| {
-                RuntimeError::OperationFailed("sandbox check cleanup timed out".to_string())
-            })?;
-            if let Err(error) = result
-                && !matches!(
-                    error,
-                    bollard::errors::Error::DockerResponseServerError {
-                        status_code: 404,
-                        ..
-                    }
-                )
-            {
-                return Err(RuntimeError::backend(None, error.to_string()));
-            }
+            remove_check(&self.docker, name).await?;
+            self.name = None;
         }
 
-        self.name = None;
         Ok(())
     }
 }
 
 impl Drop for SandboxCheckContainer {
-    /// Removes the check and its anonymous volumes when the caller is cancelled.
+    /// Retry removal when launch is cancelled or the first cleanup fails.
     fn drop(&mut self) {
         if let Some(name) = self.name.take() {
             let docker = self.docker.clone();
             tokio::spawn(async move {
-                let result = tokio::time::timeout(
-                    Duration::from_secs(5),
-                    docker.remove_container(
-                        &name,
-                        Some(RemoveContainerOptions {
-                            force: true,
-                            v: true,
-                            ..Default::default()
-                        }),
-                    ),
-                )
-                .await;
-                if !matches!(
-                    result,
-                    Ok(Ok(()))
-                        | Ok(Err(bollard::errors::Error::DockerResponseServerError {
-                            status_code: 404,
-                            ..
-                        }))
-                ) {
-                    log::warn!("Failed to remove cancelled sandbox check {name}: {result:?}");
+                if let Err(error) = remove_check(&docker, &name).await {
+                    tracing::warn!(%name, %error, "failed to remove sandbox check");
                 }
             });
         }
     }
 }
 
+/// Remove the helper and its anonymous volumes. Repair may already have
+/// removed the same container after a cancelled launch.
+async fn remove_check(docker: &Docker, name: &str) -> RuntimeResult<()> {
+    let options = RemoveContainerOptions {
+        force: true,
+        v: true,
+        ..Default::default()
+    };
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        docker.remove_container(name, Some(options)),
+    )
+    .await
+    .map_err(|_| RuntimeError::OperationFailed("sandbox check cleanup timed out".into()))?;
+
+    match result {
+        Ok(())
+        | Err(bollard::errors::Error::DockerResponseServerError {
+            status_code: 404, ..
+        }) => Ok(()),
+        Err(error) => Err(RuntimeError::backend(None, error.to_string())),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-
     use super::*;
     use crate::runtime::types::{RuntimeBackend, RuntimeCreateRequest, RuntimeSandboxPolicy};
     use crate::workload::model::IsolationMode;
 
     /// Records lifecycle requests so failure and cancellation tests can detect leaked checks.
     enum CheckRequest {
-        Create(serde_json::Value),
+        Create {
+            name: String,
+            body: serde_json::Value,
+        },
         Wait,
         Remove(HashMap<String, String>),
     }
@@ -307,9 +325,14 @@ mod tests {
         /// Records the command so the test can distinguish checks from actual workloads.
         async fn create(
             State((tx, _)): State<StateData>,
+            Query(query): Query<HashMap<String, String>>,
             Json(body): Json<serde_json::Value>,
         ) -> Json<serde_json::Value> {
-            tx.send(CheckRequest::Create(body)).unwrap();
+            tx.send(CheckRequest::Create {
+                name: query["name"].clone(),
+                body,
+            })
+            .unwrap();
             Json(serde_json::json!({"Id": "check", "Warnings": []}))
         }
 
@@ -390,22 +413,48 @@ mod tests {
             .prepare_sandboxed_create(&mut workload, Some("test-image"), &policy)
             .await
             .expect("prepare sandbox policy");
-        backend.check_sandbox(&workload).await.expect("run check");
 
-        let Some(CheckRequest::Create(check)) = requests.recv().await else {
+        let launch = RuntimeLaunchIdentity {
+            node_id: Uuid::new_v4(),
+            workload_id: Uuid::new_v4(),
+            task_epoch: 1,
+            attempt: 1,
+            previous_attempt: None,
+            slot_ids: vec![1],
+        };
+        backend
+            .check_sandbox(&workload, Some(&launch))
+            .await
+            .expect("run check");
+
+        let Some(CheckRequest::Create { name, body: check }) = requests.recv().await else {
             panic!("missing disposable check");
         };
-        let launch = serde_json::to_value(workload).unwrap();
-        assert_eq!(launch["Healthcheck"]["Test"], serde_json::json!(["NONE"]));
-        assert_eq!(check["Healthcheck"], launch["Healthcheck"]);
+
+        let listed = RuntimeInfo {
+            id: "check".into(),
+            name,
+            labels: serde_json::from_value(check["Labels"].clone()).unwrap(),
+            ..Default::default()
+        };
+        assert!(is_sandbox_check(&listed.labels));
+        assert_eq!(
+            local_check_workload(&listed, launch.node_id),
+            Some(launch.workload_id)
+        );
+        assert_eq!(local_check_workload(&listed, Uuid::new_v4()), None);
+
+        let workload = serde_json::to_value(workload).unwrap();
+        assert_eq!(workload["Healthcheck"]["Test"], serde_json::json!(["NONE"]));
+        assert_eq!(check["Healthcheck"], workload["Healthcheck"]);
 
         let devices = &check["HostConfig"]["DeviceRequests"];
         assert_eq!(devices[0]["DeviceIDs"], serde_json::json!([uuid]));
         assert_eq!(check["Labels"]["mantissa.gpu_assigned"], "true");
         assert_eq!(check["Labels"]["mantissa.gpu_uuids"], uuid);
-        assert_eq!(devices, &launch["HostConfig"]["DeviceRequests"]);
+        assert_eq!(devices, &workload["HostConfig"]["DeviceRequests"]);
         assert_eq!(check["HostConfig"]["NetworkMode"], "none");
-        assert_eq!(check["Env"], launch["Env"]);
+        assert_eq!(check["Env"], workload["Env"]);
 
         server.abort();
         let _ = server.await;
@@ -429,7 +478,7 @@ mod tests {
                     .await
             });
 
-            let Some(CheckRequest::Create(body)) = requests.recv().await else {
+            let Some(CheckRequest::Create { body, .. }) = requests.recv().await else {
                 panic!("check was not created");
             };
             assert_eq!(body["Cmd"], serde_json::json!(["--check", "/bin/tool"]));

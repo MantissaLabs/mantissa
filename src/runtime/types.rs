@@ -120,6 +120,8 @@ pub enum RuntimeListScope {
     All,
     /// Includes ownership-labelled Mantissa instances, including stopped workloads needing repair.
     Workloads,
+    /// Include disposable helpers so repair can remove checks abandoned during launch.
+    WorkloadsAndChecks,
 }
 
 /// Stable backend-qualified reference used to route follow-up operations for one runtime instance.

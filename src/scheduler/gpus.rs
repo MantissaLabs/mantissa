@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 
 use tracing::warn;
 
+use super::reservations::ReleaseMode;
 use super::state::SchedulerState;
 use super::{
     GpuDevice, GpuDeviceReservation, GpuDeviceSpec, GpuDeviceState, Scheduler, SchedulerError,
@@ -16,6 +17,7 @@ use crate::runtime::set::RuntimeSet;
 pub(super) async fn retained_gpus<'a>(
     runtimes: Option<&RuntimeSet>,
     devices: impl Iterator<Item = &'a GpuDevice>,
+    mode: ReleaseMode,
 ) -> Result<HashSet<&'a str>, SchedulerError> {
     let mut retained = HashSet::new();
     let Some(runtimes) = runtimes else {
@@ -34,15 +36,25 @@ pub(super) async fn retained_gpus<'a>(
         }
     }
 
-    if !cards.is_empty() {
-        let attached = runtimes
-            .attached_gpu_uuids()
-            .await
-            .map_err(SchedulerError::RuntimeOwnership)?;
-        for (id, uuid) in cards {
-            if attached.contains(uuid) {
-                retained.insert(id);
-            }
+    if cards.is_empty() {
+        return Ok(retained);
+    }
+
+    let attached = match runtimes.attached_gpu_uuids().await {
+        Ok(attached) => attached,
+        Err(error) if mode == ReleaseMode::SkipOwned => {
+            // Docker cannot confirm these cards are idle. Slots and VFIO
+            // devices have separate ownership checks and can still be freed.
+            warn!(target: "scheduler", %error, "retaining GPUs until Docker inventory recovers");
+            retained.extend(cards.into_iter().map(|(id, _)| id));
+            return Ok(retained);
+        }
+        Err(error) => return Err(SchedulerError::RuntimeOwnership(error)),
+    };
+
+    for (id, uuid) in cards {
+        if attached.contains(uuid) {
+            retained.insert(id);
         }
     }
 
