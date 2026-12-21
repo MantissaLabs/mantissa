@@ -92,6 +92,9 @@ pub struct NvidiaComputeDevices {
 }
 
 impl NvidiaComputeDevices {
+    /// Both runtimes grant the control device once per GPU workload.
+    pub const CONTROL_DEVICE: &str = "/dev/nvidiactl";
+
     /// Names the assigned cards in the workload's device namespace. They
     /// share one control device and one unified memory device.
     pub fn from_minors(minors: &[u32]) -> Self {
@@ -101,7 +104,7 @@ impl NvidiaComputeDevices {
 
         let mut paths = Vec::with_capacity(minors.len() + 2);
         paths.extend(minors.iter().map(|minor| format!("/dev/nvidia{minor}")));
-        paths.push("/dev/nvidiactl".into());
+        paths.push(Self::CONTROL_DEVICE.into());
         paths.push("/dev/nvidia-uvm".into());
 
         Self { paths }

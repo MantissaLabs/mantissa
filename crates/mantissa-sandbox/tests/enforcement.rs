@@ -159,6 +159,31 @@ WORKDIR /
             self.directory.path().to_str().unwrap(),
         ]);
     }
+
+    /// Run the helper against the fixture image without exposing host GPUs,
+    /// even when Docker uses the NVIDIA runtime by default.
+    fn helper_container(&self, policy: &RuntimeSandboxPolicy, options: &[&str]) -> Command {
+        let encoded = policy.encode_env_value().unwrap();
+        let mut command = Command::new("docker");
+        command
+            .args([
+                "run",
+                "--rm",
+                "--network=none",
+                "--env",
+                "NVIDIA_VISIBLE_DEVICES=void",
+                "--env",
+                "NVIDIA_IMEX_CHANNELS",
+                "--volume",
+                &format!("{HELPER}:/mantissa-sandbox-init:ro"),
+                "--env",
+                &format!("{MANTISSA_SANDBOX_POLICY_ENV_VAR}={encoded}"),
+            ])
+            .args(options)
+            .arg(self.image.as_ref().unwrap());
+
+        command
+    }
 }
 
 impl Drop for Fixture {
@@ -368,37 +393,68 @@ async fn docker_enforces_policy_after_backend_restart() {
 
     let seccomp = fixture.directory.path().join("deny-landlock.json");
     std::fs::write(&seccomp, r#"{"defaultAction":"SCMP_ACT_ALLOW","syscalls":[{"names":["landlock_create_ruleset"],"action":"SCMP_ACT_ERRNO","errnoRet":1}]}"#).unwrap();
-    let helper_mount = format!("{HELPER}:/mantissa-sandbox-init:ro");
-    let policy = Fixture::policy(Path::new("/"), RuntimeSandboxNetworkMode::Blocked)
-        .encode_env_value()
-        .unwrap();
-    let output = Command::new("docker")
-        .args([
-            "run",
-            "--rm",
-            "--env",
-            "NVIDIA_VISIBLE_DEVICES=void",
-            "--env",
-            "NVIDIA_IMEX_CHANNELS",
-            "--security-opt",
-            &format!("seccomp={}", seccomp.display()),
-            "--volume",
-            &helper_mount,
-            "--env",
-            &format!("{MANTISSA_SANDBOX_POLICY_ENV_VAR}={policy}"),
-            "--entrypoint",
-            "/mantissa-sandbox-init",
-            &image,
-            "--check",
-            "/app/probe",
-            "/",
-            "blocked",
-            "mark",
-        ])
+    let policy = Fixture::policy(Path::new("/"), RuntimeSandboxNetworkMode::Blocked);
+    let options = [
+        "--security-opt",
+        &format!("seccomp={}", seccomp.display()),
+        "--entrypoint",
+        "/mantissa-sandbox-init",
+    ];
+    let output = fixture
+        .helper_container(&policy, &options)
+        .args(["--check", "/app/probe", "/", "blocked", "mark"])
         .output()
         .unwrap();
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("Landlock"));
+}
+
+/// A GPU command must load its shared libraries after the helper applies
+/// Landlock. The same image must keep those files private for CPU commands.
+#[test]
+#[ignore = "requires Docker, busybox:1.37.0, and Linux Landlock"]
+fn docker_sandbox_loads_cuda_libraries_only_with_a_gpu_grant() {
+    let mut fixture = Fixture::new();
+    fixture.build_image();
+
+    // Put a real dependency of the probe in a versioned CUDA installation.
+    // Exec checks the control device number without opening a physical card.
+    let launch = r#"
+        mknod /dev/nvidiactl c 195 255
+        mkdir -p /usr/local/cuda-12.8/lib64
+        ln -s cuda-12.8 /usr/local/cuda
+        mv "$(find /lib* /usr/lib* -name libgcc_s.so.1 -print -quit)" /usr/local/cuda/lib64/
+        exec /mantissa-sandbox-init -- /app/probe / blocked mark
+    "#;
+    let options = ["--env", "LD_LIBRARY_PATH=/usr/local/cuda/lib64"];
+    let run = |policy: &RuntimeSandboxPolicy| {
+        fixture
+            .helper_container(policy, &options)
+            .args(["sh", "-ec", launch])
+            .output()
+            .unwrap()
+    };
+
+    let mut policy = Fixture::policy(Path::new("/"), RuntimeSandboxNetworkMode::Blocked);
+    let cpu = run(&policy);
+    let error = String::from_utf8_lossy(&cpu.stderr);
+    assert_eq!(
+        cpu.status.code(),
+        Some(127),
+        "expected loader failure: {error}"
+    );
+    assert!(error.contains("libgcc_s.so.1"), "{error}");
+
+    policy.filesystem.push(RuntimeSandboxPathRule::file(
+        "/dev/nvidiactl",
+        RuntimeSandboxAccessMode::ReadWrite,
+    ));
+    let gpu = run(&policy);
+    assert!(
+        gpu.status.success(),
+        "{}",
+        String::from_utf8_lossy(&gpu.stderr)
+    );
 }
 
 /// A character device mounted at a reserved card path cannot impersonate

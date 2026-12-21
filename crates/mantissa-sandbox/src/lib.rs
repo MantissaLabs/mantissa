@@ -2,6 +2,8 @@ use std::env;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+#[cfg(target_os = "linux")]
+use mantissa_sandbox_policy::NvidiaComputeDevices;
 use mantissa_sandbox_policy::{
     MANTISSA_SANDBOX_CHECK_ARGUMENT, MANTISSA_SANDBOX_POLICY_ENV_VAR, RuntimeSandboxAccessMode,
     RuntimeSandboxNetworkMode, RuntimeSandboxPathKind, RuntimeSandboxPathRule,
@@ -124,7 +126,6 @@ fn verify_compute_devices(
 ) -> Result<(), SandboxInitError> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 
-    use mantissa_sandbox_policy::NvidiaComputeDevices;
     use nix::libc;
 
     for rule in &policy.filesystem {
@@ -251,9 +252,21 @@ fn build_capability_set(
     policy: &RuntimeSandboxPolicy,
     executable: &Path,
 ) -> Result<CapabilitySet, SandboxInitError> {
-    let mut capabilities = bootstrap::allow_runtime_files(CapabilitySet::new(), executable)?;
+    let mut capabilities = bootstrap::runtime_capabilities(executable)?;
     for rule in &policy.filesystem {
         capabilities = add_path_rule(capabilities, rule)?;
+
+        // Docker and Firecracker grant the control device even for a single
+        // card. Image environment variables cannot request library access.
+        #[cfg(target_os = "linux")]
+        if rule.kind == RuntimeSandboxPathKind::File
+            && rule.access == RuntimeSandboxAccessMode::ReadWrite
+            && rule.path == Path::new(NvidiaComputeDevices::CONTROL_DEVICE)
+        {
+            for prefix in ["/usr/local", "/opt"] {
+                bootstrap::allow_cuda_libraries(&mut capabilities, Path::new(prefix));
+            }
+        }
     }
 
     capabilities = match policy.network {

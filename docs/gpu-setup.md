@@ -55,6 +55,18 @@ Replace the old `gpu_count: 1` manifest field with `gpu: (count: 1)`.
 Upgrade clients and workers together because workload and scheduler messages
 have changed.
 
+## CUDA libraries in sandboxed images
+
+Docker and Firecracker supply the NVIDIA driver. Package the CUDA runtime
+and framework libraries with your application. For GPU workloads, the
+sandbox helper grants read access to `lib` and `lib64` under `/usr/local/cuda`
+and `/opt/cuda`, including versioned installations such as `/usr/local/cuda-12.8`.
+It also recognizes the toolkit's `targets/<architecture>-linux/lib` directories
+for `x86_64`, `sbsa` and `aarch64`.
+
+The loader can follow symlinks to allowed directories. Setting
+`LD_LIBRARY_PATH` alone does not grant access to other paths.
+
 ## Firecracker GPU passthrough
 
 Firecracker v1.19.0 provides [PCI passthrough as a developer preview](https://github.com/firecracker-microvm/firecracker/blob/v1.19.0/docs/device-passthrough.md).
