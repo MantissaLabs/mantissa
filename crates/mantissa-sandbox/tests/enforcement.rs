@@ -134,6 +134,7 @@ impl Fixture {
             self.directory.path().join("Dockerfile"),
             "FROM busybox:1.37.0
 ENV NVIDIA_VISIBLE_DEVICES=all NVIDIA_DRIVER_CAPABILITIES=all NVIDIA_IMEX_CHANNELS=1
+HEALTHCHECK CMD true
 COPY rootfs/ /
 WORKDIR /
 ",
@@ -495,6 +496,19 @@ async fn docker_standalone_sandbox_preserves_private_workspace() {
         .await
         .expect("create sandbox");
     fixture.containers.push(id.clone());
+
+    let healthcheck = docker(&[
+        "inspect",
+        "--format",
+        "{{json .Config.Healthcheck.Test}}",
+        &id,
+    ]);
+    assert_eq!(
+        String::from_utf8_lossy(&healthcheck.stdout).trim(),
+        r#"["NONE"]"#,
+        "Docker inherited the image health check"
+    );
+
     backend
         .prepare_instance(&id)
         .await

@@ -77,6 +77,7 @@ impl DockerRuntimeBackend {
         let config = ContainerCreateBody {
             image: workload.image.clone(),
             entrypoint: workload.entrypoint.clone(),
+            healthcheck: workload.healthcheck.clone(),
             cmd: Some(command),
             env: workload.env.clone(),
             labels: Some(std::collections::HashMap::from([(
@@ -360,10 +361,10 @@ mod tests {
         (backend, rx, server)
     }
 
-    /// The disposable helper needs the same device injection as the workload
-    /// even though the check has no network access.
+    /// The disposable check must use the workload's GPUs and prevent Docker
+    /// from running an image health check outside the sandbox helper.
     #[tokio::test]
-    async fn docker_sandbox_check_receives_the_assigned_gpu() {
+    async fn docker_sandbox_check_preserves_device_and_command_restrictions() {
         let (backend, mut requests, server) = check_docker(Some(0)).await;
         let mut env = Vec::new();
         let device_requests = super::super::gpu::configure(vec!["GPU-abc".into()], &mut env, None)
@@ -392,6 +393,9 @@ mod tests {
             panic!("missing disposable check");
         };
         let launch = serde_json::to_value(workload).unwrap();
+        assert_eq!(launch["Healthcheck"]["Test"], serde_json::json!(["NONE"]));
+        assert_eq!(check["Healthcheck"], launch["Healthcheck"]);
+
         let devices = &check["HostConfig"]["DeviceRequests"];
         assert_eq!(devices[0]["DeviceIDs"], serde_json::json!(["GPU-abc"]));
         assert_eq!(devices, &launch["HostConfig"]["DeviceRequests"]);

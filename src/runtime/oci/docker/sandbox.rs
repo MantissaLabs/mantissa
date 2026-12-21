@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::env;
 use std::path::{Path, PathBuf};
 
-use bollard::models::ContainerCreateBody;
+use bollard::models::{ContainerCreateBody, HealthConfig};
 use bollard::query_parameters::InspectContainerOptions;
 
 use mantissa_sandbox_policy::{
@@ -97,6 +97,13 @@ impl DockerRuntimeBackend {
             .binds
             .get_or_insert_default();
         bind_helper(mounts, &helper_path)?;
+
+        // Docker runs image health checks independently of the entrypoint.
+        // Such commands would run without the helper's sandbox policy.
+        config.healthcheck = Some(HealthConfig {
+            test: Some(vec!["NONE".into()]),
+            ..Default::default()
+        });
         config.entrypoint = Some(vec![MANTISSA_SANDBOX_HELPER_PATH.into()]);
         config.cmd = Some(command);
 
