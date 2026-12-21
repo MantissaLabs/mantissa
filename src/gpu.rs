@@ -7,6 +7,10 @@ use tracing::warn;
 use crate::config;
 use crate::workload::model::ExecutionPlatform;
 
+mod inventory;
+
+pub(crate) use inventory::{GpuInventory, gpu_priority};
+
 /// # Description:
 ///
 /// Identifies a GPU device using stable inventory attributes so overrides can
@@ -355,16 +359,6 @@ impl GpuCapabilities {
     }
 }
 
-/// Place model-specific requests first so a flexible workload cannot take
-/// the only matching card. Prefer the larger minimums within each group.
-pub(crate) fn gpu_priority(request: &GpuRequest) -> impl Ord + use<> {
-    std::cmp::Reverse((
-        !request.model.is_empty(),
-        request.min_memory_bytes,
-        request.min_compute_capability,
-    ))
-}
-
 /// Free GPUs that are interchangeable for placement on one runtime.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct GpuCapacity {
@@ -403,104 +397,6 @@ impl GpuCapacity {
     }
 }
 
-/// An exact inventory carries a local ID or snapshot index for each device.
-/// A remote candidate consumes the same capacity in groups without learning IDs.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct GpuInventory<T> {
-    offers: Vec<(GpuCapacity, Option<T>)>,
-}
-
-impl<T> GpuInventory<T> {
-    /// Preserve device ID order for ties. Prefer the smallest known memory size
-    /// so a small job leaves larger cards available for a later request.
-    pub fn local<'a>(devices: impl Iterator<Item = (&'a str, &'a GpuCapabilities, T)>) -> Self {
-        let offers = devices.map(|(id, capabilities, binding)| {
-            let capacity = GpuCapacity {
-                platform: gpu_platform(id),
-                capabilities: capabilities.clone(),
-                count: 1,
-            };
-            (capacity, Some(binding))
-        });
-
-        Self::sorted(offers)
-    }
-
-    /// Simulate placement against remote capacity without expanding counts into devices.
-    pub fn remote(capacity: impl Iterator<Item = GpuCapacity>) -> Self {
-        Self::sorted(capacity.map(|group| (group, None)))
-    }
-
-    /// Use the same order during planning and when the worker chooses exact bindings.
-    fn sorted(offers: impl Iterator<Item = (GpuCapacity, Option<T>)>) -> Self {
-        let mut offers: Vec<_> = offers.collect();
-        offers.sort_by(|(left, _), (right, _)| {
-            let key = |group: &GpuCapacity| {
-                let memory = group.capabilities.memory_bytes;
-                (memory == 0, memory, group.capabilities.compute_capability)
-            };
-            key(left)
-                .cmp(&key(right))
-                .then_with(|| left.capabilities.model.cmp(&right.capabilities.model))
-        });
-        Self { offers }
-    }
-
-    /// Report remaining capacity for the planner's aggregate shortlist and binpack scores.
-    pub fn counts(&self) -> GpuPools<u32> {
-        let mut totals = GpuPools::<u32>::default();
-        for (group, _) in &self.offers {
-            let total = totals.for_platform_mut(group.platform);
-            *total = total.saturating_add(group.count);
-        }
-        totals
-    }
-
-    /// Test a proposed placement without consuming devices on other candidate nodes.
-    pub fn can_supply(&self, platform: ExecutionPlatform, request: &GpuRequest) -> bool {
-        GpuCapacity::can_supply(
-            self.offers.iter().map(|(group, _)| group),
-            platform,
-            request,
-        )
-    }
-
-    /// Consume a complete request or leave the inventory unchanged for another placement.
-    pub fn allocate(
-        &mut self,
-        platform: ExecutionPlatform,
-        request: &GpuRequest,
-    ) -> Option<Vec<T>> {
-        if request.is_empty() {
-            return Some(Vec::new());
-        }
-
-        if !self.can_supply(platform, request) {
-            return None;
-        }
-
-        let mut remaining = request.count;
-        let mut devices = Vec::new();
-        for (group, device) in &mut self.offers {
-            if group.count == 0 || !group.matches(platform, request) {
-                continue;
-            }
-
-            let take = remaining.min(group.count);
-            group.count -= take;
-            if let Some(binding) = device.take() {
-                devices.push(binding);
-            }
-            remaining -= take;
-            if remaining == 0 {
-                break;
-            }
-        }
-
-        Some(devices)
-    }
-}
-
 /// Return the four-digit domain form for matching Linux and NVML devices.
 /// Only leading zeroes can be discarded without changing the PCI domain.
 pub(crate) fn short_pci_address(address: &str) -> Option<&str> {
@@ -536,6 +432,93 @@ pub(crate) fn valid_pci_address(address: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ExecutionPlatform::Oci;
+
+    /// Describe the interchangeable cards a worker can advertise in one group.
+    fn gpu_group(model: &str, memory_gib: u64, compute: &str, count: u32) -> GpuCapacity {
+        GpuCapacity {
+            platform: Oci,
+            capabilities: GpuCapabilities {
+                model: model.into(),
+                memory_bytes: memory_gib << 30,
+                compute_capability: compute.parse().unwrap(),
+            },
+            count,
+        }
+    }
+
+    /// Freeing each RTX requires moving a compute request to the L40S and
+    /// a memory request from the L40S to the A100. Probing must consume nothing.
+    #[test]
+    fn remote_gpu_groups_support_chained_substitutions() {
+        let groups = [
+            gpu_group("RTX 4090", 24, "8.9", 2),
+            gpu_group("L40S", 48, "8.9", 2),
+            gpu_group("A100", 80, "8.0", 2),
+        ];
+        let mut inventory = GpuInventory::<()>::remote(groups.into_iter());
+        let compute = GpuRequest {
+            count: 2,
+            min_compute_capability: "8.9".parse().unwrap(),
+            ..Default::default()
+        };
+        let memory = GpuRequest {
+            count: 2,
+            min_memory_bytes: 40 << 30,
+            ..Default::default()
+        };
+        let graphics = GpuRequest {
+            count: 1,
+            model: "RTX".into(),
+            ..Default::default()
+        };
+
+        assert!(inventory.allocate(Oci, &compute));
+        assert!(inventory.allocate(Oci, &memory));
+        assert!(inventory.can_supply(Oci, &graphics));
+        assert_eq!(inventory.counts().oci, 2);
+
+        assert!(inventory.allocate(Oci, &graphics));
+        assert!(inventory.allocate(Oci, &graphics));
+        assert_eq!(inventory.counts().oci, 0);
+        assert!(!inventory.can_supply(Oci, &graphics));
+    }
+
+    /// Only one RTX can be freed. A failed request for both must leave
+    /// the first request with its original devices and the L40S available.
+    #[test]
+    fn failed_multi_gpu_match_discards_partial_substitutions() {
+        let rtx = gpu_group("RTX 4090", 24, "8.9", 2);
+        let l40s = gpu_group("L40S", 48, "8.9", 1);
+        let a100 = gpu_group("A100", 80, "8.0", 1);
+        let devices = [
+            ("rtx-1", &rtx),
+            ("rtx-2", &rtx),
+            ("l40s", &l40s),
+            ("a100", &a100),
+        ];
+        let mut inventory = GpuInventory::local(
+            devices
+                .into_iter()
+                .map(|(id, group)| (id, &group.capabilities, id)),
+        );
+        let compute = GpuRequest {
+            count: 2,
+            min_compute_capability: "8.9".parse().unwrap(),
+            ..Default::default()
+        };
+        let graphics = GpuRequest {
+            count: 2,
+            model: "RTX".into(),
+            ..Default::default()
+        };
+
+        assert!(inventory.allocate(Oci, &compute));
+        assert!(!inventory.allocate(Oci, &graphics));
+
+        assert_eq!(inventory.counts().oci, 2);
+        assert_eq!(inventory.into_bindings(), [["rtx-1", "rtx-2"]]);
+    }
 
     /// A PCI override must apply to the same card whether the operator or
     /// the driver uses the longer NVML domain.

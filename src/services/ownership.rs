@@ -185,18 +185,10 @@ pub(super) fn compute_slot_targets_with_placement(
         .map(|template| template.replicas as usize)
         .sum();
     let service_max = max_replicas_per_node(total_replicas, eligible_nodes.len());
-    let mut template_caps: HashMap<String, usize> = HashMap::new();
-    for template in task_templates {
-        template_caps.insert(
-            template.name.clone(),
-            max_replicas_per_node(template.replicas as usize, eligible_nodes.len()),
-        );
-    }
 
-    // Slot planning only reads templates. Borrow them instead of cloning the
-    // complete execution spec once for every replica.
-    let mut slots: Vec<(&TaskTemplateSpecValue, u16)> = Vec::new();
-    let mut template_candidates: HashMap<String, Vec<Uuid>> = HashMap::new();
+    // Every replica of a template starts with the same eligible nodes.
+    // Count GPU choices and sort once per template.
+    let mut templates = Vec::with_capacity(task_templates.len());
     for template in task_templates {
         let features = template.execution.required_runtime_features();
         let candidates = if placement_nodes.is_empty() {
@@ -227,16 +219,18 @@ pub(super) fn compute_slot_targets_with_placement(
             ));
         }
 
-        template_candidates.insert(template.name.clone(), candidates);
-        for replica in 1..=template.replicas {
-            slots.push((template, replica));
-        }
+        let inventories = candidates
+            .iter()
+            .filter_map(|node| inventory.free_gpus.get(node));
+        let priority =
+            crate::gpu::gpu_priority(template.execution_platform, &template.gpu, inventories);
+        templates.push((priority, template, candidates));
     }
-    slots.sort_by(|(left, left_replica), (right, right_replica)| {
-        crate::gpu::gpu_priority(&left.gpu)
-            .cmp(&crate::gpu::gpu_priority(&right.gpu))
-            .then_with(|| left.name.cmp(&right.name))
-            .then(left_replica.cmp(right_replica))
+
+    templates.sort_by_key(|(priority, template, _)| (*priority, &template.name));
+    let slots = templates.iter().flat_map(|(_, template, candidates)| {
+        let cap = max_replicas_per_node(template.replicas as usize, eligible_nodes.len());
+        (1..=template.replicas).map(move |replica| (*template, replica, candidates, cap))
     });
 
     let mut total_counts: HashMap<Uuid, usize> = HashMap::new();
@@ -247,12 +241,8 @@ pub(super) fn compute_slot_targets_with_placement(
     let mut preferences = inventory.preferences.clone();
     let mut free_gpus = inventory.free_gpus.clone();
 
-    for (template, replica) in slots {
+    for (template, replica, candidates, template_cap) in slots {
         let key = SlotKey::new(service_id, &template.name, replica);
-        let candidates = template_candidates
-            .get(&template.name)
-            .map(Vec::as_slice)
-            .unwrap_or(eligible_nodes);
 
         // An existing replica already owns its GPUs. Only new slots consume
         // the advisory free capacity while choosing targets for this batch.
@@ -281,10 +271,7 @@ pub(super) fn compute_slot_targets_with_placement(
         };
         let spread_limits = SpreadLimits {
             service_max,
-            template_cap: template_caps
-                .get(&template.name)
-                .copied()
-                .unwrap_or(service_max),
+            template_cap,
         };
         let Some(node_id) =
             running.or_else(|| choose_slot_target(&context, strategy, candidates, spread_limits))
@@ -295,11 +282,8 @@ pub(super) fn compute_slot_targets_with_placement(
         if running.is_none() && !template.gpu.is_empty() {
             let allocation = free_gpus
                 .get_mut(&node_id)
-                .and_then(|gpus| gpus.allocate(template.execution_platform, &template.gpu));
-            anyhow::ensure!(
-                allocation.is_some(),
-                "GPU capacity changed during service placement"
-            );
+                .is_some_and(|gpus| gpus.allocate(template.execution_platform, &template.gpu));
+            anyhow::ensure!(allocation, "GPU capacity changed during service placement");
         }
 
         *total_counts.entry(node_id).or_insert(0) += 1;
@@ -1018,6 +1002,57 @@ mod tests {
         assert_eq!(targets, reversed_targets);
         let first_target = targets.values().next().copied().expect("target");
         assert!(targets.values().all(|node_id| *node_id == first_target));
+    }
+
+    /// The memory request prefers the RTX worker but can run on either.
+    /// Place the compute request first because it needs the only RTX.
+    #[test]
+    fn gpu_service_targets_prioritize_the_fewest_matching_devices() {
+        use crate::gpu::{GpuCapabilities, GpuCapacity, GpuInventory};
+
+        let service = Uuid::from_u128(42);
+        let [rtx, a100] = [1, 2].map(Uuid::from_u128);
+        let mut inventory = ServicePlacementInventory::default();
+        inventory
+            .preferences
+            .record_service_replica(rtx, "demo", "existing");
+        for (node, memory_gib, compute) in [(rtx, 24, "8.9"), (a100, 80, "8.0")] {
+            let group = GpuCapacity {
+                platform: ExecutionPlatform::Oci,
+                capabilities: GpuCapabilities {
+                    memory_bytes: memory_gib << 30,
+                    compute_capability: compute.parse().unwrap(),
+                    ..Default::default()
+                },
+                count: 1,
+            };
+            inventory
+                .free_gpus
+                .insert(node, GpuInventory::remote(std::iter::once(group)));
+        }
+
+        let mut memory = template_with_constraints("memory", 1, Vec::new());
+        memory.execution.gpu.count = 1;
+        memory.execution.gpu.min_memory_bytes = 16 << 30;
+        let mut compute = template_with_constraints("vision", 1, Vec::new());
+        compute.execution.gpu.count = 1;
+        compute.execution.gpu.min_compute_capability = "8.9".parse().unwrap();
+
+        let targets = compute_slot_targets_with_placement(
+            service,
+            "demo",
+            &[memory, compute],
+            &[rtx, a100],
+            &[],
+            &inventory,
+        )
+        .expect("place both GPU templates");
+
+        assert_eq!(targets.get(&SlotKey::new(service, "vision", 1)), Some(&rtx));
+        assert_eq!(
+            targets.get(&SlotKey::new(service, "memory", 1)),
+            Some(&a100)
+        );
     }
 
     /// A busy worker keeps its existing GPU replica. New replicas can only

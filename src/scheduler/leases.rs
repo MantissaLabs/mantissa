@@ -366,8 +366,8 @@ impl Scheduler {
             .await
     }
 
-    /// Choose GPUs in the same order as the planner. Index by request position
-    /// so CPU allocation and the lease response stay in the caller's order.
+    /// Match the batch against this worker's free GPUs. Index the final
+    /// bindings by request so slot selection and replies preserve caller order.
     fn select_batch_gpus(
         snapshot: &SchedulerSnapshot,
         intents: &[TaskLeaseIntent],
@@ -381,7 +381,6 @@ impl Scheduler {
             return HashMap::new();
         }
 
-        requests.sort_by_key(|(_, intent)| gpu_priority(&intent.gpu));
         let mut gpus = GpuInventory::local(
             snapshot
                 .gpu_devices
@@ -391,14 +390,17 @@ impl Scheduler {
                 .map(|(index, device)| (device.device_id.as_str(), &device.capabilities, index)),
         );
 
-        let mut bindings = HashMap::with_capacity(requests.len());
-        for (index, intent) in requests {
-            if let Some(indices) = gpus.allocate(intent.platform(), &intent.gpu) {
-                bindings.insert(index, indices);
-            }
-        }
+        requests.sort_by_cached_key(|(_, intent)| {
+            gpu_priority(intent.platform(), &intent.gpu, std::iter::once(&gpus))
+        });
 
-        bindings
+        requests.retain(|(_, intent)| gpus.allocate(intent.platform(), &intent.gpu));
+
+        requests
+            .into_iter()
+            .map(|(index, _)| index)
+            .zip(gpus.into_bindings())
+            .collect()
     }
 
     /// Shared prepare implementation used by both task-local and grouped lease paths.

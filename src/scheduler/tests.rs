@@ -1701,6 +1701,109 @@ async fn gpu_batch_preserves_the_only_matching_model() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Both GPUs meet the memory minimum, but only the smaller card meets
+/// the compute minimum. This makes the first choice matter for the batch.
+async fn overlapping_gpu_requests(
+    scheduler: &Scheduler,
+) -> anyhow::Result<(TaskLeaseIntent, TaskLeaseIntent)> {
+    let slots = (1..=2).map(|id| SlotSpec::new(id, SlotCapacity::new(500, 512 << 20)));
+    let mut rtx = GpuDeviceSpec::new("rtx", 0, None, None, "RTX 4090", 24 << 30);
+    rtx.capabilities.compute_capability = "8.9".parse().unwrap();
+    let mut a100 = GpuDeviceSpec::new("a100", 1, None, None, "A100", 80 << 30);
+    a100.capabilities.compute_capability = "8.0".parse().unwrap();
+    scheduler.init_resources(slots, [rtx, a100]).await?;
+
+    let memory = TaskLeaseIntent {
+        task_id: Uuid::new_v4(),
+        execution_assignment: None,
+        cpu_millis: 250,
+        memory_bytes: 128 << 20,
+        gpu: GpuRequest {
+            count: 1,
+            min_memory_bytes: 16 << 30,
+            ..Default::default()
+        },
+    };
+    let compute = TaskLeaseIntent {
+        task_id: Uuid::new_v4(),
+        gpu: GpuRequest {
+            count: 1,
+            min_compute_capability: "8.9".parse().unwrap(),
+            ..Default::default()
+        },
+        ..memory.clone()
+    };
+
+    Ok((memory, compute))
+}
+
+/// Choose both cards before returning leases in the coordinator's original order.
+#[tokio::test]
+async fn gpu_batch_matches_overlapping_memory_and_compute_requirements() -> anyhow::Result<()> {
+    let (scheduler, _dir) = make_scheduler().await;
+    let (memory, compute) = overlapping_gpu_requests(&scheduler).await?;
+    let coordinator = Uuid::new_v4();
+
+    for intents in [
+        vec![memory.clone(), compute.clone()],
+        vec![compute.clone(), memory.clone()],
+    ] {
+        let group = Uuid::new_v4();
+        let prepared = scheduler
+            .prepare_task_lease_group(coordinator, group, 30_000, intents.clone())
+            .await?;
+
+        assert_eq!(prepared.leases.len(), intents.len());
+        for (lease, intent) in prepared.leases.iter().zip(intents) {
+            let expected = if intent.task_id == compute.task_id {
+                "rtx"
+            } else {
+                "a100"
+            };
+            assert_eq!(lease.task_id, intent.task_id);
+            assert_eq!(lease.gpu_device_ids, [expected]);
+        }
+
+        scheduler.abort_task_lease_group(coordinator, group).await?;
+    }
+
+    Ok(())
+}
+
+/// A later batch cannot move a prepared or committed lease to another
+/// compatible card, even when doing so would allow both requests to run.
+#[tokio::test]
+async fn gpu_matching_preserves_earlier_batches() -> anyhow::Result<()> {
+    let (scheduler, _dir) = make_scheduler().await;
+    let (memory, compute) = overlapping_gpu_requests(&scheduler).await?;
+    let coordinator = Uuid::new_v4();
+    let group = Uuid::new_v4();
+    let prepared = scheduler
+        .prepare_task_lease_group(coordinator, group, 30_000, vec![memory])
+        .await?;
+    assert_eq!(prepared.leases[0].gpu_device_ids, ["rtx"]);
+
+    let assert_unchanged = async |state: &str| -> anyhow::Result<()> {
+        let before = scheduler.snapshot().await?;
+        let result = scheduler
+            .prepare_task_leases(coordinator, 30_000, vec![compute.clone()])
+            .await;
+
+        assert!(
+            matches!(result, Err(SchedulerError::InsufficientResources { .. })),
+            "the {state} lease must keep the RTX"
+        );
+        assert_eq!(scheduler.snapshot().await?, before, "changed {state} lease");
+        Ok(())
+    };
+
+    assert_unchanged("prepared").await?;
+    scheduler
+        .commit_task_lease_group(group, coordinator, &prepared.leases)
+        .await?;
+    assert_unchanged("committed").await
+}
+
 /// A lease returns the exact GPU IDs that the runtime must bind.
 #[tokio::test]
 async fn prepare_task_leases_returns_gpu_bindings() {

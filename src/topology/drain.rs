@@ -126,11 +126,7 @@ impl DrainCapacityCandidate {
             }
         }
 
-        if self
-            .free_gpus
-            .allocate(task.execution_platform, &task.gpu)
-            .is_none()
-        {
+        if !self.free_gpus.allocate(task.execution_platform, &task.gpu) {
             return false;
         }
 
@@ -469,19 +465,19 @@ impl Topology {
             return None;
         }
 
-        let mut remaining = service_tasks.to_vec();
-        remaining.sort_unstable_by(|left, right| {
-            crate::gpu::gpu_priority(&left.gpu)
-                .cmp(&crate::gpu::gpu_priority(&right.gpu))
-                .then_with(|| right.gpu.count.cmp(&left.gpu.count))
-                .then_with(|| right.cpu_millis.cmp(&left.cpu_millis))
-                .then_with(|| right.memory_bytes.cmp(&left.memory_bytes))
+        let mut remaining: Vec<_> = service_tasks.iter().collect();
+        remaining.sort_by_cached_key(|task| {
+            let inventories = candidates.iter().map(|candidate| &candidate.free_gpus);
+            (
+                crate::gpu::gpu_priority(task.execution_platform, &task.gpu, inventories),
+                std::cmp::Reverse((task.cpu_millis, task.memory_bytes)),
+            )
         });
 
         for task in remaining {
             let mut placed = false;
             for candidate in &mut candidates {
-                if candidate.allocate(&task) {
+                if candidate.allocate(task) {
                     placed = true;
                     break;
                 }

@@ -2864,11 +2864,10 @@ fn networked_service_template(name: &str, network_id: Uuid) -> TaskTemplateSpecV
     }
 }
 
-/// MicroVM placement must require a GPU-capable contract and still reject direct host ports.
-#[test]
-fn build_start_intents_requires_microvm_gpu_support_and_rejects_host_ports() {
-    let request = WorkloadStartRequest {
-        name: "guest".into(),
+/// Build a guest request that can be normalized and placed without pulling an image.
+fn guest_request(name: &str) -> WorkloadStartRequest {
+    WorkloadStartRequest {
+        name: name.into(),
         execution: empty_resolved_execution("img"),
         execution_platform: ExecutionPlatform::MicroVm,
         isolation_mode: crate::workload::model::IsolationMode::Standard,
@@ -2880,7 +2879,71 @@ fn build_start_intents_requires_microvm_gpu_support_and_rejects_host_ports() {
         dependency_requirements: Vec::new(),
         service_placement_preferences: Vec::new(),
         target_node: None,
-    };
+    }
+}
+
+/// The first RTX choice must change to leave both high-compute cards free.
+/// Check the final plans even when the last task consumes the last CPU slot.
+#[tokio::test]
+async fn local_gpu_plans_use_final_bindings_after_rematching() -> Result<()> {
+    use crate::runtime::testing::InMemoryRuntimeBackend;
+    use crate::scheduler::GpuDeviceSpec;
+    use crate::scheduler::placement::PlacementStrategy;
+
+    let (mut manager, scheduler, _, _) = setup_manager().await;
+    let mut runtime = InMemoryRuntimeBackend::default();
+    let mut devices = Vec::new();
+    for (address, model, memory, compute) in [
+        ("0000:01:00.0", "RTX 4090", 24, "8.9"),
+        ("0000:02:00.0", "RTX A6000", 48, "8.6"),
+        ("0000:03:00.0", "H100", 80, "9.0"),
+    ] {
+        runtime.vfio_gpu_addresses.push(address.into());
+        let mut device = GpuDeviceSpec::new(
+            format!("vfio:{address}"),
+            devices.len() as u32,
+            None,
+            None,
+            model,
+            memory << 30,
+        );
+        device.capabilities.compute_capability = compute.parse().unwrap();
+        devices.push(device);
+    }
+
+    manager.runtime.runtime_set = RuntimeSet::singleton("firecracker", Arc::new(runtime));
+    let slots = (1..=3).map(|id| SlotSpec::new(id, SlotCapacity::new(2000, 4 << 30)));
+    scheduler.init_resources(slots, devices).await?;
+
+    let mut rtx = guest_request("graphics");
+    rtx.execution.gpu.count = 1;
+    rtx.execution.gpu.model = "RTX".into();
+    let mut compute = guest_request("first");
+    compute.execution.gpu.count = 1;
+    compute.execution.gpu.min_compute_capability = "8.9".parse().unwrap();
+    let mut second = compute.clone();
+    second.name = "second".into();
+    let mut intents = WorkloadManager::build_start_intents(vec![rtx, compute, second])?;
+
+    for strategy in [PlacementStrategy::Spread, PlacementStrategy::Binpack] {
+        for intent in &mut intents {
+            intent.placement.strategy = strategy;
+        }
+
+        let plans = manager.compute_assignment(&intents).await?.local;
+        assert_eq!(plans.len(), 3);
+        assert_eq!(plans[0].gpu_device_ids, ["vfio:0000:02:00.0"]);
+        assert_eq!(plans[1].gpu_device_ids, ["vfio:0000:03:00.0"]);
+        assert_eq!(plans[2].gpu_device_ids, ["vfio:0000:01:00.0"]);
+    }
+
+    Ok(())
+}
+
+/// MicroVM placement must require a GPU-capable contract and still reject direct host ports.
+#[test]
+fn build_start_intents_requires_microvm_gpu_support_and_rejects_host_ports() {
+    let request = guest_request("guest");
     let accepted = WorkloadManager::build_start_intents(vec![request.clone()])
         .expect("normalize guest request");
 

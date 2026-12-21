@@ -12,7 +12,7 @@ use rand::seq::SliceRandom;
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::gpu::{GpuInventory, GpuPools, gpu_platform, gpu_runtime_status};
+use crate::gpu::{GpuInventory, GpuPools, gpu_platform, gpu_priority, gpu_runtime_status};
 use crate::network::types::NetworkServiceDependencyRequirement;
 use crate::runtime::types::{RuntimeInstanceRef, RuntimeSupportProfile};
 use crate::scheduler::digest::SchedulerDigestValue;
@@ -203,6 +203,24 @@ pub(super) struct StartIntent {
 }
 
 impl StartIntent {
+    /// Check the task and its runtime overhead against aggregate capacity
+    /// before the planner tries to select individual slots.
+    fn fits_node_resources(
+        &self,
+        support: &RuntimeSupportProfile,
+        architecture: &str,
+        free_cpu_millis: u64,
+        free_memory_bytes: u64,
+    ) -> bool {
+        let Some(assignment) = self.assignment_for_node(support, architecture) else {
+            return false;
+        };
+
+        let resources = assignment.resources;
+        resources.reserved_cpu_millis <= free_cpu_millis
+            && resources.reserved_memory_bytes <= free_memory_bytes
+    }
+
     /// Returns true when one node runtime profile satisfies this intent's runtime requirements.
     fn runtime_requirements_met(&self, runtime_support: &RuntimeSupportProfile) -> bool {
         self.assignment_for(runtime_support).is_some()
@@ -338,11 +356,10 @@ pub(super) struct SlotChoice {
 pub(super) struct ResourceAllocation {
     pub(super) execution_assignment: Option<crate::workload::execution::ExecutionAssignment>,
     pub(super) slots: Vec<SlotChoice>,
-    pub(super) gpu_device_ids: Vec<String>,
 }
 
 /// Identifies whether a scheduling candidate refers to this node or a remote peer.
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 enum CandidateLocation {
     Local,
     Remote { peer_id: Uuid },
@@ -492,6 +509,29 @@ impl Candidate {
             .is_some()
     }
 
+    /// Count GPU choices only on nodes that can host this task. The planner
+    /// still selects exact slots when it tries the candidate.
+    fn eligible_gpus(&self, intent: &StartIntent) -> Option<&GpuInventory<String>> {
+        let node = self.placement.node_id;
+        if intent.target_node.is_some_and(|target| target != node)
+            || !intent.can_use_volumes_on(node)
+            || !self.matches_placement(intent)
+            || !self.can_host(&intent.networks)
+            || !self.can_bind_ports(&intent.ports)
+        {
+            return None;
+        }
+
+        intent
+            .fits_node_resources(
+                &self.runtime_support,
+                &self.placement.platform_arch,
+                self.free_cpu_millis,
+                self.free_memory_bytes,
+            )
+            .then_some(&self.gpu_devices)
+    }
+
     /// Returns the minimum remote slot count implied by aggregate digest bounds for this request.
     fn required_remote_slot_count(&self, cpu_millis: u64, memory_bytes: u64) -> Option<u32> {
         let mut required_slots = 1u64;
@@ -531,7 +571,10 @@ impl Candidate {
             return None;
         }
 
-        self.gpu_devices.allocate(platform, gpu)?;
+        if !self.gpu_devices.allocate(platform, gpu) {
+            return None;
+        }
+
         self.free_slot_count -= required_slots;
         self.free_cpu_millis -= cpu_millis;
         self.free_memory_bytes -= memory_bytes;
@@ -544,7 +587,6 @@ impl Candidate {
         Some(ResourceAllocation {
             execution_assignment: None,
             slots: Vec::new(),
-            gpu_device_ids: Vec::new(),
         })
     }
 
@@ -608,7 +650,10 @@ impl Candidate {
         }
 
         // Commit the slot choices only after every requested GPU can be bound.
-        let selected_gpu_ids = self.gpu_devices.allocate(platform, gpu)?;
+        if !self.gpu_devices.allocate(platform, gpu) {
+            return None;
+        }
+
         selected_indices.sort_unstable_by(|a, b| b.cmp(a));
         let mut allocated = Vec::with_capacity(selected_indices.len());
         for idx in selected_indices {
@@ -621,7 +666,6 @@ impl Candidate {
         Some(ResourceAllocation {
             execution_assignment: None,
             slots: allocated,
-            gpu_device_ids: selected_gpu_ids,
         })
     }
 
@@ -1203,22 +1247,20 @@ fn digest_can_host_intent(
     runtime_support: &RuntimeSupportProfile,
     intent: &StartIntent,
 ) -> bool {
-    let Some(assignment) = intent.assignment_for_node(runtime_support, &placement.platform_arch)
-    else {
-        return false;
-    };
-    let resources = assignment.resources;
     digest.free_slot_count > 0
         && intent.can_use_volumes_on(node_id)
         && intent.placement.matches(placement)
-        && digest.free_cpu_millis >= resources.reserved_cpu_millis
-        && digest.free_memory_bytes >= resources.reserved_memory_bytes
         && digest.can_supply(intent.execution_platform, &intent.gpu)
         && intent
             .networks
             .iter()
             .all(|network_id| schedulable_networks.contains(network_id))
-        && intent.runtime_requirements_met(runtime_support)
+        && intent.fits_node_resources(
+            runtime_support,
+            &placement.platform_arch,
+            digest.free_cpu_millis,
+            digest.free_memory_bytes,
+        )
 }
 
 /// Returns the network ids whose active specs are missing from the local replicated view.
@@ -1548,7 +1590,7 @@ impl WorkloadManager {
             return Ok(assignment);
         }
 
-        let mut candidates = self.build_candidate_queue(
+        let candidates = self.build_candidate_queue(
             available_slots,
             available_gpus,
             SchedulerCandidateBuildInputs {
@@ -1569,7 +1611,7 @@ impl WorkloadManager {
 
         self.allocate_remaining(
             &mut assignment,
-            &mut candidates,
+            candidates,
             remaining_intents,
             &mut preference_inventory,
             &mut active_workload_counts,
@@ -1792,11 +1834,10 @@ impl WorkloadManager {
             local: local_plans,
             remote: Vec::new(),
         };
-        let mut remaining_intents: Vec<&StartIntent> = intents
+        let remaining_intents: Vec<&StartIntent> = intents
             .iter()
             .filter(|intent| intent.preassigned_slots.is_empty())
             .collect();
-        remaining_intents.sort_by_key(|intent| crate::gpu::gpu_priority(&intent.gpu));
 
         Ok((
             assignment,
@@ -2077,7 +2118,7 @@ impl WorkloadManager {
         intent: &StartIntent,
         target_node: Uuid,
         health_snapshot: &HashMap<Uuid, HealthStatus>,
-    ) -> Result<(CandidateLocation, ResourceAllocation), anyhow::Error> {
+    ) -> Result<(Candidate, ResourceAllocation), anyhow::Error> {
         if node_is_down(target_node, health_snapshot) {
             return Err(SchedulingError::TargetNodeUnavailable {
                 task: intent.name.clone(),
@@ -2099,12 +2140,8 @@ impl WorkloadManager {
             let candidate = candidates
                 .pop_front()
                 .expect("candidate deque should not be empty");
-            let candidate_node = match candidate.location {
-                CandidateLocation::Local => self.local_node_id,
-                CandidateLocation::Remote { peer_id } => peer_id,
-            };
 
-            if candidate_node == target_node {
+            if candidate.node_id(self.local_node_id) == target_node {
                 matched = Some(candidate);
                 break;
             }
@@ -2155,11 +2192,7 @@ impl WorkloadManager {
         }
 
         if let Some(allocation) = candidate.allocate_intent(intent) {
-            let location = candidate.location.clone();
-            if !candidate.is_empty() {
-                candidates.push_back(candidate);
-            }
-            return Ok((location, allocation));
+            return Ok((candidate, allocation));
         }
 
         candidates.push_back(candidate);
@@ -2177,7 +2210,7 @@ impl WorkloadManager {
         intent: &StartIntent,
         preference_inventory: &PlacementPreferenceInventory,
         active_workload_counts: &HashMap<Uuid, usize>,
-    ) -> Result<(CandidateLocation, ResourceAllocation), anyhow::Error> {
+    ) -> Result<(Candidate, ResourceAllocation), anyhow::Error> {
         if candidates.is_empty() {
             return Err(SchedulingError::InsufficientCapacityForBatch.into());
         }
@@ -2297,11 +2330,7 @@ impl WorkloadManager {
         let allocation = candidate
             .allocate_intent(intent)
             .expect("spread candidate should allocate after preflight");
-        let location = candidate.location.clone();
-        if !candidate.is_empty() {
-            candidates.push_back(candidate);
-        }
-        Ok((location, allocation))
+        Ok((candidate, allocation))
     }
 
     /// Allocates one untargeted intent by preferring the tightest viable candidate.
@@ -2313,7 +2342,7 @@ impl WorkloadManager {
         candidates: &mut VecDeque<Candidate>,
         intent: &StartIntent,
         preference_inventory: &PlacementPreferenceInventory,
-    ) -> Result<(CandidateLocation, ResourceAllocation), anyhow::Error> {
+    ) -> Result<(Candidate, ResourceAllocation), anyhow::Error> {
         if candidates.is_empty() {
             return Err(SchedulingError::InsufficientCapacityForBatch.into());
         }
@@ -2415,11 +2444,7 @@ impl WorkloadManager {
         let allocation = candidate
             .allocate_intent(intent)
             .expect("binpack candidate should allocate after scoring");
-        let location = candidate.location.clone();
-        if !candidate.is_empty() {
-            candidates.push_back(candidate);
-        }
-        Ok((location, allocation))
+        Ok((candidate, allocation))
     }
 
     /// Records one completed candidate allocation into the assignment plan that will be persisted.
@@ -2448,7 +2473,7 @@ impl WorkloadManager {
                     requested_cpu_millis: intent.cpu_millis,
                     requested_memory_bytes: intent.memory_bytes,
                     requested_gpu: intent.gpu.clone(),
-                    gpu_device_ids: allocation.gpu_device_ids,
+                    gpu_device_ids: Vec::new(),
                     instance_id: None,
                     created_at: Utc::now(),
                     index: intent.index,
@@ -2506,32 +2531,45 @@ impl WorkloadManager {
     fn allocate_remaining(
         &self,
         assignment: &mut Assignment,
-        candidates: &mut VecDeque<Candidate>,
-        intents: Vec<&StartIntent>,
+        mut candidates: VecDeque<Candidate>,
+        mut intents: Vec<&StartIntent>,
         preference_inventory: &mut PlacementPreferenceInventory,
         active_workload_counts: &mut HashMap<Uuid, usize>,
         health_snapshot: &HashMap<Uuid, HealthStatus>,
     ) -> Result<(), anyhow::Error> {
+        let needs_gpus = intents.iter().any(|intent| !intent.gpu.is_empty());
+        if needs_gpus {
+            intents.sort_by_cached_key(|intent| {
+                let inventories = candidates
+                    .iter()
+                    .filter_map(|candidate| candidate.eligible_gpus(intent));
+                gpu_priority(intent.execution_platform, &intent.gpu, inventories)
+            });
+        }
+
+        let mut exhausted_local = None;
         for intent in intents {
-            let (location, allocation) = if let Some(target_node) = intent.target_node {
-                self.allocate_targeted_intent(candidates, intent, target_node, health_snapshot)?
+            let (candidate, allocation) = if let Some(target_node) = intent.target_node {
+                self.allocate_targeted_intent(
+                    &mut candidates,
+                    intent,
+                    target_node,
+                    health_snapshot,
+                )?
             } else {
                 match intent.placement.strategy {
                     PlacementStrategy::Spread => self.allocate_spread_intent(
-                        candidates,
+                        &mut candidates,
                         intent,
                         preference_inventory,
                         active_workload_counts,
                     )?,
                     PlacementStrategy::Binpack => {
-                        self.allocate_binpack_intent(candidates, intent, preference_inventory)?
+                        self.allocate_binpack_intent(&mut candidates, intent, preference_inventory)?
                     }
                 }
             };
-            let assigned_node_id = match &location {
-                CandidateLocation::Local => self.local_node_id,
-                CandidateLocation::Remote { peer_id } => *peer_id,
-            };
+            let assigned_node_id = candidate.node_id(self.local_node_id);
             if let Some(owner) = intent
                 .owner
                 .as_ref()
@@ -2544,7 +2582,34 @@ impl WorkloadManager {
                 );
             }
             *active_workload_counts.entry(assigned_node_id).or_insert(0) += 1;
-            self.push_assignment(assignment, intent, location, allocation);
+            self.push_assignment(assignment, intent, candidate.location, allocation);
+
+            if !candidate.is_empty() {
+                candidates.push_back(candidate);
+            } else if needs_gpus && matches!(candidate.location, CandidateLocation::Local) {
+                exhausted_local = Some(candidate);
+            }
+        }
+
+        if !needs_gpus {
+            return Ok(());
+        }
+
+        // A later request can change earlier choices on the same node.
+        // Finalize IDs before restoring the caller's task order.
+        let local = exhausted_local
+            .into_iter()
+            .chain(candidates)
+            .find(|candidate| matches!(candidate.location, CandidateLocation::Local));
+        if let Some(local) = local {
+            let mut bindings = local.gpu_devices.into_bindings().into_iter();
+            for plan in &mut assignment.local {
+                if !plan.preassigned && !plan.requested_gpu.is_empty() {
+                    plan.gpu_device_ids = bindings
+                        .next()
+                        .ok_or_else(|| anyhow!("missing GPU allocation for task {}", plan.id))?;
+                }
+            }
         }
 
         Ok(())
@@ -2848,7 +2913,7 @@ mod tests {
         )
         .expect("mixed GPU inventory");
 
-        let guest = candidate
+        candidate
             .allocate_resources(
                 250,
                 128 << 20,
@@ -2856,7 +2921,6 @@ mod tests {
                 ExecutionPlatform::MicroVm,
             )
             .expect("one free VFIO GPU");
-        assert_eq!(guest.gpu_device_ids, [vfio]);
         assert!(
             candidate
                 .allocate_resources(
@@ -2868,7 +2932,7 @@ mod tests {
                 .is_none()
         );
 
-        let container = candidate
+        candidate
             .allocate_resources(
                 250,
                 128 << 20,
@@ -2876,7 +2940,9 @@ mod tests {
                 ExecutionPlatform::Oci,
             )
             .expect("the container GPU remains free");
-        assert_eq!(container.gpu_device_ids, [docker]);
+
+        let bindings = candidate.gpu_devices.into_bindings();
+        assert_eq!(bindings, [[vfio], [docker]]);
     }
 
     /// Aggregate stop conditions should require slots, CPU, memory, and GPUs to be covered.
@@ -3029,7 +3095,6 @@ mod tests {
             .allocate_resources(500, 512 << 20, &request, ExecutionPlatform::Oci)
             .expect("the failed match must leave all resources available");
         assert!(allocation.slots.is_empty());
-        assert!(allocation.gpu_device_ids.is_empty());
 
         let remaining = candidate.capacity();
         assert_eq!(remaining.free_slot_count, 2);

@@ -51,6 +51,10 @@ Devices with a missing property can only satisfy requests that omit that
 property. Among matching devices, a worker prefers the smallest known memory
 size so larger cards remain available.
 
+For a batch, Mantissa prioritizes requests with fewer spare matching cards.
+While planning, it can change which free cards it selects on the same worker
+to fit another request. Prepared leases and running workloads keep their GPUs.
+
 Replace the old `gpu_count: 1` manifest field with `gpu: (count: 1)`.
 Upgrade clients and workers together because workload and scheduler messages
 have changed.
