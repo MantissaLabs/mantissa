@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -58,10 +59,28 @@ pub struct RuntimeInventorySnapshot {
 pub struct RuntimeSet {
     entries: Arc<Vec<RuntimeSetEntry>>,
     slot_releases: Arc<tokio::sync::Mutex<()>>,
+    starting_gpus: Arc<parking_lot::Mutex<HashSet<String>>>,
+}
+
+/// Keep the assigned cards reserved until Docker can report the container
+/// in its inventory, including while the sandbox helper is being checked.
+pub(crate) struct GpuLaunchGuard<'a> {
+    starting: &'a parking_lot::Mutex<HashSet<String>>,
+    ids: &'a [String],
+}
+
+impl Drop for GpuLaunchGuard<'_> {
+    /// End the temporary claim on every return path, including cancellation.
+    fn drop(&mut self) {
+        let mut starting = self.starting.lock();
+        for id in self.ids {
+            starting.remove(id);
+        }
+    }
 }
 
 impl RuntimeSet {
-    /// Orders the final pre-boot reservation check after in-flight slot releases.
+    /// Order runtime launch checks after in-flight slot and GPU releases.
     /// Acquire this before scheduler state locks so the two operations cannot deadlock.
     pub(crate) async fn slot_release_guard(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.slot_releases.lock().await
@@ -116,8 +135,44 @@ impl RuntimeSet {
             })
     }
 
-    /// Require every runtime to confirm that a GPU is unused before releasing it.
+    /// Wait for earlier releases before the caller checks reservation ownership.
+    /// Later releases must see this claim before querying Docker.
+    pub(crate) async fn begin_gpu_launch<'a>(
+        &'a self,
+        ids: &'a [String],
+    ) -> RuntimeResult<GpuLaunchGuard<'a>> {
+        let _release = self.slot_release_guard().await;
+        let mut starting = self.starting_gpus.lock();
+        if ids.iter().any(|id| starting.contains(id)) {
+            return Err(RuntimeError::OperationFailed(
+                "GPU launch already in progress".into(),
+            ));
+        }
+
+        starting.extend(ids.iter().cloned());
+        Ok(GpuLaunchGuard {
+            starting: &self.starting_gpus,
+            ids,
+        })
+    }
+
+    /// Query each container runtime once for all cards in a release.
+    /// An unavailable runtime cannot confirm that its containers are gone.
+    pub(crate) async fn attached_gpu_uuids(&self) -> RuntimeResult<HashSet<String>> {
+        let mut attached = HashSet::new();
+        for entry in self.entries.iter() {
+            attached.extend(entry.backend()?.attached_gpu_uuids().await?);
+        }
+
+        Ok(attached)
+    }
+
+    /// Check pending container launches and VM records before releasing a GPU.
     pub(crate) fn owns_gpu(&self, device_id: &str) -> RuntimeResult<bool> {
+        if self.starting_gpus.lock().contains(device_id) {
+            return Ok(true);
+        }
+
         for entry in self.entries.iter() {
             if entry.backend()?.owns_gpu(device_id) {
                 return Ok(true);
@@ -127,7 +182,8 @@ impl RuntimeSet {
         Ok(false)
     }
 
-    /// Keep all existing reservations if a runtime cannot report its instances.
+    /// Include durable runtime owners when reconstructing workload reservations.
+    /// The scheduler also checks live Docker attachments at release time.
     pub(crate) fn owned_gpus(
         &self,
     ) -> RuntimeResult<std::collections::BTreeMap<String, uuid::Uuid>> {
@@ -194,7 +250,7 @@ impl RuntimeSet {
 
         Ok(Self {
             entries: Arc::new(entries),
-            slot_releases: Arc::new(tokio::sync::Mutex::new(())),
+            ..Default::default()
         })
     }
 
@@ -1058,16 +1114,28 @@ impl RuntimeSelection {
         self.entry()?.backend()?.pull_image(image, auth).await
     }
 
-    /// Adopts a named instance only on the backend frozen by this launch.
-    pub async fn find_instance_by_name(
+    /// Reuse a named instance only when the selected backend and the
+    /// container's physical GPU bindings still match the launch.
+    pub(crate) async fn find_existing_instance(
         &self,
-        name: &str,
+        request: &RuntimeCreateRequest,
     ) -> RuntimeResult<Option<RuntimeInstanceRef>> {
-        Ok(self
+        let Some(instance) = self
             .registry
-            .find_instance_on_backend(&self.kind, name)
+            .find_instance_on_backend(&self.kind, &request.name)
             .await?
-            .map(|instance| instance.runtime))
+        else {
+            return Ok(None);
+        };
+
+        if request.execution_platform == ExecutionPlatform::Oci {
+            super::oci::docker::verify_gpu_binding(
+                &instance.info.labels,
+                request.gpu_device_ids.as_deref().unwrap_or_default(),
+            )?;
+        }
+
+        Ok(Some(instance.runtime))
     }
 
     /// Creates on the same backend that prepared the image, or fails after withdrawal.

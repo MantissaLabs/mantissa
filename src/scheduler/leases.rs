@@ -894,7 +894,7 @@ impl Scheduler {
     }
 
     /// Release a cancelled group's leases and reservations. A late cancellation
-    /// must leave any resources already in use by a VM for runtime cleanup.
+    /// must leave resources in use by a container or VM for runtime cleanup.
     pub async fn abort_task_lease_group(
         &self,
         coordinator_node_id: Uuid,
@@ -978,26 +978,20 @@ impl Scheduler {
                 }
             }
 
-            for device in &mut new_snapshot.gpu_devices {
-                if matches!(
-                    &device.state,
-                    GpuDeviceState::Reserved(GpuDeviceReservation {
-                        owner,
-                        group_id: Some(reservation_group_id),
-                        ..
-                    }) if *owner == scheduler_owner && *reservation_group_id == group_id
-                ) {
-                    if let Some(runtimes) = &runtimes
-                        && runtimes
-                            .owns_gpu(&device.device_id)
-                            .map_err(SchedulerError::RuntimeOwnership)?
-                    {
-                        continue;
-                    }
-
-                    device.state = GpuDeviceState::Free;
-                    changed = true;
+            let group_gpus = current.snapshot.gpu_devices.iter().filter(|device| {
+                matches!(&device.state, GpuDeviceState::Reserved(owner)
+                    if owner.owner == scheduler_owner && owner.group_id == Some(group_id))
+            });
+            let retained =
+                super::gpus::retained_gpus(runtimes.as_ref(), group_gpus.clone()).await?;
+            for device in group_gpus {
+                if retained.contains(device.device_id.as_str()) {
+                    continue;
                 }
+
+                let index = current.gpu_index[&device.device_id];
+                new_snapshot.gpu_devices[index].state = GpuDeviceState::Free;
+                changed = true;
             }
 
             if !changed {

@@ -28,6 +28,7 @@ mod secrets;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use gpu::verify_gpu_binding;
 pub(crate) use secrets::secret_staging_root;
 
 /// Label key used to persist workload ownership onto runtime instances.

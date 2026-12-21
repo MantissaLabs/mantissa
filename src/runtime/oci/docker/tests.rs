@@ -133,7 +133,8 @@ fn docker_backend_with_helper_advertises_both_execution_modes() {
     ));
 }
 
-/// Keeps checks out of workload inventory while full scans retain every mount user.
+/// A disposable check can hold a GPU without being a workload. Exited
+/// containers remain available for logs without claiming their former GPUs.
 #[tokio::test]
 async fn docker_inventory_scope_preserves_full_scans_and_filters_workloads() {
     use axum::{
@@ -150,8 +151,31 @@ async fn docker_inventory_scope_preserves_full_scans_and_filters_workloads() {
         let full_inventory = !query.contains_key("filters");
         tx.send(query).expect("record list query");
         let mut containers = vec![
-            serde_json::json!({"Id": "workload", "Labels": {"mantissa.workload_id": "owned"}}),
-            serde_json::json!({"Id": "check", "Labels": {"mantissa.workload_id": "inherited", "mantissa.sandbox.check": "true"}}),
+            serde_json::json!({
+                "Id": "workload",
+                "State": "paused",
+                "Labels": {
+                    "mantissa.workload_id": "owned",
+                    "mantissa.gpu_uuids": "GPU-a,GPU-b"
+                }
+            }),
+            serde_json::json!({
+                "Id": "check",
+                "State": "running",
+                "Labels": {
+                    "mantissa.workload_id": "inherited",
+                    "mantissa.sandbox.check": "true",
+                    "mantissa.gpu_uuids": "GPU-c"
+                }
+            }),
+            serde_json::json!({
+                "Id": "finished",
+                "State": "exited",
+                "Labels": {
+                    "mantissa.workload_id": "previous",
+                    "mantissa.gpu_uuids": "GPU-d"
+                }
+            }),
         ];
         if full_inventory {
             containers.push(serde_json::json!({"Id": "foreign"}));
@@ -185,17 +209,34 @@ async fn docker_inventory_scope_preserves_full_scans_and_filters_workloads() {
         .list_instances(RuntimeListScope::Workloads)
         .await
         .expect("workload inventory");
-    assert_eq!(all.len(), 3);
-    assert_eq!(owned.len(), 1);
+    let attached = backend
+        .attached_gpu_uuids()
+        .await
+        .expect("Docker GPU inventory");
+
+    assert_eq!(all.len(), 4);
+    assert_eq!(owned.len(), 2);
     assert_eq!(owned[0].id, "workload");
+    assert_eq!(owned[1].id, "finished");
+    assert_eq!(
+        attached,
+        ["GPU-a", "GPU-b", "GPU-c"].map(String::from).into()
+    );
+
     let full = queries.recv().await.expect("full query");
     let workloads = queries.recv().await.expect("workload query");
+    let gpus = queries.recv().await.expect("GPU query");
     assert_eq!(full.get("all").map(String::as_str), Some("true"));
     assert!(!full.contains_key("filters"));
     assert_eq!(workloads.get("all").map(String::as_str), Some("true"));
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&workloads["filters"]).expect("filter JSON"),
         serde_json::json!({"label": ["mantissa.workload_id"]})
+    );
+    assert_eq!(gpus["all"], "true");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&gpus["filters"]).expect("GPU filter JSON"),
+        serde_json::json!({"label": ["mantissa.gpu_assigned=true"]})
     );
 
     server.abort();

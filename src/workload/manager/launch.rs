@@ -252,12 +252,22 @@ impl WorkloadManager {
             request.execution_platform.as_str()
         );
 
+        // Protect the reservation before checking ownership. Docker cannot
+        // report the container until creation has completed.
+        let _gpu_launch;
         let gpu_device_ids = if request.gpu.is_empty() {
             None
         } else {
             Some(match request.execution_platform {
                 ExecutionPlatform::MicroVm => request.gpu_device_ids.to_vec(),
-                ExecutionPlatform::Oci => self.docker_gpu_ids(request).await?,
+                ExecutionPlatform::Oci => {
+                    _gpu_launch = self
+                        .runtime
+                        .runtime_set
+                        .begin_gpu_launch(request.gpu_device_ids)
+                        .await?;
+                    self.docker_gpu_ids(request).await?
+                }
             })
         };
 
@@ -363,7 +373,7 @@ impl WorkloadManager {
             Err(err) => {
                 if is_name_conflict(&err) && !standalone {
                     match selected_runtime
-                        .find_instance_by_name(request.instance_name)
+                        .find_existing_instance(&retry_create_request)
                         .await
                     {
                         Ok(Some(existing_id)) => existing_id,

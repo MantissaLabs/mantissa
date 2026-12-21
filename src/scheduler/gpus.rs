@@ -8,6 +8,46 @@ use super::{
     GpuDevice, GpuDeviceReservation, GpuDeviceSpec, GpuDeviceState, Scheduler, SchedulerError,
 };
 use crate::gpu::{VFIO_PREFIX, valid_pci_address};
+use crate::runtime::set::RuntimeSet;
+
+/// Check the devices selected for release while new launches are excluded.
+/// A launch can finish during this check, so read temporary claims before
+/// looking for the resulting containers in Docker.
+pub(super) async fn retained_gpus<'a>(
+    runtimes: Option<&RuntimeSet>,
+    devices: impl Iterator<Item = &'a GpuDevice>,
+) -> Result<HashSet<&'a str>, SchedulerError> {
+    let mut retained = HashSet::new();
+    let Some(runtimes) = runtimes else {
+        return Ok(retained);
+    };
+
+    let mut cards = Vec::new();
+    for device in devices {
+        if runtimes
+            .owns_gpu(&device.device_id)
+            .map_err(SchedulerError::RuntimeOwnership)?
+        {
+            retained.insert(device.device_id.as_str());
+        } else if let Some(uuid) = &device.uuid {
+            cards.push((device.device_id.as_str(), uuid));
+        }
+    }
+
+    if !cards.is_empty() {
+        let attached = runtimes
+            .attached_gpu_uuids()
+            .await
+            .map_err(SchedulerError::RuntimeOwnership)?;
+        for (id, uuid) in cards {
+            if attached.contains(uuid) {
+                retained.insert(id);
+            }
+        }
+    }
+
+    Ok(retained)
+}
 
 /// Match NVML PCI addresses with eight domain digits to Linux PCI addresses
 /// so a driver change cannot give a second lease to the same PCI function.

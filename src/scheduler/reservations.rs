@@ -218,8 +218,8 @@ impl Scheduler {
             .await
     }
 
-    /// Releases slots and GPU devices while retaining capacity owned by durable runtime instances.
-    /// The shared guard orders this transaction before any new VMM's final reservation check.
+    /// Release slots and GPUs only when no runtime still owns them.
+    /// The guard prevents new launches from racing the ownership checks.
     pub async fn free_resources(
         &self,
         expected_version: u64,
@@ -244,19 +244,6 @@ impl Scheduler {
                     return Err(SchedulerError::RuntimeOwnership(
                         crate::runtime::types::RuntimeError::OperationFailed(format!(
                             "slot {slot_id} remains owned until instance cleanup completes"
-                        )),
-                    ));
-                }
-            }
-
-            for id in &gpu_ids {
-                if runtimes
-                    .owns_gpu(id)
-                    .map_err(SchedulerError::RuntimeOwnership)?
-                {
-                    return Err(SchedulerError::RuntimeOwnership(
-                        crate::runtime::types::RuntimeError::OperationFailed(format!(
-                            "GPU {id} remains owned until instance cleanup completes"
                         )),
                     ));
                 }
@@ -344,6 +331,18 @@ impl Scheduler {
                     devices: not_reserved_gpus,
                     snapshot: current.snapshot.clone(),
                 });
+            }
+
+            let devices = gpu_ids
+                .iter()
+                .map(|id| &current.snapshot.gpu_devices[current.gpu_index[id]]);
+            let retained = super::gpus::retained_gpus(runtimes.as_ref(), devices).await?;
+            if let Some(id) = gpu_ids.iter().find(|id| retained.contains(id.as_str())) {
+                return Err(SchedulerError::RuntimeOwnership(
+                    crate::runtime::types::RuntimeError::OperationFailed(format!(
+                        "GPU {id} remains owned until instance cleanup completes"
+                    )),
+                ));
             }
 
             for slot_id in &slot_ids {

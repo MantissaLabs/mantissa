@@ -4228,15 +4228,19 @@ impl WorkloadManager {
                 continue;
             }
 
-            if spec.execution_platform == ExecutionPlatform::MicroVm
-                && matches!(spec.state, WorkloadPhase::Exited(_) | WorkloadPhase::Failed)
+            // A failed launch can leave a live container holding its GPUs.
+            // Preserve exited containers for log inspection.
+            let live_gpu_container =
+                !spec.gpu.is_empty() && RuntimeTerminal::from_inspect(&instance.info).is_none();
+            if matches!(spec.state, WorkloadPhase::Exited(_) | WorkloadPhase::Failed)
+                && (spec.execution_platform == ExecutionPlatform::MicroVm || live_gpu_container)
             {
                 inventory.remove(&instance);
                 if let Err(error) = self
                     .remove_instance_bounded(&instance.runtime, true, true, Duration::from_secs(10))
                     .await
                 {
-                    warn!(target: "task", task = %task_id, "failed to clean up terminal microVM: {error:#}");
+                    warn!(target: "task", task = %task_id, "failed to clean up terminal workload: {error:#}");
                 }
                 continue;
             }

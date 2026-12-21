@@ -1,5 +1,4 @@
 use std::collections::HashSet;
-use std::time::Duration;
 
 use anyhow::{Context, anyhow};
 use chrono::Utc;
@@ -141,13 +140,16 @@ impl WorkloadManager {
             }
         };
 
-        if let Err(err) = self.launch_batch_instances(plans).await {
+        // Staged service deployments already nest planning and group admission.
+        // Keep runtime startup off that stack with one allocation per local group.
+        if let Err(err) = Box::pin(self.launch_batch_instances(plans)).await {
             self.abort_admission_group_record(
                 admission_record,
                 "local gang execution failed after commit decision",
             )
             .await;
             self.cleanup_batch(plans, true).await;
+
             // A gang failure aborts the entire admission decision, so unlike
             // incremental demand there is no independently retryable member
             // to preserve after its scheduler leases are released.
@@ -518,33 +520,8 @@ impl WorkloadManager {
     async fn cleanup_batch(&self, plans: &[BatchStartPlan], release_resources: bool) {
         for plan in plans {
             if let Some(instance_id) = plan.instance_id.as_ref() {
-                if let Err(err) = self
-                    .runtime
-                    .runtime_set
-                    .stop_instance(instance_id, Some(Duration::from_secs(10)))
-                    .await
-                {
-                    warn!(
-                        target: "task",
-                        "failed to stop instance {} for task {}: {err}",
-                        instance_id.handle,
-                        plan.id
-                    );
-                }
-
-                if let Err(err) = self
-                    .runtime
-                    .runtime_set
-                    .remove_instance(instance_id, true, true)
-                    .await
-                {
-                    warn!(
-                        target: "task",
-                        "failed to remove instance {} for task {}: {err}",
-                        instance_id.handle,
-                        plan.id
-                    );
-                }
+                self.rollback_instance_launch(instance_id, "batch rollback")
+                    .await;
 
                 let mut guard = self.local_state.local_instances.lock().await;
                 guard.remove(&plan.id);

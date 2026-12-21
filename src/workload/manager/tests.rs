@@ -207,6 +207,8 @@ struct MockRuntimeBackend {
     stop_timeouts: Arc<AsyncMutex<Vec<Option<std::time::Duration>>>>,
     stop_delay: Arc<AsyncMutex<Option<std::time::Duration>>>,
     stop_errors: Arc<AsyncMutex<HashMap<String, String>>>,
+    remove_errors: Arc<AsyncMutex<HashMap<String, String>>>,
+    attached_gpus: Arc<AsyncMutex<HashMap<String, String>>>,
     removed: Arc<AsyncMutex<Vec<String>>>,
     remove_calls: Arc<AsyncMutex<Vec<(String, bool, bool)>>>,
     remove_delay: Arc<AsyncMutex<Option<std::time::Duration>>>,
@@ -311,6 +313,11 @@ impl super::volumes::ReplicatedVolumeAccess for FakeReplicatedVolumeAccess {
 
 #[async_trait]
 impl RuntimeBackend for MockRuntimeBackend {
+    /// Simulate Docker retaining physical cards until instance removal succeeds.
+    async fn attached_gpu_uuids(&self) -> RuntimeResult<HashSet<String>> {
+        Ok(self.attached_gpus.lock().await.values().cloned().collect())
+    }
+
     /// Records the reserved network plan and creates inspect metadata for staged launch tests.
     async fn create_instance(&self, request: RuntimeCreateRequest) -> RuntimeResult<String> {
         if let Some(err) = self.create_errors.lock().await.pop_front() {
@@ -496,6 +503,7 @@ impl RuntimeBackend for MockRuntimeBackend {
         Ok(())
     }
 
+    /// Keep a container and its GPU visible when removal fails.
     async fn remove_instance(
         &self,
         instance_id: &str,
@@ -506,6 +514,11 @@ impl RuntimeBackend for MockRuntimeBackend {
         if let Some(delay) = delay {
             tokio::time::sleep(delay).await;
         }
+        if let Some(message) = self.remove_errors.lock().await.remove(instance_id) {
+            return Err(RuntimeError::backend(None, message));
+        }
+
+        self.attached_gpus.lock().await.remove(instance_id);
         self.removed.lock().await.push(instance_id.to_string());
         self.remove_calls
             .lock()
@@ -1256,6 +1269,90 @@ async fn runtime_ownership_survives_workload_slot_reconciliation() -> Result<()>
     let released = scheduler.snapshot().await?.expect("initialized scheduler");
     assert_eq!(released.slots[0].state, SlotState::Free);
     assert_eq!(released.gpu_devices[0].state, GpuDeviceState::Free);
+
+    Ok(())
+}
+
+/// A failed Docker launch can leave a running container behind. Neither
+/// orphan cleanup nor group cancellation may hand its GPU to another task.
+#[tokio::test]
+async fn docker_gpu_stays_reserved_until_failed_launch_cleanup_succeeds() -> Result<()> {
+    use crate::scheduler::{GpuDeviceSpec, GpuDeviceState};
+
+    let (manager, scheduler, docker, _networks) = setup_manager().await;
+    let runtimes = &manager.runtime.runtime_set;
+    scheduler.set_runtime_set(runtimes.clone());
+    let uuid = format!("GPU-{}", Uuid::new_v4());
+    let gpu = GpuDeviceSpec::new("0", 1, Some(uuid.clone()), None, "A10", 24 << 30);
+    scheduler
+        .init_resources([SlotSpec::new(1, SlotCapacity::new(1000, 64 << 20))], [gpu])
+        .await?;
+
+    let group = Uuid::new_v4();
+    let mut task = test_task_spec(&manager, "failed-gpu-launch");
+    task.admission_group_id = Some(group);
+    task.slot_ids = vec![1];
+    task.gpu.count = 1;
+    task.gpu_device_ids = vec!["0".into()];
+    manager.ensure_task_reservations(&task).await?;
+    let reserved = scheduler
+        .snapshot()
+        .await?
+        .expect("reserved GPU")
+        .gpu_devices;
+
+    let launch = runtimes.begin_gpu_launch(&task.gpu_device_ids).await?;
+    let cancelled = scheduler
+        .abort_task_lease_group(manager.local_node_id, group)
+        .await?;
+    assert_eq!(
+        cancelled.gpu_devices, reserved,
+        "released during Docker create"
+    );
+
+    let id = "live-container";
+    let instance = RuntimeInstanceRef::new("mock", id);
+    let name = format!("mantissa-{}", task.id);
+    docker
+        .listed
+        .lock()
+        .await
+        .push(running_runtime_info(id, &name, &task.image));
+    docker.attached_gpus.lock().await.insert(id.into(), uuid);
+
+    docker
+        .stop_errors
+        .lock()
+        .await
+        .insert(id.into(), "stop failed".into());
+    docker
+        .remove_errors
+        .lock()
+        .await
+        .insert(id.into(), "remove failed".into());
+
+    manager
+        .rollback_instance_launch(&instance, "failed startup")
+        .await;
+    drop(launch);
+
+    task.state = WorkloadPhase::Failed;
+    manager.persist_spec(&task).await?;
+    manager.cleanup_orphaned_slots().await;
+    let cancelled = scheduler
+        .abort_task_lease_group(manager.local_node_id, group)
+        .await?;
+    assert_eq!(
+        cancelled.gpu_devices, reserved,
+        "released a live container's GPU"
+    );
+
+    manager.reconcile_local_runtime_inventory().await?;
+    manager.reconcile_local_slot_reservations().await?;
+
+    let released = scheduler.snapshot().await?.expect("scheduler snapshot");
+    assert_eq!(released.gpu_devices[0].state, GpuDeviceState::Free);
+    assert_eq!(*docker.removed.lock().await, [id]);
 
     Ok(())
 }

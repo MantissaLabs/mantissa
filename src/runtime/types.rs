@@ -604,6 +604,12 @@ pub trait RuntimeBackend {
         self.owned_gpus().contains_key(device_id)
     }
 
+    /// Report physical cards still attached to containers before the worker
+    /// releases a GPU reservation, even when the workload record is gone.
+    async fn attached_gpu_uuids(&self) -> RuntimeResult<std::collections::HashSet<String>> {
+        Ok(Default::default())
+    }
+
     /// Creates one new runtime instance and returns its backend handle.
     async fn create_instance(&self, request: RuntimeCreateRequest) -> RuntimeResult<RuntimeHandle>;
 

@@ -74,19 +74,21 @@ impl DockerRuntimeBackend {
         let mut command = vec![check.to_string()];
         command.extend(workload.cmd.clone().unwrap_or_default());
         let host_config = workload.host_config.as_ref();
+        let device_requests = host_config.and_then(|host| host.device_requests.clone());
+        let mut labels =
+            std::collections::HashMap::from([(SANDBOX_CHECK_LABEL.into(), "true".into())]);
+        super::gpu::set_labels(&mut labels, device_requests.as_deref());
+
         let config = ContainerCreateBody {
             image: workload.image.clone(),
             entrypoint: workload.entrypoint.clone(),
             healthcheck: workload.healthcheck.clone(),
             cmd: Some(command),
             env: workload.env.clone(),
-            labels: Some(std::collections::HashMap::from([(
-                SANDBOX_CHECK_LABEL.to_string(),
-                "true".to_string(),
-            )])),
+            labels: Some(labels),
             host_config: Some(HostConfig {
                 binds: host_config.and_then(|host| host.binds.clone()),
-                device_requests: host_config.and_then(|host| host.device_requests.clone()),
+                device_requests,
                 network_mode: Some("none".to_string()),
                 ..Default::default()
             }),
@@ -399,6 +401,8 @@ mod tests {
 
         let devices = &check["HostConfig"]["DeviceRequests"];
         assert_eq!(devices[0]["DeviceIDs"], serde_json::json!([uuid]));
+        assert_eq!(check["Labels"]["mantissa.gpu_assigned"], "true");
+        assert_eq!(check["Labels"]["mantissa.gpu_uuids"], uuid);
         assert_eq!(devices, &launch["HostConfig"]["DeviceRequests"]);
         assert_eq!(check["HostConfig"]["NetworkMode"], "none");
         assert_eq!(check["Env"], launch["Env"]);

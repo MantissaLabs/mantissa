@@ -1,12 +1,54 @@
 //! Keep Docker's device request, NVIDIA runtime settings and sandbox grants
 //! tied to the same worker reservation.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use bollard::models::DeviceRequest;
 use mantissa_sandbox_policy::NvidiaComputeDevices;
 
 use crate::runtime::types::{RuntimeError, RuntimeResult, RuntimeSandboxPolicy};
+
+pub(super) const GPU_ASSIGNED_LABEL: &str = "mantissa.gpu_assigned";
+pub(super) const GPU_UUIDS_LABEL: &str = "mantissa.gpu_uuids";
+
+/// Reject reuse when a container's original GPU request differs from the
+/// new reservation. Docker keeps the original devices on restart.
+pub(crate) fn verify_gpu_binding(
+    labels: &HashMap<String, String>,
+    ids: &[String],
+) -> RuntimeResult<()> {
+    let assigned = labels
+        .get(GPU_ASSIGNED_LABEL)
+        .is_some_and(|flag| flag == "true");
+    let same_devices = if assigned {
+        labels
+            .get(GPU_UUIDS_LABEL)
+            .is_some_and(|saved| saved.split(',').eq(ids))
+    } else {
+        ids.is_empty()
+    };
+
+    if !same_devices {
+        return Err(RuntimeError::OperationFailed(
+            "existing container has different GPU bindings".into(),
+        ));
+    }
+
+    Ok(())
+}
+
+/// Record the binding on both the check and workload containers so cleanup
+/// can find them after a restart. Override any GPU claim from a CPU image.
+pub(super) fn set_labels(labels: &mut HashMap<String, String>, requests: Option<&[DeviceRequest]>) {
+    let ids = requests
+        .and_then(|requests| requests.first())
+        .and_then(|request| request.device_ids.as_ref());
+
+    labels.insert(GPU_ASSIGNED_LABEL.into(), ids.is_some().to_string());
+    if let Some(ids) = ids {
+        labels.insert(GPU_UUIDS_LABEL.into(), ids.join(","));
+    }
+}
 
 /// Override image defaults even for CPU workloads. A CUDA image can request
 /// all cards when Docker uses the NVIDIA runtime by default.
@@ -189,6 +231,26 @@ mod tests {
                 "NVIDIA_DRIVER_CAPABILITIES=compute,utility",
             ]
         );
+
+        let mut labels = HashMap::new();
+        set_labels(&mut labels, Some(&requests));
+
+        verify_gpu_binding(&labels, &ids).expect("reuse the same cards");
+        assert!(
+            verify_gpu_binding(&labels, &ids[..1]).is_err(),
+            "reused an extra card"
+        );
+        assert!(
+            verify_gpu_binding(&labels, &[]).is_err(),
+            "CPU task inherited GPUs"
+        );
+
+        set_labels(&mut labels, None);
+        assert!(
+            verify_gpu_binding(&labels, &ids).is_err(),
+            "reused a CPU container"
+        );
+        verify_gpu_binding(&labels, &[]).expect("ignore an image's GPU label");
     }
 
     /// The sandbox grants sparse driver minors and leaves other card

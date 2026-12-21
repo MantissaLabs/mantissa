@@ -4,7 +4,7 @@
 //! generic runtime trait. The helpers it calls live in sibling modules so the
 //! trait implementation stays focused on the scheduler-facing behavior.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -12,8 +12,8 @@ use bollard::auth::DockerCredentials;
 use bollard::container::AttachContainerResults;
 use bollard::errors::Error as BollardError;
 use bollard::models::{
-    ContainerCreateBody, ContainerMemoryStats, EventMessageTypeEnum, HostConfig, PortBinding,
-    RestartPolicy, RestartPolicyNameEnum,
+    ContainerCreateBody, ContainerMemoryStats, ContainerSummaryStateEnum, EventMessageTypeEnum,
+    HostConfig, PortBinding, RestartPolicy, RestartPolicyNameEnum,
 };
 use bollard::query_parameters::{
     AttachContainerOptionsBuilder, CreateContainerOptions, CreateImageOptions, EventsOptions,
@@ -38,6 +38,7 @@ use super::conversions::{
     classify_runtime_error, runtime_info_from_inspect, runtime_info_from_list_entry,
     runtime_log_frame_from_output,
 };
+use super::gpu::{GPU_ASSIGNED_LABEL, GPU_UUIDS_LABEL};
 use super::images::PullProgressLogState;
 use super::interactive::AttachBridgeIo;
 use super::secrets::StagedSecrets;
@@ -48,6 +49,49 @@ use super::{
 
 #[async_trait]
 impl RuntimeBackend for DockerRuntimeBackend {
+    /// Confirm which physical cards Docker can still use. Exited containers
+    /// may remain for log inspection after their processes have released the GPU.
+    async fn attached_gpu_uuids(&self) -> RuntimeResult<HashSet<String>> {
+        let options = ListContainersOptions {
+            all: true,
+            filters: Some(HashMap::from([(
+                "label".into(),
+                vec![format!("{GPU_ASSIGNED_LABEL}=true")],
+            )])),
+            ..Default::default()
+        };
+        let containers = tokio::time::timeout(
+            Duration::from_secs(2),
+            self.docker.list_containers(Some(options)),
+        )
+        .await
+        .map_err(|_| RuntimeError::OperationFailed("Docker GPU inventory timed out".into()))?
+        .map_err(|error| RuntimeError::backend(None, error.to_string()))?;
+
+        let mut attached = HashSet::new();
+        for container in containers {
+            if matches!(
+                container.state,
+                Some(ContainerSummaryStateEnum::EXITED | ContainerSummaryStateEnum::DEAD)
+            ) {
+                continue;
+            }
+
+            let ids = container
+                .labels
+                .as_ref()
+                .and_then(|labels| labels.get(GPU_UUIDS_LABEL))
+                .filter(|ids| !ids.is_empty())
+                .ok_or_else(|| {
+                    RuntimeError::OperationFailed("Docker GPU assignment lacks UUIDs".into())
+                })?;
+
+            attached.extend(ids.split(',').map(str::to_owned));
+        }
+
+        Ok(attached)
+    }
+
     /// Checks sandboxed launches before creating the workload with its requested Docker settings.
     async fn create_instance(&self, request: RuntimeCreateRequest) -> RuntimeResult<String> {
         let RuntimeCreateRequest {
@@ -117,6 +161,10 @@ impl RuntimeBackend for DockerRuntimeBackend {
         let device_requests =
             super::gpu::configure(gpu_ids, &mut env, sandbox_policy.as_mut()).await?;
 
+        let mut labels = labels.unwrap_or_default();
+        super::gpu::set_labels(&mut labels, device_requests.as_deref());
+        labels.insert(SANDBOX_CHECK_LABEL.into(), "false".into());
+
         let staged = StagedSecrets::prepare(secret_files, launch).await?;
         if let Some(secrets) = &staged {
             attachments.extend(secrets.attachments.iter().cloned());
@@ -150,10 +198,6 @@ impl RuntimeBackend for DockerRuntimeBackend {
         if !port_bindings.is_empty() {
             host_config.port_bindings = Some(port_bindings);
         }
-
-        // Override image labels so only disposable checks carry the check marker.
-        let mut labels = labels.unwrap_or_default();
-        labels.insert(SANDBOX_CHECK_LABEL.to_string(), "false".to_string());
 
         let mut config = ContainerCreateBody {
             image: Some(image.clone()),
