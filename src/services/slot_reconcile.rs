@@ -5,6 +5,7 @@ use super::inventory::{ServiceReplicaSnapshot, TaskInventory};
 use super::placement::{
     SlotTargetContext, build_placement_inventory, compute_effective_slot_targets,
     is_volume_unavailable_error, mounted_volumes_require_pinned_target,
+    networks_require_pinned_target,
 };
 use super::state::{
     deploying_assignment_incomplete, deploying_missing_slot_is_unknown, expected_task_id_count,
@@ -1204,7 +1205,18 @@ impl ServiceController {
             }
         }
 
-        if requires_pinned_target || !self.slot_view_is_current(context.view_installation) {
+        if !self.slot_view_is_current(context.view_installation) {
+            return Ok(());
+        }
+
+        // A failed start must not separate a replacement from its bridge peers.
+        // Recompute the shared target on the next reconciliation instead.
+        let networks = slot
+            .template
+            .networks
+            .iter()
+            .map(|network| network.network_id);
+        if networks_require_pinned_target(&self.network_registry, networks)? {
             return Ok(());
         }
 
@@ -1816,6 +1828,72 @@ mod tests {
             .await;
             Ok(())
         }
+    }
+
+    /// Losing the selected node during repair must not start a bridge replica
+    /// elsewhere, even if the preferred launch fails before admission.
+    #[tokio::test]
+    async fn bridge_repair_waits_for_a_shared_target() {
+        use super::super::tests::{
+            make_bridge_network_spec, make_public_template, service_test_node,
+        };
+        use crate::services::types::TaskTemplateNetworkRequirement;
+
+        tokio::task::LocalSet::new()
+            .run_until(Box::pin(async {
+                let node = service_test_node().await;
+                let controller = &node.controllers.services;
+                let bridge = make_bridge_network_spec("local-app");
+                controller
+                    .network_registry
+                    .upsert_spec(bridge.clone())
+                    .await
+                    .expect("persist bridge");
+
+                let mut worker = make_public_template("worker", 0, None, None);
+                worker
+                    .execution
+                    .networks
+                    .push(TaskTemplateNetworkRequirement::new(bridge.name, bridge.id));
+                worker.execution.gpu.count = 1;
+                let previous = Uuid::new_v4();
+                let service = ServiceSpecValue::new(
+                    Uuid::new_v4(),
+                    "repair",
+                    "repair",
+                    vec![worker],
+                    vec![previous],
+                );
+                let slots = build_replica_slots(&service);
+                let key = SlotKey::new(service.id, "worker", 1);
+
+                // The test node has no GPUs. Neither a rejected start nor a
+                // newly unavailable node should lead to an untargeted retry.
+                for preferred_node in [Some(controller.local_node_id), None] {
+                    let context = SlotReconcileContext {
+                        view_installation: controller
+                            .cluster_registry
+                            .cluster_view()
+                            .installation(),
+                        spec: &service,
+                        slot: &slots[0],
+                        assigned_task_id: previous,
+                        key: &key,
+                        desired_node: controller.local_node_id,
+                        preferred_node,
+                        health_snapshot: &HashMap::new(),
+                        service_degraded: true,
+                        owns_missing_repair: true,
+                        generation_owner: controller.local_node_id,
+                    };
+
+                    controller
+                        .start_slot_task(&context)
+                        .await
+                        .expect("defer bridge repair");
+                }
+            }))
+            .await;
     }
 
     /// Preferred placement keeps the deterministic slot target while the node is usable.

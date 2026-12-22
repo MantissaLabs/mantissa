@@ -17,13 +17,12 @@ pub(super) struct SlotKey {
     replica: u16,
 }
 
-/// A service must keep its running GPU replicas in place even when their
-/// reservations leave no free devices in the latest scheduler digest.
+/// Active service slots and free GPU capacity from the current scheduler view.
 #[derive(Default)]
 pub(super) struct ServicePlacementInventory {
     pub(super) preferences: PlacementPreferenceInventory,
     pub(super) free_gpus: HashMap<Uuid, crate::gpu::GpuInventory<()>>,
-    pub(super) running_gpu_slots: HashMap<SlotKey, Uuid>,
+    pub(super) running_slots: HashMap<SlotKey, Uuid>,
 }
 
 /// Associates placement labels and architecture with the runtime contracts on the same node.
@@ -34,7 +33,7 @@ pub(super) struct ServicePlacementNode {
 
 impl ServicePlacementNode {
     /// Requires one runtime to provide all features and run the accepted image for this node.
-    pub(super) fn can_host(&self, template: &TaskTemplateSpecValue, features: &[String]) -> bool {
+    fn can_host(&self, template: &TaskTemplateSpecValue, features: &[String]) -> bool {
         template.placement().matches(&self.placement)
             && self.runtime_support.supports_requirements(
                 template.execution_platform,
@@ -161,11 +160,192 @@ pub(super) fn compute_slot_targets(
         eligible_nodes,
         &[],
         &ServicePlacementInventory::default(),
+        ServiceLocality::default(),
     )
     .unwrap_or_default()
 }
 
-/// Computes deterministic target nodes while honoring each template's hard placement policy.
+/// A template index in the service manifest and its one-based replica number.
+type Replica = (usize, u16);
+
+/// A bound volume fixes a node for the entire template. A bridge dependency
+/// only requires the linked replicas to share a node.
+#[derive(Default)]
+pub(super) struct ServiceLocality {
+    pub(super) volume_nodes: HashMap<usize, Uuid>,
+    bridge_peers: HashMap<Replica, Vec<Replica>>,
+}
+
+impl ServiceLocality {
+    /// Record both directions so either replica can determine the shared target.
+    pub(super) fn link(&mut self, left: Replica, right: Replica) {
+        self.bridge_peers.entry(left).or_default().push(right);
+        self.bridge_peers.entry(right).or_default().push(left);
+    }
+
+    /// Follow bridge links in both directions. Removing each replica's links
+    /// on the first visit avoids counting shared dependencies more than once.
+    fn collect_group(
+        &mut self,
+        index: usize,
+        key: SlotKey,
+        templates: &[TaskTemplateSpecValue],
+        group: &mut Vec<(usize, SlotKey)>,
+    ) {
+        let first = (index, key.replica);
+        let service_id = key.service_id;
+        group.clear();
+        group.push((index, key));
+
+        let Some(mut pending) = self.bridge_peers.remove(&first) else {
+            return;
+        };
+
+        while let Some((peer, replica)) = pending.pop() {
+            if let Some(neighbors) = self.bridge_peers.remove(&(peer, replica)) {
+                let key = SlotKey::new(service_id, &templates[peer].name, replica);
+                group.push((peer, key));
+                pending.extend(neighbors);
+            }
+        }
+    }
+}
+
+/// Find nodes that meet the template's placement, runtime and image requirements.
+fn template_candidates(
+    template: &TaskTemplateSpecValue,
+    eligible: &HashSet<Uuid>,
+    nodes: &[ServicePlacementNode],
+) -> anyhow::Result<HashSet<Uuid>> {
+    if nodes.is_empty() || eligible.is_empty() {
+        return Ok(eligible.clone());
+    }
+
+    let features = template.execution.required_runtime_features();
+    let candidates: HashSet<_> = nodes
+        .iter()
+        .filter(|node| {
+            eligible.contains(&node.placement.node_id) && node.can_host(template, &features)
+        })
+        .map(|node| node.placement.node_id)
+        .collect();
+
+    // A missing runtime may become available on retry. Only reject a placement
+    // policy that rules out every eligible node.
+    if candidates.is_empty()
+        && template.replicas > 0
+        && !nodes.iter().any(|node| {
+            eligible.contains(&node.placement.node_id)
+                && template.placement().matches(&node.placement)
+        })
+    {
+        return Err(anyhow!(
+            "task template '{}' placement constraints exclude every eligible node",
+            template.name
+        ));
+    }
+
+    Ok(candidates)
+}
+
+/// Plan groups with a running bridge peer before flexible GPU requests. A
+/// live peer fixes the shared node even when that peer does not use a GPU.
+fn running_bridge_replicas(
+    locality: &ServiceLocality,
+    service_id: Uuid,
+    templates: &[TaskTemplateSpecValue],
+    inventory: &ServicePlacementInventory,
+) -> Vec<Replica> {
+    if inventory.running_slots.is_empty() {
+        return Vec::new();
+    }
+
+    let mut running: Vec<_> = locality
+        .bridge_peers
+        .keys()
+        .copied()
+        .filter(|&(index, replica)| {
+            let key = SlotKey::new(service_id, &templates[index].name, replica);
+            inventory.running_slots.contains_key(&key)
+        })
+        .collect();
+
+    running.sort_unstable_by_key(|&(index, replica)| (&templates[index].name, replica));
+    running
+}
+
+/// Resolve the node required by local volumes and running replicas. Only new
+/// replicas need cards from the free capacity in the scheduler digest.
+fn group_requirements<'a>(
+    group: &[(usize, SlotKey)],
+    templates: &'a [TaskTemplateSpecValue],
+    candidates: &[HashSet<Uuid>],
+    locality: &ServiceLocality,
+    inventory: &ServicePlacementInventory,
+    gpu_requests: &mut Vec<&'a TaskTemplateSpecValue>,
+) -> anyhow::Result<Option<Uuid>> {
+    let mut required_node = None;
+    gpu_requests.clear();
+
+    for (index, key) in group {
+        let template = &templates[*index];
+        let running = inventory
+            .running_slots
+            .get(key)
+            .copied()
+            .filter(|_| group.len() > 1 || !template.gpu.is_empty())
+            .filter(|node| candidates[*index].contains(node));
+        let bound = locality.volume_nodes.get(index).copied();
+
+        for node in bound.into_iter().chain(running) {
+            if let Some(other) = required_node
+                && node != other
+            {
+                return Err(anyhow!(
+                    "template '{}' replica {} cannot be co-located because local volumes or running replicas require both {other} and {node}",
+                    template.name,
+                    key.replica
+                ));
+            }
+
+            required_node = Some(node);
+        }
+
+        if running.is_none() && !template.gpu.is_empty() {
+            gpu_requests.push(template);
+        }
+    }
+
+    Ok(required_node)
+}
+
+/// Check the combined GPU demand of replicas that must share one worker.
+/// A failed trial must leave every card available to other candidates.
+fn can_supply_group(
+    free_gpus: &HashMap<Uuid, crate::gpu::GpuInventory<()>>,
+    node: &Uuid,
+    requests: &[&TaskTemplateSpecValue],
+) -> bool {
+    if requests.is_empty() {
+        return true;
+    }
+
+    let Some(gpus) = free_gpus.get(node) else {
+        return false;
+    };
+
+    if let [template] = requests {
+        return gpus.can_supply(template.execution_platform, &template.gpu);
+    }
+
+    let mut trial = gpus.clone();
+    requests
+        .iter()
+        .all(|template| trial.allocate(template.execution_platform, &template.gpu))
+}
+
+/// Choose targets in a stable order so every coordinator accounts for GPUs
+/// on the same nodes, including replicas that must share a local bridge.
 pub(super) fn compute_slot_targets_with_placement(
     service_id: Uuid,
     service_name: &str,
@@ -173,13 +353,9 @@ pub(super) fn compute_slot_targets_with_placement(
     eligible_nodes: &[Uuid],
     placement_nodes: &[ServicePlacementNode],
     inventory: &ServicePlacementInventory,
+    mut locality: ServiceLocality,
 ) -> anyhow::Result<HashMap<SlotKey, Uuid>> {
-    let mut targets = HashMap::new();
-    if eligible_nodes.is_empty() {
-        return Ok(targets);
-    }
     let eligible_node_ids: HashSet<Uuid> = eligible_nodes.iter().copied().collect();
-
     let total_replicas: usize = task_templates
         .iter()
         .map(|template| template.replicas as usize)
@@ -188,109 +364,135 @@ pub(super) fn compute_slot_targets_with_placement(
 
     // Every replica of a template starts with the same eligible nodes.
     // Count GPU choices and sort once per template.
-    let mut templates = Vec::with_capacity(task_templates.len());
-    for template in task_templates {
-        let features = template.execution.required_runtime_features();
-        let candidates = if placement_nodes.is_empty() {
-            eligible_nodes.to_vec()
-        } else {
-            placement_nodes
-                .iter()
-                .filter(|node| {
-                    eligible_node_ids.contains(&node.placement.node_id)
-                        && node.can_host(template, &features)
-                })
-                .map(|node| node.placement.node_id)
-                .collect()
-        };
-
-        // Leave a template without a target when its runtime is unavailable so admission
-        // can retry and placement can still make progress for the other templates.
-        if candidates.is_empty()
-            && template.replicas > 0
-            && !placement_nodes.iter().any(|node| {
-                eligible_node_ids.contains(&node.placement.node_id)
-                    && template.placement().matches(&node.placement)
-            })
-        {
-            return Err(anyhow!(
-                "task template '{}' placement constraints exclude every eligible node",
-                template.name
-            ));
-        }
-
-        let inventories = candidates
+    let mut candidates = Vec::with_capacity(task_templates.len());
+    let mut order = Vec::with_capacity(task_templates.len());
+    for (index, template) in task_templates.iter().enumerate() {
+        let nodes = template_candidates(template, &eligible_node_ids, placement_nodes)?;
+        let inventories = nodes
             .iter()
             .filter_map(|node| inventory.free_gpus.get(node));
         let priority =
             crate::gpu::gpu_priority(template.execution_platform, &template.gpu, inventories);
-        templates.push((priority, template, candidates));
+        let pinned = locality.volume_nodes.contains_key(&index);
+
+        // Round-robin links always include the first replica of both templates.
+        let linked = locality.bridge_peers.contains_key(&(index, 1));
+        let rank = (!pinned, priority, !linked, &template.name);
+        order.push((rank, index));
+        candidates.push(nodes);
     }
 
-    templates.sort_by_key(|(priority, template, _)| (*priority, &template.name));
-    let slots = templates.iter().flat_map(|(_, template, candidates)| {
-        let cap = max_replicas_per_node(template.replicas as usize, eligible_nodes.len());
-        (1..=template.replicas).map(move |replica| (*template, replica, candidates, cap))
+    // A flexible replica must not spend the only GPU a volume-bound replica
+    // can use. The first member of each bridge group places the entire group.
+    order.sort_unstable();
+    let slots = order.into_iter().flat_map(|(_, index)| {
+        (1..=task_templates[index].replicas).map(move |replica| (index, replica))
     });
+    let running = running_bridge_replicas(&locality, service_id, task_templates, inventory);
 
-    let mut total_counts: HashMap<Uuid, usize> = HashMap::new();
-
-    // Template names come from `task_templates` and remain valid throughout
-    // planning. Borrow them so candidate checks do not allocate new Strings.
-    let mut template_counts: HashMap<(Uuid, &str), usize> = HashMap::new();
+    let mut targets = HashMap::new();
+    let mut total_counts = HashMap::new();
+    let mut template_counts = HashMap::new();
     let mut preferences = inventory.preferences.clone();
     let mut free_gpus = inventory.free_gpus.clone();
+    let mut group = Vec::new();
+    let mut gpu_requests = Vec::new();
 
-    for (template, replica, candidates, template_cap) in slots {
+    for (index, replica) in running.into_iter().chain(slots) {
+        let template = &task_templates[index];
         let key = SlotKey::new(service_id, &template.name, replica);
-
-        // An existing replica already owns its GPUs. Only new slots consume
-        // the advisory free capacity while choosing targets for this batch.
-        let running = inventory
-            .running_gpu_slots
-            .get(&key)
-            .copied()
-            .filter(|node| candidates.contains(node));
-        let candidates = candidates.iter().copied().filter(|node| {
-            template.gpu.is_empty()
-                || free_gpus
-                    .get(node)
-                    .is_some_and(|gpus| gpus.can_supply(template.execution_platform, &template.gpu))
-        });
-
-        let strategy = template.placement().strategy;
-        let context = SlotTargetingContext {
-            service_id,
-            service_name,
-            template_name: &template.name,
-            replica,
-            preferences: template.placement_preferences(),
-            total_counts: &total_counts,
-            template_counts: &template_counts,
-            preference_inventory: &preferences,
-        };
-        let spread_limits = SpreadLimits {
-            service_max,
-            template_cap,
-        };
-        let Some(node_id) =
-            running.or_else(|| choose_slot_target(&context, strategy, candidates, spread_limits))
-        else {
+        if targets.contains_key(&key) {
             continue;
-        };
-
-        if running.is_none() && !template.gpu.is_empty() {
-            let allocation = free_gpus
-                .get_mut(&node_id)
-                .is_some_and(|gpus| gpus.allocate(template.execution_platform, &template.gpu));
-            anyhow::ensure!(allocation, "GPU capacity changed during service placement");
         }
 
-        *total_counts.entry(node_id).or_insert(0) += 1;
-        let template_key = (node_id, template.name.as_str());
-        *template_counts.entry(template_key).or_insert(0) += 1;
-        preferences.record_service_replica(node_id, service_name, &template.name);
-        targets.insert(key, node_id);
+        locality.collect_group(index, key, task_templates, &mut group);
+        let required = group_requirements(
+            &group,
+            task_templates,
+            &candidates,
+            &locality,
+            inventory,
+            &mut gpu_requests,
+        )?;
+
+        // The first template supplies the candidate list. Each bridge peer
+        // must also support its own runtime, image and placement policy there.
+        let fits_group = |node: &Uuid| {
+            group[1..]
+                .iter()
+                .all(|(member, _)| candidates[*member].contains(node))
+                && can_supply_group(&free_gpus, node, &gpu_requests)
+        };
+
+        let node_id = if let Some(node) = required {
+            // Keep a bound volume's offline node so reconciliation can
+            // report the blocked volume instead of attempting relocation.
+            if group.len() == 1 && !eligible_node_ids.contains(&node) {
+                targets.insert(SlotKey::new(service_id, &template.name, replica), node);
+                continue;
+            }
+
+            if !candidates[index].contains(&node) || !fits_group(&node) {
+                if group.len() == 1 {
+                    return Err(anyhow!(
+                        "service '{service_name}' template '{}' replica {replica} cannot run on its volume node {node} with the requested resources",
+                        template.name
+                    ));
+                }
+                return Err(anyhow!(
+                    "service '{service_name}' template '{}' replica {replica} cannot be co-located with its bridge dependencies on required node {node}",
+                    template.name
+                ));
+            }
+            node
+        } else {
+            let context = SlotTargetingContext {
+                service_id,
+                service_name,
+                template_name: &template.name,
+                replica,
+                preferences: template.placement_preferences(),
+                total_counts: &total_counts,
+                template_counts: &template_counts,
+                preference_inventory: &preferences,
+            };
+            let limits = SpreadLimits {
+                service_max,
+                template_cap: max_replicas_per_node(
+                    template.replicas as usize,
+                    eligible_nodes.len(),
+                ),
+            };
+            let available = candidates[index].iter().copied().filter(fits_group);
+            let Some(node) =
+                choose_slot_target(&context, template.placement().strategy, available, limits)
+            else {
+                if group.len() == 1 {
+                    continue;
+                }
+
+                return Err(anyhow!(
+                    "service '{service_name}' template '{}' replica {replica} cannot be co-located with its bridge dependencies on any eligible node",
+                    template.name
+                ));
+            };
+            node
+        };
+
+        for request in &gpu_requests {
+            let allocated = free_gpus
+                .get_mut(&node_id)
+                .is_some_and(|gpus| gpus.allocate(request.execution_platform, &request.gpu));
+            anyhow::ensure!(allocated, "GPU capacity changed during service placement");
+        }
+
+        *total_counts.entry(node_id).or_insert(0) += group.len();
+        for (member, key) in group.drain(..) {
+            let name = task_templates[member].name.as_str();
+            *template_counts.entry((node_id, name)).or_insert(0) += 1;
+            preferences.record_service_replica(node_id, service_name, name);
+            targets.insert(key, node_id);
+        }
     }
 
     Ok(targets)
@@ -794,8 +996,9 @@ fn deployment_coordinator_score(
 #[cfg(test)]
 mod tests {
     use super::{
-        ServicePlacementInventory, ServicePlacementNode, SlotKey, SlotTargetCandidate,
-        compute_slot_targets_with_placement, rendezvous_prefers_candidate, select_autoscale_owner,
+        ServiceLocality, ServicePlacementInventory, ServicePlacementNode, SlotKey,
+        SlotTargetCandidate, compute_slot_targets_with_placement, rendezvous_prefers_candidate,
+        select_autoscale_owner,
     };
     use crate::runtime::support::{RuntimeSupportContract, RuntimeSupportProfile};
     use crate::scheduler::placement::{
@@ -844,6 +1047,7 @@ mod tests {
             &[east, west],
             &[placement_node(east, "east"), placement_node(west, "west")],
             &ServicePlacementInventory::default(),
+            ServiceLocality::default(),
         )
         .expect("placement-filtered slot targets should build");
 
@@ -905,6 +1109,7 @@ mod tests {
             &eligible_nodes,
             &nodes,
             &ServicePlacementInventory::default(),
+            ServiceLocality::default(),
         )
         .expect("target both supported templates");
 
@@ -927,6 +1132,7 @@ mod tests {
             &eligible_nodes,
             &nodes,
             &ServicePlacementInventory::default(),
+            ServiceLocality::default(),
         )
         .expect("retain eligible container targets after Firecracker support is withdrawn");
 
@@ -960,6 +1166,7 @@ mod tests {
             &[east],
             &[placement_node(east, "east")],
             &ServicePlacementInventory::default(),
+            ServiceLocality::default(),
         )
         .expect_err("unsatisfied placement constraints should fail");
 
@@ -987,6 +1194,7 @@ mod tests {
             &candidates,
             &[],
             &ServicePlacementInventory::default(),
+            ServiceLocality::default(),
         )
         .expect("binpack targets");
         let reversed_targets = compute_slot_targets_with_placement(
@@ -996,6 +1204,7 @@ mod tests {
             &reversed,
             &[],
             &ServicePlacementInventory::default(),
+            ServiceLocality::default(),
         )
         .expect("reversed binpack targets");
 
@@ -1045,6 +1254,7 @@ mod tests {
             &[rtx, a100],
             &[],
             &inventory,
+            ServiceLocality::default(),
         )
         .expect("place both GPU templates");
 
@@ -1071,7 +1281,7 @@ mod tests {
         };
         let mut inventory = ServicePlacementInventory::default();
         let slot = |replica| SlotKey::new(service_id, "inference", replica);
-        inventory.running_gpu_slots.insert(slot(1), busy);
+        inventory.running_slots.insert(slot(1), busy);
         for (node_id, model) in [
             (compatible, "NVIDIA H100 80GB HBM3"),
             (other, "NVIDIA A100"),
@@ -1096,6 +1306,7 @@ mod tests {
             &[busy, compatible, other],
             &[],
             &inventory,
+            ServiceLocality::default(),
         )
         .expect("choose GPU targets");
 
@@ -1126,6 +1337,7 @@ mod tests {
             &[other, preferred],
             &[],
             &inventory,
+            ServiceLocality::default(),
         )
         .expect("affinity targets");
 
@@ -1169,6 +1381,7 @@ mod tests {
             &candidates,
             &placement_nodes,
             &ServicePlacementInventory::default(),
+            ServiceLocality::default(),
         )
         .expect("constrained targets");
 

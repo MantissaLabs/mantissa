@@ -1,5 +1,5 @@
 use super::*;
-use crate::network::types::{NetworkDriver, NetworkServiceDependencyRequirement};
+use crate::network::types::NetworkServiceDependencyRequirement;
 
 /// Immutable inputs used to derive deterministic service slot targets.
 pub(super) struct SlotTargetContext<'a> {
@@ -133,145 +133,61 @@ fn dependency_requirements_for_template(
     requirements
 }
 
-/// Computes effective slot targets after applying hard node-local volume overrides.
+/// Resolve local volumes and bridge dependencies before choosing nodes. Moving a
+/// replica afterwards would leave its GPUs charged to the wrong node.
 pub(super) fn compute_effective_slot_targets(
     context: &SlotTargetContext<'_>,
 ) -> anyhow::Result<HashMap<SlotKey, Uuid>> {
-    let mut targets = compute_slot_targets_with_placement(
+    let templates = context.task_templates;
+    let by_name: HashMap<_, _> = templates
+        .iter()
+        .enumerate()
+        .map(|(index, template)| (template.name.as_str(), index))
+        .collect();
+    let mut locality = ServiceLocality::default();
+
+    for (index, template) in templates.iter().enumerate() {
+        if let Some(node) =
+            resolve_template_volume_target(context.volume_registry, &template.volumes)?
+        {
+            locality.volume_nodes.insert(index, node);
+        }
+
+        for name in &template.depends_on {
+            let Some(&upstream) = by_name.get(name.as_str()) else {
+                continue;
+            };
+            let dependency = &templates[upstream];
+            if !templates_share_bridge_network(template, dependency, context.network_registry)? {
+                continue;
+            }
+
+            if dependency.replicas == 0 && template.replicas > 0 {
+                return Err(anyhow!(
+                    "service '{}' template '{}' depends on bridge-local template '{}' but the dependency has no replicas",
+                    context.service_name,
+                    template.name,
+                    dependency.name
+                ));
+            }
+
+            // Match downstream replicas to upstream replicas in round-robin order.
+            for replica in 1..=template.replicas {
+                let upstream_replica = (replica - 1) % dependency.replicas + 1;
+                locality.link((index, replica), (upstream, upstream_replica));
+            }
+        }
+    }
+
+    compute_slot_targets_with_placement(
         context.service_id,
         context.service_name,
-        context.task_templates,
+        templates,
         context.eligible_nodes,
         context.placement_nodes,
         context.placement_inventory,
-    )?;
-    let mut hard_targets: HashMap<SlotKey, Uuid> = HashMap::new();
-    for template in context.task_templates {
-        let Some(target_node) =
-            resolve_template_volume_target(context.volume_registry, &template.volumes)?
-        else {
-            continue;
-        };
-        for replica in 1..=template.replicas {
-            let key = SlotKey::new(context.service_id, &template.name, replica);
-            hard_targets.insert(key.clone(), target_node);
-            targets.insert(key, target_node);
-        }
-    }
-    apply_bridge_dependency_targets(context, &hard_targets, &mut targets)?;
-    Ok(targets)
-}
-
-/// Co-locate dependent templates when their dependency edge relies on a node-local bridge network.
-///
-/// Bridge networks do not provide cross-node reachability. If a downstream template depends on an
-/// upstream template over the same bridge network, every downstream replica must be pinned to a node
-/// that also hosts one upstream replica. Conflicts with hard volume locality or placement
-/// constraints fail deployment instead of silently producing unreachable service DNS answers.
-fn apply_bridge_dependency_targets(
-    context: &SlotTargetContext<'_>,
-    hard_targets: &HashMap<SlotKey, Uuid>,
-    targets: &mut HashMap<SlotKey, Uuid>,
-) -> anyhow::Result<()> {
-    let templates_by_name: HashMap<&str, &TaskTemplateSpecValue> = context
-        .task_templates
-        .iter()
-        .map(|template| (template.name.as_str(), template))
-        .collect();
-    let mut bridge_targets: HashMap<SlotKey, Uuid> = HashMap::new();
-
-    for _ in 0..context.task_templates.len().max(1) {
-        let mut changed = false;
-        for template in context.task_templates {
-            for dependency_name in &template.depends_on {
-                let Some(dependency) = templates_by_name.get(dependency_name.as_str()).copied()
-                else {
-                    continue;
-                };
-                if !templates_share_bridge_network(template, dependency, context.network_registry)?
-                {
-                    continue;
-                }
-                if dependency.replicas == 0 && template.replicas > 0 {
-                    return Err(anyhow!(
-                        "service '{}' template '{}' depends on bridge-local template '{}' but the dependency has no replicas",
-                        context.service_name,
-                        template.name,
-                        dependency.name
-                    ));
-                }
-
-                let features = template.execution.required_runtime_features();
-                for replica in 1..=template.replicas {
-                    let dependency_replica = ((replica - 1) % dependency.replicas) + 1;
-                    let dependency_key =
-                        SlotKey::new(context.service_id, &dependency.name, dependency_replica);
-                    let Some(target_node) = targets.get(&dependency_key).copied() else {
-                        return Err(anyhow!(
-                            "service '{}' template '{}' depends on bridge-local template '{}' but dependency replica {} has no target node",
-                            context.service_name,
-                            template.name,
-                            dependency.name,
-                            dependency_replica
-                        ));
-                    };
-
-                    if !template_can_run_on_node(
-                        template,
-                        target_node,
-                        context.eligible_nodes,
-                        context.placement_nodes,
-                        &features,
-                    ) {
-                        return Err(anyhow!(
-                            "service '{}' template '{}' depends on bridge-local template '{}' but placement constraints or runtime requirements exclude dependency node {}",
-                            context.service_name,
-                            template.name,
-                            dependency.name,
-                            target_node
-                        ));
-                    }
-
-                    let key = SlotKey::new(context.service_id, &template.name, replica);
-                    if let Some(hard_target) = hard_targets.get(&key)
-                        && *hard_target != target_node
-                    {
-                        return Err(anyhow!(
-                            "service '{}' template '{}' replica {} cannot be co-located with bridge-local dependency '{}' because a local volume pins it to node {} while the dependency is on node {}",
-                            context.service_name,
-                            template.name,
-                            replica,
-                            dependency.name,
-                            hard_target,
-                            target_node
-                        ));
-                    }
-                    if let Some(existing_bridge_target) = bridge_targets.get(&key)
-                        && *existing_bridge_target != target_node
-                    {
-                        return Err(anyhow!(
-                            "service '{}' template '{}' replica {} has bridge-local dependencies on different nodes",
-                            context.service_name,
-                            template.name,
-                            replica
-                        ));
-                    }
-
-                    bridge_targets.insert(key.clone(), target_node);
-                    if targets.get(&key).copied() != Some(target_node) {
-                        targets.insert(key, target_node);
-                        changed = true;
-                    }
-                }
-            }
-        }
-
-        if !changed {
-            return Ok(());
-        }
-    }
-
-    Ok(())
+        locality,
+    )
 }
 
 /// Return whether two templates share at least one node-local bridge network.
@@ -280,43 +196,18 @@ fn templates_share_bridge_network(
     right: &TaskTemplateSpecValue,
     network_registry: &NetworkRegistry,
 ) -> anyhow::Result<bool> {
-    let right_networks: HashSet<Uuid> = right.required_network_ids().into_iter().collect();
-    for network_id in left.required_network_ids() {
-        if !right_networks.contains(&network_id) {
-            continue;
-        }
-        let Some(spec) = network_registry.get_spec(network_id)? else {
-            continue;
-        };
-        if matches!(spec.driver, NetworkDriver::Bridge) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-/// Checks that a bridge dependency node can also host the downstream template.
-fn template_can_run_on_node(
-    template: &TaskTemplateSpecValue,
-    node_id: Uuid,
-    eligible_nodes: &[Uuid],
-    placement_nodes: &[ServicePlacementNode],
-    features: &[String],
-) -> bool {
-    if !eligible_nodes.contains(&node_id) {
-        return false;
-    }
-    if placement_nodes.is_empty() {
-        return true;
-    }
-    placement_nodes
+    let right_networks: HashSet<_> = right.required_network_ids().into_iter().collect();
+    let shared = left
+        .networks
         .iter()
-        .find(|node| node.placement.node_id == node_id)
-        .is_some_and(|node| node.can_host(template, features))
+        .map(|network| network.network_id)
+        .filter(|id| right_networks.contains(id));
+
+    networks_require_pinned_target(network_registry, shared)
 }
 
-/// Combine service affinity with the GPUs available for new replica slots.
-/// Running replicas keep their targets when the GPU requirements are unchanged.
+/// Collect free GPUs and existing replicas. A running replica already owns
+/// its cards and may determine where its bridge dependencies can start.
 pub(super) async fn build_placement_inventory(
     workload_manager: &WorkloadManager,
     service_name: &str,
@@ -326,13 +217,13 @@ pub(super) async fn build_placement_inventory(
         .list_workloads(&TaskStateFilter::active_only())
         .await?;
     let mut inventory = ServicePlacementInventory::default();
-    let gpu_templates: HashMap<_, _> = templates
+    let by_name: HashMap<_, _> = templates
         .iter()
-        .filter(|template| !template.gpu.is_empty())
+        .filter(|template| !template.gpu.is_empty() || !template.networks.is_empty())
         .map(|template| (template.name.as_str(), template))
         .collect();
 
-    if !gpu_templates.is_empty() {
+    if templates.iter().any(|template| !template.gpu.is_empty()) {
         inventory.free_gpus = workload_manager.available_gpu_inventory()?;
     }
 
@@ -348,12 +239,12 @@ pub(super) async fn build_placement_inventory(
         );
 
         if owner.service_name == service_name
-            && let Some(template) = gpu_templates.get(owner.template.as_str())
+            && let Some(template) = by_name.get(owner.template.as_str())
             && workload.gpu == template.gpu
             && workload.execution_platform == template.execution_platform
         {
             let key = SlotKey::new(service_id, &owner.template, owner.replica);
-            inventory.running_gpu_slots.insert(key, workload.node_id);
+            inventory.running_slots.insert(key, workload.node_id);
         }
     }
 
@@ -401,19 +292,7 @@ pub(super) fn mounted_volumes_require_pinned_target(
     volume_registry: &VolumeRegistry,
     mounts: &[WorkloadVolumeMount],
 ) -> anyhow::Result<bool> {
-    for mount in mounts {
-        let spec = volume_registry.get_spec(mount.volume_id)?.ok_or_else(|| {
-            anyhow!(
-                "unknown volume '{}' ({})",
-                mount.volume_name,
-                mount.volume_id
-            )
-        })?;
-        if spec.bound_node_id.is_some() && matches!(spec.driver, VolumeDriver::Local(_)) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    Ok(resolve_template_volume_target(volume_registry, mounts)?.is_some())
 }
 
 /// Returns true when any task request in the batch must preserve its explicit node target.
@@ -427,10 +306,7 @@ pub(super) fn requests_require_pinned_targets(
             return Ok(true);
         }
         if request.target_node.is_some()
-            && request
-                .networks
-                .iter()
-                .any(|network_id| network_is_node_local(network_registry, *network_id))
+            && networks_require_pinned_target(network_registry, request.networks.iter().copied())?
         {
             return Ok(true);
         }
@@ -438,12 +314,22 @@ pub(super) fn requests_require_pinned_targets(
     Ok(false)
 }
 
-/// Return true when a known network id is backed by a node-local driver.
-fn network_is_node_local(network_registry: &NetworkRegistry, network_id: Uuid) -> bool {
-    matches!(
-        network_registry.get_spec(network_id),
-        Ok(Some(spec)) if spec.driver.is_node_local()
-    )
+/// Keep the selected node during launch and repair when a network only
+/// connects workloads on that node.
+pub(super) fn networks_require_pinned_target(
+    registry: &NetworkRegistry,
+    networks: impl Iterator<Item = Uuid>,
+) -> anyhow::Result<bool> {
+    for id in networks {
+        if registry
+            .get_spec(id)?
+            .is_some_and(|spec| spec.driver.is_node_local())
+        {
+            return Ok(true);
+        }
+    }
+
+    Ok(false)
 }
 
 /// Returns true when the error chain represents a recoverable volume availability issue.

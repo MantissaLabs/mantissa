@@ -63,8 +63,8 @@ mod sharding;
 mod slot_reconcile;
 mod state;
 use crate::services::ownership::{
-    ServicePlacementInventory, ServicePlacementNode, SlotKey, compute_slot_targets_with_placement,
-    select_generation_owner,
+    ServiceLocality, ServicePlacementInventory, ServicePlacementNode, SlotKey,
+    compute_slot_targets_with_placement, select_generation_owner,
 };
 use autoscale::{AutoscaleLocalSampleStore, AutoscaleSignalStore};
 pub(crate) use autoscale::{

@@ -35,7 +35,7 @@ use std::sync::Arc;
 use tempfile::TempDir;
 
 /// Starts a service controller with local stores and an in-memory workload runtime.
-async fn service_test_node() -> Box<HeadlessNode> {
+pub(super) async fn service_test_node() -> Box<HeadlessNode> {
     HeadlessNode::new_with_config(HeadlessConfig {
         runtime_set: Some(RuntimeSet::singleton(
             IN_MEMORY_RUNTIME_BACKEND_KIND,
@@ -301,7 +301,7 @@ async fn view_change_cancels_and_defers_generation_adoption() {
 }
 
 /// Builds one template with an optional public endpoint for deploy-admission tests.
-fn make_public_template(
+pub(super) fn make_public_template(
     name: &str,
     network_count: usize,
     public_port: Option<u16>,
@@ -349,8 +349,8 @@ fn make_public_template(
     }
 }
 
-struct TestVolumeRegistry {
-    registry: VolumeRegistry,
+pub(super) struct TestVolumeRegistry {
+    pub(super) registry: VolumeRegistry,
     _dir: TempDir,
 }
 
@@ -611,7 +611,7 @@ fn make_replicated_volume_spec(name: &str, bound_node_id: Uuid) -> VolumeSpecVal
 }
 
 /// Builds one node-local bridge network spec for placement and fallback tests.
-fn make_bridge_network_spec(name: &str) -> NetworkSpecValue {
+pub(super) fn make_bridge_network_spec(name: &str) -> NetworkSpecValue {
     NetworkSpecValue::new(NetworkSpecDraft {
         name: name.to_string(),
         description: "node-local bridge test network".to_string(),
@@ -1240,162 +1240,284 @@ fn slot_targets_balance_total_replicas() {
     assert_eq!(counts.get(&node_c).copied().unwrap_or(0), 1);
 }
 
-/// Bridge dependencies must co-locate downstream replicas with their upstream backend.
-#[tokio::test(flavor = "current_thread")]
-async fn bridge_dependencies_colocate_replica_targets() {
-    let network_registry = make_test_network_registry().await;
-    let volume_registry = make_test_volume_registry().await;
-    let bridge = make_bridge_network_spec("local-app");
-    network_registry
-        .registry
-        .upsert_spec(bridge.clone())
-        .await
-        .expect("persist bridge network");
+/// Service placement tests use the same registry lookups as deployment and repair.
+pub(super) struct PlacementFixture {
+    networks: TestNetworkRegistry,
+    pub(super) volumes: TestVolumeRegistry,
+    pub(super) inventory: ServicePlacementInventory,
+    bridge: NetworkSpecValue,
+    pub(super) nodes: [Uuid; 2],
+}
 
-    let service_id = Uuid::new_v4();
-    let node_a = Uuid::from_bytes([1u8; 16]);
-    let node_b = Uuid::from_bytes([2u8; 16]);
-    let candidates = vec![node_a, node_b];
-    let mut backend_execution = empty_service_execution("ghcr.io/demo/backend:latest");
-    backend_execution.networks = vec![make_template_network("local-app", bridge.id)];
-    let mut worker_execution = empty_service_execution("ghcr.io/demo/worker:latest");
-    worker_execution.networks = vec![make_template_network("local-app", bridge.id)];
-    let task_templates = vec![
-        TaskTemplateSpecValue {
-            name: "backend".into(),
-            execution_platform: Default::default(),
-            isolation_mode: Default::default(),
-            isolation_profile: None,
-            execution: backend_execution,
-            depends_on: Vec::new(),
-            replicas: 2,
-            readiness: None,
-            public_port: None,
-            public_protocol: None,
-            public_source_cidrs: Vec::new(),
-            public_ingress: Default::default(),
-            placement_preferences: Vec::new(),
-            autoscale: None,
-        },
-        TaskTemplateSpecValue {
-            name: "worker".into(),
-            execution_platform: Default::default(),
-            isolation_mode: Default::default(),
-            isolation_profile: None,
-            execution: worker_execution,
-            depends_on: vec!["backend".to_string()],
-            replicas: 2,
-            readiness: None,
-            public_port: None,
-            public_protocol: None,
-            public_source_cidrs: Vec::new(),
-            public_ingress: Default::default(),
-            placement_preferences: Vec::new(),
-            autoscale: None,
-        },
-    ];
+impl PlacementFixture {
+    /// Set up two workers and a local bridge shared by dependent templates.
+    pub(super) async fn new() -> Self {
+        let networks = make_test_network_registry().await;
+        let bridge = make_bridge_network_spec("local-app");
+        networks
+            .registry
+            .upsert_spec(bridge.clone())
+            .await
+            .expect("persist bridge");
 
-    let targets = compute_effective_slot_targets(&SlotTargetContext {
-        service_name: "demo-service",
-        service_id,
-        service_epoch: 0,
-        task_templates: &task_templates,
-        eligible_nodes: &candidates,
-        placement_nodes: &[],
-        placement_inventory: &ServicePlacementInventory::default(),
-        network_registry: &network_registry.registry,
-        volume_registry: &volume_registry.registry,
-    })
-    .expect("compute bridge-aware slot targets");
+        Self {
+            networks,
+            volumes: make_test_volume_registry().await,
+            inventory: ServicePlacementInventory::default(),
+            bridge,
+            nodes: [1, 2].map(Uuid::from_u128),
+        }
+    }
 
-    for replica in 1..=2 {
-        let backend_key = SlotKey::new(service_id, "backend", replica);
-        let worker_key = SlotKey::new(service_id, "worker", replica);
-        assert_eq!(targets.get(&worker_key), targets.get(&backend_key));
+    /// Build the inputs for a single deployment using the current free GPUs.
+    pub(super) fn context<'a>(
+        &'a self,
+        templates: &'a [TaskTemplateSpecValue],
+    ) -> SlotTargetContext<'a> {
+        SlotTargetContext {
+            service_name: "demo-service",
+            service_id: compute_service_id("demo-service"),
+            service_epoch: 0,
+            task_templates: templates,
+            eligible_nodes: &self.nodes,
+            placement_nodes: &[],
+            placement_inventory: &self.inventory,
+            network_registry: &self.networks.registry,
+            volume_registry: &self.volumes.registry,
+        }
+    }
+
+    /// Attach a template to the local bridge and declare its upstream dependencies.
+    fn template(&self, name: &str, dependencies: &[&str]) -> TaskTemplateSpecValue {
+        let mut template = make_public_template(name, 0, None, None);
+        template.execution.networks =
+            vec![make_template_network(&self.bridge.name, self.bridge.id)];
+        template.depends_on = dependencies.iter().map(|name| name.to_string()).collect();
+        template
+    }
+
+    /// Bind a template's data directory to one worker through a local volume.
+    pub(super) async fn bind_volume(&self, template: &mut TaskTemplateSpecValue, node: Uuid) {
+        let volume = make_local_volume_spec(&format!("{}-data", template.name), Some(node));
+        self.volumes
+            .registry
+            .upsert_spec(volume.clone())
+            .await
+            .expect("persist local volume");
+
+        template.execution.volumes.push(WorkloadVolumeMount {
+            volume_id: volume.id,
+            volume_name: volume.name,
+            target: "/data".to_string(),
+            read_only: false,
+        });
+    }
+
+    /// Advertise a worker's free devices through the same GPU groups as a scheduler digest.
+    fn set_gpus(&mut self, node: Uuid, model: &str, count: u32) {
+        use crate::gpu::{GpuCapabilities, GpuCapacity, GpuInventory};
+
+        let group = GpuCapacity {
+            platform: ExecutionPlatform::Oci,
+            capabilities: GpuCapabilities {
+                model: model.into(),
+                ..Default::default()
+            },
+            count,
+        };
+        self.inventory
+            .free_gpus
+            .insert(node, GpuInventory::remote(std::iter::once(group)));
     }
 }
 
-/// Bridge dependency co-location must fail when a local volume pins the replica elsewhere.
+/// Extra downstream replicas wrap around to their corresponding upstream replica.
+#[tokio::test(flavor = "current_thread")]
+async fn bridge_dependencies_colocate_replica_targets() {
+    let fixture = PlacementFixture::new().await;
+    let mut backend = fixture.template("backend", &[]);
+    backend.replicas = 2;
+    let mut worker = fixture.template("worker", &["backend"]);
+    worker.replicas = 3;
+
+    let templates = [backend, worker];
+    let context = fixture.context(&templates);
+    let targets = compute_effective_slot_targets(&context).expect("place bridge replicas");
+    let target = |name, replica| targets[&SlotKey::new(context.service_id, name, replica)];
+
+    assert_ne!(target("backend", 1), target("backend", 2));
+    assert_eq!(target("worker", 1), target("backend", 1));
+    assert_eq!(target("worker", 2), target("backend", 2));
+    assert_eq!(target("worker", 3), target("backend", 1));
+}
+
+/// An unavailable volume node or conflicting bindings must never split a bridge.
 #[tokio::test(flavor = "current_thread")]
 async fn bridge_dependency_rejects_conflicting_local_volume_target() {
-    let network_registry = make_test_network_registry().await;
-    let volume_registry = make_test_volume_registry().await;
-    let bridge = make_bridge_network_spec("local-app");
-    network_registry
-        .registry
-        .upsert_spec(bridge.clone())
-        .await
-        .expect("persist bridge network");
-
-    let node_a = Uuid::from_bytes([1u8; 16]);
-    let node_b = Uuid::from_bytes([2u8; 16]);
-    let volume = make_local_volume_spec("worker-data", Some(node_b));
-    volume_registry
-        .registry
-        .upsert_spec(volume.clone())
-        .await
-        .expect("persist local volume");
-
-    let mut backend_execution = empty_service_execution("ghcr.io/demo/backend:latest");
-    backend_execution.networks = vec![make_template_network("local-app", bridge.id)];
-    let mut worker_execution = empty_service_execution("ghcr.io/demo/worker:latest");
-    worker_execution.networks = vec![make_template_network("local-app", bridge.id)];
-    worker_execution.volumes = vec![WorkloadVolumeMount {
-        volume_id: volume.id,
-        volume_name: volume.name.clone(),
-        target: "/data".to_string(),
-        read_only: false,
-    }];
-    let task_templates = vec![
-        TaskTemplateSpecValue {
-            name: "backend".into(),
-            execution_platform: Default::default(),
-            isolation_mode: Default::default(),
-            isolation_profile: None,
-            execution: backend_execution,
-            depends_on: Vec::new(),
-            replicas: 1,
-            readiness: None,
-            public_port: None,
-            public_protocol: None,
-            public_source_cidrs: Vec::new(),
-            public_ingress: Default::default(),
-            placement_preferences: Vec::new(),
-            autoscale: None,
-        },
-        TaskTemplateSpecValue {
-            name: "worker".into(),
-            execution_platform: Default::default(),
-            isolation_mode: Default::default(),
-            isolation_profile: None,
-            execution: worker_execution,
-            depends_on: vec!["backend".to_string()],
-            replicas: 1,
-            readiness: None,
-            public_port: None,
-            public_protocol: None,
-            public_source_cidrs: Vec::new(),
-            public_ingress: Default::default(),
-            placement_preferences: Vec::new(),
-            autoscale: None,
-        },
+    let fixture = PlacementFixture::new().await;
+    let [first, second] = fixture.nodes;
+    let mut templates = [
+        fixture.template("backend", &[]),
+        fixture.template("worker", &["backend"]),
     ];
+    fixture.bind_volume(&mut templates[1], second).await;
 
-    let eligible_nodes = [node_a];
-    let err = compute_effective_slot_targets(&SlotTargetContext {
-        service_name: "demo-service",
-        service_id: Uuid::new_v4(),
-        service_epoch: 0,
-        task_templates: &task_templates,
-        eligible_nodes: &eligible_nodes,
-        placement_nodes: &[],
-        placement_inventory: &ServicePlacementInventory::default(),
-        network_registry: &network_registry.registry,
-        volume_registry: &volume_registry.registry,
-    })
-    .expect_err("conflicting bridge co-location should fail");
-
+    let mut context = fixture.context(&templates);
+    context.eligible_nodes = &fixture.nodes[..1];
+    let err = compute_effective_slot_targets(&context).expect_err("volume node is ineligible");
     assert!(err.to_string().contains("cannot be co-located"));
+
+    fixture.bind_volume(&mut templates[0], first).await;
+    let err = compute_effective_slot_targets(&fixture.context(&templates))
+        .expect_err("the local volumes require different nodes");
+    assert!(err.to_string().contains("cannot be co-located"));
+}
+
+/// A flexible request must leave the volume owner's only GPU for the bound worker.
+#[tokio::test(flavor = "current_thread")]
+async fn gpu_volume_target_takes_precedence_over_service_affinity() {
+    use crate::scheduler::placement::ServicePlacementPreference;
+
+    let mut fixture = PlacementFixture::new().await;
+    let [other, bound] = fixture.nodes;
+    fixture.set_gpus(other, "H100", 1);
+    fixture.set_gpus(bound, "H100", 1);
+    fixture
+        .inventory
+        .preferences
+        .record_service_replica(bound, "demo-service", "cache");
+
+    let mut flexible = make_public_template("api", 0, None, None);
+    flexible.execution.gpu.count = 1;
+    flexible
+        .placement_preferences
+        .push(ServicePlacementPreference::ServiceAffinity);
+    let mut worker = make_public_template("worker", 0, None, None);
+    worker.execution.gpu.count = 1;
+    fixture.bind_volume(&mut worker, bound).await;
+
+    let requests =
+        build_start_requests(fixture.context(&[flexible, worker])).expect("place both GPUs");
+
+    assert_eq!(requests[0].target_node, Some(other));
+    assert_eq!(requests[1].target_node, Some(bound));
+}
+
+/// A GPU on another worker cannot satisfy a local volume's binding.
+#[tokio::test(flavor = "current_thread")]
+async fn bound_gpu_replica_rejects_an_incompatible_device_on_its_node() {
+    let mut fixture = PlacementFixture::new().await;
+    let [bound, other] = fixture.nodes;
+    fixture.set_gpus(bound, "A100", 1);
+    fixture.set_gpus(other, "H100", 1);
+
+    let mut worker = make_public_template("worker", 0, None, None);
+    worker.execution.gpu.count = 1;
+    worker.execution.gpu.model = "H100".into();
+    fixture.bind_volume(&mut worker, bound).await;
+    let templates = [worker];
+
+    let err = compute_effective_slot_targets(&fixture.context(&templates))
+        .expect_err("the volume node has no matching GPU");
+    assert!(err.to_string().contains(&bound.to_string()));
+
+    // An offline binding still identifies the volume that needs repair.
+    let mut context = fixture.context(&templates);
+    context.eligible_nodes = &fixture.nodes[1..];
+    let targets = compute_effective_slot_targets(&context).expect("keep the offline binding");
+    assert_eq!(
+        targets[&SlotKey::new(context.service_id, "worker", 1)],
+        bound
+    );
+}
+
+/// A CPU dependency must follow the worker to the only node with the requested GPU.
+#[tokio::test(flavor = "current_thread")]
+async fn gpu_model_constrains_the_entire_bridge_dependency_chain() {
+    let mut fixture = PlacementFixture::new().await;
+    let [compatible, other] = fixture.nodes;
+    fixture.set_gpus(compatible, "H100", 1);
+    fixture.set_gpus(other, "A100", 1);
+
+    let backend = fixture.template("backend", &[]);
+    let proxy = fixture.template("proxy", &["backend"]);
+    let mut worker = fixture.template("worker", &["backend", "proxy"]);
+    worker.execution.gpu.count = 1;
+    worker.execution.gpu.model = "H100".into();
+
+    let templates = [backend, proxy, worker];
+    let mut reversed = templates.clone();
+    reversed.reverse();
+
+    for order in [&templates, &reversed] {
+        let requests = build_start_requests(fixture.context(order)).expect("place H100 worker");
+
+        assert_eq!(requests.len(), 3);
+        for request in requests {
+            assert_eq!(request.target_node, Some(compatible));
+        }
+    }
+}
+
+/// Two GPU replicas on one bridge need two distinct cards on a single worker.
+#[tokio::test(flavor = "current_thread")]
+async fn bridge_gpu_capacity_cannot_be_combined_across_workers() {
+    let mut fixture = PlacementFixture::new().await;
+    let [small, large] = fixture.nodes;
+    fixture.set_gpus(small, "H100", 1);
+    fixture.set_gpus(large, "H100", 1);
+
+    let mut backend = fixture.template("backend", &[]);
+    backend.execution.gpu.count = 1;
+    let mut worker = fixture.template("worker", &["backend"]);
+    worker.execution.gpu.count = 1;
+    let templates = [backend, worker];
+
+    let err = compute_effective_slot_targets(&fixture.context(&templates))
+        .expect_err("no worker has both GPUs");
+    assert!(err.to_string().contains("cannot be co-located"));
+
+    fixture.set_gpus(large, "H100", 2);
+    let requests = build_start_requests(fixture.context(&templates)).expect("place GPU pair");
+    assert_eq!(requests[0].target_node, Some(large));
+    assert_eq!(requests[1].target_node, Some(large));
+}
+
+/// Replanning must keep active bridge replicas in place without charging their GPUs twice.
+#[tokio::test(flavor = "current_thread")]
+async fn running_bridge_replica_pins_only_the_missing_gpu_request() {
+    let mut fixture = PlacementFixture::new().await;
+    let [busy, other] = fixture.nodes;
+    fixture.set_gpus(busy, "H100", 1);
+    fixture.set_gpus(other, "H100", 1);
+
+    let backend = fixture.template("backend", &[]);
+    let mut worker = fixture.template("worker", &["backend"]);
+    worker.execution.gpu.count = 1;
+    let key = SlotKey::new(compute_service_id("demo-service"), "backend", 1);
+    fixture.inventory.running_slots.insert(key, busy);
+
+    // The second pair would prefer the busy node, but it can use either worker.
+    let mut api = fixture.template("api", &["cache"]);
+    api.execution.gpu.count = 1;
+    api.placement_preferences
+        .push(crate::scheduler::placement::ServicePlacementPreference::ServiceAffinity);
+    fixture
+        .inventory
+        .preferences
+        .record_service_replica(busy, "demo-service", "backend");
+
+    let cache = fixture.template("cache", &[]);
+    let mut templates = [api, cache, backend, worker];
+    for count in [0, 1] {
+        templates[2].execution.gpu.count = count;
+        let requests = build_start_requests(fixture.context(&templates)).expect("use free cards");
+
+        assert_eq!(requests[0].target_node, Some(other));
+        assert_eq!(requests[1].target_node, Some(other));
+        assert_eq!(requests[2].target_node, Some(busy));
+        assert_eq!(requests[3].target_node, Some(busy));
+    }
 }
 
 /// Unschedulable nodes must be excluded from deterministic placement targets.

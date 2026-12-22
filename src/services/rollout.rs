@@ -73,19 +73,6 @@ struct RolloutArtifacts {
     rollback_old_tasks: HashMap<Uuid, RollbackTaskRecord>,
 }
 
-/// Immutable scheduler inputs reused while building one rollout's replacement requests.
-struct ReplacementRequestContext<'a> {
-    service_name: &'a str,
-    service_id: Uuid,
-    service_epoch: u64,
-    task_templates: &'a [TaskTemplateSpecValue],
-    eligible_nodes: &'a [Uuid],
-    placement_nodes: &'a [ServicePlacementNode],
-    placement_inventory: &'a ServicePlacementInventory,
-    network_registry: &'a NetworkRegistry,
-    volume_registry: &'a VolumeRegistry,
-}
-
 /// Immutable rollout metadata shared across replacement and removal helpers.
 #[derive(Clone, Copy)]
 struct RolloutRunContext<'a> {
@@ -102,6 +89,7 @@ struct ReplacementPhaseContext<'a> {
     task_templates: &'a [TaskTemplateSpecValue],
     template_graph: &'a RolloutTemplateGraph,
     replace: &'a [ReplicaReplacement],
+    stage_indices: Vec<Vec<usize>>,
     deployment_policy: &'a ServiceDeploymentPolicy,
     admission_policy: &'a WorkloadAdmissionPolicy,
     start_context: String,
@@ -122,6 +110,7 @@ impl<'a> ReplacementPhaseContext<'a> {
             task_templates,
             template_graph,
             replace,
+            stage_indices: template_graph.replacement_stage_indices(task_templates, replace),
             deployment_policy,
             admission_policy,
             start_context: format!("service '{}' rolling replacement", rollout.service_name),
@@ -151,61 +140,83 @@ impl ReplacementChunk<'_> {
     }
 }
 
-/// Returns true when old and new tasks in one chunk bind the same host port.
-fn replacement_chunk_has_host_port_conflict(
-    chunk: &ReplacementChunk<'_>,
-    old_templates_by_name: &HashMap<String, TaskTemplateSpecValue>,
-) -> bool {
-    chunk.replacements.iter().any(|replacement| {
-        replacement.previous.is_some()
-            && old_templates_by_name
-                .get(&replacement.template.name)
-                .is_some_and(|old_template| {
-                    workload_host_port_sets_conflict(
-                        &old_template.execution.ports,
-                        &replacement.template.execution.ports,
-                    )
-                })
-    })
-}
-
-/// Returns true when old and new tasks in one chunk mount the same read-write-once volume.
-fn replacement_chunk_reuses_read_write_once_volume(
-    chunk: &ReplacementChunk<'_>,
-    old_templates_by_name: &HashMap<String, TaskTemplateSpecValue>,
+/// Identify conflicts that require every old task in this chunk to stop
+/// before any replacement starts. Placement and launch must agree on this order.
+fn replacement_stop_reason(
+    replacements: &[&ReplicaReplacement],
+    old_templates: &HashMap<String, TaskTemplateSpecValue>,
     volume_registry: &VolumeRegistry,
-) -> anyhow::Result<bool> {
-    for replacement in &chunk.replacements {
+) -> anyhow::Result<Option<&'static str>> {
+    let mut host_port_conflict = false;
+    for replacement in replacements {
         if replacement.previous.is_none() {
             continue;
         }
-        let Some(old_template) = old_templates_by_name.get(&replacement.template.name) else {
+
+        let template = &replacement.template;
+        let Some(old) = old_templates.get(&template.name) else {
             continue;
         };
-        for new_mount in &replacement.template.execution.volumes {
-            if !old_template
-                .execution
+        host_port_conflict |= workload_host_port_sets_conflict(&old.ports, &template.ports);
+
+        for mount in &template.volumes {
+            if !old
                 .volumes
                 .iter()
-                .any(|old_mount| old_mount.volume_id == new_mount.volume_id)
+                .any(|previous| previous.volume_id == mount.volume_id)
             {
                 continue;
             }
-            let volume = volume_registry
-                .get_spec(new_mount.volume_id)?
-                .ok_or_else(|| {
-                    anyhow!(
-                        "unknown volume '{}' ({}) during service rollout",
-                        new_mount.volume_name,
-                        new_mount.volume_id
-                    )
-                })?;
-            if matches!(volume.access_mode, VolumeAccessMode::ReadWriteOnce) {
-                return Ok(true);
+
+            let volume = volume_registry.get_spec(mount.volume_id)?.ok_or_else(|| {
+                anyhow!(
+                    "unknown volume '{}' ({}) during service rollout",
+                    mount.volume_name,
+                    mount.volume_id
+                )
+            })?;
+
+            if volume.access_mode == VolumeAccessMode::ReadWriteOnce {
+                return Ok(Some(
+                    "old and new tasks mount the same read_write_once volume",
+                ));
             }
         }
     }
-    Ok(false)
+
+    Ok(host_port_conflict.then_some("old and new tasks bind the same host port"))
+}
+
+/// A stop-first replacement can target the GPU its previous replica will
+/// release. Start-first requests must fit alongside the previous replica.
+fn prepare_replacement_inventory(
+    inventory: &mut ServicePlacementInventory,
+    service_id: Uuid,
+    replacements: &[&ReplicaReplacement],
+    order: ServiceRolloutOrder,
+    old_templates: &HashMap<String, TaskTemplateSpecValue>,
+    volume_registry: &VolumeRegistry,
+) -> anyhow::Result<()> {
+    let stop_first = order == ServiceRolloutOrder::StopFirst
+        || replacement_stop_reason(replacements, old_templates, volume_registry)?.is_some();
+
+    for replacement in replacements {
+        let template = &replacement.template;
+        if stop_first
+            && replacement.previous.is_some()
+            && !template.gpu.is_empty()
+            && old_templates.get(&template.name).is_some_and(|old| {
+                old.volumes == template.volumes && old.networks == template.networks
+            })
+        {
+            continue;
+        }
+
+        let key = SlotKey::new(service_id, &template.name, replacement.replica);
+        inventory.running_slots.remove(&key);
+    }
+
+    Ok(())
 }
 
 /// Outcome of one rollout chunk attempt.
@@ -360,20 +371,11 @@ impl RolloutTemplateGraph {
 
 /// Builds replacement start requests in replica order so step outcomes map deterministically.
 fn build_replacement_requests(
-    context: ReplacementRequestContext<'_>,
+    context: SlotTargetContext<'_>,
     replacements: &[ReplicaReplacement],
 ) -> anyhow::Result<Vec<WorkloadStartRequest>> {
-    let slot_targets = compute_effective_slot_targets(&SlotTargetContext {
-        service_name: context.service_name,
-        service_id: context.service_id,
-        service_epoch: context.service_epoch,
-        task_templates: context.task_templates,
-        eligible_nodes: context.eligible_nodes,
-        placement_nodes: context.placement_nodes,
-        placement_inventory: context.placement_inventory,
-        network_registry: context.network_registry,
-        volume_registry: context.volume_registry,
-    })?;
+    let slot_targets = compute_effective_slot_targets(&context)?;
+
     Ok(replacements
         .iter()
         .map(|replacement| {
@@ -497,13 +499,7 @@ impl ServiceController {
         .await;
 
         let mut artifacts = self
-            .build_rollout_artifacts(
-                &service_name,
-                &current_spec,
-                &task_templates,
-                &current_assignments,
-                &replace,
-            )
+            .build_rollout_artifacts(&current_spec, &current_assignments, &replacement_phase)
             .await?;
         let mut rollout_error = self
             .run_replacement_phase(&replacement_phase, &mut progress, &mut artifacts)
@@ -603,29 +599,43 @@ impl ServiceController {
     /// Builds mutable rollout bookkeeping used across replacement and removal phases.
     async fn build_rollout_artifacts(
         &self,
-        service_name: &str,
         current_spec: &ServiceSpecValue,
-        task_templates: &[TaskTemplateSpecValue],
         current_assignments: &[ServiceReplicaAssignment],
-        replace: &[ReplicaReplacement],
+        phase: &ReplacementPhaseContext<'_>,
     ) -> anyhow::Result<RolloutArtifacts> {
+        let service_name = phase.rollout.service_name;
+        let task_templates = phase.task_templates;
         let eligible_nodes = self.collect_eligible_nodes();
         let placement_nodes = self.placement_nodes_for(&eligible_nodes);
         let mut placement_inventory =
             build_placement_inventory(&self.workload_manager, service_name, task_templates).await?;
 
-        // A replacement may need to start before the old replica releases its GPUs.
-        for replacement in replace {
-            let key = SlotKey::new(
-                current_spec.id,
-                &replacement.template.name,
-                replacement.replica,
-            );
-            placement_inventory.running_gpu_slots.remove(&key);
+        let old_templates_by_name: HashMap<String, TaskTemplateSpecValue> = current_spec
+            .task_templates
+            .iter()
+            .cloned()
+            .map(|template| (template.name.clone(), template))
+            .collect();
+
+        if !placement_inventory.running_slots.is_empty() {
+            for stage in &phase.stage_indices {
+                for indices in stage.chunks(phase.rollout.settings.parallelism) {
+                    let chunk: Vec<_> =
+                        indices.iter().map(|&index| &phase.replace[index]).collect();
+                    prepare_replacement_inventory(
+                        &mut placement_inventory,
+                        current_spec.id,
+                        &chunk,
+                        phase.rollout.settings.order,
+                        &old_templates_by_name,
+                        &self.volume_registry,
+                    )?;
+                }
+            }
         }
 
         let replacement_requests = build_replacement_requests(
-            ReplacementRequestContext {
+            SlotTargetContext {
                 service_name,
                 service_id: current_spec.id,
                 service_epoch: current_spec.service_epoch,
@@ -636,8 +646,9 @@ impl ServiceController {
                 network_registry: &self.network_registry,
                 volume_registry: &self.volume_registry,
             },
-            replace,
+            phase.replace,
         )?;
+
         let mut assignment_index: BTreeMap<(String, u16), Uuid> = BTreeMap::new();
         for assignment in current_assignments {
             assignment_index.insert(
@@ -645,12 +656,6 @@ impl ServiceController {
                 assignment.task_id,
             );
         }
-        let old_templates_by_name: HashMap<String, TaskTemplateSpecValue> = current_spec
-            .task_templates
-            .iter()
-            .cloned()
-            .map(|template| (template.name.clone(), template))
-            .collect();
 
         Ok(RolloutArtifacts {
             assignment_index,
@@ -997,29 +1002,17 @@ impl ServiceController {
         progress: &mut RolloutProgress,
         artifacts: &mut RolloutArtifacts,
     ) -> Result<ChunkProgress, anyhow::Error> {
-        let host_port_conflict =
-            replacement_chunk_has_host_port_conflict(chunk, &artifacts.old_templates_by_name);
-        let shared_read_write_once_volume = replacement_chunk_reuses_read_write_once_volume(
-            chunk,
+        let stop_reason = replacement_stop_reason(
+            &chunk.replacements,
             &artifacts.old_templates_by_name,
             &self.volume_registry,
         )?;
-        let must_stop_old_task_first = host_port_conflict || shared_read_write_once_volume;
-        let effective_stop_first =
-            matches!(phase.rollout.settings.order, ServiceRolloutOrder::StopFirst)
-                || must_stop_old_task_first;
+        let order = phase.rollout.settings.order;
+        let effective_stop_first = order == ServiceRolloutOrder::StopFirst || stop_reason.is_some();
 
-        if must_stop_old_task_first
-            && matches!(
-                phase.rollout.settings.order,
-                ServiceRolloutOrder::StartFirst
-            )
+        if order == ServiceRolloutOrder::StartFirst
+            && let Some(reason) = stop_reason
         {
-            let reason = if shared_read_write_once_volume {
-                "old and new tasks mount the same read_write_once volume"
-            } else {
-                "old and new tasks bind the same host port"
-            };
             tracing::info!(
                 target: "services",
                 "service '{}' rollout chunk is using stop-first order because {reason}",
@@ -1154,15 +1147,11 @@ impl ServiceController {
         progress: &mut RolloutProgress,
         artifacts: &mut RolloutArtifacts,
     ) -> Option<anyhow::Error> {
-        let replacement_stage_indices = phase
-            .template_graph
-            .replacement_stage_indices(phase.task_templates, phase.replace);
-
         for (stage_index, (stage, stage_indices)) in phase
             .template_graph
             .stages
             .iter()
-            .zip(replacement_stage_indices)
+            .zip(&phase.stage_indices)
             .enumerate()
         {
             if stage_indices.is_empty() {
@@ -1177,7 +1166,7 @@ impl ServiceController {
             }
 
             if let Some(err) = self
-                .run_replacement_stage(phase, stage_index, &stage_indices, progress, artifacts)
+                .run_replacement_stage(phase, stage_index, stage_indices, progress, artifacts)
                 .await
             {
                 return Some(err);
@@ -1801,48 +1790,9 @@ where
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::{PlacementFixture, make_public_template};
     use super::*;
-    use crate::workload::types::{ExecutionSpec, WorkloadPortBinding, WorkloadPortProtocol};
-
-    /// Builds one minimal task template with optional static host ports.
-    fn template(name: &str, ports: Vec<WorkloadPortBinding>) -> TaskTemplateSpecValue {
-        TaskTemplateSpecValue {
-            name: name.to_string(),
-            execution_platform: Default::default(),
-            isolation_mode: Default::default(),
-            isolation_profile: None,
-            execution: ExecutionSpec {
-                resolved_execution: None,
-                sandbox_policy: None,
-                image: "ghcr.io/demo/api:latest".to_string(),
-                command: Vec::new(),
-                tty: false,
-                cpu_millis: 100,
-                memory_bytes: 64 * 1_024 * 1_024,
-                gpu: Default::default(),
-                restart_policy: None,
-                termination_grace_period_secs: None,
-                pre_stop_command: None,
-                liveness: None,
-                env: Vec::new(),
-                registry_auth: None,
-                secret_files: Vec::new(),
-                volumes: Vec::new(),
-                networks: Vec::new(),
-                ports,
-                placement: Default::default(),
-            },
-            depends_on: Vec::new(),
-            replicas: 1,
-            readiness: None,
-            public_port: None,
-            public_protocol: None,
-            public_source_cidrs: Vec::new(),
-            public_ingress: Default::default(),
-            placement_preferences: Vec::new(),
-            autoscale: None,
-        }
-    }
+    use crate::workload::types::{WorkloadPortBinding, WorkloadPortProtocol};
 
     /// Builds one static host-port binding for rollout ordering tests.
     fn host_port(name: &str, host_port: u16) -> WorkloadPortBinding {
@@ -1855,61 +1805,109 @@ mod tests {
         }
     }
 
-    /// Overlapping old and new host ports require stop-first replacement.
-    #[test]
-    fn overlapping_host_ports_force_stop_first_chunk() {
-        let old_template = template("api", vec![host_port("http", 18080)]);
-        let new_template = template("api", vec![host_port("http", 18080)]);
+    /// Check whether replacement planning can reuse the previous replica's
+    /// GPU when all cards on its worker are still reserved.
+    fn replacement_keeps_gpu(
+        fixture: &mut PlacementFixture,
+        previous: TaskTemplateSpecValue,
+        desired: TaskTemplateSpecValue,
+        order: ServiceRolloutOrder,
+    ) -> bool {
         let replacement = ReplicaReplacement {
-            template: new_template,
             replica: 1,
             previous: Some(ServiceReplicaAssignment {
                 task_id: Uuid::new_v4(),
-                template: "api".to_string(),
+                template: previous.name.clone(),
                 replica: 1,
             }),
             desired_id: Uuid::new_v4(),
+            template: desired,
         };
-        let indices = [0usize];
-        let chunk = ReplacementChunk {
-            indices: &indices,
-            replacements: vec![&replacement],
-            requests: Vec::new(),
-        };
-        let old_templates_by_name = HashMap::from([("api".to_string(), old_template)]);
+        let old = HashMap::from([(previous.name.clone(), previous)]);
+        let service_id = compute_service_id("demo-service");
+        let key = SlotKey::new(service_id, &replacement.template.name, 1);
+        fixture
+            .inventory
+            .running_slots
+            .insert(key.clone(), fixture.nodes[0]);
 
-        assert!(replacement_chunk_has_host_port_conflict(
-            &chunk,
-            &old_templates_by_name
-        ));
+        prepare_replacement_inventory(
+            &mut fixture.inventory,
+            service_id,
+            &[&replacement],
+            order,
+            &old,
+            &fixture.volumes.registry,
+        )
+        .expect("prepare replacement placement");
+
+        fixture.inventory.running_slots.contains_key(&key)
     }
 
-    /// Non-overlapping host ports can keep the configured rollout order.
-    #[test]
-    fn distinct_host_ports_do_not_force_stop_first_chunk() {
-        let old_template = template("api", vec![host_port("http", 18080)]);
-        let new_template = template("api", vec![host_port("http", 28080)]);
-        let replacement = ReplicaReplacement {
-            template: new_template,
-            replica: 1,
-            previous: Some(ServiceReplicaAssignment {
-                task_id: Uuid::new_v4(),
-                template: "api".to_string(),
-                replica: 1,
-            }),
-            desired_id: Uuid::new_v4(),
-        };
-        let indices = [0usize];
-        let chunk = ReplacementChunk {
-            indices: &indices,
-            replacements: vec![&replacement],
-            requests: Vec::new(),
-        };
-        let old_templates_by_name = HashMap::from([("api".to_string(), old_template)]);
+    /// Host-port conflicts force stop-first. With disjoint ports only an
+    /// explicit stop-first policy allows reuse of the old replica's GPU.
+    #[tokio::test]
+    async fn gpu_replacement_respects_rollout_order_and_host_port_conflicts() {
+        let mut fixture = PlacementFixture::new().await;
+        let mut previous = make_public_template("api", 0, None, None);
+        previous.execution.gpu.count = 1;
+        previous.execution.ports.push(host_port("http", 18080));
 
-        assert!(!replacement_chunk_has_host_port_conflict(
-            &chunk,
-            &old_templates_by_name
-        ));
+        for (case, port, order, reuse) in [
+            (
+                "overlapping ports",
+                18080,
+                ServiceRolloutOrder::StartFirst,
+                true,
+            ),
+            (
+                "distinct ports",
+                28080,
+                ServiceRolloutOrder::StartFirst,
+                false,
+            ),
+            (
+                "explicit stop-first",
+                28080,
+                ServiceRolloutOrder::StopFirst,
+                true,
+            ),
+        ] {
+            let mut desired = previous.clone();
+            desired.execution.ports = vec![host_port("http", port)];
+
+            let kept = replacement_keeps_gpu(&mut fixture, previous.clone(), desired, order);
+            assert_eq!(kept, reuse, "{case}");
+        }
+    }
+
+    /// The previous replica releases its read-write-once volume and GPU
+    /// together. A replacement can start there even with an empty free pool.
+    #[tokio::test]
+    async fn bound_gpu_replacement_reuses_the_stopped_replicas_device() {
+        let mut fixture = PlacementFixture::new().await;
+        let bound = fixture.nodes[0];
+        let mut worker = make_public_template("worker", 0, None, None);
+        worker.execution.gpu.count = 1;
+        fixture.bind_volume(&mut worker, bound).await;
+
+        let mut desired = worker.clone();
+        desired.execution.image = "ghcr.io/demo/worker:next".into();
+        let kept = replacement_keeps_gpu(
+            &mut fixture,
+            worker,
+            desired.clone(),
+            ServiceRolloutOrder::StartFirst,
+        );
+        assert!(kept, "sharing a read-write-once volume requires stop-first");
+
+        let templates = [desired];
+        let context = fixture.context(&templates);
+        let targets =
+            compute_effective_slot_targets(&context).expect("plan stop-first replacement");
+        assert_eq!(
+            targets[&SlotKey::new(context.service_id, "worker", 1)],
+            bound
+        );
     }
 }
