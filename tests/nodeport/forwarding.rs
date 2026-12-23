@@ -29,7 +29,8 @@ use mantissa::services::types::{ServicePortProtocol, ServiceStatus};
 use mantissa_client::ingress::IngressEndpoint;
 use nix::mount::{MsFlags, mount};
 use nix::sched::{CloneFlags, unshare};
-use nlink::netlink::link::VethLink;
+use nlink::NETNS_RUN_DIR;
+use nlink::netlink::link::{BridgeLink, VethLink};
 use nlink::netlink::namespace::Netns;
 use nlink::netlink::nftables::{BaseChain, Chain, Family, FilterHook, Priority, Rule};
 use nlink::netlink::route::{Ipv4Route, RouteType};
@@ -67,7 +68,23 @@ async fn isolate_publisher() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Show the links and BPF pins belonging to this simulated host.
+/// Provide a VXLAN underlay without exposing the publisher's loopback sockets to the host.
+pub(super) async fn isolated_underlay() -> anyhow::Result<Connection<Route>> {
+    isolate_publisher().await?;
+
+    let route = Connection::<Route>::new()?;
+    route
+        .add_link(BridgeLink::new("underlay").stp(false))
+        .await?;
+    route
+        .add_address_by_name("underlay", Ipv4Addr::new(192, 0, 2, 254).into(), 24)
+        .await?;
+    route.set_link_up("underlay").await?;
+
+    Ok(route)
+}
+
+/// Give the publisher private links, BPF pins and named network namespaces.
 fn mount_private_filesystems() -> anyhow::Result<()> {
     mount::<str, str, str, str>(None, "/", None, MsFlags::MS_REC | MsFlags::MS_PRIVATE, None)?;
 
@@ -87,7 +104,17 @@ fn mount_private_filesystems() -> anyhow::Result<()> {
         None::<&str>,
     )?;
 
-    Ok(())
+    // On a fresh host the mount point may not exist until the first Netns::create.
+    std::fs::create_dir_all(NETNS_RUN_DIR).context("create the network namespace directory")?;
+
+    mount(
+        Some("tmpfs"),
+        NETNS_RUN_DIR,
+        Some("tmpfs"),
+        MsFlags::empty(),
+        None::<&str>,
+    )
+    .context("mount a private network namespace directory")
 }
 
 /// Join the publisher and an external client by veth so the request enters the public TC hook.

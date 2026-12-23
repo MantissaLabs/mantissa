@@ -1,20 +1,71 @@
 use super::*;
-use crate::common::privileged_networking::create_nodeport_network_with_block;
+use crate::common::privileged_networking::{
+    create_nodeport_network_with_block, run_isolated_privileged_test,
+};
+use futures::{FutureExt, StreamExt};
+use mantissa::network::discovery::PublicEndpointSnapshot;
 use mantissa::network::snat::bridge_interface;
 use mantissa::network::types::NetworkStatus;
+use nlink::netlink::{NetworkEvent, RtnetlinkGroup};
 use nlink::{Connection, Route, TcHandle};
 
-/// Read the installed egress filters directly from the private interface. The controller's
-/// status cannot tell us whether the kernel still has a filter it was asked to detach.
-async fn reply_filter_count(route: &Connection<Route>, network: Uuid) -> usize {
+const TEST_CHILD: &str = "MANTISSA_NODEPORT_REPLY_HOOKS_TEST_CHILD";
+
+/// Keep host connections from using an idle source address and release all
+/// listening sockets when the test process exits, even if an assertion fails.
+async fn isolated_publisher(test_name: &str) -> Option<(PrivilegedTestGuard, Connection<Route>)> {
+    if std::env::var_os(TEST_CHILD).is_none() {
+        privileged_nodeport_artifact_dir()?;
+        run_isolated_privileged_test(test_name, TEST_CHILD);
+        return None;
+    }
+
+    let route = forwarding::isolated_underlay()
+        .await
+        .expect("isolate the publisher");
+
+    Some((enable_forwarding()?, route))
+}
+
+/// Read the kernel's reply filters. A missing link during replacement is
+/// distinct from a link whose last filter has been detached.
+async fn reply_filter_count(route: &Connection<Route>, network: Uuid) -> Option<usize> {
     let iface = bridge_interface(network);
-    route
+    let filters = match route
         .get_filters_by_parent(iface.as_str(), TcHandle::CLSACT_EGRESS)
         .await
-        .expect("list filters on the private interface")
-        .iter()
-        .filter(|filter| filter.bpf_info().is_some())
-        .count()
+    {
+        Ok(filters) => filters,
+        Err(error) if error.is_not_found() => return None,
+        Err(error) => panic!("list reply filters on {iface}: {error}"),
+    };
+
+    Some(
+        filters
+            .iter()
+            .filter(|filter| filter.bpf_info().is_some())
+            .count(),
+    )
+}
+
+/// Check publication without sending traffic that would mark an idle address as used.
+async fn wait_for_publication(
+    node: &HeadlessNode,
+    matches: impl Fn(&PublicEndpointSnapshot) -> bool,
+) -> bool {
+    let networks = &node.controllers.networks;
+    wait_until(
+        Duration::from_secs(60),
+        Duration::from_millis(100),
+        || async {
+            networks
+                .public_endpoint_snapshots()
+                .await
+                .iter()
+                .any(&matches)
+        },
+    )
+    .await
 }
 
 /// Publish one backend and wait for its response to cross the private reply hook.
@@ -40,14 +91,8 @@ async fn publish(node: &HeadlessNode, network: Uuid, name: &str, port: u16) -> U
     service
 }
 
-/// Replace the private interface and read its source address once the service answers again.
-async fn source_after_link_replacement(
-    node: &HeadlessNode,
-    route: &Connection<Route>,
-    network: Uuid,
-    service: &str,
-    port: u16,
-) -> IpAddr {
+/// Make the controller repair a private link lost while its service is published.
+async fn remove_private_link(node: &HeadlessNode, route: &Connection<Route>, network: Uuid) {
     let iface = bridge_interface(network);
     route
         .del_link(iface.as_str())
@@ -57,6 +102,17 @@ async fn source_after_link_replacement(
         .networks
         .schedule_spec_change(network)
         .await;
+}
+
+/// Replace the private interface and read its source address once the service answers again.
+async fn source_after_link_replacement(
+    node: &HeadlessNode,
+    route: &Connection<Route>,
+    network: Uuid,
+    service: &str,
+    port: u16,
+) -> IpAddr {
+    remove_private_link(node, route, network).await;
 
     // Wait for the new link and reply hook before sending traffic. A request sent
     // through the old publication could turn the idle address into a used one.
@@ -66,12 +122,7 @@ async fn source_after_link_replacement(
             Duration::from_secs(60),
             Duration::from_millis(100),
             || async {
-                route
-                    .get_link_by_name(iface.as_str())
-                    .await
-                    .expect("look up the new private link")
-                    .is_some()
-                    && reply_filter_count(route, network).await == 1
+                reply_filter_count(route, network).await == Some(1)
                     && serves(&address, service).await
             }
         )
@@ -84,16 +135,57 @@ async fn source_after_link_replacement(
         .expect("read the source address serving on the new link")
 }
 
+/// Verify that the publisher waits for delayed replies when it has no spare address.
+/// Link events catch replacements created and removed between two status checks.
+async fn check_exhausted_network(node: &HeadlessNode, route: &Connection<Route>, network: Uuid) {
+    let monitor = Connection::<Route>::new().expect("open a link monitor");
+    monitor
+        .subscribe(&[RtnetlinkGroup::Link])
+        .expect("subscribe to link changes");
+    let mut events = monitor.events().await;
+
+    remove_private_link(node, route, network).await;
+
+    assert!(
+        wait_for_publication(node, |endpoint| {
+            endpoint.network_id == network
+                && !endpoint.ready
+                && endpoint.detail.as_deref().is_some_and(|detail| {
+                    detail.contains("waiting for a private NodePort source address")
+                })
+        })
+        .await,
+        "the publisher should wait for its only used address to drain"
+    );
+
+    let iface = bridge_interface(network);
+    let mut removed = false;
+    while let Some(Some(event)) = events.next().now_or_never() {
+        match event.expect("read link changes") {
+            NetworkEvent::DelLink(link) if link.name_or("") == iface => removed = true,
+            NetworkEvent::NewLink(link) if removed && link.name_or("") == iface => {
+                panic!("{iface} was recreated without an available source address")
+            }
+            _ => {}
+        }
+    }
+
+    assert!(removed, "the monitor should see the removal of {iface}");
+}
+
 // Payments has one idle address. Reports has served traffic and needs a spare address
 // while the first one is reserved for delayed replies.
 local_test!(
     nodeport_reuses_only_idle_source_addresses_after_link_replacement,
     {
-        let Some(_config) = enable_forwarding() else {
+        let Some((_config, route)) = isolated_publisher(
+            "reply_hooks::nodeport_reuses_only_idle_source_addresses_after_link_replacement",
+        )
+        .await
+        else {
             return;
         };
         let node = create_privileged_node().await;
-        let route = Connection::<Route>::new().expect("open a netlink connection");
         let create_overlay = |name, subnet, block: &str| {
             create_nodeport_network_with_block(
                 &node,
@@ -120,25 +212,14 @@ local_test!(
         .await
         .expect("deploy payments");
 
-        // Read readiness without opening a connection that would use the payments address.
         assert!(
-            wait_until(
-                Duration::from_secs(60),
-                Duration::from_millis(100),
-                || async {
-                    node.controllers
-                        .networks
-                        .public_endpoint_snapshots()
-                        .await
-                        .iter()
-                        .any(|endpoint| {
-                            endpoint.key.service_id == payments_service && endpoint.ready
-                        })
-                }
-            )
+            wait_for_publication(&node, |endpoint| {
+                endpoint.key.service_id == payments_service && endpoint.ready
+            })
             .await,
             "payments should be published before replacing its link"
         );
+
         let original = active_source_address(&node, payments)
             .await
             .expect("read the idle payments address");
@@ -171,6 +252,9 @@ local_test!(
             serves(&payments_address, "payments").await,
             "payments should continue serving when the reports link changes"
         );
+
+        check_exhausted_network(&node, &route, payments).await;
+
         remove_service_via_rpc(&node.clients.cluster.services, payments_service).await;
         remove_service_via_rpc(&node.clients.cluster.services, reports_service).await;
         delete_privileged_network(&node, payments).await;
@@ -180,11 +264,12 @@ local_test!(
 
 // Keep one overlay serving so that withdrawing the other cannot drop their shared program.
 local_test!(nodeport_withdraws_only_the_unused_reply_filter, {
-    let Some(_config) = enable_forwarding() else {
+    let Some((_config, route)) =
+        isolated_publisher("reply_hooks::nodeport_withdraws_only_the_unused_reply_filter").await
+    else {
         return;
     };
     let node = create_privileged_node().await;
-    let route = Connection::<Route>::new().expect("open a netlink connection");
     let create_overlay = |name, subnet| {
         create_nodeport_network(
             &node,
@@ -196,15 +281,15 @@ local_test!(nodeport_withdraws_only_the_unused_reply_filter, {
     let reports = create_overlay("reports", "10.218.87.0/24").await.id;
     let payments_service = publish(&node, payments, "payments", NODEPORT_HTTP_PORT).await;
     let reports_service = publish(&node, reports, "reports", NODEPORT_HTTP_REMAP_PORT).await;
-    assert_eq!(reply_filter_count(&route, payments).await, 1);
-    assert_eq!(reply_filter_count(&route, reports).await, 1);
+    assert_eq!(reply_filter_count(&route, payments).await, Some(1));
+    assert_eq!(reply_filter_count(&route, reports).await, Some(1));
 
     remove_service_via_rpc(&node.clients.cluster.services, payments_service).await;
     assert!(
         wait_until(
             Duration::from_secs(60),
             Duration::from_millis(100),
-            || async { reply_filter_count(&route, payments).await == 0 }
+            || async { reply_filter_count(&route, payments).await == Some(0) }
         )
         .await,
         "withdrawing the last socket should detach the payments reply filter"
@@ -218,12 +303,12 @@ local_test!(nodeport_withdraws_only_the_unused_reply_filter, {
     let new_payments = publish(&node, payments, "payments-republished", NODEPORT_HTTP_PORT).await;
     assert_eq!(
         reply_filter_count(&route, payments).await,
-        1,
+        Some(1),
         "republication should install exactly one reply filter"
     );
     assert_eq!(
         reply_filter_count(&route, reports).await,
-        1,
+        Some(1),
         "the reports overlay should still have one reply filter"
     );
 

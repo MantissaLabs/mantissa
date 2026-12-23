@@ -11,10 +11,11 @@ use uuid::Uuid;
 const PEER: &str = "snat0";
 const TABLE: &str = "mantissa_snat";
 
-/// Prepare the private return endpoint before advertising it in overlay forwarding.
-/// Return the bridge-side index that the packet hooks use to distinguish flow ownership.
+/// Prepare the private return link for overlay forwarding. The link must still
+/// match the interface used to select addresses so replies reach the right flows.
 pub(crate) async fn prepare_link(
     network_id: Uuid,
+    current_interface: Option<u32>,
     mac: [u8; 6],
     bridge: &str,
     mtu: u32,
@@ -36,7 +37,7 @@ pub(crate) async fn prepare_link(
     let root = Connection::<Route>::new()?;
     let private = Connection::<Route>::new_in(&namespace)?;
 
-    if interface_index(&port)?.is_none() {
+    if current_interface.is_none() {
         root.add_link(VethLink::new(&port, PEER).peer_netns_fd(&namespace))
             .await?;
     }
@@ -61,7 +62,15 @@ pub(crate) async fn prepare_link(
     private.set_link_up(PEER).await?;
     root.set_link_up(port.as_str()).await?;
 
-    interface_index(&port)?.context("private SNAT link disappeared")
+    let index = interface_index(&port)?.context("private SNAT link disappeared")?;
+
+    // A replacement during setup needs a fresh check for delayed replies.
+    anyhow::ensure!(
+        current_interface.is_none_or(|previous| previous == index),
+        "private SNAT link changed during setup"
+    );
+
+    Ok(index)
 }
 
 /// Add addresses to the existing endpoint without rebuilding its link or filter.

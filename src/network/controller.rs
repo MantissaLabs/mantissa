@@ -2529,16 +2529,8 @@ impl NetworkController {
         let publisher = &self.inner.publisher_addresses;
         publisher.recover().await?;
 
-        let mac = crate::network::snat::endpoint_mac(spec.id, self.inner.node_id);
-        let interface = crate::network::snat::endpoint::prepare_link(
-            spec.id,
-            mac,
-            &plan.bridge_name,
-            plan.mtu,
-            plan.resolver_ip.is_some_and(|ip| ip.is_ipv6()),
-        )
-        .await?;
-
+        let port = crate::network::snat::bridge_interface(spec.id);
+        let current_interface = crate::network::addressing::interface_index(&port)?;
         let previous_interface = self
             .inner
             .selected_snat_addresses
@@ -2546,21 +2538,37 @@ impl NetworkController {
             .await
             .get(&spec.id)
             .and_then(|endpoint| endpoint.interface);
-        if previous_interface.is_some_and(|index| index != interface) {
-            // A replacement link has a different index in the translated port keys. Withdraw
-            // the old selectors before choosing addresses for the new link.
+
+        // Translated ports belong to the old interface index. Withdraw its sockets
+        // before deciding which addresses are safe to reuse on a replacement.
+        if previous_interface.is_some() && previous_interface != current_interface {
             self.withdraw_snat_addresses(spec.id).await?;
         }
+
+        // A used address can still receive delayed replies. If there is no spare,
+        // leave publication pending instead of rebuilding a link on every retry.
+        let Some(addresses) = self.select_snat_addresses(spec, assignment, 1).await? else {
+            return crate::network::snat::endpoint::remove(spec.id);
+        };
+
+        let interface = crate::network::snat::endpoint::prepare_link(
+            spec.id,
+            current_interface,
+            crate::network::snat::endpoint_mac(spec.id, local),
+            &plan.bridge_name,
+            plan.mtu,
+            plan.resolver_ip.is_some_and(|ip| ip.is_ipv6()),
+        )
+        .await?;
+        crate::network::snat::endpoint::add_addresses(spec.id, &addresses, prefix).await?;
 
         self.inner
             .selected_snat_addresses
             .lock()
             .await
-            .entry(spec.id)
-            .or_default()
+            .get_mut(&spec.id)
+            .context("missing NodePort source address selection")?
             .interface = Some(interface);
-        let addresses = self.select_snat_addresses(spec, assignment, 1).await?;
-        crate::network::snat::endpoint::add_addresses(spec.id, &addresses, prefix).await?;
 
         self.inner
             .snat_addresses
@@ -2570,52 +2578,56 @@ impl NetworkController {
         Ok(())
     }
 
-    /// Reuse an idle address first. Request another when all existing grants are serving
-    /// clients or waiting for delayed replies from a previous publication.
+    /// Select addresses for the private link, requesting another grant if needed.
+    /// Return None while all addresses are in use or reserved for delayed replies.
     #[cfg(target_os = "linux")]
     async fn select_snat_addresses(
         &self,
         spec: &NetworkSpecValue,
         mut assignment: SnatAssignment,
         needed: usize,
-    ) -> Result<Vec<IpAddr>> {
+    ) -> Result<Option<Vec<IpAddr>>> {
         loop {
             let mut selected = self.inner.selected_snat_addresses.lock().await;
-            let endpoint = selected
-                .get_mut(&spec.id)
-                .context("private NodePort link is missing")?;
+            let endpoint = selected.entry(spec.id).or_default();
             let publisher = &self.inner.publisher_addresses;
             endpoint.accept(publisher, &assignment)?;
+
             if endpoint.addresses.len() >= needed
                 || endpoint.add_address(publisher, &assignment, &spec.subnet_cidr)?
             {
-                return Ok(endpoint.addresses.clone());
+                return Ok(Some(endpoint.addresses.clone()));
             }
-            drop(selected);
 
-            assignment = self
+            drop(selected);
+            let Some(next) = self
                 .request_snat_address(spec, assignment.revision + 1)
-                .await?;
+                .await?
+            else {
+                return Ok(None);
+            };
+
+            assignment = next;
         }
     }
 
-    /// Commit the next grant before exposing its address to Linux or eBPF.
+    /// Return the committed assignment when a publisher can supply another address.
+    /// Linux and eBPF must only use addresses from a verified grant.
     #[cfg(target_os = "linux")]
     async fn request_snat_address(
         &self,
         spec: &NetworkSpecValue,
         ordinal: u64,
-    ) -> Result<SnatAssignment> {
+    ) -> Result<Option<SnatAssignment>> {
         let local = self.inner.node_id;
         let ownership = &self.inner.registry.snat;
-        let grant = ownership
+        if ownership
             .acquire_source(&self.inner.cluster_registry, spec, ordinal)
-            .await?;
-        anyhow::ensure!(
-            grant.is_some(),
-            "no reachable publisher has a free NodePort source address on network {}",
-            spec.id
-        );
+            .await?
+            .is_none()
+        {
+            return Ok(None);
+        }
 
         let assignment = ownership
             .assignment(local, spec)
@@ -2627,7 +2639,8 @@ impl NetworkController {
             spec.id
         );
         assignment.validate_for(local, &spec.snat_source_cidrs)?;
-        Ok(assignment)
+
+        Ok(Some(assignment))
     }
 
     /// Reclaim expired ports without waiting for a discovery refresh. The
@@ -2723,10 +2736,16 @@ impl NetworkController {
         let local = self.inner.node_id;
         let ownership = &self.inner.registry.snat;
         let assignment = ownership.assignment(local, &spec).await?;
+
+        // Report unsuccessful growth so the worker backs off between requests.
+        const NO_CAPACITY: &str = "no reachable publisher has a free NodePort source address";
         if current.is_empty() {
             if assignment.is_none() {
-                self.request_snat_address(&spec, 1).await?;
+                self.request_snat_address(&spec, 1)
+                    .await?
+                    .context(NO_CAPACITY)?;
             }
+
             return self.reconcile_network(spec).await;
         }
 
@@ -2736,7 +2755,9 @@ impl NetworkController {
         let started = std::time::Instant::now();
         let addresses = self
             .select_snat_addresses(&spec, assignment, needed)
-            .await?;
+            .await?
+            .context(NO_CAPACITY)?;
+
         crate::network::snat::endpoint::add_addresses(network, &addresses[current.len()..], prefix)
             .await?;
         let endpoint = crate::network::nodeport::SourceEndpoint {
