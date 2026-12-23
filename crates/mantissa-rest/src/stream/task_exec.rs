@@ -14,7 +14,7 @@ use mantissa_protocol::task::{
 use serde::{Deserialize, Serialize};
 use std::rc::Rc;
 use std::time::Duration;
-use tokio::sync::mpsc::{self, error::SendTimeoutError};
+use tokio::sync::{mpsc, mpsc::error::SendTimeoutError, oneshot};
 use tokio::time::timeout;
 use utoipa::ToSchema;
 
@@ -109,40 +109,54 @@ impl TaskInteractiveEvent {
 pub struct TaskInteractiveSession {
     input: mpsc::Sender<TaskInteractiveInput>,
     events: mpsc::Receiver<TaskInteractiveEvent>,
+    disconnect: oneshot::Sender<()>,
     requires_result: bool,
 }
 
 impl TaskInteractiveSession {
-    /// Run one interactive session on the RPC thread. Watch the WebSocket
-    /// receiver throughout the session so disconnects can cancel blocked calls.
-    fn start(
+    /// Keep the RPC session alive until the WebSocket finishes sending output.
+    /// A disconnect must also cancel any blocked input or pending RPC.
+    fn start<Session: 'static>(
         requires_result: bool,
         run: impl AsyncFnOnce(
             mpsc::Receiver<TaskInteractiveInput>,
             mpsc::Sender<TaskInteractiveEvent>,
-        ) -> anyhow::Result<()>
+        ) -> anyhow::Result<Session>
         + 'static,
     ) -> Self {
         let (events_tx, events) = mpsc::channel(TASK_INTERACTIVE_EVENT_BUFFER);
         let (input, input_rx) = mpsc::channel(TASK_INTERACTIVE_EVENT_BUFFER);
+        let (disconnect, mut disconnected) = oneshot::channel();
 
         tokio::task::spawn_local(async move {
             let result = tokio::select! {
                 biased;
-                _ = events_tx.closed() => return,
+                _ = &mut disconnected => return,
                 result = run(input_rx, events_tx.clone()) => result,
             };
 
-            if let Err(error) = result {
-                let _ = events_tx
-                    .send(TaskInteractiveEvent::error(error.to_string()))
-                    .await;
+            match result {
+                Ok(session) => {
+                    // Let the queue close if the remote output sink disappears.
+                    drop(events_tx);
+
+                    // The exit result can arrive before the last output frame.
+                    // Releasing the session early would cancel the pending end marker.
+                    let _ = disconnected.await;
+                    drop(session);
+                }
+                Err(error) => {
+                    let _ = events_tx
+                        .send(TaskInteractiveEvent::error(error.to_string()))
+                        .await;
+                }
             }
         });
 
         Self {
             input,
             events,
+            disconnect,
             requires_result,
         }
     }
@@ -154,13 +168,11 @@ impl TaskInteractiveSession {
         + 'static,
     ) -> Self {
         Self::start(false, async move |input, events| {
-            let session = open(new_task_interactive_sink(events.clone())).await?;
+            let session = open(new_task_interactive_sink(events)).await?;
             let stdin = tasks::TaskInput::for_attach(&session).await?;
             forward_input(stdin, input).await?;
 
-            // Releasing the session at EOF would discard the task's final output.
-            events.closed().await;
-            Ok(())
+            Ok(session)
         })
     }
 
@@ -172,21 +184,18 @@ impl TaskInteractiveSession {
         Self::start(true, async move |input, events| {
             let session = open(new_task_interactive_sink(events.clone())).await?;
             let stdin = tasks::TaskInput::for_exec(&session).await?;
-            let wait = tasks::wait_exec_result(&session);
-            tokio::pin!(wait);
 
+            // EOF can leave the command running. Only an input error ends the wait early.
             let result = tokio::select! {
-                result = &mut wait => result,
-                forwarded = forward_input(stdin, input) => {
-                    forwarded?;
-                    wait.await
-                }
-            }?;
+                result = tasks::wait_exec_result(&session) => result?,
+                Err(error) = forward_input(stdin, input) => return Err(error),
+            };
 
             let _ = events
                 .send(TaskInteractiveEvent::result(result.exit_code))
                 .await;
-            Ok(())
+
+            Ok(session)
         })
     }
 
@@ -218,8 +227,9 @@ impl TaskInteractiveSession {
             }
         };
 
-        // Both futures have dropped their channels, so the close handshake
-        // cannot hold the runtime open if the client stopped reading.
+        // Release the runtime before a stalled close handshake can delay cleanup.
+        let _ = self.disconnect.send(());
+
         if let Some(frame) = close {
             let _ = timeout(WRITE_TIMEOUT, output.send(Message::Close(Some(frame)))).await;
         } else {

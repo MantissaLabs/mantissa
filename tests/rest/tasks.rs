@@ -1324,6 +1324,75 @@ local_test!(rest_task_exec_websocket_streams_frames_input_and_result, {
     listener.shutdown().await;
 });
 
+// A command can exit while a slow WebSocket reader still has output to drain.
+local_test!(rest_task_exec_drains_output_after_exit, {
+    let backend = Arc::new(StaticTaskStreamsRuntimeBackend::default());
+    let harness = RestTestHarness::new_without_background_tasks(backend.clone()).await;
+    let id = Uuid::new_v4();
+    seed_stream_task(&harness, id, "slow-reader", WorkloadPhase::Running).await;
+
+    // Block the socket writer with one large frame. The small lines that follow
+    // fit in the RPC flow control window but overflow the WebSocket event queue.
+    const LARGE_FRAME_SIZE: usize = 4 * 1024 * 1024;
+    let mut frames = vec![RuntimeLogFrame {
+        stream: RuntimeLogStream::StdOut,
+        message: vec![b'x'; LARGE_FRAME_SIZE],
+    }];
+    frames.extend((1..=512).map(|line| RuntimeLogFrame {
+        stream: RuntimeLogStream::StdOut,
+        message: format!("line {line}\n").into_bytes(),
+    }));
+    let frame_count = frames.len();
+    backend.seed_frames(id, frames).await;
+
+    let listener = harness.start_listener().await;
+    let url = listener.ws_url(&format!("/v1/tasks/{id}/exec?command=cat&stdin=false"));
+    let (mut socket, _) = connect_websocket(url, &harness.rest_token).await;
+
+    tokio::time::timeout(Duration::from_secs(5), backend.stream_finished.cancelled())
+        .await
+        .expect("command should exit before the client starts reading");
+
+    let mut received = 0;
+    let mut result_seen = false;
+    let mut end_seen = false;
+    while !result_seen || !end_seen {
+        let event = tokio::time::timeout(Duration::from_secs(5), next_websocket_json(&mut socket))
+            .await
+            .expect("exec stopped sending output before both end and result arrived");
+
+        match event["type"].as_str() {
+            Some("frame") => {
+                let data = event_data(&event);
+                if received == 0 {
+                    assert_eq!(data.len(), LARGE_FRAME_SIZE);
+                } else {
+                    let line = String::from_utf8(data).expect("expected a line of text");
+                    assert_eq!(line, format!("line {received}\n"));
+                }
+
+                received += 1;
+            }
+            Some("result") => {
+                assert_eq!(event["exit_code"], 0);
+                result_seen = true;
+            }
+            Some("end") => {
+                assert_eq!(received, frame_count, "output ended before the last line");
+                end_seen = true;
+            }
+            _ => panic!("unexpected exec event {event}"),
+        }
+    }
+
+    let close = tokio::time::timeout(Duration::from_secs(5), socket.next())
+        .await
+        .expect("exec socket stayed open after end and result");
+    assert!(matches!(close, Some(Ok(Message::Close(_)))));
+
+    listener.shutdown().await;
+});
+
 local_test!(rest_tasks_return_not_found_for_unknown_selector, {
     let harness = RestTestHarness::new().await;
 
