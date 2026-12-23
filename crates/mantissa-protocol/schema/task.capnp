@@ -132,6 +132,11 @@ interface TaskExecSession {
 
   waitResult @2 () -> (hasExitCode :Bool, exitCode :Int32);
   # Wait until the remote exec process finishes and return its exit status when available.
+
+  resize @3 (width :UInt16, height :UInt16);
+  # Queue a size change in order with stdin while terminal input is open.
+  # Width is the number of columns and height is the number of rows.
+  # Both must be positive.
 }
 
 struct TaskExecRequest {

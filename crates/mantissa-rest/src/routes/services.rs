@@ -2,7 +2,7 @@ use crate::{
     auth::RestAuth,
     error::RestError,
     extract::{RestJson, RestQuery},
-    routes::{tasks::drive_task_websocket, worker_error_to_rest},
+    routes::worker_error_to_rest,
     state::AppState,
     stream::{service_logs::ServiceLogEvent, task_exec::TaskInteractiveEvent},
     types::services::{
@@ -177,7 +177,7 @@ pub async fn exec(
     };
 
     Ok(ws
-        .on_upgrade(move |socket| drive_task_websocket(socket, session, Some(selected_task)))
+        .on_upgrade(move |socket| session.serve(socket, Some(selected_task)))
         .into_response())
 }
 

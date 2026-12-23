@@ -1,6 +1,8 @@
 use axum::http::StatusCode;
 use futures::{SinkExt, StreamExt};
-use mantissa::runtime::types::{RuntimeExecOptions, RuntimeLogFrame, RuntimeLogStream};
+use mantissa::runtime::types::{
+    RuntimeExecInput, RuntimeExecOptions, RuntimeLogFrame, RuntimeLogStream,
+};
 use mantissa::services::types::{ServiceSpecValue, ServiceStatus};
 use mantissa::workload::model::{WorkloadOwner, WorkloadPhase, WorkloadServiceMetadata};
 use mantissa_store::uuid_key::UuidKey;
@@ -144,7 +146,7 @@ local_test!(rest_service_exec_selects_and_streams_the_named_task, {
         assert!(events.iter().any(|event| event["type"] == "end"));
         assert_eq!(
             backend.inputs.lock().await[&runtime_handle(expected_id)],
-            vec![b"hello\n".to_vec()]
+            vec![RuntimeExecInput::Data(b"hello\n".to_vec())]
         );
         assert!(matches!(
             socket.next().await,
@@ -159,6 +161,7 @@ local_test!(rest_service_exec_selects_and_streams_the_named_task, {
         assert_eq!(
             options,
             RuntimeExecOptions {
+                interrupt_on_disconnect: false,
                 command: vec!["sh".into(), "-c".into(), "printf ready".into()],
                 stdin: true,
                 stdout: true,

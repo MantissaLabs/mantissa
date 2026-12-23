@@ -1,11 +1,13 @@
-//! Task attach and exec WebSocket bridge from Cap'n Proto sinks to JSON frames.
+//! WebSocket streams for attach, exec, and sandbox terminals.
 
+use axum::extract::ws::{Message, WebSocket};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use capnp_rpc::new_client;
-use mantissa_protocol::task::{TaskLogStream, task_log_sink};
+use mantissa_client::tasks;
+use mantissa_protocol::task::{TaskLogStream, task_exec_session, task_log_sink};
 use serde::{Deserialize, Serialize};
 use std::rc::Rc;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 use utoipa::ToSchema;
 
 /// Bounded event buffer between Cap'n Proto streams and WebSocket writers.
@@ -15,6 +17,7 @@ pub const TASK_INTERACTIVE_EVENT_BUFFER: usize = 16;
 #[derive(Debug, PartialEq, Eq)]
 pub enum TaskInteractiveInput {
     Data(Vec<u8>),
+    Resize { width: u16, height: u16 },
     CloseInput,
 }
 
@@ -22,7 +25,16 @@ pub enum TaskInteractiveInput {
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum TaskInteractiveClientMessage {
-    Input { data_base64: String },
+    Input {
+        data_base64: String,
+    },
+    /// Resize an exec terminal in columns and rows while stdin is open.
+    Resize {
+        #[schema(minimum = 1, maximum = 65535)]
+        width: u16,
+        #[schema(minimum = 1, maximum = 65535)]
+        height: u16,
+    },
     CloseInput,
 }
 
@@ -86,7 +98,6 @@ impl TaskInteractiveEvent {
 pub struct TaskInteractiveSession {
     input: mpsc::Sender<TaskInteractiveInput>,
     events: mpsc::Receiver<TaskInteractiveEvent>,
-    cancel: Option<oneshot::Sender<()>>,
     requires_result: bool,
 }
 
@@ -95,43 +106,149 @@ impl TaskInteractiveSession {
     pub fn new(
         input: mpsc::Sender<TaskInteractiveInput>,
         events: mpsc::Receiver<TaskInteractiveEvent>,
-        cancel: oneshot::Sender<()>,
         requires_result: bool,
     ) -> Self {
         Self {
             input,
             events,
-            cancel: Some(cancel),
             requires_result,
         }
     }
 
-    /// Forwards one client input/control message to the worker task.
-    pub async fn send_input(&self, input: TaskInteractiveInput) -> Result<(), String> {
-        self.input
-            .send(input)
-            .await
-            .map_err(|_| "task stream session is closed".to_string())
+    /// Keep the exec capability on the RPC thread until the command exits or
+    /// the WebSocket closes, even when a write or the exit wait is blocked.
+    pub(crate) fn exec(
+        open: impl AsyncFnOnce(task_log_sink::Client) -> anyhow::Result<task_exec_session::Client>
+        + 'static,
+    ) -> Self {
+        let (events_tx, events_rx) = mpsc::channel(TASK_INTERACTIVE_EVENT_BUFFER);
+        let (input_tx, input_rx) = mpsc::channel(TASK_INTERACTIVE_EVENT_BUFFER);
+
+        tokio::task::spawn_local(async move {
+            let run = async {
+                let session = open(new_task_interactive_sink(events_tx.clone())).await?;
+                let wait = tasks::wait_exec_result(&session);
+                tokio::pin!(wait);
+
+                tokio::select! {
+                    result = &mut wait => result,
+                    input = forward_exec_input(&session, input_rx) => {
+                        input?;
+                        wait.await
+                    }
+                }
+            };
+
+            let result = tokio::select! {
+                biased;
+                _ = events_tx.closed() => return,
+                result = run => result,
+            };
+
+            let event = match result {
+                Ok(result) => TaskInteractiveEvent::result(result.exit_code),
+                Err(error) => TaskInteractiveEvent::error(error.to_string()),
+            };
+
+            let _ = events_tx.send(event).await;
+        });
+
+        Self::new(input_tx, events_rx, true)
     }
 
-    /// Receives the next output/result event from the worker task.
-    pub async fn recv_event(&mut self) -> Option<TaskInteractiveEvent> {
-        self.events.recv().await
-    }
+    /// Stream one authenticated connection until both output and the command
+    /// result arrive. Service exec identifies the selected replica first.
+    pub(crate) async fn serve(
+        mut self,
+        mut socket: WebSocket,
+        initial_event: Option<TaskInteractiveEvent>,
+    ) {
+        if let Some(event) = initial_event
+            && socket
+                .send(Message::text(event.into_json_text()))
+                .await
+                .is_err()
+        {
+            return;
+        }
 
-    /// Returns whether this session must emit an exec result before close.
-    pub fn requires_result(&self) -> bool {
-        self.requires_result
+        let mut pending = None;
+        let mut end_seen = false;
+        let mut result_seen = !self.requires_result;
+
+        loop {
+            tokio::select! {
+                event = self.events.recv() => {
+                    let Some(event) = event else {
+                        break;
+                    };
+
+                    end_seen |= matches!(event, TaskInteractiveEvent::End);
+                    result_seen |= matches!(event, TaskInteractiveEvent::Result { .. });
+                    let failed = matches!(event, TaskInteractiveEvent::Error { .. });
+
+                    if socket.send(Message::text(event.into_json_text())).await.is_err() {
+                        return;
+                    }
+                    if failed || (end_seen && result_seen) {
+                        break;
+                    }
+                }
+
+                // Keep draining output while a command is too busy to read stdin.
+                permit = self.input.reserve(), if pending.is_some() => {
+                    // The command can exit while the last keystroke is in flight.
+                    // Keep reading its result if the worker has already closed stdin.
+                    if let (Ok(permit), Some(message)) = (permit, pending.take()) {
+                        permit.send(message);
+                    }
+                }
+                message = socket.recv(), if pending.is_none() => {
+                    let event = match message {
+                        Some(Ok(Message::Text(text))) => decode_client_message(text.as_str()),
+                        Some(Ok(Message::Binary(bytes))) => Ok(TaskInteractiveInput::Data(bytes.to_vec())),
+                        Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))) => continue,
+                        Some(Ok(Message::Close(_))) | None | Some(Err(_)) => return,
+                    };
+
+                    match event {
+                        Ok(input) => pending = Some(input),
+                        Err(message) => {
+                            let error = TaskInteractiveEvent::error(message);
+                            if socket.send(Message::text(error.into_json_text())).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let _ = socket.send(Message::Close(None)).await;
     }
 }
 
-impl Drop for TaskInteractiveSession {
-    /// Cancels the worker-side stream task when the WebSocket handler drops.
-    fn drop(&mut self) {
-        if let Some(cancel) = self.cancel.take() {
-            let _ignored = cancel.send(());
+/// Preserve the order of WebSocket writes and terminal resizes through EOF.
+async fn forward_exec_input(
+    session: &task_exec_session::Client,
+    mut input: mpsc::Receiver<TaskInteractiveInput>,
+) -> anyhow::Result<()> {
+    while let Some(event) = input.recv().await {
+        match event {
+            TaskInteractiveInput::Data(bytes) => {
+                tasks::exec::push_input(session, &bytes).await?;
+            }
+            TaskInteractiveInput::Resize { width, height } => {
+                tasks::exec::resize(session, width, height).await?;
+            }
+            TaskInteractiveInput::CloseInput => {
+                session.close_input_request().send().promise.await?;
+                break;
+            }
         }
     }
+
+    Ok(())
 }
 
 /// Parses one JSON client text message into a worker input event.
@@ -143,6 +260,13 @@ pub fn decode_client_message(message: &str) -> Result<TaskInteractiveInput, Stri
             .decode(data_base64)
             .map(TaskInteractiveInput::Data)
             .map_err(|error| format!("invalid data_base64: {error}")),
+        TaskInteractiveClientMessage::Resize { width, height } => {
+            if width == 0 || height == 0 {
+                return Err("terminal dimensions must be positive".into());
+            }
+
+            Ok(TaskInteractiveInput::Resize { width, height })
+        }
         TaskInteractiveClientMessage::CloseInput => Ok(TaskInteractiveInput::CloseInput),
     }
 }

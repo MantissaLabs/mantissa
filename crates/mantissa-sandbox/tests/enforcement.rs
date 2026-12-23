@@ -7,8 +7,9 @@ use std::time::Duration;
 
 use mantissa::runtime::oci::docker::DockerRuntimeBackend;
 use mantissa::runtime::types::{
-    RuntimeBackend, RuntimeCreateRequest, RuntimeLogsOptions, RuntimeSandboxAccessMode,
-    RuntimeSandboxNetworkMode, RuntimeSandboxPathRule, RuntimeSandboxPolicy,
+    RuntimeBackend, RuntimeCreateRequest, RuntimeExecInput, RuntimeExecOptions, RuntimeLogStream,
+    RuntimeLogsOptions, RuntimeSandboxAccessMode, RuntimeSandboxNetworkMode,
+    RuntimeSandboxPathRule, RuntimeSandboxPolicy,
 };
 use mantissa::workload::model::IsolationMode;
 use mantissa_sandbox_policy::MANTISSA_SANDBOX_POLICY_ENV_VAR;
@@ -281,6 +282,69 @@ fn helper_enforces_filesystem_and_network_policy() {
     assert!(!fixture.root.join("workspace/check-executed").exists());
 }
 
+/// Check the first window size before sending input. The final output must
+/// survive EOF and the shell must still see the configured filesystem policy.
+async fn check_terminal(backend: &DockerRuntimeBackend, id: &str) {
+    let script = r#"
+        stty size
+        read -r line
+        test "$line" = hello || exit 1
+        stty size
+        test "$PWD" = /workspace || exit 2
+        cat /private/secret 2>/dev/null && exit 3
+        cat
+        echo finished
+    "#;
+    let options = RuntimeExecOptions {
+        command: vec!["/bin/sh".into(), "-c".into(), script.into()],
+        interrupt_on_disconnect: true,
+        tty: true,
+        tty_width: Some(100),
+        tty_height: Some(32),
+        ..Default::default()
+    };
+    let (input, input_rx) = tokio::sync::mpsc::channel(2);
+    let (output, mut frames) = tokio::sync::mpsc::channel(1);
+
+    let exec = backend.exec_instance_stream(id, &options, output, input_rx);
+    let interact = async move {
+        let mut console = Vec::new();
+        let mut writer = Some(input);
+        while let Some(frame) = frames.recv().await {
+            assert_eq!(frame.stream, RuntimeLogStream::Console);
+            console.extend(frame.message);
+
+            if console.contains(&b'\n')
+                && let Some(input) = writer.take()
+            {
+                input
+                    .send(RuntimeExecInput::Resize {
+                        width: 120,
+                        height: 40,
+                    })
+                    .await
+                    .unwrap();
+                input
+                    .send(RuntimeExecInput::Data(b"hello\n".to_vec()))
+                    .await
+                    .unwrap();
+            }
+        }
+
+        String::from_utf8(console).unwrap()
+    };
+
+    let (result, console) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(exec, interact)
+    })
+    .await
+    .expect("Docker terminal did not finish after stdin closed");
+
+    assert_eq!(result.unwrap().exit_code, Some(0), "{console:?}");
+    assert!(console.starts_with("32 100\r\n"), "{console:?}");
+    assert!(console.ends_with("40 120\r\nfinished\r\n"), "{console:?}");
+}
+
 /// Verifies create, later exec, and a fresh backend against persisted container policy.
 #[tokio::test]
 #[ignore = "requires Docker, busybox:1.37.0, and Linux Landlock"]
@@ -388,6 +452,7 @@ async fn docker_enforces_policy_after_backend_restart() {
                 .exit_code,
             Some(0)
         );
+        check_terminal(&backend, &id).await;
         backend.remove_instance(&id, true, false).await.unwrap();
     }
 

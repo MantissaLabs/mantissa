@@ -610,10 +610,16 @@ async fn check_sandboxed_terminal_exec(
         tty_height: Some(35),
         ..Default::default()
     };
-    let (input, input_rx) = tokio::sync::mpsc::channel(1);
+    let (input, input_rx) = tokio::sync::mpsc::channel(2);
     let (output, mut output_rx) = tokio::sync::mpsc::channel::<RuntimeLogFrame>(1);
     let payload = b"hello guest\n";
-    input.send(payload.to_vec()).await?;
+    input
+        .send(RuntimeExecInput::Resize {
+            width: 120,
+            height: 40,
+        })
+        .await?;
+    input.send(RuntimeExecInput::Data(payload.to_vec())).await?;
     drop(input);
 
     let read = async {

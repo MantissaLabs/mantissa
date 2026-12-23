@@ -9,7 +9,7 @@ const INPUT_TIMEOUT: Duration = Duration::from_secs(10);
 pub(super) struct ExecIo {
     pub options: RuntimeExecOptions,
     pub output: mpsc::Sender<RuntimeLogFrame>,
-    pub input: mpsc::Receiver<Vec<u8>>,
+    pub input: mpsc::Receiver<RuntimeExecInput>,
 }
 
 pub(super) enum InteractiveIo {
@@ -34,7 +34,7 @@ impl FirecrackerRuntimeBackend {
         runtime_id: &str,
         options: &RuntimeExecOptions,
         output: mpsc::Sender<RuntimeLogFrame>,
-        input: mpsc::Receiver<Vec<u8>>,
+        input: mpsc::Receiver<RuntimeExecInput>,
     ) -> RuntimeResult<RuntimeExecResult> {
         let (endpoint, _) = self.io_endpoint(runtime_id).await?;
         let io = ExecIo {
@@ -97,7 +97,7 @@ async fn bridge(
     endpoint: &Endpoint,
     request: &StreamExecRequest,
     output: &mpsc::Sender<RuntimeLogFrame>,
-    input: mpsc::Receiver<Vec<u8>>,
+    input: mpsc::Receiver<RuntimeExecInput>,
 ) -> RuntimeResult<Reply> {
     let client = Client::connect(&endpoint.socket, &endpoint.identity, endpoint.timeout)
         .await
@@ -154,11 +154,19 @@ async fn drain_output(
 /// Applies backpressure until the guest accepts each chunk, then delivers stdin EOF.
 pub(super) async fn forward_input(
     stream: &InputStream,
-    mut input: mpsc::Receiver<Vec<u8>>,
+    mut input: mpsc::Receiver<impl Into<RuntimeExecInput>>,
 ) -> Result<()> {
-    while let Some(bytes) = input.recv().await {
-        for chunk in bytes.chunks(EXEC_STREAM_CHUNK_BYTES) {
-            tokio::time::timeout(INPUT_TIMEOUT, stream.write(chunk)).await??;
+    while let Some(event) = input.recv().await {
+        match event.into() {
+            RuntimeExecInput::Data(bytes) => {
+                for chunk in bytes.chunks(EXEC_STREAM_CHUNK_BYTES) {
+                    tokio::time::timeout(INPUT_TIMEOUT, stream.write(chunk)).await??;
+                }
+            }
+            RuntimeExecInput::Resize { width, height } => {
+                let size = TerminalSize { width, height };
+                tokio::time::timeout(INPUT_TIMEOUT, stream.resize(size)).await??;
+            }
         }
     }
 

@@ -5467,6 +5467,35 @@
             "type": "object"
           },
           {
+            "description": "Resize an exec terminal in columns and rows while stdin is open.",
+            "properties": {
+              "height": {
+                "format": "int32",
+                "maximum": 65535,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "type": {
+                "enum": [
+                  "resize"
+                ],
+                "type": "string"
+              },
+              "width": {
+                "format": "int32",
+                "maximum": 65535,
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "width",
+              "height",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
             "properties": {
               "type": {
                 "enum": [
@@ -11201,6 +11230,135 @@
           }
         },
         "summary": "Run command",
+        "tags": [
+          "sandboxes"
+        ]
+      }
+    },
+    "/v1/sandboxes/{id}/terminal": {
+      "get": {
+        "description": "Starts a shell in /tmp after WebSocket upgrade. Send binary input or JSON input, resize and close_input messages. Each connection starts a new process.",
+        "operationId": "terminal",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Shell executable in the image.",
+            "in": "query",
+            "name": "shell",
+            "required": false,
+            "schema": {
+              "default": "/bin/sh",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Initial width in columns.",
+            "in": "query",
+            "name": "width",
+            "required": false,
+            "schema": {
+              "default": 80,
+              "format": "int32",
+              "maximum": 65535,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Initial height in rows.",
+            "in": "query",
+            "name": "height",
+            "required": false,
+            "schema": {
+              "default": 24,
+              "format": "int32",
+              "maximum": 65535,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "101": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskInteractiveEvent"
+                }
+              }
+            },
+            "description": "Send binary input or TaskInteractiveClientMessage JSON, including resize. The worker streams console output and the command result."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RestErrorBody"
+                }
+              }
+            },
+            "description": "Invalid request syntax, query parameters, or resource selector."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RestErrorBody"
+                }
+              }
+            },
+            "description": "Missing or invalid REST bearer token."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RestErrorBody"
+                }
+              }
+            },
+            "description": "Requested resource was not found."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RestErrorBody"
+                }
+              }
+            },
+            "description": "Request conflicts with the current resource state."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RestErrorBody"
+                }
+              }
+            },
+            "description": "Unexpected REST facade or local client failure."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RestErrorBody"
+                }
+              }
+            },
+            "description": "Local daemon or REST worker is unavailable."
+          }
+        },
+        "summary": "Open sandbox terminal",
         "tags": [
           "sandboxes"
         ]

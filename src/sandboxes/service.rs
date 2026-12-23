@@ -9,7 +9,7 @@ use crate::topology::Topology;
 use crate::workload::manager::WorkloadManager;
 use crate::workload::model::{WorkloadPhase, WorkloadSpec};
 use capnp::Error;
-use mantissa_client::sandboxes::{self as client, Code, SandboxError};
+use mantissa_client::sandboxes::{self as client, Code, ExecInput, SandboxError};
 use mantissa_protocol::sandboxes_capnp::{self as wire, State, sandbox_result, sandboxes};
 use mantissa_protocol::task::{task_exec_session, task_log_sink};
 use std::cell::RefCell;
@@ -236,7 +236,7 @@ impl SandboxesRpc {
         &self,
         id: Uuid,
         command: Vec<String>,
-        stdin: bool,
+        input: ExecInput,
         sink: task_log_sink::Client,
     ) -> Result<task_exec_session::Client, SandboxError> {
         if command.first().is_none_or(String::is_empty)
@@ -255,6 +255,20 @@ impl SandboxesRpc {
             ));
         }
 
+        let terminal = match input {
+            ExecInput::Terminal { width, height } => {
+                if width == 0 || height == 0 {
+                    return Err(failure(
+                        Code::InvalidRequest,
+                        "terminal dimensions must be positive",
+                    ));
+                }
+
+                Some((width, height))
+            }
+            _ => None,
+        };
+
         match self.route(id).await? {
             Route::Local(spec) => {
                 if state(&spec) != State::Ready {
@@ -263,14 +277,18 @@ impl SandboxesRpc {
 
                 let options = RuntimeExecOptions {
                     command,
-                    stdin,
+                    stdin: input != ExecInput::Closed,
+                    tty: terminal.is_some(),
+                    interrupt_on_disconnect: terminal.is_some(),
+                    tty_width: terminal.map(|(width, _)| width),
+                    tty_height: terminal.map(|(_, height)| height),
                     ..Default::default()
                 };
                 crate::task::service::open_exec(&self.manager.workloads, id, options, sink)
                     .await
                     .map_err(|error| failure(Code::NotReady, error))
             }
-            Route::Worker(worker) => client::exec(&worker, id, &command, stdin, sink)
+            Route::Worker(worker) => client::exec(&worker, id, &command, input, sink)
                 .await
                 .map_err(|error| error.downcast::<SandboxError>().unwrap_or_else(unavailable)),
         }
@@ -390,7 +408,27 @@ impl sandboxes::Server for SandboxesRpc {
             .map(|arg| Ok(arg?.to_str()?.to_owned()))
             .collect::<Result<Vec<_>, Error>>()?;
 
-        let open = self.open(id, command, input.get_stdin(), input.get_sink()?);
+        let mode = if input.has_terminal() {
+            if !input.get_stdin() {
+                write_failure(
+                    results.get().init_failure(),
+                    failure(Code::InvalidRequest, "terminal requires stdin"),
+                );
+                return Ok(());
+            }
+
+            let size = input.get_terminal()?;
+            ExecInput::Terminal {
+                width: size.get_width(),
+                height: size.get_height(),
+            }
+        } else if input.get_stdin() {
+            ExecInput::Stdin
+        } else {
+            ExecInput::Closed
+        };
+
+        let open = self.open(id, command, mode, input.get_sink()?);
         match tokio::time::timeout(WORKER_TIMEOUT, open).await {
             Ok(Ok(session)) => results.get().set_session(session),
             Ok(Err(error)) => write_failure(results.get().init_failure(), error),

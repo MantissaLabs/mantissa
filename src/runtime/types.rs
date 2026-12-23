@@ -235,10 +235,27 @@ impl Default for RuntimeAttachOptions {
     }
 }
 
+/// Queue resizes alongside keystrokes so a command sees the size set before it ran.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RuntimeExecInput {
+    Data(Vec<u8>),
+    Resize { width: u16, height: u16 },
+}
+
+impl From<Vec<u8>> for RuntimeExecInput {
+    /// Let attach sessions use the same guest input writer for plain stdin.
+    fn from(bytes: Vec<u8>) -> Self {
+        Self::Data(bytes)
+    }
+}
+
 /// Request options supported by interactive runtime exec sessions.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RuntimeExecOptions {
     pub command: Vec<String>,
+    /// Ask Docker to interrupt an abandoned sandbox terminal. Task exec clients
+    /// can detach deliberately and leave the command running.
+    pub interrupt_on_disconnect: bool,
     pub stdin: bool,
     pub stdout: bool,
     pub stderr: bool,
@@ -249,10 +266,11 @@ pub struct RuntimeExecOptions {
 }
 
 impl Default for RuntimeExecOptions {
-    /// Builds sane defaults for interactive task exec sessions.
+    /// Connect all three streams and leave terminal allocation to the caller.
     fn default() -> Self {
         Self {
             command: Vec::new(),
+            interrupt_on_disconnect: false,
             stdin: true,
             stdout: true,
             stderr: true,
@@ -668,7 +686,7 @@ pub trait RuntimeBackend {
         _runtime_id: &str,
         _options: &RuntimeExecOptions,
         _output_tx: MpscSender<RuntimeLogFrame>,
-        _input_rx: MpscReceiver<Vec<u8>>,
+        _input_rx: MpscReceiver<RuntimeExecInput>,
     ) -> RuntimeResult<RuntimeExecResult> {
         Err(RuntimeError::OperationFailed(
             "interactive runtime exec is not supported by this backend".to_string(),

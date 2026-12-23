@@ -8,17 +8,17 @@ use std::time::Duration;
 
 use bollard::container::{AttachContainerResults, LogOutput};
 use bollard::errors::Error as BollardError;
-use bollard::exec::{CreateExecOptions, ResizeExecOptions, StartExecResults};
+use bollard::exec::{CreateExecOptions, ResizeExecOptions, StartExecOptions, StartExecResults};
 use bollard::query_parameters::{
     AttachContainerOptionsBuilder, ResizeContainerTTYOptionsBuilder, WaitContainerOptionsBuilder,
 };
-use futures::StreamExt;
-use tokio::io::AsyncWriteExt;
+use futures::{FutureExt, StreamExt};
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc::{Receiver as MpscReceiver, Sender as MpscSender};
 
 use crate::runtime::types::{
-    RuntimeAttachOptions, RuntimeBackend, RuntimeError, RuntimeExecOptions, RuntimeExecResult,
-    RuntimeLogFrame, RuntimeResult,
+    RuntimeAttachOptions, RuntimeBackend, RuntimeError, RuntimeExecInput, RuntimeExecOptions,
+    RuntimeExecResult, RuntimeLogFrame, RuntimeResult,
 };
 
 use super::DockerRuntimeBackend;
@@ -30,6 +30,23 @@ pub(super) struct AttachBridgeIo {
     pub(super) output_tx: MpscSender<RuntimeLogFrame>,
     pub(super) input_rx: MpscReceiver<Vec<u8>>,
     pub(super) saw_output: bool,
+}
+
+/// Docker leaves its pseudo-terminal open when a client disappears. Give an
+/// abandoned sandbox shell a chance to exit without stopping the workspace.
+struct ExecStdin<W: AsyncWrite + Unpin> {
+    writer: W,
+    interrupt_on_drop: bool,
+}
+
+impl<W: AsyncWrite + Unpin> Drop for ExecStdin<W> {
+    /// Try Ctrl-C to discard a partial line before Ctrl-D signals EOF. A blocked
+    /// terminal must never hold up cancellation.
+    fn drop(&mut self) {
+        if self.interrupt_on_drop {
+            let _ = self.writer.write_all(b"\x03\x04").now_or_never();
+        }
+    }
 }
 
 impl DockerRuntimeBackend {
@@ -305,83 +322,6 @@ impl DockerRuntimeBackend {
         .await
     }
 
-    /// Applies the caller's terminal dimensions to one exec session so
-    /// interactive shells redraw their prompt immediately after the command
-    /// starts.
-    async fn resize_exec_tty(
-        &self,
-        exec_id: &str,
-        options: &RuntimeExecOptions,
-    ) -> RuntimeResult<()> {
-        let (Some(width), Some(height)) = (options.tty_width, options.tty_height) else {
-            return Ok(());
-        };
-        if width == 0 || height == 0 {
-            return Ok(());
-        }
-
-        self.docker
-            .resize_exec(exec_id, ResizeExecOptions { width, height })
-            .await
-            .map_err(|err| RuntimeError::backend(None, err.to_string()))?;
-        Ok(())
-    }
-
-    /// Forces one visible prompt refresh for attached TTY exec shells by
-    /// delivering a resize event even when the caller's terminal size already
-    /// matches the exec session's current size.
-    async fn refresh_exec_tty_prompt(
-        &self,
-        exec_id: &str,
-        options: &RuntimeExecOptions,
-    ) -> RuntimeResult<()> {
-        let (Some(width), Some(height)) = (options.tty_width, options.tty_height) else {
-            return Ok(());
-        };
-        if width == 0 || height == 0 {
-            return Ok(());
-        }
-
-        let mut jiggled = options.clone();
-        if width > 1 {
-            jiggled.tty_width = Some(width - 1);
-        } else if height > 1 {
-            jiggled.tty_height = Some(height - 1);
-        } else {
-            return self.resize_exec_tty(exec_id, options).await;
-        }
-
-        self.resize_exec_tty(exec_id, &jiggled).await?;
-        self.resize_exec_tty(exec_id, options).await
-    }
-
-    /// Waits briefly for natural TTY exec output before forcing a prompt
-    /// refresh.
-    async fn flush_initial_exec_tty_output(
-        &self,
-        container_id: &str,
-        exec_id: &str,
-        output: &mut (impl futures::Stream<Item = Result<LogOutput, BollardError>> + Unpin),
-        output_tx: &MpscSender<RuntimeLogFrame>,
-        options: &RuntimeExecOptions,
-    ) -> RuntimeResult<bool> {
-        match tokio::time::timeout(Duration::from_millis(100), output.next()).await {
-            Ok(Some(frame)) => {
-                let frame = frame.map_err(|err| classify_runtime_error(container_id, err))?;
-                let frame = runtime_log_frame_from_output(frame);
-                if output_tx.send(frame).await.is_err() {
-                    return Ok(true);
-                }
-                Ok(true)
-            }
-            Ok(None) => Ok(false),
-            Err(_) => {
-                self.refresh_exec_tty_prompt(exec_id, options).await?;
-                Ok(false)
-            }
-        }
-    }
-
     /// Polls Docker's exec metadata until the started command has terminated.
     async fn wait_for_exec_completion(
         &self,
@@ -400,104 +340,44 @@ impl DockerRuntimeBackend {
         }
     }
 
-    /// Bridges one Docker exec session across bounded output and stdin
-    /// channels until the exec process terminates, then returns its exit
-    /// status.
-    async fn bridge_exec_io(
+    /// Deliver input and resizes in order, independently of terminal output.
+    async fn forward_exec_input(
         &self,
-        container_id: &str,
         exec_id: &str,
-        output: &mut (impl futures::Stream<Item = Result<LogOutput, BollardError>> + Unpin),
-        input: &mut (impl tokio::io::AsyncWrite + Unpin),
-        options: &RuntimeExecOptions,
-        io: AttachBridgeIo,
-    ) -> RuntimeResult<RuntimeExecResult> {
-        let AttachBridgeIo {
-            output_tx,
-            mut input_rx,
-            mut saw_output,
-        } = io;
-        let mut output_open = options.stdout || options.stderr;
-        let mut input_open = options.stdin;
-        let mut saw_input = false;
-        let wait = self.wait_for_exec_completion(exec_id);
-        tokio::pin!(wait);
+        tty: bool,
+        input: &mut ExecStdin<impl AsyncWrite + Unpin>,
+        mut events: MpscReceiver<RuntimeExecInput>,
+    ) -> RuntimeResult<()> {
+        let input_error = |error| RuntimeError::OperationFailed(format!("exec stdin: {error}"));
 
-        loop {
-            tokio::select! {
-                maybe_frame = output.next(), if output_open => {
-                    let Some(frame) = maybe_frame else {
-                        output_open = false;
-                        continue;
-                    };
-                    let frame = frame.map_err(|err| classify_runtime_error(container_id, err))?;
-                    saw_output = true;
-                    if output_tx.send(runtime_log_frame_from_output(frame)).await.is_err() {
-                        return Ok(RuntimeExecResult { exit_code: None });
-                    }
+        while let Some(event) = events.recv().await {
+            match event {
+                RuntimeExecInput::Data(bytes) => {
+                    input.writer.write_all(&bytes).await.map_err(input_error)?;
+                    input.writer.flush().await.map_err(input_error)?;
                 }
-                maybe_chunk = input_rx.recv(), if input_open => {
-                    match maybe_chunk {
-                        Some(chunk) => {
-                            saw_input = true;
-                            input.write_all(&chunk).await.map_err(|err| {
-                                RuntimeError::OperationFailed(format!(
-                                    "exec stdin write failed for {container_id}: {err}"
-                                ))
-                            })?;
-                            input.flush().await.map_err(|err| {
-                                RuntimeError::OperationFailed(format!(
-                                    "exec stdin flush failed for {container_id}: {err}"
-                                ))
-                            })?;
-                        }
-                        None => {
-                            input.shutdown().await.map_err(|err| {
-                                RuntimeError::OperationFailed(format!(
-                                    "exec stdin shutdown failed for {container_id}: {err}"
-                                ))
-                            })?;
-                            input_open = false;
-                        }
-                    }
+                RuntimeExecInput::Resize { width, height } => {
+                    self.docker
+                        .resize_exec(exec_id, ResizeExecOptions { width, height })
+                        .await
+                        .map_err(|error| RuntimeError::backend(None, error.to_string()))?;
                 }
-                inspect = &mut wait => {
-                    let inspect = inspect?;
-                    if input_open {
-                        input.shutdown().await.map_err(|err| {
-                            RuntimeError::OperationFailed(format!(
-                                "exec stdin shutdown failed for {container_id}: {err}"
-                            ))
-                        })?;
-                    }
-
-                    if output_open {
-                        let _ = tokio::time::timeout(Duration::from_millis(100), async {
-                            while let Some(frame) = output.next().await {
-                                let frame = frame.map_err(|err| classify_runtime_error(container_id, err))?;
-                                if output_tx.send(runtime_log_frame_from_output(frame)).await.is_err() {
-                                    return Ok::<(), RuntimeError>(());
-                                }
-                            }
-                            Ok::<(), RuntimeError>(())
-                        }).await;
-                    }
-
-                    if !saw_output && !saw_input && inspect.exit_code.is_none() {
-                        return Err(RuntimeError::OperationFailed(format!(
-                            "exec stream closed before container {container_id} produced output, accepted input, or reported an exit code"
-                        )));
-                    }
-
-                    return Ok(RuntimeExecResult {
-                        exit_code: inspect.exit_code,
-                    });
-                }
-                else => break,
             }
         }
 
-        Ok(RuntimeExecResult { exit_code: None })
+        if tty {
+            // Docker can stop forwarding terminal output on socket shutdown.
+            // Send Ctrl-D twice to finish a partial line and signal EOF instead.
+            input.interrupt_on_drop = false;
+            input
+                .writer
+                .write_all(b"\x04\x04")
+                .await
+                .map_err(input_error)?;
+            return input.writer.flush().await.map_err(input_error);
+        }
+
+        input.writer.shutdown().await.map_err(input_error)
     }
 
     /// Starts one interactive exec session inside a running Docker container.
@@ -506,7 +386,7 @@ impl DockerRuntimeBackend {
         container_id: &str,
         options: &RuntimeExecOptions,
         output_tx: MpscSender<RuntimeLogFrame>,
-        input_rx: MpscReceiver<Vec<u8>>,
+        input_rx: MpscReceiver<RuntimeExecInput>,
     ) -> RuntimeResult<RuntimeExecResult> {
         if options.command.is_empty() {
             return Err(RuntimeError::OperationFailed(
@@ -519,12 +399,22 @@ impl DockerRuntimeBackend {
         let prepared_exec = self
             .prepare_sandboxed_exec(container_id, &options.command)
             .await?;
+
+        // Docker expects rows first. Set the size before the command draws its first frame.
+        let console_size = match (options.tty, options.tty_width, options.tty_height) {
+            (true, Some(width), Some(height)) if width > 0 && height > 0 => {
+                Some(vec![usize::from(height), usize::from(width)])
+            }
+            _ => None,
+        };
+
         let exec_id = self
             .run_runtime_call(
                 container_id,
                 self.docker.create_exec(
                     container_id,
-                    CreateExecOptions::<String> {
+                    bollard::models::ExecConfig {
+                        console_size,
                         attach_stdin: Some(options.stdin),
                         attach_stdout: Some(options.stdout),
                         attach_stderr: Some(options.stderr),
@@ -540,11 +430,12 @@ impl DockerRuntimeBackend {
             .await?
             .id;
 
-        let StartExecResults::Attached {
-            mut output,
-            mut input,
-        } = self
-            .run_runtime_call(container_id, self.docker.start_exec(&exec_id, None))
+        let start = StartExecOptions {
+            tty: options.tty,
+            ..Default::default()
+        };
+        let StartExecResults::Attached { mut output, input } = self
+            .run_runtime_call(container_id, self.docker.start_exec(&exec_id, Some(start)))
             .await?
         else {
             return Err(RuntimeError::OperationFailed(format!(
@@ -552,32 +443,42 @@ impl DockerRuntimeBackend {
             )));
         };
 
-        let saw_output = if options.tty {
-            self.flush_initial_exec_tty_output(
-                container_id,
-                &exec_id,
-                &mut output,
-                &output_tx,
-                options,
-            )
-            .await?
-        } else {
-            false
+        let mut input = ExecStdin {
+            writer: input,
+            interrupt_on_drop: options.interrupt_on_disconnect && options.tty && options.stdin,
         };
 
-        self.bridge_exec_io(
-            container_id,
-            &exec_id,
-            &mut output,
-            &mut input,
-            options,
-            AttachBridgeIo {
-                output_tx,
-                input_rx,
-                saw_output,
-            },
-        )
-        .await
+        // Drain the upgraded stream before inspecting the exit code. This keeps
+        // slow readers from losing output and avoids polling Docker while idle.
+        let drain = async {
+            while let Some(frame) = output.next().await {
+                let frame = frame.map_err(|error| classify_runtime_error(container_id, error))?;
+                if output_tx
+                    .send(runtime_log_frame_from_output(frame))
+                    .await
+                    .is_err()
+                {
+                    return Ok(RuntimeExecResult { exit_code: None });
+                }
+            }
+
+            let inspect = self.wait_for_exec_completion(&exec_id).await?;
+            Ok(RuntimeExecResult {
+                exit_code: inspect.exit_code,
+            })
+        };
+
+        tokio::pin!(drain);
+        let result = tokio::select! {
+            result = &mut drain => result,
+            result = self.forward_exec_input(&exec_id, options.tty, &mut input, input_rx), if options.stdin => {
+                result?;
+                drain.await
+            }
+        };
+
+        input.interrupt_on_drop = false;
+        result
     }
 
     /// Runs a non-interactive command inside a running container and waits for

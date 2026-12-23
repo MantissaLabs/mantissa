@@ -83,6 +83,7 @@ fn documented_router() -> OpenApiRouter<AppState> {
         .routes(openapi_routes!(routes::sandboxes::inspect))
         .routes(openapi_routes!(routes::sandboxes::terminate))
         .routes(openapi_routes!(routes::sandboxes::exec))
+        .routes(openapi_routes!(routes::sandboxes::terminal))
         .routes(openapi_routes!(
             routes::agents::list_sessions,
             routes::agents::submit_session

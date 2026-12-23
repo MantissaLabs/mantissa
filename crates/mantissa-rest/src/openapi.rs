@@ -685,6 +685,12 @@ const OPERATION_DOCS: &[OperationDoc] = &[
         "Runs one command in /tmp. Input and combined output each have a 1 MiB limit. A lost reply leaves the command outcome unknown.",
     ),
     (
+        OperationMethod::Get,
+        "/v1/sandboxes/{id}/terminal",
+        "Open sandbox terminal",
+        "Starts a shell in /tmp after WebSocket upgrade. Send binary input or JSON input, resize and close_input messages. Each connection starts a new process.",
+    ),
+    (
         OperationMethod::Post,
         "/v1/sandboxes/{id}/terminate",
         "Terminate sandbox",

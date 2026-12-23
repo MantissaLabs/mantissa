@@ -150,8 +150,9 @@ this same error envelope.
 Task log streaming uses newline-delimited JSON with content type
 `application/x-ndjson`.
 
-Task attach and exec use WebSocket JSON text frames. Binary WebSocket messages
-sent by the client are treated as raw stdin bytes.
+Task attach, exec and [sandbox terminals](sandboxes.md#terminal-websocket)
+use WebSocket JSON text frames. Binary messages from the client supply raw
+stdin bytes.
 
 ## Health
 
@@ -486,6 +487,13 @@ Client-to-server text frames:
 { "type": "close_input" }
 ```
 
+For sandbox terminals and exec with TTY and stdin enabled, send the new
+width in columns and height in rows while input is open.
+
+```json
+{ "type": "resize", "width": 120, "height": 40 }
+```
+
 Server-to-client text frames:
 
 ```json
@@ -504,8 +512,9 @@ Server-to-client text frames:
 { "type": "error", "message": "task stream session is closed" }
 ```
 
-Exec sockets close after both the output stream has ended and the result or
-terminal error has been sent. Attach sockets close after the output stream ends.
+Exec sockets close after both the output stream has ended and the result
+has been sent. Attach sockets close after the output stream ends. A worker
+error closes either socket.
 
 Stop the task:
 

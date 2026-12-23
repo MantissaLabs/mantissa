@@ -9,8 +9,8 @@ use mantissa::runtime::resources::RuntimeOverhead;
 use mantissa::runtime::testing::InMemoryRuntimeBackend;
 use mantissa::runtime::types::{
     RuntimeAttachOptions, RuntimeAttachmentTarget, RuntimeBackend, RuntimeCreateRequest,
-    RuntimeEvents, RuntimeExecOptions, RuntimeExecResult, RuntimeInfo, RuntimeListScope,
-    RuntimeLogFrame, RuntimeLogsOptions, RuntimeNetworkConfig, RuntimeResult,
+    RuntimeEvents, RuntimeExecInput, RuntimeExecOptions, RuntimeExecResult, RuntimeInfo,
+    RuntimeListScope, RuntimeLogFrame, RuntimeLogsOptions, RuntimeNetworkConfig, RuntimeResult,
     RuntimeSupportContract, RuntimeSupportProfile,
 };
 use mantissa::task::types::{TaskStateFilter, TaskValue};
@@ -1117,7 +1117,7 @@ impl RuntimeBackend for RecordingRuntimeBackend {
         runtime_id: &str,
         options: &RuntimeExecOptions,
         output_tx: MpscSender<RuntimeLogFrame>,
-        input_rx: MpscReceiver<Vec<u8>>,
+        input_rx: MpscReceiver<RuntimeExecInput>,
     ) -> RuntimeResult<RuntimeExecResult> {
         self.inner
             .exec_instance_stream(runtime_id, options, output_tx, input_rx)

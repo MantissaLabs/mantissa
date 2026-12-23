@@ -408,16 +408,13 @@ pub(crate) struct CliTaskAttachSink {
 }
 
 impl CliTaskAttachSink {
-    /// Builds one CLI sink that renders task output and completes when the remote stream ends.
-    pub(crate) fn new(
-        done_tx: oneshot::Sender<Result<(), String>>,
-        normalize_stdout: bool,
-        normalize_stderr: bool,
-    ) -> Self {
+    /// Route output to the local streams and normalize line endings only for
+    /// interactive attach, where the workload may use plain pipes.
+    pub(crate) fn new(done_tx: oneshot::Sender<Result<(), String>>, normalize_lines: bool) -> Self {
         Self {
             completion: Arc::new(AttachCompletion::new(done_tx)),
-            normalize_stdout,
-            normalize_stderr,
+            normalize_stdout: normalize_lines && io::stdout().is_terminal(),
+            normalize_stderr: normalize_lines && io::stderr().is_terminal(),
             normalizer: Mutex::new(AttachOutputNormalizer::default()),
         }
     }
@@ -433,27 +430,7 @@ impl CliTaskAttachSink {
         }
 
         let normalized = self.normalizer.lock().normalize(stream, bytes);
-        match stream {
-            TaskLogStream::Stdout | TaskLogStream::Console => {
-                let mut stdout = io::stdout();
-                stdout
-                    .write_all(&normalized)
-                    .map_err(|err| capnp::Error::failed(err.to_string()))?;
-                stdout
-                    .flush()
-                    .map_err(|err| capnp::Error::failed(err.to_string()))?;
-            }
-            TaskLogStream::Stderr => {
-                let mut stderr = io::stderr();
-                stderr
-                    .write_all(&normalized)
-                    .map_err(|err| capnp::Error::failed(err.to_string()))?;
-                stderr
-                    .flush()
-                    .map_err(|err| capnp::Error::failed(err.to_string()))?;
-            }
-        }
-        Ok(())
+        write_frame(stream, &normalized)
     }
 }
 
@@ -505,8 +482,8 @@ pub(crate) enum StdinEvent {
 
 /// Spawns one blocking stdin reader thread so interactive attach input does not rely on
 /// `tokio::io::stdin()`, which is documented to be unsuitable for interactive cancellation.
-pub(crate) fn spawn_stdin_reader() -> Result<mpsc::UnboundedReceiver<StdinEvent>> {
-    let (tx, rx) = mpsc::unbounded_channel();
+pub(crate) fn spawn_stdin_reader() -> Result<mpsc::Receiver<StdinEvent>> {
+    let (tx, rx) = mpsc::channel(1);
     std::thread::Builder::new()
         .name("mantissa-attach-stdin".to_string())
         .spawn(move || {
@@ -516,12 +493,12 @@ pub(crate) fn spawn_stdin_reader() -> Result<mpsc::UnboundedReceiver<StdinEvent>
             loop {
                 match stdin.read(&mut buffer) {
                     Ok(0) => {
-                        let _ = tx.send(StdinEvent::Eof);
+                        let _ = tx.blocking_send(StdinEvent::Eof);
                         break;
                     }
                     Ok(bytes_read) => {
                         if tx
-                            .send(StdinEvent::Data(buffer[..bytes_read].to_vec()))
+                            .blocking_send(StdinEvent::Data(buffer[..bytes_read].to_vec()))
                             .is_err()
                         {
                             break;
@@ -529,7 +506,7 @@ pub(crate) fn spawn_stdin_reader() -> Result<mpsc::UnboundedReceiver<StdinEvent>
                     }
                     Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                     Err(err) => {
-                        let _ = tx.send(StdinEvent::Error(err.to_string()));
+                        let _ = tx.blocking_send(StdinEvent::Error(err.to_string()));
                         break;
                     }
                 }
@@ -622,8 +599,6 @@ pub async fn attach(cfg: &ClientConfig, id: &str, options: &TaskAttachOptions<'_
     let raw_terminal = options.stdin && std::io::stdin().is_terminal();
     let _raw_mode = RawModeGuard::maybe_enable(raw_terminal)?;
     let terminal_size = attach_terminal_size(raw_terminal);
-    let normalize_stdout = raw_terminal && std::io::stdout().is_terminal();
-    let normalize_stderr = raw_terminal && std::io::stderr().is_terminal();
     let detach_sequence = if raw_terminal {
         DetachSequence::parse(
             options
@@ -645,11 +620,7 @@ pub async fn attach(cfg: &ClientConfig, id: &str, options: &TaskAttachOptions<'_
     let request = client.get_task_request();
     let task = request.send().pipeline.get_task();
     let (done_tx, done_rx) = oneshot::channel();
-    let sink = new_client(CliTaskAttachSink::new(
-        done_tx,
-        normalize_stdout,
-        normalize_stderr,
-    ));
+    let sink = new_client(CliTaskAttachSink::new(done_tx, raw_terminal));
     let mut request = task.attach_request();
     {
         let mut builder = request.get().init_request();

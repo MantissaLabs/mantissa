@@ -7,8 +7,9 @@ use chrono::Utc;
 use common::testkit::{RuntimeBackendOverrideGuard, TestNode};
 use mantissa::runtime::types::{
     RuntimeAttachmentTarget, RuntimeBackend, RuntimeCapabilities, RuntimeCreateRequest,
-    RuntimeError, RuntimeExecOptions, RuntimeExecResult, RuntimeInfo, RuntimeListScope,
-    RuntimeLogFrame, RuntimeLogStream, RuntimeNetworkConfig, RuntimeResult, RuntimeStateInfo,
+    RuntimeError, RuntimeExecInput, RuntimeExecOptions, RuntimeExecResult, RuntimeInfo,
+    RuntimeListScope, RuntimeLogFrame, RuntimeLogStream, RuntimeNetworkConfig, RuntimeResult,
+    RuntimeStateInfo,
 };
 use mantissa::task::types::{TaskValue, TaskValueDraft};
 use mantissa::workload::model::WorkloadPhase;
@@ -28,7 +29,7 @@ type CapturedTaskFrames = Arc<AsyncMutex<Vec<(String, Vec<u8>)>>>;
 struct StaticExecRuntimeBackend {
     frames: Arc<AsyncMutex<HashMap<String, Vec<RuntimeLogFrame>>>>,
     calls: Arc<AsyncMutex<Vec<ExecCall>>>,
-    inputs: Arc<AsyncMutex<HashMap<String, Vec<Vec<u8>>>>>,
+    inputs: Arc<AsyncMutex<HashMap<String, Vec<RuntimeExecInput>>>>,
 }
 
 #[async_trait]
@@ -141,12 +142,13 @@ impl RuntimeBackend for StaticExecRuntimeBackend {
         Ok(())
     }
 
+    /// Record the worker's input in order so the relay test can detect lost writes.
     async fn exec_instance_stream(
         &self,
         container_id: &str,
         options: &RuntimeExecOptions,
         output_tx: tokio::sync::mpsc::Sender<RuntimeLogFrame>,
-        mut input_rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+        mut input_rx: tokio::sync::mpsc::Receiver<RuntimeExecInput>,
     ) -> Result<RuntimeExecResult, RuntimeError> {
         self.calls
             .lock()
@@ -387,6 +389,9 @@ local_test!(task_exec_relay_over_tcp_sessions, {
         .get_session()
         .expect("exec session");
 
+    let resize = mantissa_client::tasks::exec::resize(&session, 90, 32).await;
+    assert!(resize.is_err(), "a non-terminal exec accepted a resize");
+
     let mut input = session.push_input_request();
     input.get().set_data(b"echo cluster exec\n");
     input.send().await.expect("send exec input");
@@ -424,6 +429,7 @@ local_test!(task_exec_relay_over_tcp_sessions, {
         vec![(
             format!("mantissa-{task_id}"),
             RuntimeExecOptions {
+                interrupt_on_disconnect: false,
                 command: vec![
                     "sh".to_string(),
                     "-c".to_string(),
@@ -447,7 +453,7 @@ local_test!(task_exec_relay_over_tcp_sessions, {
             .get(&format!("mantissa-{task_id}"))
             .cloned()
             .unwrap_or_default(),
-        vec![b"echo cluster exec\n".to_vec()]
+        vec![RuntimeExecInput::Data(b"echo cluster exec\n".to_vec())]
     );
     assert_eq!(
         sink_frames.lock().await.clone(),

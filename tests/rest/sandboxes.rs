@@ -2,9 +2,24 @@ use crate::common;
 use crate::common::convergence::wait_until;
 use crate::common::testkit::vfio_gpu_worker;
 use crate::harness::RestTestHarness;
+use crate::tasks::{
+    StaticTaskStreamsRuntimeBackend, close_input_message, connect_websocket, event_data,
+    next_websocket_json, runtime_handle, seeded_task_value,
+};
 use axum::http::{Method, StatusCode};
+use futures::{SinkExt, StreamExt};
+use mantissa::runtime::types::{
+    RuntimeExecInput, RuntimeExecOptions, RuntimeLogFrame, RuntimeLogStream,
+};
+use mantissa::workload::model::{IsolationMode, WorkloadOwner, WorkloadPhase};
+use mantissa_store::uuid_key::UuidKey;
 use serde_json::json;
+use std::sync::Arc;
 use std::time::Duration;
+use tokio_tungstenite::{
+    connect_async,
+    tungstenite::{Error, Message},
+};
 use uuid::Uuid;
 
 // The HTTP facade must preserve the GPU assignment across retries and exec,
@@ -106,4 +121,179 @@ local_test!(rest_sandbox_rejects_policy_overrides, {
             .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{field} returned {body}");
     }
+});
+
+/// Give the worker a running sandbox and a matching runtime with a shell prompt.
+async fn seed_workspace(
+    harness: &RestTestHarness,
+    backend: &StaticTaskStreamsRuntimeBackend,
+    expires_at: u64,
+) -> Uuid {
+    let id = Uuid::new_v4();
+    let mut task = seeded_task_value(id, harness.node_id, "workspace", WorkloadPhase::Running);
+    task.owner = Some(WorkloadOwner::Sandbox { expires_at });
+    task.isolation_mode = IsolationMode::Sandboxed;
+
+    let launch = format!("{id}:{}:{}", task.task_epoch, task.launch_attempt);
+    backend.labels.lock().await.insert(
+        runtime_handle(id),
+        [("mantissa.sandbox_launch".into(), launch)].into(),
+    );
+    backend
+        .seed_frames(
+            id,
+            vec![RuntimeLogFrame {
+                stream: RuntimeLogStream::Console,
+                message: b"shell ready".to_vec(),
+            }],
+        )
+        .await;
+
+    harness
+        .node()
+        .node
+        .stores
+        .workloads
+        .upsert(&UuidKey::from(id), task.into())
+        .await
+        .expect("seed sandbox");
+
+    id
+}
+
+// A terminal must forward its initial size and preserve resize order relative to input.
+local_test!(rest_sandbox_terminal_streams_console_and_resizes, {
+    let backend = Arc::new(StaticTaskStreamsRuntimeBackend::default());
+    let harness = RestTestHarness::new_without_background_tasks(backend.clone()).await;
+    let id = seed_workspace(&harness, &backend, u64::MAX).await;
+
+    let listener = harness.start_listener().await;
+    let url = listener.ws_url(&format!("/v1/sandboxes/{id}/terminal?width=112&height=28"));
+    let (mut socket, response) = connect_websocket(url, &harness.rest_token).await;
+    assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
+
+    let frame = next_websocket_json(&mut socket).await;
+    assert_eq!(frame["stream"], "console", "{frame}");
+    assert_eq!(event_data(&frame), b"shell ready");
+    assert_eq!(
+        backend.exec_calls.lock().await.as_slice(),
+        [(
+            runtime_handle(id),
+            RuntimeExecOptions {
+                command: vec!["/bin/sh".into()],
+                interrupt_on_disconnect: true,
+                tty: true,
+                tty_width: Some(112),
+                tty_height: Some(28),
+                ..Default::default()
+            },
+        )]
+    );
+
+    let resize = json!({
+        "type": "resize",
+        "width": 140,
+        "height": 45
+    });
+    socket
+        .send(Message::text(resize.to_string()))
+        .await
+        .expect("resize terminal");
+    socket
+        .send(Message::binary(b"stty size\r".as_slice()))
+        .await
+        .expect("send command");
+    socket
+        .send(close_input_message())
+        .await
+        .expect("close terminal input");
+
+    let events = [
+        next_websocket_json(&mut socket).await,
+        next_websocket_json(&mut socket).await,
+    ];
+    assert!(
+        events.iter().any(|event| event["type"] == "end"),
+        "{events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| event["type"] == "result" && event["exit_code"] == 0),
+        "{events:?}"
+    );
+    assert!(matches!(
+        socket.next().await,
+        Some(Ok(Message::Close(_))) | None
+    ));
+    assert_eq!(
+        backend.inputs.lock().await[&runtime_handle(id)],
+        [
+            RuntimeExecInput::Resize {
+                width: 140,
+                height: 45
+            },
+            RuntimeExecInput::Data(b"stty size\r".to_vec()),
+        ]
+    );
+
+    listener.shutdown().await;
+});
+
+// A pending exit wait must release the runtime when the terminal disappears.
+local_test!(rest_sandbox_disconnect_releases_idle_terminal, {
+    let backend = Arc::new(StaticTaskStreamsRuntimeBackend::default());
+    let harness = RestTestHarness::new_without_background_tasks(backend.clone()).await;
+    let id = seed_workspace(&harness, &backend, u64::MAX).await;
+
+    let listener = harness.start_listener().await;
+    let url = listener.ws_url(&format!("/v1/sandboxes/{id}/terminal"));
+    let (mut socket, _) = connect_websocket(url, &harness.rest_token).await;
+
+    let frame = next_websocket_json(&mut socket).await;
+    assert_eq!(frame["stream"], "console", "{frame}");
+    assert_eq!(event_data(&frame), b"shell ready");
+    drop(socket);
+
+    tokio::time::timeout(Duration::from_secs(5), backend.exec_finished.cancelled())
+        .await
+        .expect("disconnected terminal retained the runtime stream");
+    listener.shutdown().await;
+});
+
+// A WebSocket upgrade must never bypass authentication or sandbox admission.
+local_test!(rest_sandbox_terminal_rejects_invalid_access, {
+    let backend = Arc::new(StaticTaskStreamsRuntimeBackend::default());
+    let harness = RestTestHarness::new_without_background_tasks(backend.clone()).await;
+    let id = seed_workspace(&harness, &backend, u64::MAX).await;
+    let expired = seed_workspace(&harness, &backend, 1).await;
+    let listener = harness.start_listener().await;
+    let url = listener.ws_url(&format!("/v1/sandboxes/{id}/terminal"));
+    let result = connect_async(url.clone()).await;
+    assert!(
+        matches!(result, Err(Error::Http(reply)) if reply.status() == StatusCode::UNAUTHORIZED)
+    );
+
+    for (url, reason) in [
+        (format!("{url}?shell=/mantissa-sandbox-init"), "reserved"),
+        (
+            listener.ws_url(&format!("/v1/sandboxes/{expired}/terminal")),
+            "not ready",
+        ),
+    ] {
+        let (mut socket, _) = connect_websocket(url, &harness.rest_token).await;
+        let error = next_websocket_json(&mut socket).await;
+        assert_eq!(error["type"], "error", "{error}");
+        assert!(
+            error["message"].as_str().unwrap().contains(reason),
+            "{error}"
+        );
+        assert!(matches!(
+            socket.next().await,
+            Some(Ok(Message::Close(_))) | None
+        ));
+    }
+
+    assert!(backend.exec_calls.lock().await.is_empty());
+    listener.shutdown().await;
 });

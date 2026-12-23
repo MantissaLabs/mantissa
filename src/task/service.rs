@@ -1,7 +1,7 @@
 use crate::registry::Registry;
 use crate::runtime::types::{
-    RuntimeAttachOptions, RuntimeExecOptions, RuntimeExecResult, RuntimeLogFrame, RuntimeLogStream,
-    RuntimeLogsOptions,
+    RuntimeAttachOptions, RuntimeExecInput, RuntimeExecOptions, RuntimeExecResult, RuntimeLogFrame,
+    RuntimeLogStream, RuntimeLogsOptions,
 };
 use crate::task::types::{TaskSpec, TaskStateFilter, TaskStateKind};
 use crate::topology::Topology;
@@ -444,6 +444,7 @@ fn read_exec_options(reader: task_exec_options::Reader<'_>) -> Result<RuntimeExe
     let detach_keys = reader.get_detach_keys()?.to_str()?.trim().to_string();
     Ok(RuntimeExecOptions {
         command,
+        interrupt_on_disconnect: false,
         stdin: reader.get_stdin(),
         stdout: reader.get_stdout(),
         stderr: reader.get_stderr(),
@@ -560,44 +561,59 @@ impl LocalTaskExecCompletion {
 /// exposes the final exit status when the exec process completes.
 struct LocalTaskExecSession {
     _cancel_on_release: DropGuard,
-    input_tx: AsyncMutex<Option<mpsc::Sender<Vec<u8>>>>,
+    input_tx: AsyncMutex<Option<mpsc::Sender<RuntimeExecInput>>>,
+    tty: bool,
     completion: Rc<LocalTaskExecCompletion>,
 }
 
 impl LocalTaskExecSession {
-    /// Keeps the exec bridge alive while the caller holds the session capability.
-    fn new(
-        input_tx: Option<mpsc::Sender<Vec<u8>>>,
-        completion: Rc<LocalTaskExecCompletion>,
-        cancel_on_release: DropGuard,
-    ) -> Self {
-        Self {
-            input_tx: AsyncMutex::new(input_tx),
-            completion,
-            _cancel_on_release: cancel_on_release,
-        }
+    /// Preserve the order of terminal changes and keystrokes under backpressure.
+    async fn send(self: Rc<Self>, input: RuntimeExecInput) -> Result<(), Error> {
+        let sender = self.input_tx.lock().await.clone().ok_or_else(|| {
+            Error::failed("stdin is not attached for this exec session".to_string())
+        })?;
+
+        // A blocked write must release the capability when its owner disconnects.
+        drop(self);
+
+        sender
+            .send(input)
+            .await
+            .map_err(|_| Error::failed("task exec session is closed".to_string()))
     }
 }
 
 impl task_exec_session::Server for LocalTaskExecSession {
+    /// Forward one chunk without interpreting terminal control characters.
     async fn push_input(
         self: Rc<Self>,
         params: task_exec_session::PushInputParams,
     ) -> Result<(), Error> {
         let bytes = params.get()?.get_data()?.to_owned();
-        let sender = self.input_tx.lock().await.clone().ok_or_else(|| {
-            Error::failed("stdin is not attached for this exec session".to_string())
-        })?;
-        // A blocked stdin write must release the capability when its owner disconnects.
-        drop(self);
-
-        sender
-            .send(bytes.as_slice().to_vec())
-            .await
-            .map_err(|_| Error::failed("task exec session is closed".to_string()))?;
-        Ok(())
+        self.send(RuntimeExecInput::Data(bytes)).await
     }
 
+    /// Reject invalid window changes before they can interrupt a running command.
+    async fn resize(
+        self: Rc<Self>,
+        params: task_exec_session::ResizeParams,
+        _results: task_exec_session::ResizeResults,
+    ) -> Result<(), Error> {
+        if !self.tty {
+            return Err(Error::failed("exec session has no terminal".into()));
+        }
+
+        let size = params.get()?;
+        let width = size.get_width();
+        let height = size.get_height();
+        if width == 0 || height == 0 {
+            return Err(Error::failed("terminal dimensions must be positive".into()));
+        }
+
+        self.send(RuntimeExecInput::Resize { width, height }).await
+    }
+
+    /// Close the runtime input channel after the last accepted write.
     async fn close_input(
         self: Rc<Self>,
         _params: task_exec_session::CloseInputParams,
@@ -607,6 +623,7 @@ impl task_exec_session::Server for LocalTaskExecSession {
         Ok(())
     }
 
+    /// Report the command's exit status once the output sink has received every frame.
     async fn wait_result(
         self: Rc<Self>,
         _params: task_exec_session::WaitResultParams,
@@ -1281,24 +1298,15 @@ pub(crate) async fn open_exec(
         .map_err(|err| Error::failed(err.to_string()))?;
 
     let (output_tx, mut output_rx) = mpsc::channel(1);
-    let input_tx = options.stdin.then(|| {
-        let (tx, rx) = mpsc::channel(1);
-        (tx, rx)
-    });
-    let (session_tx, input_rx) = match input_tx {
-        Some((tx, rx)) => (Some(tx), rx),
-        None => {
-            let (_tx, rx) = mpsc::channel(1);
-            (None, rx)
-        }
-    };
+    let (input_tx, input_rx) = mpsc::channel(1);
     let completion = Rc::new(LocalTaskExecCompletion::new());
     let released = CancellationToken::new();
-    let session = capnp_rpc::new_client(LocalTaskExecSession::new(
-        session_tx,
-        Rc::clone(&completion),
-        released.clone().drop_guard(),
-    ));
+    let session = capnp_rpc::new_client(LocalTaskExecSession {
+        input_tx: AsyncMutex::new(options.stdin.then_some(input_tx)),
+        tty: options.tty,
+        completion: Rc::clone(&completion),
+        _cancel_on_release: released.clone().drop_guard(),
+    });
 
     let manager = manager.clone();
 

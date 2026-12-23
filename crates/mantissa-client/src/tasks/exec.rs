@@ -58,6 +58,32 @@ pub async fn exec_with_sink(
     Ok(response.get()?.get_session()?)
 }
 
+/// Split large pastes and uploads into bounded writes so the worker can
+/// apply backpressure between chunks.
+pub async fn push_input(session: &task::task_exec_session::Client, bytes: &[u8]) -> Result<()> {
+    for chunk in bytes.chunks(16 * 1024) {
+        let mut request = session.push_input_request();
+        request.get().set_data(chunk);
+        request.send().await?;
+    }
+
+    Ok(())
+}
+
+/// Queue new terminal dimensions before forwarding any more input.
+pub async fn resize(
+    session: &task::task_exec_session::Client,
+    width: u16,
+    height: u16,
+) -> Result<()> {
+    let mut request = session.resize_request();
+    request.get().set_width(width);
+    request.get().set_height(height);
+    request.send().promise.await?;
+
+    Ok(())
+}
+
 /// Waits for one exec session to finish and returns its exit status.
 pub async fn wait_exec_result(session: &task::task_exec_session::Client) -> Result<TaskExecResult> {
     let response = session.wait_result_request().send().promise.await?;

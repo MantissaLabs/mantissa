@@ -56,65 +56,61 @@ impl TaskExecOptions<'_> {
     }
 }
 
-/// Best-effort EOF signal for the remote exec session when local stdin handling ends.
-async fn close_exec_input(session: &task_exec_session::Client) {
-    let request = session.close_input_request();
-    let _ = request.send().promise.await;
-}
-
-/// Reads local stdin and forwards bytes to the remote exec session.
+/// Relay window changes and keystrokes until the user disconnects or stdin ends.
 async fn pump_exec_input(
-    session: task_exec_session::Client,
+    session: &task_exec_session::Client,
     detach_sequence: Option<DetachSequence>,
     allow_fallback_detach: bool,
+    #[cfg(unix)] mut resizes: Option<tokio::signal::unix::Signal>,
 ) -> Result<InputPumpOutcome> {
     let mut stdin = spawn_stdin_reader()?;
     let mut matcher = detach_sequence.map(DetachSequenceMatcher::new);
 
     loop {
-        let event = stdin
-            .recv()
-            .await
-            .ok_or_else(|| anyhow!("stdin reader stopped unexpectedly during task exec"))?;
+        #[cfg(unix)]
+        let event = match &mut resizes {
+            Some(signal) => tokio::select! {
+                biased;
+                Some(()) = signal.recv() => {
+                    if let Ok((width, height)) = terminal_size()
+                        && width > 0 && height > 0
+                    {
+                        tasks::exec::resize(session, width, height).await?;
+                    }
+
+                    continue;
+                }
+                event = stdin.recv() => event,
+            },
+            None => stdin.recv().await,
+        };
+        #[cfg(not(unix))]
+        let event = stdin.recv().await;
+
+        let event =
+            event.ok_or_else(|| anyhow!("stdin reader stopped unexpectedly during exec"))?;
 
         let chunk = match event {
             StdinEvent::Data(chunk) => chunk,
             StdinEvent::Eof => {
                 if let Some(matcher) = matcher.as_mut() {
-                    let pending = matcher.finish();
-                    if !pending.is_empty() {
-                        let mut request = session.push_input_request();
-                        request.get().set_data(&pending);
-                        request
-                            .send()
-                            .await
-                            .map_err(|err| anyhow!("failed to forward task exec input: {err}"))?;
-                    }
+                    tasks::exec::push_input(session, &matcher.finish()).await?;
                 }
-                break;
+
+                session.close_input_request().send().promise.await?;
+                return Ok(InputPumpOutcome::Eof);
             }
-            StdinEvent::Error(err) => {
-                return Err(anyhow!("failed to read stdin for task exec: {err}"));
-            }
+            StdinEvent::Error(err) => return Err(anyhow!("failed to read stdin for exec: {err}")),
         };
 
         let (forwarded, detached) =
-            consume_detach_input(matcher.as_mut(), chunk.as_slice(), allow_fallback_detach);
-        if !forwarded.is_empty() {
-            let mut request = session.push_input_request();
-            request.get().set_data(&forwarded);
-            request
-                .send()
-                .await
-                .map_err(|err| anyhow!("failed to forward task exec input: {err}"))?;
-        }
+            consume_detach_input(matcher.as_mut(), &chunk, allow_fallback_detach);
+        tasks::exec::push_input(session, &forwarded).await?;
+
         if detached {
             return Ok(InputPumpOutcome::Detached);
         }
     }
-
-    close_exec_input(&session).await;
-    Ok(InputPumpOutcome::Eof)
 }
 
 /// Maps the sink completion future into a stable exec result.
@@ -128,16 +124,6 @@ fn map_exec_output(
         Ok(Ok(())) => Ok(()),
         Ok(Err(message)) => Err(anyhow!(message)),
         Err(_) => Err(anyhow!("task exec output stream closed unexpectedly")),
-    }
-}
-
-/// Maps the stdin worker termination into a stable exec result or local detach event.
-fn map_exec_input(
-    result: std::result::Result<Result<InputPumpOutcome>, tokio::task::JoinError>,
-) -> Result<InputPumpOutcome> {
-    match result {
-        Ok(result) => result,
-        Err(err) => Err(anyhow!("task exec input worker failed: {err}")),
     }
 }
 
@@ -165,13 +151,14 @@ pub(crate) async fn sandbox(
     client: &SandboxClient,
     id: uuid::Uuid,
     command: Vec<String>,
+    tty: bool,
 ) -> Result<()> {
     let options = tasks::TaskExecOptions {
         command,
         stdin: true,
         stdout: true,
         stderr: true,
-        tty: false,
+        tty,
         detach_keys: None,
         tty_width: None,
         tty_height: None,
@@ -189,11 +176,16 @@ enum Target<'a> {
 async fn run(target: Target<'_>, mut options: tasks::TaskExecOptions) -> Result<()> {
     let raw_terminal = options.stdin && options.tty && io::stdin().is_terminal();
     let _raw_mode = RawModeGuard::maybe_enable(raw_terminal)?;
+
+    // Subscribe before measuring so a resize during remote admission is retained.
+    #[cfg(unix)]
+    let resizes = raw_terminal
+        .then(|| tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change()))
+        .transpose()?;
+
     let terminal_size = options
         .tty
         .then(|| sanitize_terminal_size(terminal_size().ok()));
-    let normalize_stdout = raw_terminal && io::stdout().is_terminal();
-    let normalize_stderr = raw_terminal && io::stderr().is_terminal();
     let detach_sequence = if raw_terminal {
         DetachSequence::parse(
             options
@@ -213,11 +205,10 @@ async fn run(target: Target<'_>, mut options: tasks::TaskExecOptions) -> Result<
             .unwrap_or(true);
 
     let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-    let sink = new_client(CliTaskAttachSink::new(
-        done_tx,
-        normalize_stdout,
-        normalize_stderr,
-    ));
+
+    // The remote PTY controls line endings. Adding carriage returns here
+    // would move the cursor in programs that disable newline translation.
+    let sink = new_client(CliTaskAttachSink::new(done_tx, false));
     let (session, operation) = match target {
         Target::Task(cfg, id) => {
             options.tty_width = terminal_size.map(|size| size.0);
@@ -227,21 +218,18 @@ async fn run(target: Target<'_>, mut options: tasks::TaskExecOptions) -> Result<
                 "task exec",
             )
         }
-        Target::Sandbox(client, id) => (
-            sandboxes::exec(client, id, &options.command, options.stdin, sink).await?,
-            "sandbox exec",
-        ),
+        Target::Sandbox(client, id) => {
+            let input = match terminal_size {
+                Some((width, height)) => sandboxes::ExecInput::Terminal { width, height },
+                None => sandboxes::ExecInput::Stdin,
+            };
+
+            (
+                sandboxes::exec(client, id, &options.command, input, sink).await?,
+                "sandbox exec",
+            )
+        }
     };
-
-    let mut detached = false;
-
-    let input_task = options.stdin.then(|| {
-        let session = session.clone();
-        let detach_sequence = detach_sequence.clone();
-        tokio::task::spawn_local(async move {
-            pump_exec_input(session, detach_sequence, allow_fallback_detach).await
-        })
-    });
 
     let completion = async {
         let output = if options.stdout || options.stderr {
@@ -254,36 +242,25 @@ async fn run(target: Target<'_>, mut options: tasks::TaskExecOptions) -> Result<
     };
     tokio::pin!(completion);
 
-    let result = if let Some(mut handle) = input_task {
-        let result = tokio::select! {
-            result = &mut completion => result,
-            input = &mut handle => {
-                match map_exec_input(input)? {
-                    InputPumpOutcome::Detached => {
-                        detached = true;
-                        Ok(())
-                    }
-                    InputPumpOutcome::Eof => completion.await,
-                }
-            }
-        };
-        if !handle.is_finished() {
-            handle.abort();
-            let _ = handle.await;
+    if !options.stdin {
+        return completion.await;
+    }
+
+    let input = pump_exec_input(
+        &session,
+        detach_sequence,
+        allow_fallback_detach,
+        #[cfg(unix)]
+        resizes,
+    );
+
+    tokio::select! {
+        result = &mut completion => result,
+        outcome = input => match outcome? {
+            InputPumpOutcome::Eof => completion.await,
+            InputPumpOutcome::Detached => write_detach_newline(),
         }
-        result
-    } else {
-        completion.await
-    };
-
-    if options.stdin && !detached {
-        close_exec_input(&session).await;
     }
-    if detached && raw_terminal {
-        write_detach_newline()?;
-    }
-
-    result
 }
 
 #[cfg(test)]

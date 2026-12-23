@@ -20,6 +20,31 @@ the helper. Its environment and working directory changes end on exit.
 A failed command leaves the sandbox available. Use a shell explicitly
 when you need shell expansion or redirection.
 
+## Interactive terminals
+
+Open a shell in a ready sandbox with `mantissa sbx shell "$id"`. The image
+must provide `/bin/sh`. To choose another shell or run a terminal program,
+supply its arguments after `--`.
+
+```sh
+mantissa sbx exec --tty "$id" -- /bin/bash -l
+mantissa sbx exec -t "$id" -- python3
+```
+
+Each connection starts a new process in `/tmp` with the same user, policy,
+files, GPU assignment and expiry as other commands. The terminal combines
+stdout and stderr, forwards control keys and follows window changes on Unix.
+If the image leaves `TERM` unset, Docker and the current Firecracker guest
+use `xterm` for terminal programs. Use plain `sbx exec` for scripts that
+need separate output streams.
+
+Type `exit` at the shell prompt to finish. Ctrl-] or Ctrl-P followed by
+Ctrl-Q disconnects the CLI. There is no session to reattach to. Firecracker
+cancels the command on disconnect. For Docker, Mantissa tries to send
+Ctrl-C and Ctrl-D. Programs can handle these keys differently or keep
+running until the sandbox stops.
+Terminate the sandbox to stop all of its processes and discard its files.
+
 ## Worker requirements
 
 Choose `oci` for Docker or `microvm` for Firecracker. Mantissa requires the
@@ -121,6 +146,7 @@ with the same request UUID.
 | `GET /v1/sandboxes` | Returns `items` in UUID order. Pass `next` as `after` for the following page. The default limit is 100 and the maximum is 500. |
 | `GET /v1/sandboxes/{id}` | Returns current worker status. The `expires_at` field counts Unix seconds. |
 | `POST /v1/sandboxes/{id}/exec` | Accepts `{"command":["cat","message"]}` and optional `stdin_base64`. Returns 409 before readiness. |
+| `GET /v1/sandboxes/{id}/terminal` | Upgrades to a WebSocket and opens a new terminal. |
 | `POST /v1/sandboxes/{id}/terminate` | Returns 202 after recording the stop or 204 after confirmed removal. |
 
 HTTP exec accepts up to 1 MiB of decoded input and returns `exit_code`,
@@ -132,3 +158,30 @@ If an exec connection breaks after dispatch, the command may have changed
 files. Check the workspace before deciding whether to repeat it.
 A worker outage returns 503. Inspect and exec return 410 for a known
 removal and 404 for an unknown sandbox or another workload kind.
+
+### Terminal WebSocket
+
+Use the REST listener and its usual authorization header. A connection to
+`/v1/sandboxes/{id}/terminal?width=120&height=40&shell=/bin/bash` starts
+the named executable. All three parameters are optional. The defaults are
+80 columns, 24 rows and `/bin/sh`. Dimensions must be positive.
+
+Send binary input or the
+[JSON messages used for exec](rest-api.md#tasks-logs-attach-and-exec).
+Each client message can contain up to 64 KiB. Send a size change before the
+input that depends on it.
+
+```json
+{"type":"resize","width":132,"height":48}
+```
+
+Decode `data_base64` from `frame` events on the `console` stream. Send
+`close_input` for EOF in canonical mode. Normal completion delivers both
+`end` and `result`. An admission failure after upgrade sends an `error`
+and closes the connection.
+
+The terminal uses the existing admin API. It requires no SSH server or
+published sandbox port. For a shared platform, keep the admin credential
+on a trusted backend and verify each user's access to the requested sandbox
+before forwarding a terminal connection. A sandbox UUID grants no access
+by itself.

@@ -791,9 +791,14 @@ pub enum SandboxesCommand {
     List,
     /// Ask the worker for the current state
     Inspect { id: Uuid },
+    /// Open an interactive /bin/sh in the sandbox's private /tmp
+    Shell { id: Uuid },
     /// Run a command in the sandbox's private /tmp
     Exec {
         id: Uuid,
+        /// Allocate a terminal and combine stdout and stderr
+        #[arg(short = 't', long)]
+        tty: bool,
         #[arg(last = true, required = true, num_args = 1..)]
         command: Vec<String>,
     },
@@ -2482,6 +2487,7 @@ mod tests {
                 cmd:
                     SandboxesCommand::Exec {
                         id: target,
+                        tty: false,
                         command,
                     },
             } = parsed.cmd
@@ -2492,6 +2498,33 @@ mod tests {
             assert_eq!(target, id);
             assert_eq!(command, ["sh", "-c", "echo hello"]);
         }
+    }
+
+    /// Shell and explicit terminal commands address the same workspace by UUID.
+    #[test]
+    fn sandbox_terminal_commands() {
+        let id = Uuid::new_v4();
+        let target = id.to_string();
+        let shell = MantissaCli::try_parse_from(["mantissa", "sbx", "shell", &target])
+            .expect("parse sandbox shell");
+        assert!(matches!(shell.cmd, Command::Sandboxes {
+            cmd: SandboxesCommand::Shell { id: selected }
+        } if selected == id));
+
+        let exec = MantissaCli::try_parse_from([
+            "mantissa",
+            "sandboxes",
+            "exec",
+            "--tty",
+            &target,
+            "--",
+            "bash",
+            "-l",
+        ])
+        .expect("parse sandbox terminal command");
+        assert!(matches!(exec.cmd, Command::Sandboxes {
+            cmd: SandboxesCommand::Exec { id: selected, tty: true, command }
+        } if selected == id && command == ["bash", "-l"]));
     }
 
     #[test]

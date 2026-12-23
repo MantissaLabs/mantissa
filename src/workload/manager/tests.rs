@@ -20,9 +20,9 @@ use crate::registry::Registry;
 use crate::runtime::set::RuntimeSet;
 use crate::runtime::types::{
     ResourceLimits, RuntimeAttachOptions, RuntimeAttachmentTarget, RuntimeBackend,
-    RuntimeCapabilities, RuntimeConfigInfo, RuntimeCreateRequest, RuntimeError, RuntimeExecOptions,
-    RuntimeExecResult, RuntimeInfo, RuntimeListScope, RuntimeLogFrame, RuntimeLogStream,
-    RuntimeLogsOptions, RuntimeMount, RuntimeNetworkConfig, RuntimeResult,
+    RuntimeCapabilities, RuntimeConfigInfo, RuntimeCreateRequest, RuntimeError, RuntimeExecInput,
+    RuntimeExecOptions, RuntimeExecResult, RuntimeInfo, RuntimeListScope, RuntimeLogFrame,
+    RuntimeLogStream, RuntimeLogsOptions, RuntimeMount, RuntimeNetworkConfig, RuntimeResult,
     RuntimeSandboxAccessMode, RuntimeSandboxNetworkMode, RuntimeStateInfo, RuntimeSupportContract,
     RuntimeSupportProfile,
 };
@@ -226,7 +226,7 @@ struct MockRuntimeBackend {
     attach_errors: Arc<AsyncMutex<VecDeque<RuntimeError>>>,
     exec_stream_calls: Arc<AsyncMutex<Vec<ExecStreamCall>>>,
     exec_stream_frames: Arc<AsyncMutex<HashMap<String, Vec<RuntimeLogFrame>>>>,
-    exec_stream_inputs: Arc<AsyncMutex<HashMap<String, Vec<Vec<u8>>>>>,
+    exec_stream_inputs: Arc<AsyncMutex<HashMap<String, Vec<RuntimeExecInput>>>>,
     exec_stream_results: Arc<AsyncMutex<VecDeque<RuntimeResult<RuntimeExecResult>>>>,
     log_calls: Arc<AsyncMutex<Vec<LogCall>>>,
     log_frames: Arc<AsyncMutex<HashMap<String, Vec<RuntimeLogFrame>>>>,
@@ -641,12 +641,13 @@ impl RuntimeBackend for MockRuntimeBackend {
         Ok(())
     }
 
+    /// Record the selected runtime, input and window changes for local exec assertions.
     async fn exec_instance_stream(
         &self,
         instance_id: &str,
         options: &RuntimeExecOptions,
         output_tx: tokio::sync::mpsc::Sender<RuntimeLogFrame>,
-        mut input_rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+        mut input_rx: tokio::sync::mpsc::Receiver<RuntimeExecInput>,
     ) -> RuntimeResult<RuntimeExecResult> {
         self.exec_stream_calls
             .lock()
@@ -8207,6 +8208,7 @@ async fn exec_local_task_forwards_input_output_and_options() {
     );
 
     let options = RuntimeExecOptions {
+        interrupt_on_disconnect: false,
         command: vec!["sh".to_string(), "-c".to_string(), "echo done".to_string()],
         stdin: true,
         stdout: true,
@@ -8219,7 +8221,7 @@ async fn exec_local_task_forwards_input_output_and_options() {
     let (output_tx, mut output_rx) = tokio::sync::mpsc::channel(8);
     let (input_tx, input_rx) = tokio::sync::mpsc::channel(8);
     input_tx
-        .send(b"echo exec\n".to_vec())
+        .send(RuntimeExecInput::Data(b"echo exec\n".to_vec()))
         .await
         .expect("send exec input");
     drop(input_tx);
@@ -8247,7 +8249,7 @@ async fn exec_local_task_forwards_input_output_and_options() {
             .get(&instance_name)
             .cloned()
             .unwrap_or_default(),
-        vec![b"echo exec\n".to_vec()]
+        vec![RuntimeExecInput::Data(b"echo exec\n".to_vec())]
     );
     assert_eq!(
         frames,

@@ -350,6 +350,13 @@ impl Terminal {
         // SAFETY: The owned master keeps the same open descriptor until AsyncFd drops it.
         let terminal = Self(unsafe { AsyncFd::register(master) }.map_err(io::Error::from)?);
         terminal.resize(size)?;
+
+        // Editors and interactive shells need a terminal type. Keep the image's
+        // choice when present and use Docker's default for other terminals.
+        if !command.get_envs().any(|(name, _)| name == "TERM") {
+            command.env("TERM", "xterm");
+        }
+
         if input {
             command.stdin(slave.try_clone()?);
         } else {

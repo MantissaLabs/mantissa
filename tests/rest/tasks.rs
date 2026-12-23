@@ -6,9 +6,10 @@ use futures::{SinkExt, StreamExt};
 use mantissa::runtime::testing::new_in_memory_runtime_backend;
 use mantissa::runtime::types::{
     RuntimeAttachOptions, RuntimeAttachmentTarget, RuntimeBackend, RuntimeCapabilities,
-    RuntimeCreateRequest, RuntimeError, RuntimeExecOptions, RuntimeExecResult, RuntimeInfo,
-    RuntimeListScope, RuntimeLogFrame, RuntimeLogStream, RuntimeLogsOptions, RuntimeNetworkConfig,
-    RuntimeResult, RuntimeStateInfo,
+    RuntimeCreateRequest, RuntimeError, RuntimeExecInput, RuntimeExecOptions, RuntimeExecResult,
+    RuntimeInfo, RuntimeListScope, RuntimeLogFrame, RuntimeLogStream, RuntimeLogsOptions,
+    RuntimeNetworkConfig, RuntimeResult, RuntimeStateInfo, RuntimeSupportContract,
+    RuntimeSupportProfile,
 };
 use mantissa::task::types::{TaskValue, TaskValueDraft};
 use mantissa::workload::model::{ExecutionPlatform, IsolationMode, WorkloadPhase};
@@ -31,13 +32,15 @@ type AttachCall = (String, RuntimeAttachOptions);
 type ExecCall = (String, RuntimeExecOptions);
 pub(super) type RestWebSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub(super) struct StaticTaskStreamsRuntimeBackend {
-    frames: Arc<AsyncMutex<HashMap<String, Vec<RuntimeLogFrame>>>>,
-    log_calls: Arc<AsyncMutex<Vec<LogCall>>>,
-    attach_calls: Arc<AsyncMutex<Vec<AttachCall>>>,
-    pub(super) exec_calls: Arc<AsyncMutex<Vec<ExecCall>>>,
-    pub(super) inputs: Arc<AsyncMutex<HashMap<String, Vec<Vec<u8>>>>>,
+    frames: AsyncMutex<HashMap<String, Vec<RuntimeLogFrame>>>,
+    pub(super) labels: AsyncMutex<HashMap<String, HashMap<String, String>>>,
+    log_calls: AsyncMutex<Vec<LogCall>>,
+    attach_calls: AsyncMutex<Vec<AttachCall>>,
+    pub(super) exec_finished: tokio_util::sync::CancellationToken,
+    pub(super) exec_calls: AsyncMutex<Vec<ExecCall>>,
+    pub(super) inputs: AsyncMutex<HashMap<String, Vec<RuntimeExecInput>>>,
 }
 
 #[async_trait]
@@ -52,6 +55,15 @@ impl RuntimeBackend for StaticTaskStreamsRuntimeBackend {
         }
     }
 
+    /// Allow both task and sandbox fixtures to open streams with their own isolation mode.
+    fn advertised_support(&self) -> RuntimeSupportProfile {
+        RuntimeSupportProfile::from_exact_contracts(
+            [IsolationMode::Standard, IsolationMode::Sandboxed]
+                .map(|mode| RuntimeSupportContract::new(ExecutionPlatform::Oci, mode, None)),
+            self.capabilities().feature_flags(),
+        )
+    }
+
     /// Creates one synthetic runtime handle for task startup paths not used by these tests.
     async fn create_instance(
         &self,
@@ -60,7 +72,6 @@ impl RuntimeBackend for StaticTaskStreamsRuntimeBackend {
         Ok(Uuid::new_v4().to_string())
     }
 
-    /// Starts one synthetic runtime instance.
     /// Prepares this test runtime before the manager provisions workload attachments.
     async fn prepare_instance(&self, _container_id: &str) -> Result<(), RuntimeError> {
         Ok(())
@@ -141,6 +152,13 @@ impl RuntimeBackend for StaticTaskStreamsRuntimeBackend {
         Ok(RuntimeInfo {
             id: container_id.to_string(),
             name: container_id.to_string(),
+            labels: self
+                .labels
+                .lock()
+                .await
+                .get(container_id)
+                .cloned()
+                .unwrap_or_default(),
             state: RuntimeStateInfo {
                 raw_status: Some("running".to_string()),
                 running: Some(true),
@@ -197,8 +215,9 @@ impl RuntimeBackend for StaticTaskStreamsRuntimeBackend {
         container_id: &str,
         options: &RuntimeExecOptions,
         output_tx: tokio::sync::mpsc::Sender<RuntimeLogFrame>,
-        input_rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+        input_rx: tokio::sync::mpsc::Receiver<RuntimeExecInput>,
     ) -> Result<RuntimeExecResult, RuntimeError> {
+        let _finished = self.exec_finished.clone().drop_guard();
         self.exec_calls
             .lock()
             .await
@@ -239,16 +258,17 @@ impl StaticTaskStreamsRuntimeBackend {
         Ok(())
     }
 
-    /// Collects all stdin chunks forwarded through one interactive session.
+    /// Record input and resizes so tests can check the order seen by the runtime.
     async fn collect_input(
         &self,
         container_id: &str,
-        mut input_rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+        mut input_rx: tokio::sync::mpsc::Receiver<impl Into<RuntimeExecInput>>,
     ) {
         let mut chunks = Vec::new();
         while let Some(chunk) = input_rx.recv().await {
-            chunks.push(chunk);
+            chunks.push(chunk.into());
         }
+
         self.inputs
             .lock()
             .await
@@ -593,9 +613,7 @@ local_test!(rest_tasks_inspect_rejects_ambiguous_and_empty_selectors, {
 
 local_test!(rest_tasks_inspect_preserves_runtime_configuration, {
     use mantissa::runtime::resources::RuntimeOverhead;
-    use mantissa::runtime::types::{
-        RuntimeSandboxNetworkMode, RuntimeSandboxPolicy, RuntimeSupportContract,
-    };
+    use mantissa::runtime::types::{RuntimeSandboxNetworkMode, RuntimeSandboxPolicy};
     use mantissa::volumes::types::FilesystemOwnership;
     use mantissa::workload::execution::{
         ExecutionAssignment, ImagePlatformManifest, ResolvedExecution, SelectedExecutionPlatform,
@@ -1074,7 +1092,7 @@ local_test!(rest_task_attach_websocket_streams_frames_and_input, {
             .get(&runtime_handle(task_id))
             .cloned()
             .unwrap_or_default(),
-        vec![b"echo cluster attach\n".to_vec()]
+        vec![RuntimeExecInput::Data(b"echo cluster attach\n".to_vec())]
     );
     listener.shutdown().await;
 });
@@ -1145,6 +1163,7 @@ local_test!(rest_task_exec_websocket_streams_frames_input_and_result, {
         vec![(
             runtime_handle(task_id),
             RuntimeExecOptions {
+                interrupt_on_disconnect: false,
                 command: vec![
                     "sh".to_string(),
                     "-c".to_string(),
@@ -1168,7 +1187,7 @@ local_test!(rest_task_exec_websocket_streams_frames_input_and_result, {
             .get(&runtime_handle(task_id))
             .cloned()
             .unwrap_or_default(),
-        vec![b"echo cluster exec\n".to_vec()]
+        vec![RuntimeExecInput::Data(b"echo cluster exec\n".to_vec())]
     );
     listener.shutdown().await;
 });

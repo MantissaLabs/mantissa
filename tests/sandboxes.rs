@@ -9,9 +9,10 @@ use mantissa::runtime::types::{RuntimeBackend, RuntimeListScope};
 use mantissa::server::headless::{HeadlessConfig, HeadlessKeys, HeadlessNode};
 use mantissa_client::gpu::GpuRequest;
 use mantissa_client::resources::WorkloadResources;
-use mantissa_client::sandboxes::{self, Code, CreateSandbox, SandboxError};
+use mantissa_client::sandboxes::{self, Code, CreateSandbox, ExecInput, SandboxError};
 use mantissa_net::noise::NoiseKeys;
 use mantissa_protocol::sandboxes_capnp::sandboxes::Client;
+use mantissa_protocol::task::task_log_sink;
 use mantissa_store::database::Database;
 use std::sync::Arc;
 use std::time::Duration;
@@ -286,6 +287,20 @@ local_test!(sandbox_holds_its_gpu_until_termination, {
         .expect("release reused card");
 });
 
+/// The in-memory worker drains terminal input and returns only an exit status.
+struct SilentCommand;
+
+impl task_log_sink::Server for SilentCommand {
+    /// Acknowledge completion so the worker can finish its output stream.
+    async fn end(
+        self: std::rc::Rc<Self>,
+        _: task_log_sink::EndParams,
+        _: task_log_sink::EndResults,
+    ) -> Result<(), capnp::Error> {
+        Ok(())
+    }
+}
+
 // A stale replica must never authorize a command or stop while its worker is unreachable.
 local_test!(sandbox_routes_to_the_worker_and_reports_partitions, {
     let _guard = RuntimeBackendOverrideGuard::install_factory(Arc::new(|| vfio_gpu_worker()));
@@ -317,6 +332,37 @@ local_test!(sandbox_routes_to_the_worker_and_reports_partitions, {
         visible,
         "sandbox never became visible through the other peer"
     );
+
+    let terminal = sandboxes::exec(
+        client,
+        sandbox.id,
+        &["/bin/sh".into()],
+        ExecInput::Terminal {
+            width: 80,
+            height: 24,
+        },
+        capnp_rpc::new_client(SilentCommand),
+    )
+    .await
+    .expect("open a terminal on the assigned worker");
+
+    let invalid = mantissa_client::tasks::exec::resize(&terminal, 0, 40).await;
+    assert!(invalid.is_err(), "accepted zero columns");
+    mantissa_client::tasks::exec::resize(&terminal, 120, 40)
+        .await
+        .expect("invalid resize must leave the worker terminal usable");
+
+    terminal
+        .close_input_request()
+        .send()
+        .promise
+        .await
+        .expect("send EOF");
+    let result = mantissa_client::tasks::wait_exec_result(&terminal)
+        .await
+        .expect("read worker result");
+    assert_eq!(result.exit_code, Some(0));
+    drop(terminal);
 
     let partition = peer.make_peer_control_plane_unreachable(worker).await;
     let error = sandboxes::terminate(client, sandbox.id)

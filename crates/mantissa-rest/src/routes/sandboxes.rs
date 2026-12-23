@@ -5,17 +5,21 @@ use crate::auth::RestAuth;
 use crate::error::RestError;
 use crate::extract::{RestJson, RestQuery};
 use crate::state::AppState;
+use crate::stream::task_exec::{TaskInteractiveEvent, TaskInteractiveSession};
 use axum::Json;
+use axum::extract::ws::{Message, WebSocketUpgrade};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use mantissa_client::sandboxes::{self, Code, CreateSandbox, Sandbox, SandboxError, SandboxPage};
+use mantissa_client::sandboxes::{
+    self, Code, CreateSandbox, ExecInput, Sandbox, SandboxError, SandboxPage,
+};
 use mantissa_protocol::task::{TaskLogStream, task_log_sink};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::rc::Rc;
-use utoipa::ToSchema;
+use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
 const STREAM_LIMIT: usize = 1024 * 1024;
@@ -177,6 +181,69 @@ pub async fn exec(
         .map_err(worker_error_to_rest)
 }
 
+#[derive(Deserialize, IntoParams)]
+#[serde(deny_unknown_fields)]
+#[into_params(parameter_in = Query)]
+pub struct TerminalQuery {
+    /// Shell executable in the image.
+    #[param(default = "/bin/sh")]
+    shell: Option<String>,
+    /// Initial width in columns.
+    #[param(default = 80, minimum = 1, maximum = 65535)]
+    width: Option<u16>,
+    /// Initial height in rows.
+    #[param(default = 24, minimum = 1, maximum = 65535)]
+    height: Option<u16>,
+}
+
+/// Start a shell only once the authenticated client has upgraded to a WebSocket.
+#[utoipa::path(get, path = "/v1/sandboxes/{id}/terminal", tag = "sandboxes",
+    params(("id" = Uuid, Path), TerminalQuery),
+    responses((status = 101, description = "Send binary input or TaskInteractiveClientMessage JSON, including resize. The worker streams console output and the command result.", body = TaskInteractiveEvent))
+)]
+pub async fn terminal(
+    State(state): State<AppState>,
+    _auth: RestAuth,
+    Path(id): Path<Uuid>,
+    RestQuery(query): RestQuery<TerminalQuery>,
+    ws: WebSocketUpgrade,
+) -> Result<Response, RestError> {
+    let width = query.width.unwrap_or(80);
+    let height = query.height.unwrap_or(24);
+    if width == 0 || height == 0 {
+        return Err(RestError::bad_request(
+            "terminal dimensions must be positive",
+        ));
+    }
+
+    let shell = query.shell.unwrap_or_else(|| "/bin/sh".into());
+    if shell.trim().is_empty() || shell.contains('\0') {
+        return Err(RestError::bad_request("expected a shell executable"));
+    }
+
+    let input = ExecInput::Terminal { width, height };
+    Ok(ws
+        .max_message_size(64 * 1024)
+        .on_upgrade(move |mut socket| async move {
+            let session = state
+                .client()
+                .sandbox(move |client| async move {
+                    Ok(TaskInteractiveSession::exec(async move |sink| {
+                        sandboxes::exec(&client, id, &[shell], input, sink).await
+                    }))
+                })
+                .await;
+
+            match session {
+                Ok(session) => session.serve(socket, None).await,
+                Err(error) => {
+                    let event = TaskInteractiveEvent::error(error.to_string());
+                    let _ = socket.send(Message::text(event.into_json_text())).await;
+                }
+            }
+        }))
+}
+
 /// Capture output on the RPC thread until the worker reports the command's exit.
 /// A command can finish before reading its entire input.
 async fn run_command(
@@ -187,7 +254,12 @@ async fn run_command(
 ) -> anyhow::Result<SandboxOutput> {
     let output = Rc::new(RefCell::new(Capture::default()));
     let sink = capnp_rpc::new_client(OutputSink(output.clone()));
-    let session = sandboxes::exec(&client, id, &command, !input.is_empty(), sink).await?;
+    let mode = if input.is_empty() {
+        ExecInput::Closed
+    } else {
+        ExecInput::Stdin
+    };
+    let session = sandboxes::exec(&client, id, &command, mode, sink).await?;
 
     let wait = mantissa_client::tasks::wait_exec_result(&session);
     tokio::pin!(wait);
@@ -213,13 +285,8 @@ async fn run_command(
 async fn send_input(
     session: &mantissa_protocol::task::task_exec_session::Client,
     input: &[u8],
-) -> Result<(), capnp::Error> {
-    for chunk in input.chunks(16 * 1024) {
-        let mut push = session.push_input_request();
-        push.get().set_data(chunk);
-        push.send().await?;
-    }
-
+) -> anyhow::Result<()> {
+    mantissa_client::tasks::exec::push_input(session, input).await?;
     session.close_input_request().send().promise.await?;
     Ok(())
 }

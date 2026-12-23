@@ -669,7 +669,7 @@ impl RuntimeBackend for FirecrackerRuntimeBackend {
         runtime_id: &str,
         options: &RuntimeExecOptions,
         output: tokio::sync::mpsc::Sender<RuntimeLogFrame>,
-        input: tokio::sync::mpsc::Receiver<Vec<u8>>,
+        input: tokio::sync::mpsc::Receiver<RuntimeExecInput>,
     ) -> RuntimeResult<RuntimeExecResult> {
         self.exec_guest_stream(runtime_id, options, output, input)
             .await

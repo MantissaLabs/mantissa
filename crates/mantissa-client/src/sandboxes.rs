@@ -156,19 +156,33 @@ pub async fn terminate(client: &sandboxes::Client, id: Uuid) -> Result<Option<Sa
     read_result(response.get()?.get_result()?)
 }
 
+/// A terminal always receives input and combines stdout and stderr.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExecInput {
+    Closed,
+    Stdin,
+    Terminal { width: u16, height: u16 },
+}
+
 /// Start a single command. A lost reply must never cause automatic replay.
 pub async fn exec(
     client: &sandboxes::Client,
     id: Uuid,
     command: &[String],
-    stdin: bool,
+    input: ExecInput,
     sink: task_log_sink::Client,
 ) -> Result<task_exec_session::Client> {
     let mut request = client.exec_request();
     let mut body = request.get();
     body.set_id(id.as_bytes());
-    body.set_stdin(stdin);
+    body.set_stdin(input != ExecInput::Closed);
     body.set_sink(sink);
+
+    if let ExecInput::Terminal { width, height } = input {
+        let mut terminal = body.reborrow().init_terminal();
+        terminal.set_width(width);
+        terminal.set_height(height);
+    }
 
     let mut args = body.init_command(command.len().try_into()?);
     for (index, arg) in command.iter().enumerate() {

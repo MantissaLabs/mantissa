@@ -6,13 +6,7 @@ use crate::{
     extract::{RestJson, RestQuery},
     routes::worker_error_to_rest,
     state::AppState,
-    stream::{
-        task_exec::{
-            TaskInteractiveEvent, TaskInteractiveInput, TaskInteractiveSession,
-            decode_client_message,
-        },
-        task_logs::TaskLogEvent,
-    },
+    stream::{task_exec::TaskInteractiveEvent, task_logs::TaskLogEvent},
     types::tasks::{
         TaskAttachQuery, TaskDetail, TaskExecQuery, TaskLogsQuery, TaskStartRequest, TaskSummary,
     },
@@ -20,10 +14,7 @@ use crate::{
 use axum::{
     Json,
     body::Body,
-    extract::{
-        Path, State,
-        ws::{Message, WebSocket, WebSocketUpgrade},
-    },
+    extract::{Path, State, ws::WebSocketUpgrade},
     http::header::CONTENT_TYPE,
     response::{IntoResponse, Response},
 };
@@ -142,7 +133,7 @@ pub async fn attach(
         .await
         .map_err(worker_error_to_rest)?;
     Ok(ws
-        .on_upgrade(move |socket| drive_task_websocket(socket, session, None))
+        .on_upgrade(move |socket| session.serve(socket, None))
         .into_response())
 }
 
@@ -170,7 +161,7 @@ pub async fn exec(
         .await
         .map_err(worker_error_to_rest)?;
     Ok(ws
-        .on_upgrade(move |socket| drive_task_websocket(socket, session, None))
+        .on_upgrade(move |socket| session.serve(socket, None))
         .into_response())
 }
 
@@ -193,86 +184,4 @@ pub async fn stop(
         .await
         .map(Json)
         .map_err(worker_error_to_rest)
-}
-
-/// Drives one bidirectional task WebSocket until either side closes.
-pub(super) async fn drive_task_websocket(
-    mut socket: WebSocket,
-    mut session: TaskInteractiveSession,
-    initial_event: Option<TaskInteractiveEvent>,
-) {
-    if let Some(event) = initial_event
-        && socket
-            .send(Message::text(event.into_json_text()))
-            .await
-            .is_err()
-    {
-        return;
-    }
-
-    let requires_result = session.requires_result();
-    let mut end_seen = false;
-    let mut result_seen = !requires_result;
-    loop {
-        tokio::select! {
-            event = session.recv_event() => {
-                let Some(event) = event else {
-                    let _ignored = socket.send(Message::Close(None)).await;
-                    return;
-                };
-                match event {
-                    TaskInteractiveEvent::End => end_seen = true,
-                    TaskInteractiveEvent::Result { .. } | TaskInteractiveEvent::Error { .. } => {
-                        if requires_result {
-                            result_seen = true;
-                        }
-                    }
-                    TaskInteractiveEvent::Frame { .. }
-                    | TaskInteractiveEvent::SelectedTask { .. } => {}
-                }
-                if socket.send(Message::text(event.into_json_text())).await.is_err() {
-                    return;
-                }
-                if end_seen && result_seen {
-                    let _ignored = socket.send(Message::Close(None)).await;
-                    return;
-                }
-            }
-            message = socket.recv() => {
-                match message {
-                    Some(Ok(Message::Text(text))) => {
-                        match decode_client_message(text.as_str()) {
-                            Ok(input) => {
-                                if session.send_input(input).await.is_err() {
-                                    let event = TaskInteractiveEvent::error("task stream session is closed");
-                                    let _ignored = socket.send(Message::text(event.into_json_text())).await;
-                                    return;
-                                }
-                            }
-                            Err(message) => {
-                                let event = TaskInteractiveEvent::error(message);
-                                if socket.send(Message::text(event.into_json_text())).await.is_err() {
-                                    return;
-                                }
-                            }
-                        }
-                    }
-                    Some(Ok(Message::Binary(bytes))) => {
-                        if session
-                            .send_input(TaskInteractiveInput::Data(bytes.to_vec()))
-                            .await
-                            .is_err()
-                        {
-                            let event = TaskInteractiveEvent::error("task stream session is closed");
-                            let _ignored = socket.send(Message::text(event.into_json_text())).await;
-                            return;
-                        }
-                    }
-                    Some(Ok(Message::Close(_))) | None => return,
-                    Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))) => {}
-                    Some(Err(_)) => return,
-                }
-            }
-        }
-    }
 }

@@ -9,9 +9,9 @@ use tokio::sync::mpsc::{Receiver as MpscReceiver, Sender as MpscSender};
 use crate::runtime::registry_auth::RegistryAuth;
 use crate::runtime::types::{
     RuntimeAttachmentTarget, RuntimeBackend, RuntimeCapabilities, RuntimeCreateRequest,
-    RuntimeError, RuntimeExecOptions, RuntimeExecResult, RuntimeInfo, RuntimeListScope,
-    RuntimeLogFrame, RuntimeLogsOptions, RuntimeNetworkConfig, RuntimeResult, RuntimeStateInfo,
-    RuntimeSupportProfile, RuntimeUsageSample,
+    RuntimeError, RuntimeExecInput, RuntimeExecOptions, RuntimeExecResult, RuntimeInfo,
+    RuntimeListScope, RuntimeLogFrame, RuntimeLogsOptions, RuntimeNetworkConfig, RuntimeResult,
+    RuntimeStateInfo, RuntimeSupportProfile, RuntimeUsageSample,
 };
 use crate::workload::model::ExecutionPlatform;
 
@@ -318,7 +318,7 @@ impl RuntimeBackend for InMemoryRuntimeBackend {
         runtime_id: &str,
         options: &RuntimeExecOptions,
         _output_tx: MpscSender<RuntimeLogFrame>,
-        mut input_rx: MpscReceiver<Vec<u8>>,
+        mut input_rx: MpscReceiver<RuntimeExecInput>,
     ) -> RuntimeResult<RuntimeExecResult> {
         if options.command.is_empty() {
             return Err(RuntimeError::OperationFailed(

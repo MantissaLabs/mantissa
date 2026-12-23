@@ -16,15 +16,26 @@ interface Sandboxes {
   inspect @2 (id :Data) -> (result :SandboxResult);
   # Ask the assigned worker for the current status of one sandbox.
 
-  exec @3 (id :Data, command :List(Text), stdin :Bool, sink :Task.TaskLogSink)
+  exec @3 (id :Data, command :List(Text), stdin :Bool, sink :Task.TaskLogSink,
+           terminal :TerminalSize)
       -> (session :Task.TaskExecSession, failure :Failure);
   # Run the command in /tmp. The first argument names the executable.
   # Set stdin to send input through the session. The sink receives output.
+  # Supply terminal with stdin enabled to combine output on a pseudo-terminal.
+  # Omit it for separate stdout and stderr. A failure replaces the session.
   # If the reply is lost, the command may already have run.
 
   terminate @4 (id :Data) -> (result :SandboxResult);
   # Stop all commands and discard the sandbox's private files.
   # Return the stopping state while cleanup is pending.
+}
+
+struct TerminalSize {
+  width @0 :UInt16;
+  # Initial number of columns. Must be positive.
+
+  height @1 :UInt16;
+  # Initial number of rows. Must be positive.
 }
 
 struct CreateRequest {

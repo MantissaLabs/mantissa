@@ -112,8 +112,11 @@ pub(crate) async fn run(cfg: &ClientConfig, command: SandboxesCommand) -> Result
         SandboxesCommand::Terminate { id } => {
             sandboxes::terminate(&client, id).await?;
         }
-        SandboxesCommand::Exec { id, command } => {
-            crate::tasks::exec::sandbox(&client, id, command).await?
+        SandboxesCommand::Shell { id } => {
+            crate::tasks::exec::sandbox(&client, id, vec!["/bin/sh".into()], true).await?
+        }
+        SandboxesCommand::Exec { id, command, tty } => {
+            crate::tasks::exec::sandbox(&client, id, command, tty).await?
         }
     }
 

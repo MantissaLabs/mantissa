@@ -402,6 +402,7 @@ fn expected_operations() -> BTreeSet<(String, String)> {
         ("GET", "/v1/runtimes/firecracker/boot"),
         ("GET", "/v1/sandboxes"),
         ("GET", "/v1/sandboxes/{id}"),
+        ("GET", "/v1/sandboxes/{id}/terminal"),
         ("GET", "/v1/scheduler/summary"),
         ("GET", "/v1/secrets"),
         ("GET", "/v1/secrets/{name}"),

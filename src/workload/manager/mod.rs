@@ -9,8 +9,8 @@ use crate::network::types::NetworkStatus;
 use crate::registry::Registry;
 use crate::runtime::set::RuntimeSet;
 use crate::runtime::types::{
-    RuntimeAttachOptions, RuntimeCapabilities, RuntimeError, RuntimeExecOptions, RuntimeExecResult,
-    RuntimeInstanceRef, RuntimeLogFrame, RuntimeLogsOptions, RuntimeUsageSample,
+    RuntimeAttachOptions, RuntimeCapabilities, RuntimeError, RuntimeExecInput, RuntimeExecOptions,
+    RuntimeExecResult, RuntimeInstanceRef, RuntimeLogFrame, RuntimeLogsOptions, RuntimeUsageSample,
 };
 use crate::scheduler::placement::ServicePlacementPreference;
 use crate::scheduler::{Scheduler, SchedulerError, SlotId};
@@ -2827,7 +2827,7 @@ impl WorkloadManager {
         id: Uuid,
         options: &RuntimeExecOptions,
         output_tx: MpscSender<RuntimeLogFrame>,
-        input_rx: MpscReceiver<Vec<u8>>,
+        input_rx: MpscReceiver<RuntimeExecInput>,
     ) -> Result<RuntimeExecResult, anyhow::Error> {
         let spec = self.load_spec(id).await?;
         if spec.node_id != self.local_node_id {

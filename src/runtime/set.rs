@@ -8,10 +8,10 @@ use tracing::warn;
 use crate::runtime::registry_auth::RegistryAuth;
 use crate::runtime::types::{
     RuntimeAttachOptions, RuntimeAttachmentTarget, RuntimeBackend, RuntimeCapabilities,
-    RuntimeCreateRequest, RuntimeError, RuntimeEvents, RuntimeExecOptions, RuntimeExecResult,
-    RuntimeInfo, RuntimeInstanceRef, RuntimeListScope, RuntimeLogFrame, RuntimeLogsOptions,
-    RuntimeNetworkConfig, RuntimeResult, RuntimeSupportContract, RuntimeSupportProfile,
-    RuntimeUsageSample, StartupDeadline,
+    RuntimeCreateRequest, RuntimeError, RuntimeEvents, RuntimeExecInput, RuntimeExecOptions,
+    RuntimeExecResult, RuntimeInfo, RuntimeInstanceRef, RuntimeListScope, RuntimeLogFrame,
+    RuntimeLogsOptions, RuntimeNetworkConfig, RuntimeResult, RuntimeSupportContract,
+    RuntimeSupportProfile, RuntimeUsageSample, StartupDeadline,
 };
 use crate::workload::model::{ExecutionPlatform, IsolationMode};
 
@@ -645,7 +645,7 @@ impl RuntimeSet {
         runtime: &RuntimeInstanceRef,
         options: &RuntimeExecOptions,
         output_tx: MpscSender<RuntimeLogFrame>,
-        input_rx: MpscReceiver<Vec<u8>>,
+        input_rx: MpscReceiver<RuntimeExecInput>,
     ) -> RuntimeResult<RuntimeExecResult> {
         self.backend_for_runtime(runtime)?
             .exec_instance_stream(&runtime.handle, options, output_tx, input_rx)

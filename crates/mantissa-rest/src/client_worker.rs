@@ -2315,7 +2315,6 @@ fn start_task_attach(
     let config = config.clone();
     let (events_tx, events_rx) = mpsc::channel(TASK_INTERACTIVE_EVENT_BUFFER);
     let (input_tx, input_rx) = mpsc::channel(TASK_INTERACTIVE_EVENT_BUFFER);
-    let (cancel_tx, cancel_rx) = oneshot::channel();
 
     tokio::task::spawn_local(async move {
         let sink = crate::stream::task_exec::new_task_interactive_sink(events_tx.clone());
@@ -2331,7 +2330,7 @@ fn start_task_attach(
         };
 
         match tasks::attach_with_sink(&config, &selector, &options, sink).await {
-            Ok(session) => drive_attach_session(session, input_rx, cancel_rx, events_tx).await,
+            Ok(session) => drive_attach_session(session, input_rx, events_tx).await,
             Err(error) => {
                 let _ignored = events_tx
                     .send(TaskInteractiveEvent::error(error.to_string()))
@@ -2340,9 +2339,7 @@ fn start_task_attach(
         }
     });
 
-    Ok(TaskInteractiveSession::new(
-        input_tx, events_rx, cancel_tx, false,
-    ))
+    Ok(TaskInteractiveSession::new(input_tx, events_rx, false))
 }
 
 /// Starts one worker-local task exec bridge and returns its WebSocket channels.
@@ -2356,12 +2353,8 @@ fn start_task_exec(
         .map_err(ClientWorkerError::InvalidRequest)?;
     let selector = clean_required_name("task selector", &selector)?.to_string();
     let config = config.clone();
-    let (events_tx, events_rx) = mpsc::channel(TASK_INTERACTIVE_EVENT_BUFFER);
-    let (input_tx, input_rx) = mpsc::channel(TASK_INTERACTIVE_EVENT_BUFFER);
-    let (cancel_tx, cancel_rx) = oneshot::channel();
 
-    tokio::task::spawn_local(async move {
-        let sink = crate::stream::task_exec::new_task_interactive_sink(events_tx.clone());
+    Ok(TaskInteractiveSession::exec(async move |sink| {
         let options = tasks::TaskExecOptions {
             command: request.command,
             stdin: request.stdin,
@@ -2373,49 +2366,19 @@ fn start_task_exec(
             tty_height: request.tty_height,
         };
 
-        match tasks::exec_with_sink(&config, &selector, &options, sink).await {
-            Ok(session) => {
-                let wait_session = session.clone();
-                let wait_events = events_tx.clone();
-                tokio::task::spawn_local(async move {
-                    match tasks::wait_exec_result(&wait_session).await {
-                        Ok(result) => {
-                            let _ignored = wait_events
-                                .send(TaskInteractiveEvent::result(result.exit_code))
-                                .await;
-                        }
-                        Err(error) => {
-                            let _ignored = wait_events
-                                .send(TaskInteractiveEvent::error(error.to_string()))
-                                .await;
-                        }
-                    }
-                });
-                drive_exec_session(session, input_rx, cancel_rx, events_tx).await;
-            }
-            Err(error) => {
-                let _ignored = events_tx
-                    .send(TaskInteractiveEvent::error(error.to_string()))
-                    .await;
-            }
-        }
-    });
-
-    Ok(TaskInteractiveSession::new(
-        input_tx, events_rx, cancel_tx, true,
-    ))
+        tasks::exec_with_sink(&config, &selector, &options, sink).await
+    }))
 }
 
 /// Forwards WebSocket input events into one Cap'n Proto attach session.
 async fn drive_attach_session(
     session: mantissa_protocol::task::task_attach_session::Client,
     mut input_rx: mpsc::Receiver<TaskInteractiveInput>,
-    mut cancel_rx: oneshot::Receiver<()>,
     events_tx: mpsc::Sender<TaskInteractiveEvent>,
 ) {
     loop {
         tokio::select! {
-            _ = &mut cancel_rx => {
+            _ = events_tx.closed() => {
                 close_attach_input(&session, &events_tx).await;
                 return;
             }
@@ -2426,38 +2389,12 @@ async fn drive_attach_session(
                             return;
                         }
                     }
+                    Some(TaskInteractiveInput::Resize { .. }) => {
+                        let error = TaskInteractiveEvent::error("resize requires an exec terminal");
+                        let _ = events_tx.send(error).await;
+                    }
                     Some(TaskInteractiveInput::CloseInput) | None => {
                         close_attach_input(&session, &events_tx).await;
-                        return;
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Forwards WebSocket input events into one Cap'n Proto exec session.
-async fn drive_exec_session(
-    session: mantissa_protocol::task::task_exec_session::Client,
-    mut input_rx: mpsc::Receiver<TaskInteractiveInput>,
-    mut cancel_rx: oneshot::Receiver<()>,
-    events_tx: mpsc::Sender<TaskInteractiveEvent>,
-) {
-    loop {
-        tokio::select! {
-            _ = &mut cancel_rx => {
-                close_exec_input(&session, &events_tx).await;
-                return;
-            }
-            input = input_rx.recv() => {
-                match input {
-                    Some(TaskInteractiveInput::Data(bytes)) => {
-                        if !push_exec_input(&session, bytes, &events_tx).await {
-                            return;
-                        }
-                    }
-                    Some(TaskInteractiveInput::CloseInput) | None => {
-                        close_exec_input(&session, &events_tx).await;
                         return;
                     }
                 }
@@ -2485,40 +2422,9 @@ async fn push_attach_input(
     }
 }
 
-/// Pushes one stdin chunk into an exec session and reports failures in-band.
-async fn push_exec_input(
-    session: &mantissa_protocol::task::task_exec_session::Client,
-    bytes: Vec<u8>,
-    events_tx: &mpsc::Sender<TaskInteractiveEvent>,
-) -> bool {
-    let mut request = session.push_input_request();
-    request.get().set_data(&bytes);
-    match request.send().await {
-        Ok(()) => true,
-        Err(error) => {
-            let _ignored = events_tx
-                .send(TaskInteractiveEvent::error(error.to_string()))
-                .await;
-            false
-        }
-    }
-}
-
 /// Closes stdin on an attach session and reports failures in-band.
 async fn close_attach_input(
     session: &mantissa_protocol::task::task_attach_session::Client,
-    events_tx: &mpsc::Sender<TaskInteractiveEvent>,
-) {
-    if let Err(error) = session.close_input_request().send().promise.await {
-        let _ignored = events_tx
-            .send(TaskInteractiveEvent::error(error.to_string()))
-            .await;
-    }
-}
-
-/// Closes stdin on an exec session and reports failures in-band.
-async fn close_exec_input(
-    session: &mantissa_protocol::task::task_exec_session::Client,
     events_tx: &mpsc::Sender<TaskInteractiveEvent>,
 ) {
     if let Err(error) = session.close_input_request().send().promise.await {

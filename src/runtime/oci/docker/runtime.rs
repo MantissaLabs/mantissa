@@ -28,9 +28,10 @@ use crate::runtime::registry_auth::RegistryAuth;
 use crate::runtime::types::RuntimeSupportContract;
 use crate::runtime::types::{
     RuntimeAttachOptions, RuntimeAttachmentTarget, RuntimeBackend, RuntimeCapabilities,
-    RuntimeCreateRequest, RuntimeError, RuntimeEvents, RuntimeExecOptions, RuntimeExecResult,
-    RuntimeInfo, RuntimeListScope, RuntimeLogFrame, RuntimeLogsOptions, RuntimeNetworkConfig,
-    RuntimePortBinding, RuntimeResult, RuntimeSupportProfile, RuntimeUsageSample,
+    RuntimeCreateRequest, RuntimeError, RuntimeEvents, RuntimeExecInput, RuntimeExecOptions,
+    RuntimeExecResult, RuntimeInfo, RuntimeListScope, RuntimeLogFrame, RuntimeLogsOptions,
+    RuntimeNetworkConfig, RuntimePortBinding, RuntimeResult, RuntimeSupportProfile,
+    RuntimeUsageSample,
 };
 use crate::workload::model::{ExecutionPlatform, IsolationMode};
 
@@ -363,7 +364,7 @@ impl RuntimeBackend for DockerRuntimeBackend {
         container_id: &str,
         options: &RuntimeExecOptions,
         output_tx: MpscSender<RuntimeLogFrame>,
-        input_rx: MpscReceiver<Vec<u8>>,
+        input_rx: MpscReceiver<RuntimeExecInput>,
     ) -> RuntimeResult<RuntimeExecResult> {
         self.exec_container_interactive(container_id, options, output_tx, input_rx)
             .await

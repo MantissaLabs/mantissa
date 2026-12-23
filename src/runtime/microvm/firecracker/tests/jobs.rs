@@ -68,6 +68,23 @@ async fn firecracker_standalone_sandbox_preserves_files_and_policy() -> Result<(
                             .await?;
                         sandbox_command(root, &["exec", id, "--", "/payload", "sandbox-read"])
                             .await?;
+                        let output = sandbox_command(
+                            root,
+                            &[
+                                "exec",
+                                "--tty",
+                                id,
+                                "--",
+                                "/payload",
+                                "sandbox-terminal-exec",
+                            ],
+                        )
+                        .await?;
+                        ensure!(
+                            output.trim() == "received 0 bytes",
+                            "unexpected terminal output {output:?}"
+                        );
+
                         sandbox_command(root, &["terminate", id]).await?;
 
                         Ok(())

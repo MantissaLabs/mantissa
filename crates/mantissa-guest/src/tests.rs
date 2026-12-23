@@ -756,7 +756,7 @@ async fn streamed_exec_preserves_pipes_and_reports_exit_after_eof() -> anyhow::R
         .await
 }
 
-/// Resizes a live terminal and sends canonical EOF without closing its output.
+/// Check the default terminal type, live resize and canonical EOF without closing output.
 #[tokio::test]
 async fn streamed_exec_resizes_terminal_and_preserves_output_on_eof() -> anyhow::Result<()> {
     use crate::model::{ExecOutput, StreamExecRequest, TerminalSize};
@@ -773,7 +773,8 @@ async fn streamed_exec_resizes_terminal_and_preserves_output_on_eof() -> anyhow:
                 command: vec![
                     "/bin/sh".into(),
                     "-c".into(),
-                    "stty -echo\nprintf 'ready\\n'\nread -r line\nstty size >&2\ncat".into(),
+                    "stty -echo\nprintf '%s ready\\n' \"$TERM\"\nread -r line\nstty size >&2\ncat"
+                        .into(),
                 ],
                 stdin: true,
                 stdout: true,
@@ -792,6 +793,8 @@ async fn streamed_exec_resizes_terminal_and_preserves_output_on_eof() -> anyhow:
                     assert_eq!(chunk.output, ExecOutput::Terminal);
                     output.extend(chunk.bytes);
                 }
+
+                assert_eq!(output, b"xterm ready\r\n");
 
                 stream
                     .input
