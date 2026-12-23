@@ -3,12 +3,13 @@
 use super::*;
 use crate::common::privileged_networking::run_privileged_test_child;
 use anyhow::{Result, ensure};
+use mantissa::network::claims::preferred_resolver_address;
 use mantissa::network::snat::ownership::domain;
 use mantissa::network::types::compute_network_id;
 use mantissa::runtime::set::RuntimeSet;
 use mantissa::runtime::testing::{IN_MEMORY_RUNTIME_BACKEND_KIND, InMemoryRuntimeBackend};
 use mantissa::scheduler::placement::{PlacementConstraint, PlacementConstraintSelector};
-use mantissa::server::headless::{HeadlessConfig, HeadlessTransport};
+use mantissa::server::headless::{HeadlessConfig, HeadlessKeys, HeadlessTransport};
 use mantissa_client::config::ClientConfig;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -108,7 +109,7 @@ async fn check_withdrawal(
     Ok(())
 }
 
-/// Each daemon has its own Linux network namespace, mount namespace and BPF filesystem.
+/// Run one publisher with its own network namespace, BPF maps and overlay address history.
 async fn start_worker() -> Result<()> {
     let directory = PathBuf::from(std::env::var_os(WORKER).context("missing publisher directory")?);
     let name = std::fs::read_to_string(directory.join("name"))?;
@@ -132,8 +133,15 @@ async fn start_worker() -> Result<()> {
         config.network.nodeport.ip = Some(address.clone());
     });
 
+    let id = std::fs::read_to_string(directory.join("id"))?.parse()?;
+    let db = common::temp_db(&directory.join("state.redb"));
+    let keys = HeadlessKeys::new(
+        Arc::new(common::fixed_noise_keys(0x11)),
+        ed25519_dalek::SigningKey::from_bytes(&[0xA5; 32]),
+    );
     let backend = InMemoryRuntimeBackend::with_network_namespace(start_backend(name.clone())?);
-    let node = HeadlessNode::new_with_config(HeadlessConfig {
+    let config = HeadlessConfig {
+        local_volume_root: Some(directory.join("volumes")),
         runtime_set: Some(RuntimeSet::singleton(
             IN_MEMORY_RUNTIME_BACKEND_KIND,
             Arc::new(backend),
@@ -141,8 +149,11 @@ async fn start_worker() -> Result<()> {
         listen_addr: listen.clone(),
         transport: HeadlessTransport::Tcp { addr: listen },
         ..crate::privileged_headless_config()
-    })
-    .await?;
+    };
+    let node = HeadlessNode::new_with(db, id, keys, config)
+        .await
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+
     let mut request = node.clients.cluster.networks.create_request();
     let mut spec = request.get().init_spec();
     spec.set_name(NETWORK);
@@ -169,9 +180,11 @@ async fn start_worker() -> Result<()> {
         .networks
         .get_spec(network)?
         .context("missing overlay")?;
-    std::fs::write(directory.join("token"), node.current_join_token().await?)?;
-    std::fs::write(directory.join("id"), node.id.to_string())?;
+    let resolver = preferred_resolver_address(&spec, node.id)?;
     let previous = domain(&spec);
+
+    std::fs::write(directory.join("token"), node.current_join_token().await?)?;
+    std::fs::write(directory.join("resolver"), resolver.to_string())?;
     std::fs::write(directory.join("domain"), previous.to_string())?;
 
     let withdrawal_socket = directory.join(WITHDRAWAL_SOCKET);
@@ -223,6 +236,9 @@ impl Publisher {
         .await?;
         namespace.run(|| std::fs::write("/proc/sys/net/ipv4/ip_forward", "1"))??;
 
+        // Fixed node IDs give the two independent overlays distinct DNS resolvers.
+        let id = Uuid::from_u128(u128::from(lane));
+        std::fs::write(directory.join("id"), id.to_string())?;
         std::fs::write(directory.join("name"), &name)?;
         std::fs::write(directory.join("address"), address.to_string())?;
         std::fs::write(directory.join("port"), port.to_string())?;
@@ -307,6 +323,13 @@ async fn exercise_publishers() -> Result<()> {
             )
             .await,
             "both independent NodePorts must return their own HTTP payload before joining"
+        );
+
+        // A resolver conflict would restart the backends during the ownership check.
+        ensure!(
+            std::fs::read_to_string(a.directory.join("resolver"))?
+                != std::fs::read_to_string(b.directory.join("resolver"))?,
+            "publishers must start with distinct DNS resolver addresses"
         );
 
         let previous = a.sources().await?;
