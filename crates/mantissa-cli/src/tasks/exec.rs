@@ -1,7 +1,6 @@
 use crate::tasks::attach::{
-    CliTaskAttachSink, DEFAULT_DETACH_KEYS, DetachSequence, DetachSequenceMatcher,
-    InputPumpOutcome, RawModeGuard, StdinEvent, consume_detach_input, sanitize_terminal_size,
-    spawn_stdin_reader, write_detach_newline,
+    CliTaskAttachSink, InputPumpOutcome, RawModeGuard, pump_input, sanitize_terminal_size,
+    write_detach_newline,
 };
 use anyhow::{Result, anyhow};
 use capnp_rpc::new_client;
@@ -53,63 +52,6 @@ impl TaskExecOptions<'_> {
             tty_width: None,
             tty_height: None,
         })
-    }
-}
-
-/// Relay window changes and keystrokes until the user disconnects or stdin ends.
-async fn pump_exec_input(
-    session: &task_exec_session::Client,
-    detach_sequence: Option<DetachSequence>,
-    allow_fallback_detach: bool,
-    #[cfg(unix)] mut resizes: Option<tokio::signal::unix::Signal>,
-) -> Result<InputPumpOutcome> {
-    let mut stdin = spawn_stdin_reader()?;
-    let mut matcher = detach_sequence.map(DetachSequenceMatcher::new);
-
-    loop {
-        #[cfg(unix)]
-        let event = match &mut resizes {
-            Some(signal) => tokio::select! {
-                biased;
-                Some(()) = signal.recv() => {
-                    if let Ok((width, height)) = terminal_size()
-                        && width > 0 && height > 0
-                    {
-                        tasks::exec::resize(session, width, height).await?;
-                    }
-
-                    continue;
-                }
-                event = stdin.recv() => event,
-            },
-            None => stdin.recv().await,
-        };
-        #[cfg(not(unix))]
-        let event = stdin.recv().await;
-
-        let event =
-            event.ok_or_else(|| anyhow!("stdin reader stopped unexpectedly during exec"))?;
-
-        let chunk = match event {
-            StdinEvent::Data(chunk) => chunk,
-            StdinEvent::Eof => {
-                if let Some(matcher) = matcher.as_mut() {
-                    tasks::exec::push_input(session, &matcher.finish()).await?;
-                }
-
-                session.close_input_request().send().promise.await?;
-                return Ok(InputPumpOutcome::Eof);
-            }
-            StdinEvent::Error(err) => return Err(anyhow!("failed to read stdin for exec: {err}")),
-        };
-
-        let (forwarded, detached) =
-            consume_detach_input(matcher.as_mut(), &chunk, allow_fallback_detach);
-        tasks::exec::push_input(session, &forwarded).await?;
-
-        if detached {
-            return Ok(InputPumpOutcome::Detached);
-        }
     }
 }
 
@@ -186,23 +128,6 @@ async fn run(target: Target<'_>, mut options: tasks::TaskExecOptions) -> Result<
     let terminal_size = options
         .tty
         .then(|| sanitize_terminal_size(terminal_size().ok()));
-    let detach_sequence = if raw_terminal {
-        DetachSequence::parse(
-            options
-                .detach_keys
-                .as_deref()
-                .unwrap_or(DEFAULT_DETACH_KEYS),
-        )
-        .ok()
-    } else {
-        None
-    };
-    let allow_fallback_detach = raw_terminal
-        && options
-            .detach_keys
-            .as_deref()
-            .map(|value| value.eq_ignore_ascii_case(DEFAULT_DETACH_KEYS))
-            .unwrap_or(true);
 
     let (done_tx, done_rx) = tokio::sync::oneshot::channel();
 
@@ -246,10 +171,10 @@ async fn run(target: Target<'_>, mut options: tasks::TaskExecOptions) -> Result<
         return completion.await;
     }
 
-    let input = pump_exec_input(
-        &session,
-        detach_sequence,
-        allow_fallback_detach,
+    let input = pump_input(
+        tasks::TaskInput::for_exec(&session).await?,
+        raw_terminal,
+        options.detach_keys.as_deref(),
         #[cfg(unix)]
         resizes,
     );

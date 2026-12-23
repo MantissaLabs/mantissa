@@ -25,7 +25,7 @@ use tokio_tungstenite::{
 use uuid::Uuid;
 
 use crate::common;
-use crate::harness::RestTestHarness;
+use crate::harness::{RestTestHarness, RestTestListener};
 
 type LogCall = (String, RuntimeLogsOptions);
 type AttachCall = (String, RuntimeAttachOptions);
@@ -38,7 +38,8 @@ pub(super) struct StaticTaskStreamsRuntimeBackend {
     pub(super) labels: AsyncMutex<HashMap<String, HashMap<String, String>>>,
     log_calls: AsyncMutex<Vec<LogCall>>,
     attach_calls: AsyncMutex<Vec<AttachCall>>,
-    pub(super) exec_finished: tokio_util::sync::CancellationToken,
+    stream_finished: tokio_util::sync::CancellationToken,
+    pause_input: Option<tokio::sync::Notify>,
     pub(super) exec_calls: AsyncMutex<Vec<ExecCall>>,
     pub(super) inputs: AsyncMutex<HashMap<String, Vec<RuntimeExecInput>>>,
 }
@@ -200,6 +201,8 @@ impl RuntimeBackend for StaticTaskStreamsRuntimeBackend {
         output_tx: tokio::sync::mpsc::Sender<RuntimeLogFrame>,
         input_rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
     ) -> Result<(), RuntimeError> {
+        let _finished = self.stream_finished.clone().drop_guard();
+
         self.attach_calls
             .lock()
             .await
@@ -217,7 +220,8 @@ impl RuntimeBackend for StaticTaskStreamsRuntimeBackend {
         output_tx: tokio::sync::mpsc::Sender<RuntimeLogFrame>,
         input_rx: tokio::sync::mpsc::Receiver<RuntimeExecInput>,
     ) -> Result<RuntimeExecResult, RuntimeError> {
-        let _finished = self.exec_finished.clone().drop_guard();
+        let _finished = self.stream_finished.clone().drop_guard();
+
         self.exec_calls
             .lock()
             .await
@@ -229,6 +233,14 @@ impl RuntimeBackend for StaticTaskStreamsRuntimeBackend {
 }
 
 impl StaticTaskStreamsRuntimeBackend {
+    /// Hold stdin open without reading so writes can fill the worker queue.
+    pub(super) fn with_paused_input() -> Self {
+        Self {
+            pause_input: Some(Default::default()),
+            ..Default::default()
+        }
+    }
+
     /// Adds ordered runtime frames for one seeded task id.
     pub(super) async fn seed_frames(&self, task_id: Uuid, frames: Vec<RuntimeLogFrame>) {
         self.frames
@@ -264,6 +276,10 @@ impl StaticTaskStreamsRuntimeBackend {
         container_id: &str,
         mut input_rx: tokio::sync::mpsc::Receiver<impl Into<RuntimeExecInput>>,
     ) {
+        if let Some(resume) = &self.pause_input {
+            resume.notified().await;
+        }
+
         let mut chunks = Vec::new();
         while let Some(chunk) = input_rx.recv().await {
             chunks.push(chunk.into());
@@ -273,6 +289,20 @@ impl StaticTaskStreamsRuntimeBackend {
             .lock()
             .await
             .insert(container_id.to_string(), chunks);
+    }
+
+    /// Require cancellation to release the runtime without turning a disconnect into EOF.
+    pub(super) async fn expect_disconnect(&self, id: Uuid) {
+        tokio::time::timeout(Duration::from_secs(10), self.stream_finished.cancelled())
+            .await
+            .expect("disconnected WebSocket retained the runtime stream");
+
+        // The runtime records an input stream only when it receives EOF.
+        let inputs = self.inputs.lock().await;
+        assert!(
+            !inputs.contains_key(&runtime_handle(id)),
+            "disconnecting closed stdin before cancellation"
+        );
     }
 }
 
@@ -396,6 +426,18 @@ pub(super) async fn next_websocket_json(socket: &mut RestWebSocket) -> Value {
         Ok(Message::Close(frame)) => panic!("WebSocket closed before JSON event: {frame:?}"),
         Ok(other) => panic!("unexpected WebSocket message: {other:?}"),
         Err(error) => panic!("WebSocket read failed: {error}"),
+    }
+}
+
+const STDIN_CHUNK_SIZE: usize = 8 * 1024;
+const STDIN_CHUNKS: usize = 2 * mantissa_rest::stream::task_exec::TASK_INTERACTIVE_EVENT_BUFFER;
+
+/// Send more chunks than the worker can queue, each with a distinct byte
+/// so the runtime can verify the order after it resumes reading.
+pub(super) async fn fill_stdin(socket: &mut RestWebSocket) {
+    for index in 0..STDIN_CHUNKS {
+        let data = Message::binary(vec![index as u8; STDIN_CHUNK_SIZE]);
+        socket.send(data).await.expect("send stdin");
     }
 }
 
@@ -1013,6 +1055,96 @@ local_test!(rest_task_logs_streams_runtime_frames_as_ndjson, {
             }
         )]
     );
+});
+
+/// Wait for the first output frame so disconnect tests exercise a live attachment.
+async fn open_attachment(
+    harness: &RestTestHarness,
+    backend: &StaticTaskStreamsRuntimeBackend,
+) -> (Uuid, RestTestListener, RestWebSocket) {
+    let id = Uuid::new_v4();
+    seed_stream_task(harness, id, "attachment", WorkloadPhase::Running).await;
+    backend
+        .seed_frames(
+            id,
+            vec![RuntimeLogFrame {
+                stream: RuntimeLogStream::StdOut,
+                message: b"attached".to_vec(),
+            }],
+        )
+        .await;
+
+    let listener = harness.start_listener().await;
+    let url = listener.ws_url(&format!("/v1/tasks/{id}/attach"));
+    let (mut socket, _) = connect_websocket(url, &harness.rest_token).await;
+    let frame = next_websocket_json(&mut socket).await;
+    assert_eq!(event_data(&frame), b"attached");
+
+    (id, listener, socket)
+}
+
+// Disconnecting must detach from the running task without sending EOF.
+local_test!(rest_task_attach_disconnect_preserves_stdin, {
+    let backend = Arc::new(StaticTaskStreamsRuntimeBackend::default());
+    let harness = RestTestHarness::new_without_background_tasks(backend.clone()).await;
+    let (id, listener, mut socket) = open_attachment(&harness, &backend).await;
+
+    socket.send(Message::Close(None)).await.expect("detach");
+    assert!(matches!(socket.next().await, Some(Ok(Message::Close(_)))));
+
+    backend.expect_disconnect(id).await;
+    listener.shutdown().await;
+});
+
+// A blocked attach write must not keep the runtime alive after the client disconnects.
+local_test!(rest_task_attach_disconnect_with_blocked_input, {
+    let backend = Arc::new(StaticTaskStreamsRuntimeBackend::with_paused_input());
+    let harness = RestTestHarness::new_without_background_tasks(backend.clone()).await;
+    let (id, listener, mut socket) = open_attachment(&harness, &backend).await;
+
+    fill_stdin(&mut socket).await;
+    drop(socket);
+
+    backend.expect_disconnect(id).await;
+    listener.shutdown().await;
+});
+
+// A slow task must receive all queued input in order before an explicit EOF.
+local_test!(rest_task_attach_resumes_after_backpressure, {
+    let backend = Arc::new(StaticTaskStreamsRuntimeBackend::with_paused_input());
+    let harness = RestTestHarness::new_without_background_tasks(backend.clone()).await;
+    let (id, listener, mut socket) = open_attachment(&harness, &backend).await;
+
+    fill_stdin(&mut socket).await;
+    socket
+        .send(close_input_message())
+        .await
+        .expect("close stdin");
+    backend.pause_input.as_ref().unwrap().notify_one();
+
+    let end = next_websocket_json(&mut socket).await;
+    assert_eq!(end["type"], "end", "{end}");
+
+    let chunks = backend
+        .inputs
+        .lock()
+        .await
+        .remove(&runtime_handle(id))
+        .expect("task received EOF");
+    assert_eq!(chunks.len(), STDIN_CHUNKS);
+    for (index, chunk) in chunks.iter().enumerate() {
+        let RuntimeExecInput::Data(bytes) = chunk else {
+            panic!("expected data at chunk {index}");
+        };
+
+        assert_eq!(bytes.len(), STDIN_CHUNK_SIZE);
+        assert!(
+            bytes.iter().all(|&b| b == index as u8),
+            "out of order chunk {index}"
+        );
+    }
+
+    listener.shutdown().await;
 });
 
 local_test!(rest_task_attach_websocket_streams_frames_and_input, {

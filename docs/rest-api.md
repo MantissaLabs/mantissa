@@ -516,6 +516,12 @@ Exec sockets close after both the output stream has ended and the result
 has been sent. Attach sockets close after the output stream ends. A worker
 error closes either socket.
 
+For attach, exec and sandbox terminals, send `close_input` to deliver EOF
+and keep reading output. Disconnecting releases the session without sending
+EOF. If the input queue stays full for five seconds, the server closes the
+WebSocket with code `1013`. If an output write takes longer than five seconds,
+the server drops the connection. Idle sessions have no write deadline.
+
 Stop the task:
 
 ```bash

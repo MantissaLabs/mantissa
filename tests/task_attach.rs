@@ -29,7 +29,8 @@ struct StaticAttachRuntimeBackend {
     frames: Arc<AsyncMutex<HashMap<String, Vec<RuntimeLogFrame>>>>,
     calls: Arc<AsyncMutex<Vec<AttachCall>>>,
     inputs: Arc<AsyncMutex<HashMap<String, Vec<Vec<u8>>>>>,
-    started: Arc<Notify>,
+    first_write: Arc<Notify>,
+    read_input: Arc<AsyncMutex<()>>,
     finished: Arc<Notify>,
 }
 
@@ -153,6 +154,7 @@ impl RuntimeBackend for StaticAttachRuntimeBackend {
         Ok(())
     }
 
+    /// Record complete stdin only on EOF so the test can distinguish detach from close.
     async fn attach_instance(
         &self,
         container_id: &str,
@@ -165,7 +167,6 @@ impl RuntimeBackend for StaticAttachRuntimeBackend {
             .lock()
             .await
             .push((container_id.to_string(), options.clone()));
-        self.started.notify_one();
 
         let frames = self
             .frames
@@ -182,8 +183,16 @@ impl RuntimeBackend for StaticAttachRuntimeBackend {
 
         let mut chunks = Vec::new();
         while let Some(chunk) = input_rx.recv().await {
+            if chunks.is_empty() {
+                self.first_write.notify_one();
+
+                // The caller can hold the runtime here until the client detaches.
+                drop(self.read_input.lock().await);
+            }
+
             chunks.push(chunk);
         }
+
         self.inputs
             .lock()
             .await
@@ -284,6 +293,7 @@ fn replicated_task_value(task_id: Uuid, owner_id: Uuid, owner_name: &str) -> Tas
     })
 }
 
+// EOF must drain input across nodes, while detach must interrupt a blocked write.
 local_test!(task_attach_relay_over_tcp_sessions, {
     let owner_manager = Arc::new(StaticAttachRuntimeBackend::default());
     let requester_manager = Arc::new(StaticAttachRuntimeBackend::default());
@@ -398,15 +408,14 @@ local_test!(task_attach_relay_over_tcp_sessions, {
         .get_session()
         .expect("attach session");
 
-    let mut input = session.push_input_request();
-    input.get().set_data(b"echo cluster attach\n");
-    input.send().await.expect("send attach input");
-    session
-        .close_input_request()
-        .send()
-        .promise
+    let input = mantissa_client::tasks::TaskInput::for_attach(&session)
         .await
-        .expect("close attach input");
+        .expect("open attach input");
+    input
+        .push(b"echo cluster attach\n")
+        .await
+        .expect("send attach input");
+    input.close().await.expect("close attach input");
 
     if tokio::time::timeout(Duration::from_secs(5), sink_done.notified())
         .await
@@ -455,7 +464,7 @@ local_test!(task_attach_relay_over_tcp_sessions, {
         ]
     );
 
-    owner_manager.started.notified().await;
+    owner_manager.first_write.notified().await;
     owner_manager.finished.notified().await;
 
     let mut request = requester.node.clients.cluster.task.attach_request();
@@ -473,16 +482,42 @@ local_test!(task_attach_relay_over_tcp_sessions, {
         .expect("read second attach response")
         .get_session()
         .expect("read session for detach");
-
-    tokio::time::timeout(Duration::from_secs(5), owner_manager.started.notified())
-        .await
-        .expect("second attachment should reach the runtime");
-
-    drop(detached);
     drop(response);
-    tokio::time::timeout(Duration::from_secs(5), owner_manager.finished.notified())
+
+    let input = mantissa_client::tasks::TaskInput::for_attach(&detached)
         .await
-        .expect("detaching should release the runtime attachment");
+        .expect("open second attachment input");
+    let _pause = owner_manager.read_input.lock().await;
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        // The runtime reads one chunk and its queue holds one more. Streaming
+        // must let the caller send a third chunk before the runtime resumes.
+        for chunk in ["first", "second", "third"] {
+            input
+                .push(chunk.as_bytes())
+                .await
+                .expect("queue attach input");
+        }
+
+        owner_manager.first_write.notified().await;
+
+        // Fill the transport window so a write is pending across detach.
+        let paste = vec![b'x'; 256 * 1024];
+        let write = input.push(&paste);
+        tokio::pin!(write);
+        assert!(
+            futures::poll!(&mut write).is_pending(),
+            "the runtime did not block the paste"
+        );
+
+        drop(detached);
+        owner_manager.finished.notified().await;
+        write
+            .await
+            .expect_err("the detached stream accepted the whole paste");
+    })
+    .await
+    .expect("releasing the session should cancel the runtime and unblock the sender");
 
     assert_eq!(
         owner_manager

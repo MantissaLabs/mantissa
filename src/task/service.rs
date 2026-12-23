@@ -19,9 +19,10 @@ use capnp::Error;
 use mantissa_client::gpu::GpuRequest;
 use mantissa_protocol::task::{
     TaskLogStream as CapnpTaskLogStream, TaskStateFilter as CapnpTaskStateFilter, task,
-    task_attach_options, task_attach_session, task_exec_options, task_exec_session,
+    task_attach_options, task_attach_session, task_exec_options, task_exec_session, task_input,
     task_list_request, task_log_sink, task_logs_options, task_spec, task_start_request,
 };
+use std::cell::RefCell;
 use std::rc::Rc;
 use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc};
 use tokio_util::sync::{CancellationToken, DropGuard};
@@ -471,52 +472,112 @@ async fn push_log_frame(sink: &task_log_sink::Client, frame: RuntimeLogFrame) ->
     Ok(())
 }
 
-type SessionInput<T> = Rc<AsyncMutex<Option<mpsc::Sender<T>>>>;
+/// Attach accepts raw bytes. Exec also accepts window changes for a terminal.
+#[derive(Clone)]
+enum InputTarget {
+    Attach(mpsc::Sender<Vec<u8>>),
+    Exec {
+        sender: mpsc::Sender<RuntimeExecInput>,
+        tty: bool,
+    },
+}
 
-/// Share stdin with the runtime task so only an explicit closeInput request
-/// can deliver EOF while the stream is active.
-fn session_input<T>(enabled: bool) -> (SessionInput<T>, mpsc::Receiver<T>) {
+/// A streaming write can outlive its caller. Keep only the runtime sender
+/// here so a blocked write cannot keep the session's cancellation guard alive.
+struct LocalTaskInput {
+    target: RefCell<Option<InputTarget>>,
+}
+
+/// Give each session one ordered input stream. When stdin is disabled,
+/// dropping the sender delivers EOF to the runtime immediately.
+fn session_input<T>(
+    enabled: bool,
+    target: impl FnOnce(mpsc::Sender<T>) -> InputTarget,
+) -> (task_input::Client, mpsc::Receiver<T>) {
     let (sender, receiver) = mpsc::channel(1);
-    let input = Rc::new(AsyncMutex::new(enabled.then_some(sender)));
+    let input = capnp_rpc::new_client(LocalTaskInput {
+        target: RefCell::new(enabled.then(|| target(sender))),
+    });
 
     (input, receiver)
 }
 
-/// Session capability that forwards client stdin chunks into one running task attach bridge.
+impl LocalTaskInput {
+    /// Copy the open sender so a write can wait without borrowing the input state.
+    fn target(&self) -> Result<InputTarget, Error> {
+        self.target
+            .borrow()
+            .clone()
+            .ok_or_else(|| Error::failed("task stdin is closed".into()))
+    }
+}
+
+/// Wait for space in the bounded queue until the runtime accepts input or stops.
+async fn send_input<T>(sender: mpsc::Sender<T>, input: T) -> Result<(), Error> {
+    sender
+        .send(input)
+        .await
+        .map_err(|_| Error::failed("task input stream is closed".into()))
+}
+
+impl task_input::Server for LocalTaskInput {
+    /// Forward one chunk in order, waiting for the runtime to accept more input.
+    async fn push_input(self: Rc<Self>, params: task_input::PushInputParams) -> Result<(), Error> {
+        let bytes = params.get()?.get_data()?.to_owned();
+
+        match self.target()? {
+            InputTarget::Attach(sender) => send_input(sender, bytes).await,
+            InputTarget::Exec { sender, .. } => {
+                send_input(sender, RuntimeExecInput::Data(bytes)).await
+            }
+        }
+    }
+
+    /// Reject window changes on byte-only streams before forwarding them to the runtime.
+    async fn resize(
+        self: Rc<Self>,
+        params: task_input::ResizeParams,
+        _results: task_input::ResizeResults,
+    ) -> Result<(), Error> {
+        let InputTarget::Exec { sender, tty: true } = self.target()? else {
+            return Err(Error::failed("resize requires an exec terminal".into()));
+        };
+
+        let size = params.get()?;
+        let width = size.get_width();
+        let height = size.get_height();
+        if width == 0 || height == 0 {
+            return Err(Error::failed("terminal dimensions must be positive".into()));
+        }
+
+        send_input(sender, RuntimeExecInput::Resize { width, height }).await
+    }
+
+    /// Send EOF only when the caller explicitly closes stdin.
+    async fn close_input(
+        self: Rc<Self>,
+        _params: task_input::CloseInputParams,
+        _results: task_input::CloseInputResults,
+    ) -> Result<(), Error> {
+        self.target.take();
+        Ok(())
+    }
+}
+
+/// Releasing the attachment stops the runtime bridge even if stdin is blocked.
 struct LocalTaskAttachSession {
     _cancel_on_release: DropGuard,
-    input_tx: SessionInput<Vec<u8>>,
+    input: task_input::Client,
 }
 
 impl task_attach_session::Server for LocalTaskAttachSession {
-    /// Sends input without retaining the attachment during channel backpressure.
-    async fn push_input(
+    /// Return the same input capability so later writes cannot overtake earlier ones.
+    async fn get_input(
         self: Rc<Self>,
-        params: task_attach_session::PushInputParams,
+        _params: task_attach_session::GetInputParams,
+        mut results: task_attach_session::GetInputResults,
     ) -> Result<(), Error> {
-        let bytes = params.get()?.get_data()?.to_owned();
-        let sender = self
-            .input_tx
-            .lock()
-            .await
-            .clone()
-            .ok_or_else(|| Error::failed("stdin is not attached for this task".to_string()))?;
-        drop(self);
-
-        sender
-            .send(bytes)
-            .await
-            .map_err(|_| Error::failed("task attach session is closed".to_string()))?;
-        Ok(())
-    }
-
-    /// Signals explicit EOF by dropping the shared sender while the attachment stays active.
-    async fn close_input(
-        self: Rc<Self>,
-        _params: task_attach_session::CloseInputParams,
-        _results: task_attach_session::CloseInputResults,
-    ) -> Result<(), Error> {
-        self.input_tx.lock().await.take();
+        results.get().set_input(self.input.clone());
         Ok(())
     }
 }
@@ -556,69 +617,21 @@ impl LocalTaskExecCompletion {
     }
 }
 
-/// Session capability that forwards client stdin chunks into one running task exec bridge and
-/// exposes the final exit status when the exec process completes.
+/// Keep the exec stream alive until the caller releases the session.
 struct LocalTaskExecSession {
     _cancel_on_release: DropGuard,
-    input_tx: SessionInput<RuntimeExecInput>,
-    tty: bool,
+    input: task_input::Client,
     completion: Rc<LocalTaskExecCompletion>,
 }
 
-impl LocalTaskExecSession {
-    /// Preserve the order of terminal changes and keystrokes under backpressure.
-    async fn send(self: Rc<Self>, input: RuntimeExecInput) -> Result<(), Error> {
-        let sender = self.input_tx.lock().await.clone().ok_or_else(|| {
-            Error::failed("stdin is not attached for this exec session".to_string())
-        })?;
-
-        // A blocked write must release the capability when its owner disconnects.
-        drop(self);
-
-        sender
-            .send(input)
-            .await
-            .map_err(|_| Error::failed("task exec session is closed".to_string()))
-    }
-}
-
 impl task_exec_session::Server for LocalTaskExecSession {
-    /// Forward one chunk without interpreting terminal control characters.
-    async fn push_input(
+    /// Share the command's ordered input stream independently of its exit status.
+    async fn get_input(
         self: Rc<Self>,
-        params: task_exec_session::PushInputParams,
+        _params: task_exec_session::GetInputParams,
+        mut results: task_exec_session::GetInputResults,
     ) -> Result<(), Error> {
-        let bytes = params.get()?.get_data()?.to_owned();
-        self.send(RuntimeExecInput::Data(bytes)).await
-    }
-
-    /// Reject invalid window changes before they can interrupt a running command.
-    async fn resize(
-        self: Rc<Self>,
-        params: task_exec_session::ResizeParams,
-        _results: task_exec_session::ResizeResults,
-    ) -> Result<(), Error> {
-        if !self.tty {
-            return Err(Error::failed("exec session has no terminal".into()));
-        }
-
-        let size = params.get()?;
-        let width = size.get_width();
-        let height = size.get_height();
-        if width == 0 || height == 0 {
-            return Err(Error::failed("terminal dimensions must be positive".into()));
-        }
-
-        self.send(RuntimeExecInput::Resize { width, height }).await
-    }
-
-    /// Close the runtime input channel after the last accepted write.
-    async fn close_input(
-        self: Rc<Self>,
-        _params: task_exec_session::CloseInputParams,
-        _results: task_exec_session::CloseInputResults,
-    ) -> Result<(), Error> {
-        self.input_tx.lock().await.take();
+        results.get().set_input(self.input.clone());
         Ok(())
     }
 
@@ -953,16 +966,17 @@ impl task::Server for TaskService {
             .map_err(|err| Error::failed(err.to_string()))?;
 
         let (output_tx, mut output_rx) = mpsc::channel(1);
-        let (input, input_rx) = session_input(options.stdin);
+        let (input, input_rx) = session_input(options.stdin, InputTarget::Attach);
         let released = CancellationToken::new();
         let session = capnp_rpc::new_client(LocalTaskAttachSession {
-            input_tx: Rc::clone(&input),
+            input: input.clone(),
             _cancel_on_release: released.clone().drop_guard(),
         });
         results.get().set_session(session);
 
         let manager = self.manager.clone();
         tokio::task::spawn_local(async move {
+            // Keep stdin open until the runtime stops so detach cannot deliver EOF.
             let _input = input;
 
             tokio::task::yield_now().await;
@@ -1285,12 +1299,14 @@ pub(crate) async fn open_exec(
         .map_err(|err| Error::failed(err.to_string()))?;
 
     let (output_tx, mut output_rx) = mpsc::channel(1);
-    let (input, input_rx) = session_input(options.stdin);
+    let (input, input_rx) = session_input(options.stdin, |sender| InputTarget::Exec {
+        sender,
+        tty: options.tty,
+    });
     let completion = Rc::new(LocalTaskExecCompletion::new());
     let released = CancellationToken::new();
     let session = capnp_rpc::new_client(LocalTaskExecSession {
-        input_tx: Rc::clone(&input),
-        tty: options.tty,
+        input: input.clone(),
         completion: Rc::clone(&completion),
         _cancel_on_release: released.clone().drop_guard(),
     });

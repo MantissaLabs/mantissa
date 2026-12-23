@@ -1,10 +1,10 @@
 use crate::common;
 use crate::common::convergence::wait_until;
 use crate::common::testkit::vfio_gpu_worker;
-use crate::harness::RestTestHarness;
+use crate::harness::{RestTestHarness, RestTestListener};
 use crate::tasks::{
-    StaticTaskStreamsRuntimeBackend, close_input_message, connect_websocket, event_data,
-    next_websocket_json, runtime_handle, seeded_task_value,
+    RestWebSocket, StaticTaskStreamsRuntimeBackend, close_input_message, connect_websocket,
+    event_data, fill_stdin, next_websocket_json, runtime_handle, seeded_task_value,
 };
 use axum::http::{Method, StatusCode};
 use futures::{SinkExt, StreamExt};
@@ -17,8 +17,8 @@ use serde_json::json;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio_tungstenite::{
-    connect_async,
-    tungstenite::{Error, Message},
+    MaybeTlsStream, connect_async,
+    tungstenite::{Error, Message, protocol::frame::coding::CloseCode},
 };
 use uuid::Uuid;
 
@@ -190,6 +190,14 @@ local_test!(rest_sandbox_terminal_streams_console_and_resizes, {
         )]
     );
 
+    // A malformed message must leave the session usable for valid input.
+    socket
+        .send(Message::text("invalid"))
+        .await
+        .expect("send invalid input");
+    let error = next_websocket_json(&mut socket).await;
+    assert_eq!(error["type"], "error", "{error}");
+
     let resize = json!({
         "type": "resize",
         "width": 140,
@@ -255,20 +263,99 @@ local_test!(rest_sandbox_disconnect_releases_idle_terminal, {
     assert_eq!(event_data(&frame), b"shell ready");
     drop(socket);
 
-    tokio::time::timeout(Duration::from_secs(5), backend.exec_finished.cancelled())
+    backend.expect_disconnect(id).await;
+    listener.shutdown().await;
+});
+
+// A shell that never reads stdin must release the terminal and notify the client.
+local_test!(rest_sandbox_disconnect_with_blocked_input, {
+    let backend = Arc::new(StaticTaskStreamsRuntimeBackend::with_paused_input());
+    let harness = RestTestHarness::new_without_background_tasks(backend.clone()).await;
+    let id = seed_workspace(&harness, &backend, u64::MAX).await;
+    let listener = harness.start_listener().await;
+    let url = listener.ws_url(&format!("/v1/sandboxes/{id}/terminal"));
+    let (mut socket, _) = connect_websocket(url, &harness.rest_token).await;
+
+    let frame = next_websocket_json(&mut socket).await;
+    assert_eq!(event_data(&frame), b"shell ready");
+    fill_stdin(&mut socket).await;
+
+    let message = tokio::time::timeout(Duration::from_secs(10), socket.next())
         .await
-        .expect("disconnected terminal retained the runtime stream");
+        .expect("terminal kept accepting input without a reader");
+    let Some(Ok(Message::Close(Some(frame)))) = message else {
+        panic!("expected the terminal to report a stalled write, got {message:?}");
+    };
+    assert_eq!(frame.code, CloseCode::Again);
 
-    // The test runtime records an input stream only when it receives EOF.
-    assert!(
-        !backend
-            .inputs
-            .lock()
-            .await
-            .contains_key(&runtime_handle(id)),
-        "disconnecting closed the terminal's stdin before cancellation"
-    );
+    backend.expect_disconnect(id).await;
+    listener.shutdown().await;
+});
 
+/// Leave one terminal frame partially written so the test controls when the
+/// client disconnects without depending on a sleep or the runtime's speed.
+async fn terminal_with_blocked_output(
+    harness: &RestTestHarness,
+    backend: &StaticTaskStreamsRuntimeBackend,
+) -> (Uuid, RestTestListener, RestWebSocket) {
+    let id = seed_workspace(harness, backend, u64::MAX).await;
+
+    // A single frame larger than the socket buffers keeps the writer busy.
+    backend
+        .seed_frames(
+            id,
+            vec![RuntimeLogFrame {
+                stream: RuntimeLogStream::Console,
+                message: vec![b'x'; 4 * 1024 * 1024],
+            }],
+        )
+        .await;
+
+    let listener = harness.start_listener().await;
+    let url = listener.ws_url(&format!("/v1/sandboxes/{id}/terminal"));
+    let (socket, _) = connect_websocket(url, &harness.rest_token).await;
+    let MaybeTlsStream::Plain(tcp) = socket.get_ref() else {
+        panic!("expected a plain WebSocket");
+    };
+
+    // Wait for output to reach the client without consuming it.
+    let bytes = tokio::time::timeout(Duration::from_secs(5), tcp.peek(&mut [0]))
+        .await
+        .expect("terminal never wrote output")
+        .expect("peek terminal output");
+    assert_eq!(bytes, 1);
+
+    (id, listener, socket)
+}
+
+// A client can close its terminal without draining a blocked output frame.
+local_test!(rest_sandbox_disconnect_with_blocked_output, {
+    let backend = Arc::new(StaticTaskStreamsRuntimeBackend::default());
+    let harness = RestTestHarness::new_without_background_tasks(backend.clone()).await;
+    let (id, listener, mut socket) = terminal_with_blocked_output(&harness, &backend).await;
+
+    socket
+        .send(Message::Close(None))
+        .await
+        .expect("close terminal");
+
+    tokio::time::timeout(Duration::from_secs(2), backend.expect_disconnect(id))
+        .await
+        .expect("terminal waited for the blocked output write");
+
+    drop(socket);
+    listener.shutdown().await;
+});
+
+// A connected client that stops reading must eventually release the shell.
+local_test!(rest_sandbox_stalled_output_releases_terminal, {
+    let backend = Arc::new(StaticTaskStreamsRuntimeBackend::default());
+    let harness = RestTestHarness::new_without_background_tasks(backend.clone()).await;
+    let (id, listener, socket) = terminal_with_blocked_output(&harness, &backend).await;
+
+    backend.expect_disconnect(id).await;
+
+    drop(socket);
     listener.shutdown().await;
 });
 

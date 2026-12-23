@@ -180,6 +180,10 @@ Decode `data_base64` from `frame` events on the `console` stream. Send
 `end` and `result`. An admission failure after upgrade sends an `error`
 and closes the connection.
 
+Keep reading output while sending input. The
+[WebSocket write limits](rest-api.md#tasks-logs-attach-and-exec) also apply
+to sandbox terminals.
+
 The terminal uses the existing admin API. It requires no SSH server or
 published sandbox port. For a shared platform, keep the admin credential
 on a trusted backend and verify each user's access to the requested sandbox

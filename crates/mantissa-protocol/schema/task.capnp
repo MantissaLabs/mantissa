@@ -78,12 +78,23 @@ struct TaskLogsOptions {
   # Number of trailing lines to return, or "all".
 }
 
-interface TaskAttachSession {
+interface TaskInput {
   pushInput @0 (data :Data) -> stream;
-  # Push one stdin chunk into the attached task while preserving backpressure.
+  # Stream one chunk of stdin. The sender can queue more chunks while
+  # the runtime is reading, subject to Cap'n Proto flow control.
 
   closeInput @1 ();
-  # Signals EOF on stdin for the attached task.
+  # Deliver EOF after the last write without ending the output stream.
+
+  resize @2 (width :UInt16, height :UInt16);
+  # Resize an exec terminal in order with stdin. Width is the number of
+  # columns and height is the number of rows. Both must be positive.
+}
+
+interface TaskAttachSession {
+  getInput @0 () -> (input :TaskInput);
+  # Return the attachment's input stream. Keep the session until detach
+  # or the end of output, even after closing stdin.
 }
 
 struct TaskAttachRequest {
@@ -124,19 +135,12 @@ struct TaskAttachOptions {
 }
 
 interface TaskExecSession {
-  pushInput @0 (data :Data) -> stream;
-  # Push one stdin chunk into the exec session while preserving backpressure.
+  getInput @0 () -> (input :TaskInput);
+  # Return the command's input stream. Releasing the session cancels the
+  # runtime stream even when the command has stopped reading stdin.
 
-  closeInput @1 ();
-  # Signals EOF on stdin for the exec session.
-
-  waitResult @2 () -> (hasExitCode :Bool, exitCode :Int32);
-  # Wait until the remote exec process finishes and return its exit status when available.
-
-  resize @3 (width :UInt16, height :UInt16);
-  # Queue a size change in order with stdin while terminal input is open.
-  # Width is the number of columns and height is the number of rows.
-  # Both must be positive.
+  waitResult @1 () -> (hasExitCode :Bool, exitCode :Int32);
+  # Wait for the command to finish and return its exit status when available.
 }
 
 struct TaskExecRequest {

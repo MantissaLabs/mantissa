@@ -1,5 +1,6 @@
 pub mod attach;
 pub mod exec;
+mod input;
 pub mod inspect;
 pub mod list;
 pub mod logs;
@@ -9,6 +10,7 @@ mod util;
 
 pub use attach::{TaskAttachOptions, attach_with_sink};
 pub use exec::{TaskExecOptions, TaskExecResult, exec_with_sink, wait_exec_result};
+pub use input::TaskInput;
 pub use inspect::{TaskExecutionMetadata, TaskInspection, inspect};
 pub use list::{TaskRow, TasksListState, list};
 pub use logs::{TaskLogsOptions, logs_with_sink};

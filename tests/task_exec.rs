@@ -272,6 +272,7 @@ fn replicated_task_value(task_id: Uuid, owner_id: Uuid, owner_name: &str) -> Tas
     })
 }
 
+// A paste spanning multiple RPC windows must reach the owner in order before EOF.
 local_test!(task_exec_relay_over_tcp_sessions, {
     let owner_manager = Arc::new(StaticExecRuntimeBackend::default());
     let requester_manager = Arc::new(StaticExecRuntimeBackend::default());
@@ -389,18 +390,22 @@ local_test!(task_exec_relay_over_tcp_sessions, {
         .get_session()
         .expect("exec session");
 
-    let resize = mantissa_client::tasks::exec::resize(&session, 90, 32).await;
+    let input = mantissa_client::tasks::TaskInput::for_exec(&session)
+        .await
+        .expect("open exec input");
+    let resize = input.resize(90, 32).await;
     assert!(resize.is_err(), "a non-terminal exec accepted a resize");
 
-    let mut input = session.push_input_request();
-    input.get().set_data(b"echo cluster exec\n");
-    input.send().await.expect("send exec input");
-    session
-        .close_input_request()
-        .send()
-        .promise
-        .await
-        .expect("close exec input");
+    let script = (0..16_384)
+        .map(|line| format!("echo {line}\n"))
+        .collect::<String>();
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        input.push(script.as_bytes()).await.expect("send script");
+        input.close().await.expect("close exec input");
+    })
+    .await
+    .expect("exec stopped accepting input during a large paste");
 
     let wait = session
         .wait_result_request()
@@ -445,15 +450,27 @@ local_test!(task_exec_relay_over_tcp_sessions, {
             }
         )]
     );
-    assert_eq!(
-        owner_manager
-            .inputs
-            .lock()
-            .await
-            .get(&format!("mantissa-{task_id}"))
-            .cloned()
-            .unwrap_or_default(),
-        vec![RuntimeExecInput::Data(b"echo cluster exec\n".to_vec())]
+
+    let chunks = owner_manager
+        .inputs
+        .lock()
+        .await
+        .remove(&format!("mantissa-{task_id}"))
+        .expect("the runtime received EOF");
+
+    let mut received = Vec::with_capacity(script.len());
+    for chunk in chunks {
+        let RuntimeExecInput::Data(bytes) = chunk else {
+            panic!("a rejected resize reached the runtime");
+        };
+
+        received.extend(bytes);
+    }
+
+    assert_eq!(received.len(), script.len());
+    assert!(
+        received == script.as_bytes(),
+        "the relay reordered the script"
     );
     assert_eq!(
         sink_frames.lock().await.clone(),

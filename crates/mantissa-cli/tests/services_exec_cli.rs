@@ -7,9 +7,15 @@ use mantissa_client::{
 use mantissa_protocol::{
     server::cluster_session,
     services::services,
-    task::{TaskLogStream, task, task_exec_session},
+    task::{TaskLogStream, task, task_exec_session, task_input, task_log_sink},
 };
-use std::{cell::RefCell, path::Path, process::Output, rc::Rc, time::Duration};
+use std::{
+    cell::RefCell,
+    path::Path,
+    process::{Output, Stdio},
+    rc::Rc,
+    time::Duration,
+};
 use tokio::{process::Command, task::LocalSet, time::timeout};
 use uuid::Uuid;
 
@@ -119,24 +125,49 @@ impl task::Server for Server {
         frame.set_stream(TaskLogStream::Stdout);
         frame.set_data(b"command output\n");
         push.send().await?;
-        sink.end_request().send().promise.await?;
+
+        // Commands reading stdin must wait for the CLI to send EOF.
+        if !options.get_stdin() {
+            sink.end_request().send().promise.await?;
+        }
 
         results
             .get()
-            .set_session(capnp_rpc::new_client(ExecSession(self.0.exit_code)));
+            .set_session(capnp_rpc::new_client(ExecSession {
+                exit_code: self.0.exit_code,
+                input: capnp_rpc::new_client(CommandInput(sink)),
+            }));
         Ok(())
     }
 }
 
-struct ExecSession(i32);
+struct ExecSession {
+    exit_code: i32,
+    input: task_input::Client,
+}
 
-impl task_exec_session::Server for ExecSession {
-    /// Accepts EOF from the CLI subprocess's empty stdin.
+struct CommandInput(task_log_sink::Client);
+
+impl task_input::Server for CommandInput {
+    /// Finish output only after the CLI has closed the command's input stream.
     async fn close_input(
         self: Rc<Self>,
-        _params: task_exec_session::CloseInputParams,
-        _results: task_exec_session::CloseInputResults,
+        _params: task_input::CloseInputParams,
+        _results: task_input::CloseInputResults,
     ) -> Result<(), Error> {
+        self.0.end_request().send().promise.await?;
+        Ok(())
+    }
+}
+
+impl task_exec_session::Server for ExecSession {
+    /// Give the CLI an input stream independent of the command's exit status.
+    async fn get_input(
+        self: Rc<Self>,
+        _params: task_exec_session::GetInputParams,
+        mut results: task_exec_session::GetInputResults,
+    ) -> Result<(), Error> {
+        results.get().set_input(self.input.clone());
         Ok(())
     }
 
@@ -147,7 +178,7 @@ impl task_exec_session::Server for ExecSession {
         mut results: task_exec_session::WaitResultResults,
     ) -> Result<(), Error> {
         results.get().set_has_exit_code(true);
-        results.get().set_exit_code(self.0);
+        results.get().set_exit_code(self.exit_code);
         Ok(())
     }
 }
@@ -199,6 +230,7 @@ async fn run_exec(path: &Path, scope: &str, selector: &str, arguments: &[&str]) 
             .args(arguments)
             .env("MANTISSA_STATE_DIR", path)
             .env("RUST_LOG", "off")
+            .stdin(Stdio::null())
             .kill_on_drop(true)
             .output(),
     )

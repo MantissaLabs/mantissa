@@ -346,18 +346,17 @@ local_test!(sandbox_routes_to_the_worker_and_reports_partitions, {
     .await
     .expect("open a terminal on the assigned worker");
 
-    let invalid = mantissa_client::tasks::exec::resize(&terminal, 0, 40).await;
+    let input = mantissa_client::tasks::TaskInput::for_exec(&terminal)
+        .await
+        .expect("open terminal input");
+    let invalid = input.resize(0, 40).await;
     assert!(invalid.is_err(), "accepted zero columns");
-    mantissa_client::tasks::exec::resize(&terminal, 120, 40)
+    input
+        .resize(120, 40)
         .await
         .expect("invalid resize must leave the worker terminal usable");
 
-    terminal
-        .close_input_request()
-        .send()
-        .promise
-        .await
-        .expect("send EOF");
+    input.close().await.expect("send EOF");
     let result = mantissa_client::tasks::wait_exec_result(&terminal)
         .await
         .expect("read worker result");

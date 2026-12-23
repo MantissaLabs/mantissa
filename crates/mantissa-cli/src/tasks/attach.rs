@@ -3,16 +3,16 @@ use anyhow::{Result, anyhow};
 use capnp_rpc::new_client;
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode, size as terminal_size};
 use mantissa_client::config::ClientConfig;
-use mantissa_client::connection;
-use mantissa_protocol::task::{TaskLogStream, task_attach_session, task_log_sink};
+use mantissa_client::tasks;
+use mantissa_protocol::task::{TaskLogStream, task_log_sink};
 use parking_lot::Mutex;
 use std::io::{self, IsTerminal, Read, Write};
 use std::rc::Rc;
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 
-pub(crate) const DEFAULT_DETACH_KEYS: &str = "ctrl-p,ctrl-q";
-pub(crate) const FALLBACK_DETACH_BYTE: u8 = 0x1d;
+const DEFAULT_DETACH_KEYS: &str = "ctrl-p,ctrl-q";
+const FALLBACK_DETACH_BYTE: u8 = 0x1d;
 
 /// Rendering and transport options for `mantissa tasks attach`.
 pub struct TaskAttachOptions<'a> {
@@ -24,26 +24,11 @@ pub struct TaskAttachOptions<'a> {
     pub detach_keys: Option<&'a str>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct NormalizedTaskAttachOptions {
-    logs: bool,
-    stream: bool,
-    stdin: bool,
-    stdout: bool,
-    stderr: bool,
-    detach_keys: Option<String>,
-}
-
 impl TaskAttachOptions<'_> {
     /// Normalizes CLI flags into one explicit request payload for the task RPC.
-    fn normalized(&self) -> Result<NormalizedTaskAttachOptions> {
+    fn normalized(&self) -> tasks::TaskAttachOptions {
         let stdout = self.stdout || !self.stderr;
         let stderr = self.stderr || !self.stdout;
-        if !self.stdin && !stdout && !stderr {
-            return Err(anyhow!(
-                "attach requires at least one of stdin, stdout, or stderr"
-            ));
-        }
 
         let detach_keys = self
             .detach_keys
@@ -51,25 +36,26 @@ impl TaskAttachOptions<'_> {
             .filter(|value| !value.is_empty())
             .map(str::to_string);
 
-        Ok(NormalizedTaskAttachOptions {
+        tasks::TaskAttachOptions {
             logs: self.logs,
             stream: self.stream,
             stdin: self.stdin,
             stdout,
             stderr,
             detach_keys,
-        })
+            tty_width: None,
+            tty_height: None,
+        }
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct DetachSequence {
+struct DetachSequence {
     bytes: Vec<u8>,
 }
 
 impl DetachSequence {
     /// Parses Docker-style detach key syntax into the raw byte sequence the local terminal emits.
-    pub(crate) fn parse(raw: &str) -> Result<Self> {
+    fn parse(raw: &str) -> Result<Self> {
         let mut bytes = Vec::new();
         for token in raw.split(',') {
             let token = token.trim().to_ascii_lowercase();
@@ -110,14 +96,14 @@ impl DetachSequence {
 }
 
 /// Stateful matcher that strips a detach sequence from stdin before it reaches the remote task.
-pub(crate) struct DetachSequenceMatcher {
+struct DetachSequenceMatcher {
     sequence: DetachSequence,
     matched: usize,
 }
 
 impl DetachSequenceMatcher {
     /// Creates one matcher around the configured detach sequence.
-    pub(crate) fn new(sequence: DetachSequence) -> Self {
+    fn new(sequence: DetachSequence) -> Self {
         Self {
             sequence,
             matched: 0,
@@ -153,7 +139,7 @@ impl DetachSequenceMatcher {
     }
 
     /// Flushes any partial detach prefix back into stdin when input ends without a full match.
-    pub(crate) fn finish(&mut self) -> Vec<u8> {
+    fn finish(&mut self) -> Vec<u8> {
         let pending = self.sequence.bytes[..self.matched].to_vec();
         self.matched = 0;
         pending
@@ -164,7 +150,7 @@ impl DetachSequenceMatcher {
 ///
 /// The fallback `Ctrl-]` escape exists because some terminal setups make the Docker default
 /// `Ctrl-P, Ctrl-Q` sequence difficult to use interactively even in raw mode.
-pub(crate) fn consume_detach_input(
+fn consume_detach_input(
     matcher: Option<&mut DetachSequenceMatcher>,
     bytes: &[u8],
     allow_fallback_detach: bool,
@@ -461,31 +447,24 @@ impl task_log_sink::Server for CliTaskAttachSink {
     }
 }
 
-/// Best-effort EOF signal for the remote attach session when local stdin handling ends.
-async fn close_attach_input(session: &task_attach_session::Client) {
-    let request = session.close_input_request();
-    let _ = request.send().promise.await;
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum InputPumpOutcome {
     Eof,
     Detached,
 }
 
 /// Background event produced by the blocking stdin reader thread.
-pub(crate) enum StdinEvent {
+enum StdinEvent {
     Data(Vec<u8>),
     Eof,
     Error(String),
 }
 
-/// Spawns one blocking stdin reader thread so interactive attach input does not rely on
+/// Spawns one blocking stdin reader thread so interactive input does not rely on
 /// `tokio::io::stdin()`, which is documented to be unsuitable for interactive cancellation.
-pub(crate) fn spawn_stdin_reader() -> Result<mpsc::Receiver<StdinEvent>> {
+fn spawn_stdin_reader() -> Result<mpsc::Receiver<StdinEvent>> {
     let (tx, rx) = mpsc::channel(1);
     std::thread::Builder::new()
-        .name("mantissa-attach-stdin".to_string())
+        .name("mantissa-task-stdin".to_string())
         .spawn(move || {
             let stdin = io::stdin();
             let mut stdin = stdin.lock();
@@ -512,63 +491,72 @@ pub(crate) fn spawn_stdin_reader() -> Result<mpsc::Receiver<StdinEvent>> {
                 }
             }
         })
-        .map_err(|err| anyhow!("failed to spawn attach stdin reader thread: {err}"))?;
+        .map_err(|err| anyhow!("failed to spawn stdin reader thread: {err}"))?;
     Ok(rx)
 }
 
-/// Reads local stdin and forwards bytes to the remote attach session.
-async fn pump_attach_input(
-    session: task_attach_session::Client,
-    detach_sequence: Option<DetachSequence>,
-    allow_fallback_detach: bool,
+/// Relay window changes and keystrokes until the user disconnects or stdin ends.
+pub(crate) async fn pump_input(
+    input: tasks::TaskInput,
+    raw_terminal: bool,
+    detach_keys: Option<&str>,
+    #[cfg(unix)] mut resizes: Option<tokio::signal::unix::Signal>,
 ) -> Result<InputPumpOutcome> {
+    let keys = detach_keys.unwrap_or(DEFAULT_DETACH_KEYS);
+    let mut matcher = if raw_terminal {
+        DetachSequence::parse(keys)
+            .ok()
+            .map(DetachSequenceMatcher::new)
+    } else {
+        None
+    };
+    let allow_fallback_detach = raw_terminal && keys.eq_ignore_ascii_case(DEFAULT_DETACH_KEYS);
     let mut stdin = spawn_stdin_reader()?;
-    let mut matcher = detach_sequence.map(DetachSequenceMatcher::new);
 
     loop {
-        let event = stdin
-            .recv()
-            .await
-            .ok_or_else(|| anyhow!("stdin reader stopped unexpectedly during task attach"))?;
+        #[cfg(unix)]
+        let event = match &mut resizes {
+            Some(signal) => tokio::select! {
+                biased;
+                Some(()) = signal.recv() => {
+                    if let Ok((width, height)) = terminal_size()
+                        && width > 0 && height > 0
+                    {
+                        input.resize(width, height).await?;
+                    }
+
+                    continue;
+                }
+                event = stdin.recv() => event,
+            },
+            None => stdin.recv().await,
+        };
+        #[cfg(not(unix))]
+        let event = stdin.recv().await;
+
+        let event = event.ok_or_else(|| anyhow!("stdin reader stopped unexpectedly"))?;
 
         let chunk = match event {
             StdinEvent::Data(chunk) => chunk,
             StdinEvent::Eof => {
                 if let Some(matcher) = matcher.as_mut() {
-                    let pending = matcher.finish();
-                    if !pending.is_empty() {
-                        let mut request = session.push_input_request();
-                        request.get().set_data(&pending);
-                        request
-                            .send()
-                            .await
-                            .map_err(|err| anyhow!("failed to forward task attach input: {err}"))?;
-                    }
+                    input.push(&matcher.finish()).await?;
                 }
-                break;
+
+                input.close().await?;
+                return Ok(InputPumpOutcome::Eof);
             }
-            StdinEvent::Error(err) => {
-                return Err(anyhow!("failed to read stdin for task attach: {err}"));
-            }
+            StdinEvent::Error(err) => return Err(anyhow!("failed to read stdin: {err}")),
         };
 
         let (forwarded, detached) =
-            consume_detach_input(matcher.as_mut(), chunk.as_slice(), allow_fallback_detach);
-        if !forwarded.is_empty() {
-            let mut request = session.push_input_request();
-            request.get().set_data(&forwarded);
-            request
-                .send()
-                .await
-                .map_err(|err| anyhow!("failed to forward task attach input: {err}"))?;
-        }
+            consume_detach_input(matcher.as_mut(), &chunk, allow_fallback_detach);
+        input.push(&forwarded).await?;
+
         if detached {
             return Ok(InputPumpOutcome::Detached);
         }
     }
-
-    close_attach_input(&session).await;
-    Ok(InputPumpOutcome::Eof)
 }
 
 /// Maps the sink completion future into a stable attach result.
@@ -582,124 +570,48 @@ fn map_attach_output(
     }
 }
 
-/// Maps the stdin worker termination into a stable attach result or local detach event.
-fn map_attach_input(
-    result: std::result::Result<Result<InputPumpOutcome>, tokio::task::JoinError>,
-) -> Result<InputPumpOutcome> {
-    match result {
-        Ok(result) => result,
-        Err(err) => Err(anyhow!("task attach input worker failed: {err}")),
-    }
-}
-
-/// Attaches to one task's live stdio streams via the local node or the current remote owner.
+/// Keep the attachment alive until the last output frame or a local detach.
+/// Only an explicit EOF from the stdin reader should close the task's stdin.
 pub async fn attach(cfg: &ClientConfig, id: &str, options: &TaskAttachOptions<'_>) -> Result<()> {
-    let options = options.normalized()?;
-    let client = connection::get_local_session(cfg).await?;
-    let raw_terminal = options.stdin && std::io::stdin().is_terminal();
+    let mut options = options.normalized();
+    let raw_terminal = options.stdin && io::stdin().is_terminal();
     let _raw_mode = RawModeGuard::maybe_enable(raw_terminal)?;
-    let terminal_size = attach_terminal_size(raw_terminal);
-    let detach_sequence = if raw_terminal {
-        DetachSequence::parse(
-            options
-                .detach_keys
-                .as_deref()
-                .unwrap_or(DEFAULT_DETACH_KEYS),
-        )
-        .ok()
-    } else {
-        None
-    };
-    let allow_fallback_detach = raw_terminal
-        && options
-            .detach_keys
-            .as_deref()
-            .map(|value| value.eq_ignore_ascii_case(DEFAULT_DETACH_KEYS))
-            .unwrap_or(true);
 
-    let request = client.get_task_request();
-    let task = request.send().pipeline.get_task();
-    let (done_tx, done_rx) = oneshot::channel();
+    if let Some((width, height)) = attach_terminal_size(raw_terminal) {
+        options.tty_width = Some(width);
+        options.tty_height = Some(height);
+    }
+
+    let (done_tx, mut done_rx) = oneshot::channel();
     let sink = new_client(CliTaskAttachSink::new(done_tx, raw_terminal));
-    let mut request = task.attach_request();
-    {
-        let mut builder = request.get().init_request();
-        builder.set_selector(id);
-        let mut options_builder = builder.reborrow().init_options();
-        options_builder.set_logs(options.logs);
-        options_builder.set_stream(options.stream);
-        options_builder.set_stdin(options.stdin);
-        options_builder.set_stdout(options.stdout);
-        options_builder.set_stderr(options.stderr);
-        options_builder.set_detach_keys(options.detach_keys.as_deref().unwrap_or(""));
-        if let Some((width, height)) = terminal_size {
-            options_builder.set_tty_width(width);
-            options_builder.set_tty_height(height);
+    let session = tasks::attach_with_sink(cfg, id, &options, sink).await?;
+
+    if !options.stdin {
+        return map_attach_output(done_rx.await);
+    }
+
+    let input = pump_input(
+        tasks::TaskInput::for_attach(&session).await?,
+        raw_terminal,
+        options.detach_keys.as_deref(),
+        #[cfg(unix)]
+        None,
+    );
+
+    tokio::select! {
+        output = &mut done_rx => map_attach_output(output),
+        outcome = input => match outcome? {
+            InputPumpOutcome::Eof => map_attach_output(done_rx.await),
+            InputPumpOutcome::Detached => write_detach_newline(),
         }
-        builder.set_sink(sink);
     }
-
-    let response = request.send().promise.await?;
-    let session = response.get()?.get_session()?;
-    let mut detached = false;
-
-    let mut input_task = options.stdin.then(|| {
-        let session = session.clone();
-        let detach_sequence = detach_sequence.clone();
-        tokio::task::spawn_local(async move {
-            pump_attach_input(session, detach_sequence, allow_fallback_detach).await
-        })
-    });
-
-    let result = if options.stdout || options.stderr {
-        if let Some(mut handle) = input_task.take() {
-            let mut done_rx = done_rx;
-            let result = tokio::select! {
-                output = &mut done_rx => map_attach_output(output),
-                input = &mut handle => {
-                    match map_attach_input(input)? {
-                        InputPumpOutcome::Detached => {
-                            detached = true;
-                            Ok(())
-                        }
-                        InputPumpOutcome::Eof => map_attach_output(done_rx.await),
-                    }
-                }
-            };
-            if !handle.is_finished() {
-                handle.abort();
-                let _ = handle.await;
-            }
-            result
-        } else {
-            map_attach_output(done_rx.await)
-        }
-    } else if let Some(handle) = input_task.take() {
-        match map_attach_input(handle.await)? {
-            InputPumpOutcome::Detached | InputPumpOutcome::Eof => Ok(()),
-        }
-    } else {
-        Ok(())
-    };
-
-    if let Some(handle) = input_task.take() {
-        handle.abort();
-        let _ = handle.await;
-    }
-    if options.stdin && !detached {
-        close_attach_input(&session).await;
-    }
-    if detached && raw_terminal {
-        write_detach_newline()?;
-    }
-
-    result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Interactive attach should include both output streams by default.
     #[test]
     fn normalized_defaults_enable_stdout_and_stderr() {
         let options = TaskAttachOptions {
@@ -711,13 +623,15 @@ mod tests {
             detach_keys: None,
         };
 
-        let normalized = options.normalized().expect("normalize attach options");
+        let normalized = options.normalized();
+
         assert!(normalized.stdout);
         assert!(normalized.stderr);
         assert!(normalized.stdin);
         assert!(normalized.stream);
     }
 
+    /// Disabling stdin must leave the default output streams enabled.
     #[test]
     fn normalized_defaults_to_output_when_stdin_is_disabled() {
         let options = TaskAttachOptions {
@@ -729,12 +643,14 @@ mod tests {
             detach_keys: None,
         };
 
-        let normalized = options.normalized().expect("normalize attach options");
+        let normalized = options.normalized();
+
         assert!(!normalized.stdin);
         assert!(normalized.stdout);
         assert!(normalized.stderr);
     }
 
+    /// Local and remote detach handling must receive the same trimmed keys.
     #[test]
     fn normalized_trims_detach_keys() {
         let options = TaskAttachOptions {
@@ -746,7 +662,8 @@ mod tests {
             detach_keys: Some(" ctrl-p,ctrl-q "),
         };
 
-        let normalized = options.normalized().expect("normalize attach options");
+        let normalized = options.normalized();
+
         assert_eq!(normalized.detach_keys.as_deref(), Some("ctrl-p,ctrl-q"));
     }
 

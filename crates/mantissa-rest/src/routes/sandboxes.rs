@@ -286,9 +286,9 @@ async fn send_input(
     session: &mantissa_protocol::task::task_exec_session::Client,
     input: &[u8],
 ) -> anyhow::Result<()> {
-    mantissa_client::tasks::exec::push_input(session, input).await?;
-    session.close_input_request().send().promise.await?;
-    Ok(())
+    let stdin = mantissa_client::tasks::TaskInput::for_exec(session).await?;
+    stdin.push(input).await?;
+    stdin.close().await
 }
 
 /// Validate binary input before opening an exec session with side effects.

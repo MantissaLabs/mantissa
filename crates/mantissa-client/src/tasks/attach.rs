@@ -16,7 +16,7 @@ pub struct TaskAttachOptions {
     pub tty_height: Option<u16>,
 }
 
-/// Attaches to one running task and returns the stdin forwarding session.
+/// Attach to a running task. Keep the session until the last frame or detach.
 pub async fn attach_with_sink(
     cfg: &ClientConfig,
     selector: &str,

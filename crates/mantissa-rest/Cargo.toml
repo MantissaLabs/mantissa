@@ -16,6 +16,7 @@ base64 = "0.22.1"
 capnp = { workspace = true }
 capnp-rpc = { workspace = true }
 futures-core = "0.3.34"
+futures-util = { workspace = true, features = ["sink"] }
 mantissa-client = { path = "../mantissa-client", features = ["openapi"] }
 mantissa-protocol = { path = "../mantissa-protocol" }
 rustls = { workspace = true }
@@ -23,12 +24,11 @@ rustls-pki-types = { version = "1.14", features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { workspace = true }
 sha2 = "0.10"
-tokio = { workspace = true, features = ["macros", "net", "rt", "rt-multi-thread", "sync"] }
+tokio = { workspace = true, features = ["macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
 tracing = "0.1"
 utoipa = { workspace = true, features = ["uuid"] }
 utoipa-axum = "0.3.0"
 uuid = { version = "1", features = ["serde"] }
 
 [dev-dependencies]
-futures-util = { workspace = true }
 tower = { version = "0.5", features = ["util"] }

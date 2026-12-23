@@ -1,9 +1,6 @@
 use crate::stream::{
     service_logs::ServiceLogHttpStream,
-    task_exec::{
-        TASK_INTERACTIVE_EVENT_BUFFER, TaskInteractiveEvent, TaskInteractiveInput,
-        TaskInteractiveSession,
-    },
+    task_exec::TaskInteractiveSession,
     task_logs::{TASK_LOG_EVENT_BUFFER, TaskLogEvent, TaskLogHttpStream},
 };
 use crate::types::{
@@ -2313,11 +2310,8 @@ fn start_task_attach(
 ) -> Result<TaskInteractiveSession, ClientWorkerError> {
     let selector = clean_required_name("task selector", &selector)?.to_string();
     let config = config.clone();
-    let (events_tx, events_rx) = mpsc::channel(TASK_INTERACTIVE_EVENT_BUFFER);
-    let (input_tx, input_rx) = mpsc::channel(TASK_INTERACTIVE_EVENT_BUFFER);
 
-    tokio::task::spawn_local(async move {
-        let sink = crate::stream::task_exec::new_task_interactive_sink(events_tx.clone());
+    Ok(TaskInteractiveSession::attach(async move |sink| {
         let options = tasks::TaskAttachOptions {
             logs: request.logs,
             stream: request.stream,
@@ -2329,17 +2323,8 @@ fn start_task_attach(
             tty_height: request.tty_height,
         };
 
-        match tasks::attach_with_sink(&config, &selector, &options, sink).await {
-            Ok(session) => drive_attach_session(session, input_rx, events_tx).await,
-            Err(error) => {
-                let _ignored = events_tx
-                    .send(TaskInteractiveEvent::error(error.to_string()))
-                    .await;
-            }
-        }
-    });
-
-    Ok(TaskInteractiveSession::new(input_tx, events_rx, false))
+        tasks::attach_with_sink(&config, &selector, &options, sink).await
+    }))
 }
 
 /// Starts one worker-local task exec bridge and returns its WebSocket channels.
@@ -2368,70 +2353,6 @@ fn start_task_exec(
 
         tasks::exec_with_sink(&config, &selector, &options, sink).await
     }))
-}
-
-/// Forwards WebSocket input events into one Cap'n Proto attach session.
-async fn drive_attach_session(
-    session: mantissa_protocol::task::task_attach_session::Client,
-    mut input_rx: mpsc::Receiver<TaskInteractiveInput>,
-    events_tx: mpsc::Sender<TaskInteractiveEvent>,
-) {
-    loop {
-        tokio::select! {
-            _ = events_tx.closed() => {
-                close_attach_input(&session, &events_tx).await;
-                return;
-            }
-            input = input_rx.recv() => {
-                match input {
-                    Some(TaskInteractiveInput::Data(bytes)) => {
-                        if !push_attach_input(&session, bytes, &events_tx).await {
-                            return;
-                        }
-                    }
-                    Some(TaskInteractiveInput::Resize { .. }) => {
-                        let error = TaskInteractiveEvent::error("resize requires an exec terminal");
-                        let _ = events_tx.send(error).await;
-                    }
-                    Some(TaskInteractiveInput::CloseInput) | None => {
-                        close_attach_input(&session, &events_tx).await;
-                        return;
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Pushes one stdin chunk into an attach session and reports failures in-band.
-async fn push_attach_input(
-    session: &mantissa_protocol::task::task_attach_session::Client,
-    bytes: Vec<u8>,
-    events_tx: &mpsc::Sender<TaskInteractiveEvent>,
-) -> bool {
-    let mut request = session.push_input_request();
-    request.get().set_data(&bytes);
-    match request.send().await {
-        Ok(()) => true,
-        Err(error) => {
-            let _ignored = events_tx
-                .send(TaskInteractiveEvent::error(error.to_string()))
-                .await;
-            false
-        }
-    }
-}
-
-/// Closes stdin on an attach session and reports failures in-band.
-async fn close_attach_input(
-    session: &mantissa_protocol::task::task_attach_session::Client,
-    events_tx: &mpsc::Sender<TaskInteractiveEvent>,
-) {
-    if let Err(error) = session.close_input_request().send().promise.await {
-        let _ignored = events_tx
-            .send(TaskInteractiveEvent::error(error.to_string()))
-            .await;
-    }
 }
 
 /// Starts one standalone task through the reusable Mantissa client API.
