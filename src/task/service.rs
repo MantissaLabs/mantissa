@@ -471,22 +471,21 @@ async fn push_log_frame(sink: &task_log_sink::Client, frame: RuntimeLogFrame) ->
     Ok(())
 }
 
+type SessionInput<T> = Rc<AsyncMutex<Option<mpsc::Sender<T>>>>;
+
+/// Share stdin with the runtime task so only an explicit closeInput request
+/// can deliver EOF while the stream is active.
+fn session_input<T>(enabled: bool) -> (SessionInput<T>, mpsc::Receiver<T>) {
+    let (sender, receiver) = mpsc::channel(1);
+    let input = Rc::new(AsyncMutex::new(enabled.then_some(sender)));
+
+    (input, receiver)
+}
+
 /// Session capability that forwards client stdin chunks into one running task attach bridge.
 struct LocalTaskAttachSession {
     _cancel_on_release: DropGuard,
-    input_tx: AttachInput,
-}
-
-type AttachInput = Rc<AsyncMutex<Option<mpsc::Sender<Vec<u8>>>>>;
-
-impl LocalTaskAttachSession {
-    /// Keeps the attach relay active while the client holds its capability.
-    fn new(input_tx: AttachInput, cancel_on_release: DropGuard) -> Self {
-        Self {
-            _cancel_on_release: cancel_on_release,
-            input_tx,
-        }
-    }
+    input_tx: SessionInput<Vec<u8>>,
 }
 
 impl task_attach_session::Server for LocalTaskAttachSession {
@@ -505,7 +504,7 @@ impl task_attach_session::Server for LocalTaskAttachSession {
         drop(self);
 
         sender
-            .send(bytes.as_slice().to_vec())
+            .send(bytes)
             .await
             .map_err(|_| Error::failed("task attach session is closed".to_string()))?;
         Ok(())
@@ -561,7 +560,7 @@ impl LocalTaskExecCompletion {
 /// exposes the final exit status when the exec process completes.
 struct LocalTaskExecSession {
     _cancel_on_release: DropGuard,
-    input_tx: AsyncMutex<Option<mpsc::Sender<RuntimeExecInput>>>,
+    input_tx: SessionInput<RuntimeExecInput>,
     tty: bool,
     completion: Rc<LocalTaskExecCompletion>,
 }
@@ -954,30 +953,18 @@ impl task::Server for TaskService {
             .map_err(|err| Error::failed(err.to_string()))?;
 
         let (output_tx, mut output_rx) = mpsc::channel(1);
-        let input_tx = options.stdin.then(|| {
-            let (tx, rx) = mpsc::channel(1);
-            (tx, rx)
-        });
-        let (session_tx, input_rx) = match input_tx {
-            Some((tx, rx)) => (Some(tx), rx),
-            None => {
-                let (_tx, rx) = mpsc::channel(1);
-                (None, rx)
-            }
-        };
-        let input = Rc::new(AsyncMutex::new(session_tx));
+        let (input, input_rx) = session_input(options.stdin);
         let released = CancellationToken::new();
-        let session = capnp_rpc::new_client(LocalTaskAttachSession::new(
-            input.clone(),
-            released.clone().drop_guard(),
-        ));
+        let session = capnp_rpc::new_client(LocalTaskAttachSession {
+            input_tx: Rc::clone(&input),
+            _cancel_on_release: released.clone().drop_guard(),
+        });
         results.get().set_session(session);
 
         let manager = self.manager.clone();
         tokio::task::spawn_local(async move {
-            // Keep the sender alive until cancellation drops the runtime request. Only the
-            // client's closeInput RPC may close stdin while that request is active.
             let _input = input;
+
             tokio::task::yield_now().await;
 
             let stream = async {
@@ -1298,11 +1285,11 @@ pub(crate) async fn open_exec(
         .map_err(|err| Error::failed(err.to_string()))?;
 
     let (output_tx, mut output_rx) = mpsc::channel(1);
-    let (input_tx, input_rx) = mpsc::channel(1);
+    let (input, input_rx) = session_input(options.stdin);
     let completion = Rc::new(LocalTaskExecCompletion::new());
     let released = CancellationToken::new();
     let session = capnp_rpc::new_client(LocalTaskExecSession {
-        input_tx: AsyncMutex::new(options.stdin.then_some(input_tx)),
+        input_tx: Rc::clone(&input),
         tty: options.tty,
         completion: Rc::clone(&completion),
         _cancel_on_release: released.clone().drop_guard(),
@@ -1320,6 +1307,10 @@ pub(crate) async fn open_exec(
         }
 
         let producer = AbortOnDropHandle::new(tokio::task::spawn_local(async move {
+            // Keep stdin open through cancellation. Docker turns EOF into Ctrl-D,
+            // which can submit a partially typed command on disconnect.
+            let _input = input;
+
             manager
                 .exec_local_workload(id, &options, output_tx, input_rx)
                 .await

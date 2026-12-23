@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use anyhow::{Context, ensure};
 use bollard::Docker;
 use bollard::models::CreateImageInfo;
 use bollard::query_parameters::WaitContainerOptionsBuilder;
@@ -14,8 +15,8 @@ use uuid::Uuid;
 use mantissa_sandbox_policy::MANTISSA_SANDBOX_POLICY_ENV_VAR;
 
 use crate::runtime::types::{
-    RuntimeAttachOptions, RuntimeBackend, RuntimeCreateRequest, RuntimeError, RuntimeListScope,
-    RuntimeLogStream, RuntimeSandboxPolicy,
+    RuntimeAttachOptions, RuntimeBackend, RuntimeCreateRequest, RuntimeError, RuntimeExecOptions,
+    RuntimeListScope, RuntimeLogFrame, RuntimeLogStream, RuntimeSandboxPolicy,
 };
 use crate::workload::model::{ExecutionPlatform, IsolationMode};
 
@@ -864,8 +865,12 @@ async fn tty_attach_forwards_initial_prompt_without_waiting_for_newline() {
     server.await.expect("tcp attach server should finish");
 }
 
-#[tokio::test]
-async fn tty_attach_real_docker_emits_prompt_before_input() {
+const SHELL_PROMPT: &str = "mantissa> ";
+
+/// Exercise the real Docker stream and remove the shell even when a prompt never arrives.
+async fn with_docker_shell(
+    check: impl AsyncFnOnce(&DockerRuntimeBackend, &str) -> anyhow::Result<()>,
+) {
     let Some(manager) = docker_test_manager().await else {
         return;
     };
@@ -874,168 +879,251 @@ async fn tty_attach_real_docker_emits_prompt_before_input() {
         .await
         .expect("pull busybox image");
 
-    let container_name = format!("mantissa-tty-attach-test-{}", Uuid::new_v4());
-    let container_id = manager
+    let id = manager
         .create_instance(RuntimeCreateRequest {
-            name: container_name.clone(),
-            image: "busybox:1.36".to_string().into(),
-            command: Some(vec!["sh".to_string(), "-i".to_string()]),
+            name: format!("mantissa-tty-{}", Uuid::new_v4()),
+            image: "busybox:1.36".to_owned().into(),
+            command: Some(vec!["sh".into(), "-i".into()]),
+            env_vars: Some(vec![format!("PS1={SHELL_PROMPT}")].into()),
             tty: true,
             open_stdin: true,
             ..Default::default()
         })
         .await
-        .expect("create tty attach test container");
+        .expect("create shell container");
+
+    let result = tokio::time::timeout(Duration::from_secs(10), async {
+        manager.prepare_instance(&id).await?;
+        check(&manager, &id).await
+    })
+    .await;
+
     manager
-        .prepare_instance(&container_id)
+        .remove_instance(&id, true, true)
         .await
-        .expect("start tty attach test container");
-
-    let (output_tx, mut output_rx) = mpsc::channel(8);
-    let (input_tx, input_rx) = mpsc::channel(8);
-    let attach_options = RuntimeAttachOptions {
-        tty: true,
-        tty_width: Some(80),
-        tty_height: Some(24),
-        ..Default::default()
-    };
-
-    let attach_manager = Arc::clone(&manager);
-    let attach_container_id = container_id.clone();
-    let attach = tokio::spawn(async move {
-        attach_manager
-            .attach_tty_container_raw(&attach_container_id, &attach_options, output_tx, input_rx)
-            .await
-    });
-
-    let frame = tokio::time::timeout(Duration::from_secs(2), output_rx.recv())
-        .await
-        .expect("tty prompt should arrive")
-        .expect("tty prompt frame");
-    let prompt = String::from_utf8_lossy(&frame.message);
-    assert!(
-        prompt.contains("#"),
-        "expected shell prompt before input, got {prompt:?}"
-    );
-
-    input_tx
-        .send(b"exit\r".to_vec())
-        .await
-        .expect("send shell exit");
-    drop(input_tx);
-
-    let attach_result = tokio::time::timeout(Duration::from_secs(5), attach)
-        .await
-        .expect("attach task should finish")
-        .expect("attach join result");
-    if let Err(err) = manager.remove_instance(&container_id, true, true).await {
-        panic!("cleanup attach test container failed: {err}");
-    }
-    attach_result.expect("attach tty container");
+        .expect("remove shell container");
+    result
+        .expect("Docker terminal stalled")
+        .expect("exercise Docker terminal");
 }
 
-#[tokio::test]
-async fn tty_attach_real_docker_reattach_redraws_prompt_after_disconnect() {
-    let Some(manager) = docker_test_manager().await else {
-        return;
-    };
-    manager
-        .pull_image("busybox:1.36", None)
-        .await
-        .expect("pull busybox image");
+/// Wait for the full shell prompt even when Docker splits it across frames.
+async fn read_prompt(frames: &mut mpsc::Receiver<RuntimeLogFrame>) -> anyhow::Result<String> {
+    let mut output = Vec::new();
+    while !output.ends_with(SHELL_PROMPT.as_bytes()) {
+        let frame = frames
+            .recv()
+            .await
+            .context("shell exited before its prompt")?;
+        ensure!(
+            frame.stream == RuntimeLogStream::Console,
+            "unexpected stream: {frame:?}"
+        );
+        output.extend(frame.message);
+    }
 
-    let container_name = format!("mantissa-tty-reattach-test-{}", Uuid::new_v4());
-    let container_id = manager
-        .create_instance(RuntimeCreateRequest {
-            name: container_name.clone(),
-            image: "busybox:1.36".to_string().into(),
-            command: Some(vec!["sh".to_string(), "-i".to_string()]),
-            tty: true,
-            open_stdin: true,
-            ..Default::default()
-        })
-        .await
-        .expect("create tty reattach test container");
-    manager
-        .prepare_instance(&container_id)
-        .await
-        .expect("start tty reattach test container");
+    Ok(String::from_utf8(output)?)
+}
 
-    let attach_options = RuntimeAttachOptions {
+/// Distinguish the terminal's echo from command output and catch repeated submissions.
+async fn run_shell_commands<T: From<Vec<u8>>>(
+    input: mpsc::Sender<T>,
+    mut frames: mpsc::Receiver<RuntimeLogFrame>,
+) -> anyhow::Result<String> {
+    let mut console = read_prompt(&mut frames).await?;
+
+    for command in ["echo first\r", "echo second\r", "exit\r"] {
+        let sent = input.send(command.as_bytes().to_vec().into()).await;
+        ensure!(sent.is_ok(), "shell closed before receiving {command:?}");
+    }
+
+    while let Some(frame) = frames.recv().await {
+        ensure!(
+            frame.stream == RuntimeLogStream::Console,
+            "unexpected stream: {frame:?}"
+        );
+        console.push_str(std::str::from_utf8(&frame.message)?);
+    }
+
+    let replies: Vec<_> = console
+        .lines()
+        .filter(|line| matches!(*line, "first" | "second"))
+        .collect();
+    ensure!(
+        replies == ["first", "second"],
+        "unexpected shell replies: {console:?}"
+    );
+
+    Ok(console)
+}
+
+/// Attach with a known window size so an idle shell can redraw its prompt.
+fn shell_attach_options() -> RuntimeAttachOptions {
+    RuntimeAttachOptions {
         tty: true,
         tty_width: Some(80),
         tty_height: Some(24),
         ..Default::default()
-    };
-
-    let (first_output_tx, mut first_output_rx) = mpsc::channel(8);
-    let (_first_input_tx, first_input_rx) = mpsc::channel(8);
-    let first_manager = Arc::clone(&manager);
-    let first_container_id = container_id.clone();
-    let first_options = attach_options.clone();
-    let first_attach = tokio::spawn(async move {
-        first_manager
-            .attach_tty_container_raw(
-                &first_container_id,
-                &first_options,
-                first_output_tx,
-                first_input_rx,
-            )
-            .await
-    });
-
-    let first_frame = tokio::time::timeout(Duration::from_secs(2), first_output_rx.recv())
-        .await
-        .expect("first tty prompt should arrive")
-        .expect("first tty prompt frame");
-    assert!(
-        String::from_utf8_lossy(&first_frame.message).contains('#'),
-        "expected first prompt before detach, got {:?}",
-        String::from_utf8_lossy(&first_frame.message)
-    );
-    first_attach.abort();
-    let _ = first_attach.await;
-
-    let (second_output_tx, mut second_output_rx) = mpsc::channel(8);
-    let (second_input_tx, second_input_rx) = mpsc::channel(8);
-    let second_manager = Arc::clone(&manager);
-    let second_container_id = container_id.clone();
-    let second_options = attach_options.clone();
-    let second_attach = tokio::spawn(async move {
-        second_manager
-            .attach_tty_container_raw(
-                &second_container_id,
-                &second_options,
-                second_output_tx,
-                second_input_rx,
-            )
-            .await
-    });
-
-    let second_frame = tokio::time::timeout(Duration::from_secs(2), second_output_rx.recv())
-        .await
-        .expect("second tty prompt should arrive")
-        .expect("second tty prompt frame");
-    assert!(
-        String::from_utf8_lossy(&second_frame.message).contains('#'),
-        "expected prompt after reattach, got {:?}",
-        String::from_utf8_lossy(&second_frame.message)
-    );
-
-    second_input_tx
-        .send(b"exit\r".to_vec())
-        .await
-        .expect("send shell exit after reattach");
-    drop(second_input_tx);
-
-    let second_result = tokio::time::timeout(Duration::from_secs(5), second_attach)
-        .await
-        .expect("second attach task should finish")
-        .expect("second attach join result");
-    if let Err(err) = manager.remove_instance(&container_id, true, true).await {
-        panic!("cleanup reattach test container failed: {err}");
     }
-    second_result.expect("reattach tty container");
+}
+
+/// Drive the same shell interaction on the first attachment and after reconnecting.
+async fn attach_shell(manager: &DockerRuntimeBackend, id: &str) -> anyhow::Result<()> {
+    let (output, frames) = mpsc::channel(8);
+    let (input, events) = mpsc::channel(1);
+    let options = shell_attach_options();
+
+    let attach = manager.attach_tty_container_raw(id, &options, output, events);
+    let (attached, commands) = tokio::join!(attach, run_shell_commands(input, frames));
+    commands?;
+    attached?;
+
+    Ok(())
+}
+
+/// A shell should prompt before input and execute each attached command once.
+#[tokio::test]
+async fn tty_attach_real_docker_emits_prompt_before_input() {
+    with_docker_shell(attach_shell).await;
+}
+
+/// A new exec shell should prompt without a forced resize and report the command status.
+#[tokio::test]
+async fn tty_exec_real_docker_prompts_and_accepts_repeated_input() {
+    with_docker_shell(async |manager, id| {
+        let (output, frames) = mpsc::channel(8);
+        let (input, events) = mpsc::channel(1);
+        let options = RuntimeExecOptions {
+            command: vec!["sh".into(), "-i".into()],
+            tty: true,
+            tty_width: Some(80),
+            tty_height: Some(24),
+            ..Default::default()
+        };
+
+        let exec = manager.exec_instance_stream(id, &options, output, events);
+        let (result, commands) = tokio::join!(exec, run_shell_commands(input, frames));
+        let console = commands?;
+
+        ensure!(
+            console.matches(SHELL_PROMPT).count() == 3,
+            "expected one prompt per command: {console:?}"
+        );
+        ensure!(
+            result?.exit_code == Some(0),
+            "shell did not exit successfully"
+        );
+
+        Ok(())
+    })
+    .await;
+}
+
+/// Losing the output reader must still send Ctrl-C before Ctrl-D so an
+/// abandoned sandbox terminal can discard a partially typed command.
+#[tokio::test]
+async fn tty_exec_real_docker_interrupts_sandbox_when_output_closes() {
+    with_docker_shell(async |manager, id| {
+        // Raw mode lets the test read both keys before the terminal handles them.
+        // The pipe lets a second exec read them after the first stream closes.
+        let script = r#"
+            stty raw -echo
+            mkfifo /tmp/keys
+            echo ready
+            dd bs=1 count=2 > /tmp/keys
+        "#;
+        let options = RuntimeExecOptions {
+            command: vec!["sh".into(), "-c".into(), script.into()],
+            tty: true,
+            interrupt_on_disconnect: true,
+            ..Default::default()
+        };
+        let (output, frames) = mpsc::channel(1);
+        let (_input, events) = mpsc::channel(1);
+        drop(frames);
+
+        let result = manager
+            .exec_instance_stream(id, &options, output, events)
+            .await?;
+        ensure!(result.exit_code.is_none(), "shell exited before disconnect");
+
+        let check = r#"test "$(cat /tmp/keys)" = "$(printf '\003\004')""#;
+        let command = ["sh".into(), "-c".into(), check.into()];
+        let result = manager.exec_instance(id, &command, None).await?;
+        ensure!(
+            result.exit_code == Some(0),
+            "expected Ctrl-C followed by Ctrl-D"
+        );
+
+        Ok(())
+    })
+    .await;
+}
+
+/// A command without a terminal must still receive pipe EOF, keep stderr
+/// separate from stdout and return its exit status after the last output.
+#[tokio::test]
+async fn exec_real_docker_preserves_pipes_and_exit_status() {
+    with_docker_shell(async |manager, id| {
+        let options = RuntimeExecOptions {
+            command: vec![
+                "sh".into(),
+                "-c".into(),
+                "cat\necho error >&2\nexit 7".into(),
+            ],
+            ..Default::default()
+        };
+        let (output, mut frames) = mpsc::channel(1);
+        let (input, events) = mpsc::channel(1);
+        input.send(b"partial".to_vec().into()).await?;
+        drop(input);
+
+        let exec = manager.exec_instance_stream(id, &options, output, events);
+        let collect = async move {
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+
+            while let Some(frame) = frames.recv().await {
+                match frame.stream {
+                    RuntimeLogStream::StdOut => stdout.extend(frame.message),
+                    RuntimeLogStream::StdErr => stderr.extend(frame.message),
+                    RuntimeLogStream::Console => anyhow::bail!("unexpected terminal output"),
+                }
+            }
+
+            Ok::<_, anyhow::Error>((stdout, stderr))
+        };
+        let (result, streams) = tokio::join!(exec, collect);
+        let (stdout, stderr) = streams?;
+
+        ensure!(stdout == b"partial", "unexpected stdout: {stdout:?}");
+        ensure!(stderr == b"error\n", "unexpected stderr: {stderr:?}");
+        ensure!(result?.exit_code == Some(7), "lost command exit status");
+
+        Ok(())
+    })
+    .await;
+}
+
+/// Disconnecting without EOF leaves the original shell available for reattachment.
+#[tokio::test]
+async fn tty_attach_real_docker_reattach_redraws_prompt_after_disconnect() {
+    with_docker_shell(async |manager, id| {
+        let options = shell_attach_options();
+        {
+            let (output, mut frames) = mpsc::channel(8);
+            let (_input, events) = mpsc::channel(1);
+            let attach = manager.attach_tty_container_raw(id, &options, output, events);
+
+            tokio::select! {
+                result = attach => anyhow::bail!("attachment ended before the prompt: {result:?}"),
+                prompt = read_prompt(&mut frames) => prompt?,
+            };
+        }
+
+        attach_shell(manager, id).await
+    })
+    .await;
 }
 
 #[tokio::test]

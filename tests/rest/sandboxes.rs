@@ -240,7 +240,7 @@ local_test!(rest_sandbox_terminal_streams_console_and_resizes, {
     listener.shutdown().await;
 });
 
-// A pending exit wait must release the runtime when the terminal disappears.
+// Releasing the terminal must cancel the runtime without sending stdin EOF.
 local_test!(rest_sandbox_disconnect_releases_idle_terminal, {
     let backend = Arc::new(StaticTaskStreamsRuntimeBackend::default());
     let harness = RestTestHarness::new_without_background_tasks(backend.clone()).await;
@@ -258,6 +258,17 @@ local_test!(rest_sandbox_disconnect_releases_idle_terminal, {
     tokio::time::timeout(Duration::from_secs(5), backend.exec_finished.cancelled())
         .await
         .expect("disconnected terminal retained the runtime stream");
+
+    // The test runtime records an input stream only when it receives EOF.
+    assert!(
+        !backend
+            .inputs
+            .lock()
+            .await
+            .contains_key(&runtime_handle(id)),
+        "disconnecting closed the terminal's stdin before cancellation"
+    );
+
     listener.shutdown().await;
 });
 

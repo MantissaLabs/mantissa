@@ -282,18 +282,21 @@ fn helper_enforces_filesystem_and_network_policy() {
     assert!(!fixture.root.join("workspace/check-executed").exists());
 }
 
-/// Check the first window size before sending input. The final output must
-/// survive EOF and the shell must still see the configured filesystem policy.
+/// Verify that a sandbox terminal preserves control bytes, applies resizes in
+/// order and delivers a partial line exactly once on explicit EOF.
 async fn check_terminal(backend: &DockerRuntimeBackend, id: &str) {
+    // These leading bytes resemble a Docker stream header to Bollard.
     let script = r#"
+        stty -echo
+        printf '\000\001\002size '
         stty size
         read -r line
-        test "$line" = hello || exit 1
+        echo "read $line"
         stty size
         test "$PWD" = /workspace || exit 2
         cat /private/secret 2>/dev/null && exit 3
         cat
-        echo finished
+        echo '-done'
     "#;
     let options = RuntimeExecOptions {
         command: vec!["/bin/sh".into(), "-c".into(), script.into()],
@@ -324,10 +327,13 @@ async fn check_terminal(backend: &DockerRuntimeBackend, id: &str) {
                     })
                     .await
                     .unwrap();
-                input
-                    .send(RuntimeExecInput::Data(b"hello\n".to_vec()))
-                    .await
-                    .unwrap();
+
+                for bytes in ["hel", "lo\n", "second\n", "partial"] {
+                    input
+                        .send(RuntimeExecInput::Data(bytes.as_bytes().to_vec()))
+                        .await
+                        .unwrap();
+                }
             }
         }
 
@@ -341,8 +347,13 @@ async fn check_terminal(backend: &DockerRuntimeBackend, id: &str) {
     .expect("Docker terminal did not finish after stdin closed");
 
     assert_eq!(result.unwrap().exit_code, Some(0), "{console:?}");
-    assert!(console.starts_with("32 100\r\n"), "{console:?}");
-    assert!(console.ends_with("40 120\r\nfinished\r\n"), "{console:?}");
+    let output = console
+        .strip_prefix("\0\x01\x02")
+        .expect("preserve control bytes at the start of terminal output");
+    assert_eq!(
+        output,
+        "size 32 100\r\nread hello\r\n40 120\r\nsecond\r\npartial-done\r\n"
+    );
 }
 
 /// Verifies create, later exec, and a fresh backend against persisted container policy.

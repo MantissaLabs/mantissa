@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use bollard::container::{AttachContainerResults, LogOutput};
 use bollard::errors::Error as BollardError;
-use bollard::exec::{CreateExecOptions, ResizeExecOptions, StartExecOptions, StartExecResults};
+use bollard::exec::{CreateExecOptions, ResizeExecOptions, StartExecResults};
 use bollard::query_parameters::{
     AttachContainerOptionsBuilder, ResizeContainerTTYOptionsBuilder, WaitContainerOptionsBuilder,
 };
@@ -18,7 +18,7 @@ use tokio::sync::mpsc::{Receiver as MpscReceiver, Sender as MpscSender};
 
 use crate::runtime::types::{
     RuntimeAttachOptions, RuntimeBackend, RuntimeError, RuntimeExecInput, RuntimeExecOptions,
-    RuntimeExecResult, RuntimeLogFrame, RuntimeResult,
+    RuntimeExecResult, RuntimeLogFrame, RuntimeLogStream, RuntimeResult,
 };
 
 use super::DockerRuntimeBackend;
@@ -430,12 +430,10 @@ impl DockerRuntimeBackend {
             .await?
             .id;
 
-        let start = StartExecOptions {
-            tty: options.tty,
-            ..Default::default()
-        };
+        // Creation allocates the PTY. Keep Docker's framing at start so Bollard
+        // cannot mistake leading terminal control bytes for a stream header.
         let StartExecResults::Attached { mut output, input } = self
-            .run_runtime_call(container_id, self.docker.start_exec(&exec_id, Some(start)))
+            .run_runtime_call(container_id, self.docker.start_exec(&exec_id, None))
             .await?
         else {
             return Err(RuntimeError::OperationFailed(format!(
@@ -453,11 +451,14 @@ impl DockerRuntimeBackend {
         let drain = async {
             while let Some(frame) = output.next().await {
                 let frame = frame.map_err(|error| classify_runtime_error(container_id, error))?;
-                if output_tx
-                    .send(runtime_log_frame_from_output(frame))
-                    .await
-                    .is_err()
-                {
+                let mut frame = runtime_log_frame_from_output(frame);
+
+                // Docker labels the combined terminal stream as stdout.
+                if options.tty {
+                    frame.stream = RuntimeLogStream::Console;
+                }
+
+                if output_tx.send(frame).await.is_err() {
                     return Ok(RuntimeExecResult { exit_code: None });
                 }
             }
@@ -477,7 +478,13 @@ impl DockerRuntimeBackend {
             }
         };
 
-        input.interrupt_on_drop = false;
+        // Losing the output reader can end the stream while the shell is still running.
+        if let Ok(exec) = &result
+            && exec.exit_code.is_some()
+        {
+            input.interrupt_on_drop = false;
+        }
+
         result
     }
 
