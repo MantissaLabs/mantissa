@@ -19,12 +19,14 @@ pub(super) fn put(
         );
     }
     out.set_block_network(policy.network == RuntimeSandboxNetworkMode::Blocked);
+
     let mut paths = out.init_paths(policy.filesystem.len() as u32);
 
     for (index, path) in policy.filesystem.iter().enumerate() {
         let mut entry = paths.reborrow().get(index as u32);
         entry.set_path(path.path.to_str().context("guest sandbox path encoding")?);
         entry.set_file(path.kind == RuntimeSandboxPathKind::File);
+        entry.set_optional(path.optional);
         entry.set_access(match path.access {
             Access::Read => wire::SandboxAccess::Read,
             Access::Write => wire::SandboxAccess::Write,
@@ -53,6 +55,7 @@ pub(super) fn read(
     for path in paths {
         filesystem.push(RuntimeSandboxPathRule {
             path: path.get_path()?.to_str()?.into(),
+            optional: path.get_optional(),
             kind: if path.get_file() {
                 RuntimeSandboxPathKind::File
             } else {

@@ -1,6 +1,6 @@
 FROM node:26.12.1-trixie-slim
 
-ARG CODEX_VERSION=0.177.1
+ARG CODEX_VERSION=0.180.0
 
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -14,7 +14,8 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && npm install --global "@openai/codex@${CODEX_VERSION}" \
     && npm cache clean --force \
-    && mkdir -p /workspace /run/secrets \
+    && mkdir -p /workspace /run/secrets /var/tmp \
+    && chmod 1777 /var/tmp \
     && chown -R node:node /workspace
 
 COPY entrypoint.sh /usr/local/bin/mantissa-codex-entrypoint

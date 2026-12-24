@@ -479,11 +479,20 @@ local_test!(rest_tasks_start_and_inspect_sandboxed_task, {
     let mut body = task_start("sandboxed-task");
     let policy = json!({
         "working_directory": "/workspace",
-        "filesystem": [{
-            "path": "/workspace",
-            "kind": "directory",
-            "access": "read_write"
-        }],
+        "filesystem": [
+            {
+                "path": "/workspace",
+                "kind": "directory",
+                "access": "read_write",
+                "optional": false
+            },
+            {
+                "path": "/tmp",
+                "kind": "directory",
+                "access": "read_write",
+                "optional": true
+            }
+        ],
         "network": "blocked"
     });
     body["execution_platform"] = json!("oci");

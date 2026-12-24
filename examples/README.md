@@ -263,9 +263,8 @@ Use the [signed guest](../docs/registry.md#select-a-firecracker-guest) and
 same CPU architecture. These examples run Mantissa agent sessions with
 shell scripts in place of a model. The [default script](images/snapshot-agent/review.sh)
 checks a file on each turn without an API key or network access. The
-[image](images/snapshot-agent/Dockerfile) includes `/var/tmp` for the
-writable sandbox and keeps the file in `/review` on the private disk.
-The guest mounts `/tmp` in memory.
+[image](images/snapshot-agent/Dockerfile) keeps the file in `/review` on
+the private disk. The guest mounts `/tmp` in memory.
 
 Build the image on a machine with the workers' architecture. Import it
 once and start the [parent](firecracker_agent.ron) on the node that
@@ -445,7 +444,7 @@ agents, see `docs/deployment-deadlines.md`.
 ## Run a sandboxed Codex agent session
 
 ```sh
-docker build -t mantissa/codex-sandbox:0.177.1 \
+docker build -t mantissa/codex-sandbox:0.180.0 \
   examples/images/codex-sandbox
 mantissa secrets create openai-api-key --value "$OPENAI_API_KEY"
 mantissa agents run --file examples/codex_agent_nono.ron
@@ -460,13 +459,15 @@ This manifest shows the first real agent-shaped `nono` example:
   image-owned entrypoint so the manifest does not need a shell command
 - deployment deadlines for queued and bootstrapping agent runs
 
-The example image lives at `examples/images/codex-sandbox/Dockerfile`. It uses
-the official `node:<version>-trixie-slim` base, installs a pinned
-`@openai/codex` version, switches to the non-root `node` user, preconfigures
-Codex's writable state under `/var/tmp`, defaults the example to the cheaper
-`gpt-6-luna` model, reads `CODEX_API_KEY` from the mounted secret file when
-present, and launches `codex exec` from an image entrypoint when Mantissa
-provides `MANTISSA_AGENT_INPUT`. The manifest also sets
+The [Codex image](images/codex-sandbox/Dockerfile) installs a pinned
+`@openai/codex` version on the official `node:<version>-trixie-slim` base.
+It creates `/var/tmp` with mode `1777` so the non-root `node` user can create
+Codex's home and cache directories there. The sandbox only grants access to
+existing paths.
+
+The entrypoint reads `CODEX_API_KEY` from the mounted secret file when present
+and launches `codex exec` with `gpt-6-luna` by default when Mantissa provides
+`MANTISSA_AGENT_INPUT`. The manifest also sets
 `path_env_name: Some("CODEX_API_KEY_PATH")`, which is the preferred pattern
 when a tool can consume a mounted secret path instead of a plaintext env
 value. If you want a different model, set `CODEX_MODEL` in the agent manifest

@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::runtime::types::{
     RuntimeSandboxAccessMode, RuntimeSandboxNetworkMode, RuntimeSandboxPathRule,
@@ -15,49 +15,37 @@ pub(super) fn agent_sandbox_policy(
     secret_files: &[WorkloadSecretFile],
     volume_mounts: &[WorkloadVolumeMount],
 ) -> RuntimeSandboxPolicy {
+    use RuntimeSandboxAccessMode::{Read, ReadWrite};
+
     let working_directory = working_directory.map(PathBuf::from);
     let mut filesystem = Vec::new();
 
     for mount in volume_mounts {
-        add_or_widen_sandbox_rule(
-            &mut filesystem,
-            RuntimeSandboxPathRule::directory(
-                mount.target.clone(),
-                sandbox_access_for_mount(mount.read_only, tools.allow_write),
-            ),
-        );
+        let access = if tools.allow_write && !mount.read_only {
+            ReadWrite
+        } else {
+            Read
+        };
+
+        filesystem.push(RuntimeSandboxPathRule::directory(&mount.target, access));
     }
 
     for secret in secret_files {
-        add_or_widen_sandbox_rule(
-            &mut filesystem,
-            RuntimeSandboxPathRule::file(secret.path.clone(), RuntimeSandboxAccessMode::Read),
-        );
+        filesystem.push(RuntimeSandboxPathRule::file(&secret.path, Read));
+    }
+
+    // A working directory inside a mount inherits the mount's permissions.
+    if let Some(path) = &working_directory
+        && !filesystem.iter().any(|rule| path.starts_with(&rule.path))
+    {
+        let access = if tools.allow_write { ReadWrite } else { Read };
+        filesystem.push(RuntimeSandboxPathRule::directory(path, access));
     }
 
     if tools.allow_write {
-        add_or_widen_sandbox_rule(
-            &mut filesystem,
-            RuntimeSandboxPathRule::directory("/tmp", RuntimeSandboxAccessMode::ReadWrite),
-        );
-        add_or_widen_sandbox_rule(
-            &mut filesystem,
-            RuntimeSandboxPathRule::directory("/var/tmp", RuntimeSandboxAccessMode::ReadWrite),
-        );
-    }
-
-    if let Some(path) = working_directory.as_ref() {
-        add_or_widen_sandbox_rule(
-            &mut filesystem,
-            RuntimeSandboxPathRule::directory(
-                path.clone(),
-                if tools.allow_write {
-                    RuntimeSandboxAccessMode::ReadWrite
-                } else {
-                    RuntimeSandboxAccessMode::Read
-                },
-            ),
-        );
+        add_optional_directory(&mut filesystem, "/tmp", ReadWrite);
+        add_optional_directory(&mut filesystem, "/var/tmp", ReadWrite);
+        add_optional_directory(&mut filesystem, "/usr/share/git-core/templates", Read);
     }
 
     RuntimeSandboxPolicy {
@@ -71,50 +59,36 @@ pub(super) fn agent_sandbox_policy(
     }
 }
 
-/// Returns the effective access mode one mounted path should receive under the sandbox.
-fn sandbox_access_for_mount(read_only: bool, allow_write: bool) -> RuntimeSandboxAccessMode {
-    if read_only || !allow_write {
-        RuntimeSandboxAccessMode::Read
-    } else {
-        RuntimeSandboxAccessMode::ReadWrite
-    }
-}
-
-/// Adds one path rule to the sandbox policy, widening exact duplicates instead of repeating them.
-fn add_or_widen_sandbox_rule(
+/// Add an image default only when it preserves the grants required by the session.
+fn add_optional_directory(
     filesystem: &mut Vec<RuntimeSandboxPathRule>,
-    candidate: RuntimeSandboxPathRule,
+    path: &str,
+    access: RuntimeSandboxAccessMode,
 ) {
-    if let Some(existing) = filesystem
-        .iter_mut()
-        .find(|rule| rule.kind == candidate.kind && rule.path == candidate.path)
-    {
-        existing.access = widen_sandbox_access(existing.access, candidate.access);
+    let path = Path::new(path);
+
+    if filesystem.iter().any(|rule| path.starts_with(&rule.path)) {
         return;
     }
 
-    filesystem.push(candidate);
-}
-
-/// Collapses two access modes so the resulting rule preserves the broadest required permission.
-fn widen_sandbox_access(
-    current: RuntimeSandboxAccessMode,
-    candidate: RuntimeSandboxAccessMode,
-) -> RuntimeSandboxAccessMode {
-    use RuntimeSandboxAccessMode::{Read, ReadWrite, Write};
-
-    match (current, candidate) {
-        (ReadWrite, _) | (_, ReadWrite) => ReadWrite,
-        (Read, Write) | (Write, Read) => ReadWrite,
-        (Write, Write) => Write,
-        _ => Read,
+    // Landlock combines grants. A writable parent would also grant writes
+    // to a read-only mount or secret below it.
+    if access == RuntimeSandboxAccessMode::ReadWrite
+        && filesystem.iter().any(|rule| {
+            rule.access == RuntimeSandboxAccessMode::Read && rule.path.starts_with(path)
+        })
+    {
+        return;
     }
+
+    filesystem.push(RuntimeSandboxPathRule::directory(path, access).optional());
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::workload::model::WorkloadSecretReference;
+    use RuntimeSandboxAccessMode::{Read, ReadWrite};
     use uuid::Uuid;
 
     /// A writable volume does not grant write access when the session forbids it.
@@ -151,56 +125,81 @@ mod tests {
 
         assert_eq!(policy.network, RuntimeSandboxNetworkMode::Blocked);
         assert_eq!(policy.working_directory, Some(PathBuf::from("/workspace")));
-        assert!(policy.filesystem.iter().any(|rule| {
-            rule.path == std::path::Path::new("/workspace")
-                && rule.kind == crate::runtime::types::RuntimeSandboxPathKind::Directory
-                && rule.access == RuntimeSandboxAccessMode::Read
-        }));
-        assert!(policy.filesystem.iter().any(|rule| {
-            rule.path == std::path::Path::new("/cache")
-                && rule.kind == crate::runtime::types::RuntimeSandboxPathKind::Directory
-                && rule.access == RuntimeSandboxAccessMode::Read
-        }));
-        assert!(policy.filesystem.iter().any(|rule| {
-            rule.path == std::path::Path::new("/run/secrets/token")
-                && rule.kind == crate::runtime::types::RuntimeSandboxPathKind::File
-                && rule.access == RuntimeSandboxAccessMode::Read
-        }));
-        assert!(!policy.filesystem.iter().any(|rule| {
-            rule.path == std::path::Path::new("/tmp")
-                && rule.access == RuntimeSandboxAccessMode::ReadWrite
-        }));
+        assert_eq!(
+            policy.filesystem,
+            [
+                RuntimeSandboxPathRule::directory("/workspace", Read),
+                RuntimeSandboxPathRule::directory("/cache", Read),
+                RuntimeSandboxPathRule::file("/run/secrets/token", Read),
+            ]
+        );
     }
 
-    /// Permitted writes are limited to the work directory and runtime temp paths.
+    /// A temporary directory named as a workspace stays required and a read-only
+    /// mount at the other default path must not gain write access.
     #[test]
-    fn agent_policy_grants_workspace_and_temp_writes() {
+    fn agent_policy_preserves_explicit_temporary_directories() {
         let policy = agent_sandbox_policy(
             &AgentToolPolicy {
                 allow_network: true,
                 allow_write: true,
                 ..Default::default()
             },
-            Some("/workspace"),
+            Some("/var/tmp"),
             &[],
-            &[],
+            &[WorkloadVolumeMount {
+                volume_id: Uuid::new_v4(),
+                volume_name: "cache".into(),
+                target: "/tmp".into(),
+                read_only: true,
+            }],
         );
 
         assert_eq!(policy.network, RuntimeSandboxNetworkMode::AllowAll);
-        assert!(policy.filesystem.iter().any(|rule| {
-            rule.path == std::path::Path::new("/workspace")
-                && rule.kind == crate::runtime::types::RuntimeSandboxPathKind::Directory
-                && rule.access == RuntimeSandboxAccessMode::ReadWrite
-        }));
-        assert!(policy.filesystem.iter().any(|rule| {
-            rule.path == std::path::Path::new("/tmp")
-                && rule.kind == crate::runtime::types::RuntimeSandboxPathKind::Directory
-                && rule.access == RuntimeSandboxAccessMode::ReadWrite
-        }));
-        assert!(policy.filesystem.iter().any(|rule| {
-            rule.path == std::path::Path::new("/var/tmp")
-                && rule.kind == crate::runtime::types::RuntimeSandboxPathKind::Directory
-                && rule.access == RuntimeSandboxAccessMode::ReadWrite
-        }));
+        assert_eq!(
+            policy.filesystem,
+            [
+                RuntimeSandboxPathRule::directory("/tmp", Read),
+                RuntimeSandboxPathRule::directory("/var/tmp", ReadWrite),
+                RuntimeSandboxPathRule::directory("/usr/share/git-core/templates", Read).optional(),
+            ]
+        );
+    }
+
+    /// Neither a working directory nor a temporary directory may widen access
+    /// to a read-only mount, even when one path contains the other.
+    #[test]
+    fn agent_policy_keeps_nested_mounts_read_only() {
+        let policy = agent_sandbox_policy(
+            &AgentToolPolicy {
+                allow_write: true,
+                ..Default::default()
+            },
+            Some("/tmp/data/project"),
+            &[],
+            &[
+                WorkloadVolumeMount {
+                    volume_id: Uuid::new_v4(),
+                    volume_name: "data".into(),
+                    target: "/tmp/data".into(),
+                    read_only: true,
+                },
+                WorkloadVolumeMount {
+                    volume_id: Uuid::new_v4(),
+                    volume_name: "state".into(),
+                    target: "/var".into(),
+                    read_only: true,
+                },
+            ],
+        );
+
+        assert_eq!(
+            policy.filesystem,
+            [
+                RuntimeSandboxPathRule::directory("/tmp/data", Read),
+                RuntimeSandboxPathRule::directory("/var", Read),
+                RuntimeSandboxPathRule::directory("/usr/share/git-core/templates", Read).optional(),
+            ]
+        );
     }
 }

@@ -984,6 +984,9 @@ struct SandboxPathRule {
 
   access @2 :SandboxAccess;
   # Permitted operations at this path.
+
+  optional @3 :Bool;
+  # Allows the helper to skip this grant if the path is absent from the workload.
 }
 
 enum SandboxAccess {

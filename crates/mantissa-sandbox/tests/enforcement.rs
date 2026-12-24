@@ -496,36 +496,38 @@ fn docker_sandbox_loads_cuda_libraries_only_with_a_gpu_grant() {
     // Put a real dependency of the probe in a versioned CUDA installation.
     // Exec checks the control device number without opening a physical card.
     let launch = r#"
-        mknod /dev/nvidiactl c 195 255
         mkdir -p /usr/local/cuda-12.8/lib64
         ln -s cuda-12.8 /usr/local/cuda
         mv "$(find /lib* /usr/lib* -name libgcc_s.so.1 -print -quit)" /usr/local/cuda/lib64/
         exec /mantissa-sandbox-init -- /app/probe / blocked mark
     "#;
+    let with_device = format!("mknod /dev/nvidiactl c 195 255\n{launch}");
     let options = ["--env", "LD_LIBRARY_PATH=/usr/local/cuda/lib64"];
-    let run = |policy: &RuntimeSandboxPolicy| {
+    let run = |policy: &RuntimeSandboxPolicy, script: &str| {
         fixture
             .helper_container(policy, &options)
-            .args(["sh", "-ec", launch])
+            .args(["sh", "-ec", script])
             .output()
             .unwrap()
     };
 
     let mut policy = Fixture::policy(Path::new("/"), RuntimeSandboxNetworkMode::Blocked);
-    let cpu = run(&policy);
-    let error = String::from_utf8_lossy(&cpu.stderr);
-    assert_eq!(
-        cpu.status.code(),
-        Some(127),
-        "expected loader failure: {error}"
-    );
-    assert!(error.contains("libgcc_s.so.1"), "{error}");
+    let control =
+        RuntimeSandboxPathRule::file("/dev/nvidiactl", RuntimeSandboxAccessMode::ReadWrite);
+    let mut optional = policy.clone();
+    optional.filesystem.push(control.clone().optional());
 
-    policy.filesystem.push(RuntimeSandboxPathRule::file(
-        "/dev/nvidiactl",
-        RuntimeSandboxAccessMode::ReadWrite,
-    ));
-    let gpu = run(&policy);
+    for (case, output) in [
+        ("device without a grant", run(&policy, &with_device)),
+        ("optional grant without a device", run(&optional, launch)),
+    ] {
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(127), "{case}: {error}");
+        assert!(error.contains("libgcc_s.so.1"), "{case}: {error}");
+    }
+
+    policy.filesystem.push(control);
+    let gpu = run(&policy, &with_device);
     assert!(
         gpu.status.success(),
         "{}",

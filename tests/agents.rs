@@ -679,6 +679,11 @@ local_test!(
 );
 
 local_test!(agents_submit_nono_run_projects_runtime_sandbox_policy, {
+    use mantissa::runtime::types::{
+        RuntimeSandboxAccessMode::{Read, ReadWrite},
+        RuntimeSandboxNetworkMode, RuntimeSandboxPathRule,
+    };
+
     let runtime_backend = Arc::new(RecordingRuntimeBackend::new());
     let _guard = RuntimeBackendOverrideGuard::install(runtime_backend.clone());
     let node = TestNode::new().await;
@@ -719,22 +724,16 @@ local_test!(agents_submit_nono_run_projects_runtime_sandbox_policy, {
         policy.working_directory.as_deref(),
         Some(Path::new("/workspace"))
     );
+    assert_eq!(policy.network, RuntimeSandboxNetworkMode::Blocked);
     assert_eq!(
-        policy.network,
-        mantissa::runtime::types::RuntimeSandboxNetworkMode::Blocked
+        policy.filesystem,
+        [
+            RuntimeSandboxPathRule::directory("/workspace", ReadWrite),
+            RuntimeSandboxPathRule::directory("/tmp", ReadWrite).optional(),
+            RuntimeSandboxPathRule::directory("/var/tmp", ReadWrite).optional(),
+            RuntimeSandboxPathRule::directory("/usr/share/git-core/templates", Read).optional(),
+        ]
     );
-    assert!(policy.filesystem.iter().any(|rule| {
-        rule.path == Path::new("/workspace")
-            && rule.access == mantissa::runtime::types::RuntimeSandboxAccessMode::ReadWrite
-    }));
-    assert!(policy.filesystem.iter().any(|rule| {
-        rule.path == Path::new("/tmp")
-            && rule.access == mantissa::runtime::types::RuntimeSandboxAccessMode::ReadWrite
-    }));
-    assert!(policy.filesystem.iter().any(|rule| {
-        rule.path == Path::new("/var/tmp")
-            && rule.access == mantissa::runtime::types::RuntimeSandboxAccessMode::ReadWrite
-    }));
 
     mark_workload_exited(&node, workload_id, 0).await;
 });

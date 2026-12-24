@@ -97,10 +97,18 @@ fn write_task(mut spec: task::task_spec::Builder<'_>, finished: bool) {
     let mut execution = spec.reborrow().init_execution_metadata();
     let mut resolved = execution.reborrow().init_resolved();
     resolved.set_preparation_format(1);
-    resolved
-        .reborrow()
-        .init_sandbox_policy()
-        .set_block_network(true);
+    let mut policy = resolved.init_sandbox_policy();
+    policy.set_block_network(true);
+    let mut paths = policy.init_paths(2);
+    let mut temporary = paths.reborrow().get(0);
+    temporary.set_path(b"/tmp");
+    temporary.set_access(workload::SandboxAccess::ReadWrite);
+    temporary.set_optional(true);
+
+    let mut read_only = paths.get(1);
+    read_only.set_path(b"/var/tmp");
+    read_only.set_access(workload::SandboxAccess::Read);
+
     let mut assignment = execution.init_assignment();
     assignment
         .reborrow()
@@ -245,6 +253,8 @@ async fn tasks_inspect_shows_diagnostics_and_references() {
             assert!(text.contains("Preparation format"));
             assert!(text.contains("Sandbox network"));
             assert!(text.contains("blocked"));
+            assert!(text.contains("directory /tmp (read and write if present)"));
+            assert!(text.contains("directory /var/tmp (read)"));
             assert!(text.contains(&format!("worker-a ({NODE_ID})")));
             assert!(text.contains("500m"));
             assert!(text.contains("64 MiB"));

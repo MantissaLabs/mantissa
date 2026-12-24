@@ -180,7 +180,10 @@ async fn guest_sandbox_policy_applies_to_main_and_exec() -> Result<()> {
                 working_directory: Some("/".into()),
                 filesystem: vec![
                     RuntimeSandboxPathRule::directory("/", RuntimeSandboxAccessMode::Read),
-                    RuntimeSandboxPathRule::directory("/tmp", RuntimeSandboxAccessMode::ReadWrite),
+                    RuntimeSandboxPathRule::directory("/tmp", RuntimeSandboxAccessMode::ReadWrite)
+                        .optional(),
+                    RuntimeSandboxPathRule::file("/missing", RuntimeSandboxAccessMode::Read)
+                        .optional(),
                 ],
                 network: RuntimeSandboxNetworkMode::Blocked,
             });

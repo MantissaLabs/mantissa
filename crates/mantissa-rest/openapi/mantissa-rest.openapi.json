@@ -3519,6 +3519,10 @@
           "kind": {
             "$ref": "#/components/schemas/RuntimeSandboxPathKind"
           },
+          "optional": {
+            "description": "Skip this grant if the path is missing. The helper never creates it.",
+            "type": "boolean"
+          },
           "path": {
             "type": "string"
           }

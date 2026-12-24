@@ -283,7 +283,7 @@ mod tests {
         assert!(result.is_err());
     }
 
-    /// Policy paths retain Linux filename bytes and an explicit empty working directory.
+    /// Policy transport preserves optional grants, Linux filename bytes and an empty working directory.
     #[cfg(unix)]
     #[test]
     fn policy_preserves_non_unicode_paths_and_optional_directory() {
@@ -295,10 +295,13 @@ mod tests {
 
         let policy = RuntimeSandboxPolicy {
             working_directory: Some(std::path::PathBuf::new()),
-            filesystem: vec![RuntimeSandboxPathRule::file(
-                std::ffi::OsString::from_vec(b"/data/file-\xff".to_vec()),
-                RuntimeSandboxAccessMode::Read,
-            )],
+            filesystem: vec![
+                RuntimeSandboxPathRule::file(
+                    std::ffi::OsString::from_vec(b"/data/file-\xff".to_vec()),
+                    RuntimeSandboxAccessMode::Read,
+                )
+                .optional(),
+            ],
             network: RuntimeSandboxNetworkMode::Blocked,
         };
         let mut message = capnp::message::Builder::new_default();

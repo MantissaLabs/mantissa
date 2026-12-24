@@ -62,6 +62,9 @@ pub struct RuntimeSandboxPathRule {
     #[serde(default)]
     pub kind: RuntimeSandboxPathKind,
     pub access: RuntimeSandboxAccessMode,
+    /// Skip this grant if the path is missing. The helper never creates it.
+    #[serde(default)]
+    pub optional: bool,
 }
 
 impl RuntimeSandboxPathRule {
@@ -71,6 +74,7 @@ impl RuntimeSandboxPathRule {
             path: path.into(),
             kind: RuntimeSandboxPathKind::Directory,
             access,
+            optional: false,
         }
     }
 
@@ -80,7 +84,15 @@ impl RuntimeSandboxPathRule {
             path: path.into(),
             kind: RuntimeSandboxPathKind::File,
             access,
+            optional: false,
         }
+    }
+
+    /// Allow images that omit this path to run without the grant.
+    #[must_use]
+    pub fn optional(mut self) -> Self {
+        self.optional = true;
+        self
     }
 }
 

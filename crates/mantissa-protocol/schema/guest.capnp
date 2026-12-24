@@ -302,6 +302,9 @@ struct SandboxPath {
 
   access @2 :SandboxAccess;
   # Requested filesystem operations for this path.
+
+  optional @3 :Bool;
+  # Allows the helper to skip this grant if the path is absent from the guest.
 }
 
 # The supervisor retains typed grants for the main process and every later exec.

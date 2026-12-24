@@ -416,10 +416,17 @@ At launch time the workload manager translates the persisted agent policy into
 `RuntimeSandboxPolicy`. In practice that means:
 
 - `allow_network = false` becomes a blocked runtime network policy.
-- `allow_write` widens access only where Mantissa intends it to: the working
-  directory, writable mounts, `/tmp`, and `/var/tmp`.
+- `allow_write` permits writes to writable mounts and the working directory.
+  A working directory inside a read-only mount stays read-only.
+  Writable agents also get optional write access to `/tmp` and `/var/tmp` and
+  optional read access to `/usr/share/git-core/templates` for Git initialization.
+  Mantissa skips a default write grant if it would make a read-only path writable.
 - Secret files, workspace mounts, and checkpoint mounts become explicit
   filesystem grants instead of remaining env-only hints.
+
+The helper skips missing optional paths. Firecracker mounts `/tmp` in memory.
+The image must provide any other directories the application needs unless
+the workload mounts storage there.
 
 The sandboxed Docker backend keeps using normal Docker create, start, and exec
 operations. It does not introduce a Docker runtime shim. Instead it bind-mounts

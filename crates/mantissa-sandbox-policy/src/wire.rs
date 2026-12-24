@@ -12,11 +12,13 @@ pub fn write_policy(policy: &RuntimeSandboxPolicy, mut builder: wire::sandbox_po
     }
     builder.set_has_directory(policy.working_directory.is_some());
     builder.set_block_network(policy.network == RuntimeSandboxNetworkMode::Blocked);
+
     let mut paths = builder.init_paths(policy.filesystem.len() as u32);
     for (index, rule) in policy.filesystem.iter().enumerate() {
         let mut target = paths.reborrow().get(index as u32);
         target.set_path(rule.path.as_os_str().as_encoded_bytes());
         target.set_file(rule.kind == RuntimeSandboxPathKind::File);
+        target.set_optional(rule.optional);
         target.set_access(match rule.access {
             RuntimeSandboxAccessMode::Read => wire::SandboxAccess::Read,
             RuntimeSandboxAccessMode::Write => wire::SandboxAccess::Write,
@@ -34,6 +36,7 @@ pub fn read_policy(
     for rule in reader.get_paths()? {
         filesystem.push(RuntimeSandboxPathRule {
             path: read_path(rule.get_path()?)?,
+            optional: rule.get_optional(),
             kind: if rule.get_file() {
                 RuntimeSandboxPathKind::File
             } else {

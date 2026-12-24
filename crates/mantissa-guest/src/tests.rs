@@ -84,10 +84,11 @@ fn configuration_round_trips_disks_limits_routes_groups_secrets_and_policy() {
     }];
     configuration.sandbox = Some(RuntimeSandboxPolicy {
         working_directory: Some("/".into()),
-        filesystem: vec![RuntimeSandboxPathRule::file(
-            "/data/file",
-            RuntimeSandboxAccessMode::Read,
-        )],
+        filesystem: vec![
+            RuntimeSandboxPathRule::file("/data/file", RuntimeSandboxAccessMode::Read),
+            RuntimeSandboxPathRule::directory("/tmp", RuntimeSandboxAccessMode::ReadWrite)
+                .optional(),
+        ],
         network: RuntimeSandboxNetworkMode::Blocked,
     });
 

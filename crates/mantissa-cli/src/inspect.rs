@@ -273,10 +273,12 @@ pub(crate) fn render_execution_metadata(
                 };
 
                 let path = argument(&rule.path.to_string_lossy());
+                let condition = if rule.optional { " if present" } else { "" };
 
-                format!("{kind} {path} ({access})")
+                format!("{kind} {path} ({access}{condition})")
             })
             .collect::<Vec<_>>();
+
         out.list("Sandbox grants", &grants)?;
     }
 

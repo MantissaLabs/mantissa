@@ -46,7 +46,24 @@ To let programs start, the helper allows reads from standard program and library
 directories, certificates, time zone data, and selected system files. It also
 allows reads from `/dev/random`, `/dev/urandom`, and `/dev/zero`, and reads and
 writes to `/dev/null`. See [the default paths](src/bootstrap.rs) for the full list.
-Missing default paths are skipped. Paths named in the policy must exist.
+Missing default paths are skipped.
+
+Filesystem rules require the named file or directory to exist by default.
+Set `optional: true` when the workload can run without it. For example, this
+policy requires a workspace and reads Git templates when the image provides them.
+
+```ron
+(
+    filesystem: [
+        (path: "/workspace", access: read_write),
+        (path: "/usr/share/git-core/templates", access: read, optional: true),
+    ],
+)
+```
+
+The helper skips a missing optional path without creating it or granting
+access to its parent. A wrong file type, a permission error or a symlink
+redirecting an optional grant still prevents startup.
 
 The selected executable also gets read access. For example, running `/app/agent`
 allows that file to be read. Reading `/app/config.json` still needs a policy rule.
